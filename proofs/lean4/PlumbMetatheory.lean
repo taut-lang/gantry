@@ -471,6 +471,50 @@ theorem abi0_ret_area_aligned (paramEnd : Nat) :
   · dsimp only; split <;> omega
   · decide
 
+-- ============================================================================
+-- 13. IEEE-754 f64→f32 Re-biasing & Go Type-Alias Tag Identity (`M3.3`)
+-- ============================================================================
+
+def f64ExpToF32 (exp64 : Nat) : Nat :=
+  if exp64 = 2047 then 255
+  else if exp64 <= 896 then 0
+  else if exp64 >= 1151 then 255
+  else exp64 - 896
+
+theorem ieee754_f32_rebias_bounds (exp64 : Nat) :
+    f64ExpToF32 exp64 <= 255 ∧
+    (exp64 = 2047 → f64ExpToF32 exp64 = 255) ∧
+    (897 <= exp64 ∧ exp64 <= 1150 → 1 <= f64ExpToF32 exp64 ∧ f64ExpToF32 exp64 <= 254) := by
+  unfold f64ExpToF32
+  refine ⟨?_, ?_, ?_⟩
+  · split
+    · omega
+    · split
+      · omega
+      · split <;> omega
+  · intro h
+    subst h
+    decide
+  · intro ⟨hlo, hhi⟩
+    split
+    · omega
+    · split
+      · omega
+      · split <;> omega
+
+def resolveTypeTag (isAlias : Bool) (rhsTag freshTag : Nat) : Nat :=
+  if isAlias then rhsTag else freshTag
+
+def ptrTypeTag (baseTag : Nat) : Nat :=
+  100000 + baseTag
+
+theorem type_alias_preserves_iface_tag (rhsTag freshTag : Nat) (hfresh : freshTag ≠ rhsTag) :
+    resolveTypeTag true rhsTag freshTag = rhsTag ∧
+    ptrTypeTag (resolveTypeTag true rhsTag freshTag) = ptrTypeTag rhsTag ∧
+    resolveTypeTag false rhsTag freshTag ≠ rhsTag := by
+  unfold resolveTypeTag ptrTypeTag
+  exact ⟨rfl, rfl, hfresh⟩
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -490,5 +534,7 @@ theorem abi0_ret_area_aligned (paramEnd : Nat) :
 #print axioms utf8_decode_progress_terminates
 #print axioms abi0_align_up_sound
 #print axioms abi0_ret_area_aligned
+#print axioms ieee754_f32_rebias_bounds
+#print axioms type_alias_preserves_iface_tag
 
 end PlumbMetatheory
