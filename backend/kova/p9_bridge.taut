@@ -1,0 +1,275 @@
+// backend/kova/p9_bridge.taut — Pure-Taut Plan 9 `.s` -> Kova KIR Bridge (via `taut-lang/p9ir`)
+//
+// Translates every Go Plan 9 assembly file (`*.s`) attached to a `mir.MirModule` directly into
+// Kova KIR v0.1 in-process using `p9ir`, binding exact Go ABI0 / ABIInternal function signatures
+// from Plumb's checked Go declarations, and deduplicating data/bss/extern/fn symbols for seamless
+// single-module splicing into Plumb's emitted KIR.
+
+import std.collections
+import std.text
+import p9ir
+import p9ir.core.*
+import mir
+
+pub record P9AsmOutput {
+    header_kir   Text
+    funcs_kir    Text
+    defined_syms collections.Set[Text]
+}
+
+pure fn goarch_to_p9_arch(goarch Text) Arch {
+    match goarch {
+        "arm64" => Arch.Arm64
+        "amd64" => Arch.Amd64
+        "386" => Arch.X86_32
+        "riscv64" => Arch.Riscv64
+        "arm" => Arch.Arm32
+        "wasm" => Arch.Wasm
+        _ => Arch.Arm64
+    }
+}
+
+pure fn kir_w_to_p9_ty(w Int) KirTy {
+    match w {
+        0 => KirTy.Void
+        1 => KirTy.I8
+        2 => KirTy.I16
+        4 | 14 => KirTy.I32
+        9 => KirTy.Ptr
+        _ => KirTy.I64
+    }
+}
+
+pure fn extract_kir_at_sym(line Text) Text {
+    let n = line.len()
+    var i = 0
+    while i < n {
+        if (line.byte_at(i) as Int) == 64 {
+            // `@`
+            let st = i + 1
+            var j = st
+            while j < n {
+                let b = line.byte_at(j) as Int
+                let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
+                if ok {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > st {
+                return line[st..j]
+            }
+            return ""
+        }
+        i += 1
+    }
+    ""
+}
+
+pure fn is_kir_fn_header(trimmed Text) Bool {
+    trimmed.starts_with("fn @") || trimmed.starts_with("local fn @")
+}
+
+pure fn is_kir_extern_decl(trimmed Text) Bool {
+    trimmed.starts_with("extern fn @") || trimmed.starts_with("returns_twice extern fn @")
+}
+
+pure fn is_kir_data_decl(trimmed Text) Bool {
+    trimmed.starts_with("data @")
+        || trimmed.starts_with("data.mut @")
+        || trimmed.starts_with("local data @")
+        || trimmed.starts_with("local data.mut @")
+        || trimmed.starts_with("bss @")
+        || trimmed.starts_with("local bss @")
+        || trimmed.starts_with("common bss @")
+}
+
+/// Translates all Plan 9 `.s` files in `m.asm_files` using `taut-lang/p9ir` and returns
+/// deduplicated KIR header declarations (`data`/`bss`/`extern fn`), function bodies, and
+/// the set of all locally defined symbols to suppress duplicate `extern fn` declarations.
+pub fn translate_module_asm(
+    m mir.MirModule,
+    plumb_defined collections.Set[Text]
+) Result[P9AsmOutput, Text] {
+    let arch = goarch_to_p9_arch(m.target.goarch)
+    var defined_syms = collections.Set[Text].new()
+    var data_syms = collections.Set[Text].new()
+    var raw_data_lines List[(Text, Text)] = []
+    var raw_extern_lines List[(Text, Text)] = []
+    var fn_blocks List[(Text, Text)] = []
+
+    // Pre-seed Plumb's own data blobs so p9ir never duplicates them
+    var rdi = 0
+    while rdi < len(m.rodata) {
+        data_syms.insert(m.rodata[rdi].sym_name)
+        rdi += 1
+    }
+    var gbi = 0
+    while gbi < len(m.globals) {
+        data_syms.insert(m.globals[gbi].name)
+        gbi += 1
+    }
+
+    // Only translate `.s` files belonging to packages with reachable `MirAsmBridge` entries
+    var active_prefixes = collections.Set[Text].new()
+    var bci = 0
+    while bci < len(m.asm_bridges) {
+        active_prefixes.insert(m.asm_bridges[bci].p9_prefix)
+        bci += 1
+    }
+
+    var afi = 0
+    while afi < len(m.asm_files) {
+        let af = m.asm_files[afi]
+        if !active_prefixes.contains(af.p9_prefix) {
+            afi += 1
+            continue
+        }
+        // In multi-`.s` packages (e.g. GOROOT `internal/bytealg`), skip `.s` files that
+        // define none of the reachable bridged Go symbols!
+        var defines_active_bridge = false
+        var abi = 0
+        while abi < len(m.asm_bridges) {
+            let br = m.asm_bridges[abi]
+            if br.p9_prefix == af.p9_prefix && af.source.contains(f"·{br.bare_name}") {
+                defines_active_bridge = true
+                break
+            }
+            abi += 1
+        }
+        if !defines_active_bridge {
+            afi += 1
+            continue
+        }
+        var cfg = p9ir.TranslateConfig.for_arch(arch, m.name)
+        cfg.pkg_prefix = af.p9_prefix
+        cfg.preproc = PreprocConfig.for_target(m.target.goos, m.target.goarch)
+        cfg.darwin_libc = m.target.goos == "darwin"
+
+        // Bind exact Go ABI0 / ABIInternal signatures from Plumb's checked declarations!
+        var bi = 0
+        while bi < len(m.asm_bridges) {
+            let br = m.asm_bridges[bi]
+            if br.p9_prefix == af.p9_prefix {
+                var ptys List[KirTy] = []
+                var pi = 0
+                while pi < len(br.param_kir_w) {
+                    ptys.push(kir_w_to_p9_ty(br.param_kir_w[pi]))
+                    pi += 1
+                }
+                var rtys List[KirTy] = []
+                var ri = 0
+                while ri < len(br.ret_kir_w) {
+                    rtys.push(kir_w_to_p9_ty(br.ret_kir_w[ri]))
+                    ri += 1
+                }
+                let sig = if br.is_abi_internal {
+                    FuncSig.abi_internal(br.p9_sym, arch, ptys, rtys)
+                } else {
+                    FuncSig.abi0_typed(br.p9_sym, ptys, rtys)
+                }
+                cfg.with_sig(sig)
+            }
+            bi += 1
+        }
+
+        let tr = p9ir.Translator.new(cfg)
+        let res = match tr.translate_source(af.filename, af.source) {
+            Ok(r) => r
+            Err(e) => {
+                return Err(f"p9ir error in `{af.filename}`: {e.format()}")
+            }
+        }
+
+        // Split emitted KIR into data/bss declarations, extern fn declarations, and fn definitions
+        let lines = res.kir.split("\n")
+        var li = 0
+        var in_fn = false
+        var cur_fn_sym = ""
+        var cur_fn_tb = text.TextBuilder.new()
+        while li < len(lines) {
+            let line = lines[li]
+            let trim = line.trim()
+            if in_fn {
+                cur_fn_tb.push(line)
+                cur_fn_tb.push("\n")
+                if trim == "}" {
+                    in_fn = false
+                    fn_blocks.push((cur_fn_sym, cur_fn_tb.finish()))
+                    cur_fn_sym = ""
+                    cur_fn_tb = text.TextBuilder.new()
+                }
+            } else if is_kir_fn_header(trim) {
+                cur_fn_sym = extract_kir_at_sym(trim)
+                if !cur_fn_sym.is_empty() {
+                    defined_syms.insert(cur_fn_sym)
+                }
+                in_fn = true
+                cur_fn_tb = text.TextBuilder.new()
+                cur_fn_tb.push(line)
+                cur_fn_tb.push("\n")
+            } else if is_kir_data_decl(trim) {
+                let dsym = extract_kir_at_sym(trim)
+                if !dsym.is_empty() {
+                    raw_data_lines.push((dsym, line))
+                }
+            } else if is_kir_extern_decl(trim) {
+                let esym = extract_kir_at_sym(trim)
+                if !esym.is_empty() {
+                    raw_extern_lines.push((esym, line))
+                }
+            }
+            li += 1
+        }
+        afi += 1
+    }
+
+    // Assemble deduplicated header & function sections
+    let hdr_tb = text.TextBuilder.new()
+    var di = 0
+    while di < len(raw_data_lines) {
+        let (dsym, dline) = raw_data_lines[di]
+        if !data_syms.contains(dsym) && !defined_syms.contains(dsym) && !plumb_defined.contains(dsym) {
+            data_syms.insert(dsym)
+            hdr_tb.push(dline)
+            hdr_tb.push("\n")
+        }
+        di += 1
+    }
+    var ext_seen = collections.Set[Text].new()
+    var ei = 0
+    while ei < len(m.externs) {
+        ext_seen.insert(m.externs[ei].name)
+        ei += 1
+    }
+    ei = 0
+    while ei < len(raw_extern_lines) {
+        let (esym, eline) = raw_extern_lines[ei]
+        if !defined_syms.contains(esym) && !plumb_defined.contains(esym) && !ext_seen.contains(esym) {
+            ext_seen.insert(esym)
+            hdr_tb.push(eline)
+            hdr_tb.push("\n")
+        }
+        ei += 1
+    }
+
+    let fn_tb = text.TextBuilder.new()
+    var fn_emitted = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(fn_blocks) {
+        let (fsym, fbody) = fn_blocks[fi]
+        if !fn_emitted.contains(fsym) && !plumb_defined.contains(fsym) {
+            fn_emitted.insert(fsym)
+            fn_tb.push("\n")
+            fn_tb.push(fbody)
+        }
+        fi += 1
+    }
+
+    Ok(P9AsmOutput {
+            header_kir = hdr_tb.finish(),
+            funcs_kir = fn_tb.finish(),
+            defined_syms,
+    })
+}
