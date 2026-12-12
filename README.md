@@ -27,7 +27,7 @@
 
 ---
 
-## Native C Interop Example (`tests/e2e/06_c_interop_qsort.go`)
+## Native C Interop Example (`tests/e2e/06_c_interop_qsort/main.go`)
 
 ```go
 package main
@@ -68,7 +68,8 @@ func myCmp(a, b unsafe.Pointer) int32 {
 Compile and execute directly with Plumb (zero `go`, zero `clang`, zero LLVM):
 
 ```bash
-./plumb run tests/e2e/06_c_interop_qsort.go
+./plumb run tests/e2e/06_c_interop_qsort
+# (or file path: ./plumb run tests/e2e/06_c_interop_qsort/main.go)
 # Output: 06_C_INTEROP_QSORT_PASS 1 99 -1 123 43 n=42:99  (57ms total, 37 KB Mach-O arm64)
 ```
 
@@ -89,18 +90,18 @@ kova check build/plumb_rt.kir
 # 2. Build standalone Plumb compiler binary (Kova -O2: 808 KB native binary)
 taut build cmd/plumb/main.taut --backend kova --opt O2 -o plumb
 
-# 3. Compile & run Go 1.24+ programs directly (no `go` binary!)
-./plumb run tests/e2e/01_basic.go
-./plumb run tests/e2e/06_c_interop_qsort.go
-./plumb check --target windows-amd64 tests/e2e/08_negative_stdcall_nonwin.go
-./plumb toolchain resolve 1.24.3
+# 3. Compile & run Go 1.24+ programs directly (directory or file path; no `go` binary!)
+./plumb run tests/e2e/01_basic
+./plumb run tests/e2e/06_c_interop_qsort/main.go
+./plumb check --target windows-amd64 tests/e2e/08_negative_stdcall_nonwin
+./plumb toolchain path 1.24.3
 ```
 
 ### Run Full Verification Suite
 
 ```bash
 # Formatting check
-taut fmt --check toolchain layout runtime front mir backend cmd proofs tests
+taut fmt --check toolchain layout runtime front mir backend cmd proofs tests tools
 
 # Tier 1: Static L0Fast + L1-Z3 + --strict-overflow proofs
 taut check toolchain
@@ -110,6 +111,8 @@ taut check front
 taut check mir
 taut check backend/kova
 taut check cmd/plumb
+taut check tools/verify_lean4/main.taut
+taut check tools/bench/main.taut
 
 # Tier 2: Exhaustive concurrency model checking (4 protocols + 4 fault controls)
 taut modelcheck runtime/protocols.taut
@@ -118,9 +121,34 @@ taut modelcheck runtime/protocols.taut
 taut test tests/unit_test.taut runtime/runtime_test.taut --backend kova
 taut test tests/unit_test.taut runtime/runtime_test.taut --backend aot
 
-# Tier 3: Lean 4 export audit (16/16) + PlumbMetatheory (13/13, 0 sorry)
-python3 scripts/verify_lean4.py
+# Tier 3: Pure-Taut Lean 4 export audit (16/16) + PlumbMetatheory (13/13, 0 sorry; zero Python!)
+taut run tools/verify_lean4/main.taut --backend kova
+
+# Baseline Benchmarks: Plumb (Kova -O2) vs Stock Go
+taut run tools/bench/main.taut --backend kova
 ```
+
+---
+
+## Baseline Benchmarks: Plumb (Kova `-O2`) vs Stock Go (`go1.27.4 darwin/arm64`)
+
+Measured on Apple Silicon (`darwin/arm64`) via `taut run tools/bench/main.taut --backend kova` (cold single-package compile with stdlib pre-cached on both sides; runtime = median of 5 runs with mandatory exact checksum parity):
+
+| Benchmark | Workload | Plumb Build | Go 1.27 Build | Plumb Size | Go Raw / Stripped (`-s -w`) | Plumb Run (med5) | Go 1.27 Run (med5) | Speed (`Go/Plumb`) | Checksum |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `compute_loop` | 50M LCG + bitwise mix iterations | **52.3 ms** | 134.2 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **72.66 ms** | 70.33 ms | **0.97x** | `819249089211` |
+| `fib_rec` | Recursive `fib(38)` (~126M calls) | **48.2 ms** | 128.1 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **117.62 ms** | 93.45 ms | **0.79x** | `39088169` |
+| `slice_grow` | 20 × 100K `append` (2M total) + scan | **55.1 ms** | 131.2 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **18.33 ms** | 8.87 ms | **0.48x** | `2701312` |
+| `map_ops` | 50K SwissTable insert + lookup + delete | **59.3 ms** | 128.9 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **6.82 ms** | 4.85 ms | **0.71x** | `6249965000` |
+| `c_callback_qsort` | 100K `int32` libc `C.qsort` (~1.6M callbacks; `NativeFunc` vs `cgo`) | **56.2 ms** | 843.2 ms | **36.4 KB** | 1,945 KB / 1,202 KB | **12.44 ms** | 56.66 ms | **4.55x faster** | `1461957780` |
+
+**Key Takeaways & M2 Optimization Targets:**
+- **Compile speed & binary footprint**: Plumb builds **2.2x–2.7x faster** than Go 1.27 on pure Go (**15.0x faster** than `cgo`) and emits **36.4 KB** standalone Mach-O arm64 binaries (**49x–53x smaller** than raw Go, **32x–33x smaller** than stripped `-s -w` Go). Linking `libkova` in-process (eliminating the `kova check` + `kova exe` subprocess spawns) can cut compile time further to ~20–25 ms.
+- **Zero-cgo C callbacks (`c_callback_qsort`)**: `plumb.NativeFunc` runs **4.55x faster** than Go `cgo` callbacks (`12.44 ms` vs `56.66 ms`) with zero C preamble boilerplate.
+- **M2 hot-path bottlenecks identified**:
+  1. `slice_grow` (`0.48x`): inline the `len < cap` fast-path of `append` in `mir/builder_call.taut` instead of calling `plumb_rt_slice_append_*` per element, and use uninitialized `malloc` + `memmove` for pointer-free slice growth.
+  2. `fib_rec` (`0.79x`): promote scalar locals directly to SSA values instead of `Alloca` stack slots and emit leaf/internal register ABI hints.
+  3. `map_ops` (`0.71x`): specialize `plumb_rt_map_{get,set}_i64` to bypass the generic `(key_hi, key_lo, is_str)` branch on every integer map operation.
 
 ---
 

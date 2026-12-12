@@ -61,6 +61,7 @@ It is built around four non-negotiable engineering axioms:
 | `runtime/` | `slice_grow.taut`, `map_match.taut`, `alloc_gc.taut`, `str_slice_map.taut`, `iface_defer.taut`, `chan_sched.taut`, `protocols.taut`, `rt_exports.taut` | Verified Pure-Taut runtime (`plumb_rt_*` C-ABI exports) + 4 `@verify.model_check` concurrent protocol models |
 | `cmd/plumb/` | `main.taut`, `cli_os.taut` | Standalone `plumb` CLI (`build`, `run`, `test`, `check`, `toolchain`, `version`, `help`) |
 | `proofs/` | `plumb_lean_core.taut`, `lean4/PlumbMetatheory.lean` | Taut `--export-lean4` proof obligations + Lean 4.36 metatheory theorems (0 `sorry`, standard axioms only) |
+| `tools/` | `verify_lean4/main.taut`, `bench/main.taut` | Pure-Taut fail-closed Lean 4 auditor (zero Python!) and Plumb vs Go benchmark runner |
 
 ---
 
