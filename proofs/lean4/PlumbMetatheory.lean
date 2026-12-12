@@ -442,6 +442,35 @@ theorem utf8_decode_progress_terminates (i n b : Nat) (h : i < n) :
   dsimp only [Nat.min_def]
   split <;> omega
 
+-- ============================================================================
+-- 12. Plan 9 ABI0 Frame Alignment & Return Area Soundness (`Plan9ABI0`, M3.2)
+-- ============================================================================
+
+def abi0AlignUp (off align : Nat) : Nat :=
+  let rem := off % align
+  if rem = 0 then off else off + (align - rem)
+
+def abi0RetArea (paramEnd : Nat) : Nat :=
+  abi0AlignUp paramEnd 8
+
+theorem abi0_align_up_sound (off align : Nat)
+    (h : align = 1 ∨ align = 2 ∨ align = 4 ∨ align = 8) :
+    abi0AlignUp off align >= off ∧
+    abi0AlignUp off align < off + align ∧
+    abi0AlignUp off align % align = 0 := by
+  unfold abi0AlignUp
+  rcases h with rfl | rfl | rfl | rfl <;> (dsimp only; split <;> omega)
+
+theorem abi0_ret_area_aligned (paramEnd : Nat) :
+    abi0RetArea paramEnd >= paramEnd ∧
+    abi0RetArea paramEnd % 8 = 0 ∧
+    abi0RetArea (24 + 1) = 32 := by
+  unfold abi0RetArea abi0AlignUp
+  refine ⟨?_, ?_, ?_⟩
+  · dsimp only; split <;> omega
+  · dsimp only; split <;> omega
+  · decide
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -459,5 +488,7 @@ theorem utf8_decode_progress_terminates (i n b : Nat) (h : i < n) :
 #print axioms rodata_reloc_fits_blob
 #print axioms dag_topo_no_self_or_two_cycle
 #print axioms utf8_decode_progress_terminates
+#print axioms abi0_align_up_sound
+#print axioms abi0_ret_area_aligned
 
 end PlumbMetatheory

@@ -7,6 +7,7 @@
 //   - Clean flat-arena AST rebasing & deterministic package-prefix mangling (`calc.Add` -> `calc__Add`)
 
 import std.collections
+import std.os.env
 import std.os.fs
 import std.text
 import layout
@@ -19,13 +20,30 @@ pub record LoadedPackage {
     merged_file  GoFile
 }
 
-pure fn sort_texts(xs List[Text]) List[Text] {
+/// Deterministic lexicographical byte comparison (`a > b`) for Go spec file-order sorting.
+pub pure fn text_gt(a Text, b Text) Bool {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    var i = 0
+    while i < lim {
+        let ba = a.byte_at(i) as Int
+        let bb = b.byte_at(i) as Int
+        if ba != bb {
+            return ba > bb
+        }
+        i += 1
+    }
+    na > nb
+}
+
+pub pure fn sort_texts(xs List[Text]) List[Text] {
     var out = xs
     var i = 1
     while i < len(out) {
         let key = out[i]
         var j = i - 1
-        while j >= 0 && out[j] > key {
+        while j >= 0 && text_gt(out[j], key) {
             out[j + 1] = out[j]
             j -= 1
         }
@@ -107,6 +125,29 @@ pure fn file_matches_build(f GoFile, bctx toolchain.BuildContext) Result[Bool, T
             if !ok {
                 return Ok(false)
             }
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+/// Evaluates leading `//go:build` constraints in a Plan 9 `.s` assembly file.
+pure fn asm_source_matches_build(src Text, bctx toolchain.BuildContext) Result[Bool, Text] {
+    let lines = src.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.starts_with("//go:build ") {
+            let expr = ln[11..].trim()
+            if !expr.is_empty() {
+                let ok = bctx.eval_build_expr(expr)?
+                if !ok {
+                    return Ok(false)
+                }
+            }
+        } else if ln.starts_with("TEXT ") || ln.starts_with("TEXT\t") || ln.starts_with("DATA ")
+            || ln.starts_with("GLOBL ") {
+            break
         }
         i += 1
     }
@@ -588,6 +629,11 @@ pub pure fn merge_go_file_into(inout dst GoFile, src GoFile) {
         dst.init_fns.push(src.init_fns[i])
         i += 1
     }
+    i = 0
+    while i < len(src.asm_files) {
+        dst.asm_files.push(src.asm_files[i])
+        i += 1
+    }
 }
 
 pure fn parent_dir_of(path Text) Text {
@@ -617,7 +663,9 @@ fn load_pkg_dir_raw(
     let entries = sort_texts(fs.read_dir(dir))
     var eff_bctx = bctx
     var generic_stems = collections.Set[Text].new()
+    var use_purego_generic = false
     if is_stdlib_pkg {
+        let stdlib_asm = env.Env.get("PLUMB_STDLIB_ASM").unwrap_or("") == "1"
         var has_generic = false
         var has_native = false
         var gi = 0
@@ -631,16 +679,18 @@ fn load_pkg_dir_raw(
             }
             gi += 1
         }
-        eff_bctx = toolchain.BuildContext.for_stdlib(bctx.goos, bctx.goarch, bctx.go_minor, has_generic && has_native)
+        use_purego_generic = has_generic && has_native && !stdlib_asm
+        eff_bctx = toolchain.BuildContext.for_stdlib(bctx.goos, bctx.goarch, bctx.go_minor, use_purego_generic)
     }
 
     var merged = GoFile.new(dir)
+    var asm_collected List[AsmSourceFile] = []
     var count = 0
     var i = 0
     while i < len(entries) {
         let name = entries[i]
-        // Skip `<stem>_native.go` when a pure-Go `<stem>_generic.go` sibling exists in GOROOT
-        if is_stdlib_pkg && name.ends_with("_native.go") {
+        // Skip `<stem>_native.go` when pure-Go `<stem>_generic.go` fallback is active
+        if is_stdlib_pkg && use_purego_generic && name.ends_with("_native.go") {
             let stem = name[..name.len() - 10]
             if generic_stems.contains(stem) {
                 i += 1
@@ -665,11 +715,33 @@ fn load_pkg_dir_raw(
                     count += 1
                 }
             }
+        } else if (!is_stdlib_pkg || !use_purego_generic) && eff_bctx.matches_asm_filename(name) {
+            let full = f"{dir}/{name}"
+            if fs.is_file(full) {
+                let src = match fs.read(full) {
+                    Ok(s) => s
+                    Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
+                }
+                let keep = asm_source_matches_build(src, eff_bctx)?
+                if keep {
+                    asm_collected.push(AsmSourceFile {
+                            filename = full,
+                            go_prefix = "",
+                            p9_prefix = "",
+                            source = src,
+                    })
+                }
+            }
         }
         i += 1
     }
     if count == 0 {
         return Err(f"no buildable `.go` files in `{dir}` for {eff_bctx.goos}/{eff_bctx.goarch}")
+    }
+    var ai = 0
+    while ai < len(asm_collected) {
+        merged.asm_files.push(asm_collected[ai])
+        ai += 1
     }
     Ok((merged, count))
 }
@@ -829,6 +901,19 @@ fn load_package_recursive(
 
     let (own_types, own_vals_fns) = collect_own_pkg_decls(cur_pkg)
     rewrite_file_symbols(cur_pkg, own_prefix, own_types, own_vals_fns, imported_prefixes, init_seq)
+    if len(cur_pkg.asm_files) > 0 {
+        let p9_pfx = if own_prefix.is_empty() { "p9_main" } else { f"p9_{own_prefix}" }
+        var stamped List[AsmSourceFile] = []
+        var ai = 0
+        while ai < len(cur_pkg.asm_files) {
+            var af = cur_pkg.asm_files[ai]
+            af.go_prefix = own_prefix
+            af.p9_prefix = p9_pfx
+            stamped.push(af)
+            ai += 1
+        }
+        cur_pkg.asm_files = stamped
+    }
     sort_pkg_val_decls_by_dep(cur_pkg)
     merge_go_file_into(combined, cur_pkg)
     total_files += fcnt

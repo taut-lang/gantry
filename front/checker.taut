@@ -86,6 +86,13 @@ pub record ClosureInfo {
     is_capturing Bool
 }
 
+pub record AsmSymbolInfo {
+    p9_sym          Text
+    p9_prefix       Text
+    bare_name       Text
+    is_abi_internal Bool
+}
+
 pub record CheckedProgram {
     file              GoFile
     target            layout.TargetSpec
@@ -93,7 +100,9 @@ pub record CheckedProgram {
     named_types       collections.Map[Text, Int]
     const_ints        collections.Map[Text, Int]
     const_strs        collections.Map[Text, Text]
+    const_types       collections.Map[Text, Int] // explicit nominal type for typed `const` decls (e.g. `const _ token = iota`)
     linknames         collections.Map[Text, LinknameInfo]
+    asm_defined_fns   collections.Map[Text, AsmSymbolInfo]
     fn_sigs           collections.Map[Text, Int] // fn name -> SemType(Func)
     methods           List[SemMethod]
     closures          List[ClosureInfo]
@@ -204,6 +213,62 @@ record Checker {
     next_clos_id        Int
 }
 
+pure fn scan_asm_text_symbols(asm_files List[AsmSourceFile]) collections.Map[Text, AsmSymbolInfo] {
+    var out = collections.Map[Text, AsmSymbolInfo].new()
+    var ai = 0
+    while ai < len(asm_files) {
+        let af = asm_files[ai]
+        let lines = af.source.split("\n")
+        var li = 0
+        while li < len(lines) {
+            let ln = lines[li].trim()
+            if ln.starts_with("TEXT ") || ln.starts_with("TEXT\t") {
+                let rest = ln[4..].trim()
+                // Find `(SB)` marker
+                var sb_pos = -1
+                var ci = 0
+                while ci + 4 <= rest.len() {
+                    if rest[ci..ci + 4] == "(SB)" {
+                        sb_pos = ci
+                        break
+                    }
+                    ci += 1
+                }
+                if sb_pos > 2 {
+                    let raw = rest[..sb_pos].trim()
+                    // Leading UTF-8 middle dot `·` (0xC2 0xB7) denotes package-local symbol
+                    if raw.len() > 2 && (raw.byte_at(0) as Int) == 194 && (raw.byte_at(1) as Int) == 183 {
+                        var sym = raw[2..]
+                        var is_abi_int = false
+                        var is_private = false
+                        if sym.ends_with("<ABIInternal>") {
+                            is_abi_int = true
+                            sym = sym[..sym.len() - 13]
+                        } else if sym.ends_with("<ABI0>") {
+                            sym = sym[..sym.len() - 6]
+                        } else if sym.ends_with("<>") {
+                            is_private = true
+                        }
+                        if !is_private && !sym.is_empty() && !sym.contains("·") {
+                            let go_name = f"{af.go_prefix}{sym}"
+                            let p9_sym = if af.p9_prefix.is_empty() { sym } else { f"{af.p9_prefix}.{sym}" }
+                            out.set(go_name, AsmSymbolInfo {
+                                    p9_sym,
+                                    p9_prefix = af.p9_prefix,
+                                    bare_name = sym,
+                                    is_abi_internal = is_abi_int,
+                            })
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+        ai += 1
+    }
+    out
+}
+
 pure fn make_sem_type(kind layout.GoKind, name Text, lay layout.TypeLayout, tag Int) SemType {
     SemType {
         kind,
@@ -272,6 +337,17 @@ impl Checker {
         sem_types.push(err_st)
         named.set("error", err_tid)
         named.set("comparable", TY_ANY)
+        // Register built-in `os.File` struct (`{ fp int64 }`) for pure-Taut `os.Open`/`Read`/`Close`
+        var os_file_st = make_sem_type(
+            layout.GoKind.Struct,
+            "os.File",
+            layout.TypeLayout.scalar(8, target),
+            20,
+        )
+        os_file_st.fields = [SemField { name = "fp", type_id = TY_INT64, offset = 0, embedded = false }]
+        let os_file_tid = len(sem_types)
+        sem_types.push(os_file_st)
+        named.set("os.File", os_file_tid)
 
         // Identify known imports (`github.com/taut-lang/plumb`, `unsafe`, `structs`, `fmt`)
         // Never allow blank `_` imports to overwrite a real package alias!
@@ -310,7 +386,9 @@ impl Checker {
             named_types = named,
             const_ints = collections.Map[Text, Int].new(),
             const_strs = collections.Map[Text, Text].new(),
+            const_types = collections.Map[Text, Int].new(),
             linknames = collections.Map[Text, LinknameInfo].new(),
+            asm_defined_fns = scan_asm_text_symbols(file.asm_files),
             fn_sigs = collections.Map[Text, Int].new(),
             methods = [],
             closures = [],
@@ -387,6 +465,9 @@ impl Checker {
             }
             ti += 1
         }
+
+        // 3b. Bind declared nominal types for typed top-level `const` groups (e.g. `const _ token = iota`)
+        self.resolve_top_const_types()?
 
         // 4. Register top-level function & method signatures
         var fi = 0
@@ -549,6 +630,40 @@ impl Checker {
         Ok(true)
     }
 
+    pure fn resolve_top_const_types(inout self) Result[Bool, Text] {
+        var prev_type_id = -1
+        var i = 0
+        while i < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[i]
+            if !vd.is_const || !vd.is_top_level {
+                i += 1
+                continue
+            }
+            if vd.const_group_start {
+                prev_type_id = -1
+            }
+            if vd.type_id >= 0 {
+                prev_type_id = vd.type_id
+            } else if len(vd.values) > 0 {
+                // Explicit value with no type resets inherited typed-const group type
+                prev_type_id = -1
+            }
+            if prev_type_id >= 0 {
+                let ctid = self.resolve_type_node(prev_type_id, "")?
+                var ni = 0
+                while ni < len(vd.names) {
+                    let nm = vd.names[ni]
+                    if nm != "_" {
+                        self.prog.const_types.set(nm, ctid)
+                    }
+                    ni += 1
+                }
+            }
+            i += 1
+        }
+        Ok(true)
+    }
+
     pure fn eval_const_str(self, eid Int) Option[Text] {
         if eid < 0 || eid >= len(self.prog.file.exprs) { return None }
         let e = self.prog.file.exprs[eid]
@@ -691,6 +806,15 @@ impl Checker {
                         )
                         st.type_layout.host_layout = true
                         return Ok(self.add_sem_type(st))
+                    }
+                    if tn.pkg_name == "os" && tn.name == "File" {
+                        return Ok(self.prog.named_types.get("os.File").unwrap_or(TY_INT))
+                    }
+                    if (tn.pkg_name == "constant" && tn.name == "Value")
+                        || (tn.pkg_name == "reflect" && tn.name == "Value")
+                        || (tn.pkg_name == "regexp" && tn.name == "Regexp")
+                    {
+                        return Ok(TY_ANY)
                     }
                     return Ok(TY_INT)
                 }
@@ -1030,7 +1154,16 @@ impl Checker {
                 let (nm, _) = self.extract_recv_name(tn.elem_ty)
                 (nm, true)
             }
-            TypeNodeKind.Ident | TypeNodeKind.GenericInst => (tn.name, false)
+            TypeNodeKind.Ident => {
+                match self.prog.named_types.get(tn.name) {
+                    Some(ntid) if ntid >= 0 && ntid < len(self.prog.sem_types)
+                        && !self.prog.sem_types[ntid].name.is_empty() => {
+                        (self.prog.sem_types[ntid].name, false)
+                    }
+                    _ => (tn.name, false)
+                }
+            }
+            TypeNodeKind.GenericInst => (tn.name, false)
             _ => ("", false)
         }
     }
