@@ -1,4 +1,4 @@
-// mir/builder_call.taut — Go-MIR Call, Method, Generic, `unsafe`, `C.*`/`NativeFunc` & Builtin Lowering
+// mir/builder_call.taut — Go-MIR Call, Method, Generic, `unsafe`, `C.*`/`CFunc` & Builtin Lowering
 // Sibling file of `mir/builder_expr.taut` (D-26 package `mir`).
 
 import std.collections
@@ -9,10 +9,158 @@ import front
 impl MirBuilder {
     // =========================================================================
     // Call Expressions: Builtins, Conversions, `unsafe.*`, `fmt.*`, Methods,
-    //                   Interfaces, Generics, Closures, `C.*` Externs & `NativeFunc`!
+    //                   Interfaces, Generics, Closures, `C.*` Externs & `CFunc`!
     // =========================================================================
+    pure fn extract_plumb_helper_name(self, cn front.ExprNode) Text {
+        if self.prog.plumb_pkg_alias.is_empty() {
+            return ""
+        }
+        if cn.kind == front.ExprKind.Selector {
+            let lhs_e = self.prog.file.exprs[cn.lhs]
+            if lhs_e.kind == front.ExprKind.Ident && lhs_e.text == self.prog.plumb_pkg_alias
+                && !self.locals.has(lhs_e.text) {
+                if cn.text == "Func" || cn.text == "Stdcall" || cn.text == "Fn" || cn.text == "StdcallFn" {
+                    return cn.text
+                }
+            }
+        } else if cn.kind == front.ExprKind.Index {
+            return self.extract_plumb_helper_name(self.prog.file.exprs[cn.lhs])
+        }
+        ""
+    }
+
+    pure fn make_cfunc_sem_ty(inout self, base_sig_tid Int, cc layout.CallConv) Int {
+        var nst = self.prog.sem_types[base_sig_tid]
+        nst.kind = layout.GoKind.Func
+        nst.cc = cc
+        nst.type_layout = layout.TypeLayout.func_value(cc, self.prog.target)
+        let id = len(self.prog.sem_types)
+        nst.type_id_tag = 500 + id
+        self.prog.sem_types.push(nst)
+        id
+    }
+
+    pure fn lower_plumb_helper_call(
+        inout self,
+        helper Text,
+        args List[Int],
+        hint_ty Int
+    ) Result[(Int, Int), Text] {
+        if len(args) != 1 {
+            return Err(f"plumb.{helper} expects exactly 1 argument")
+        }
+        if helper == "Fn" || helper == "StdcallFn" {
+            // `plumb.Fn(cb)` / `plumb.StdcallFn(cb)`: unwrap to 1-word native fn ptr + C/Stdcall Func SemType
+            // so outer `plumb.Fn(cb)(args...)` lowers directly to zero-overhead `OP_CALL_INDIRECT`!
+            let (cb_val, cb_ty) = self.lower_expr(args[0])?
+            let st = self.prog.sem_types[cb_ty]
+            if st.kind == layout.GoKind.Func && (st.cc == layout.CallConv.C || st.cc == layout.CallConv.Stdcall) {
+                return Ok((cb_val, cb_ty))
+            }
+            let cc = if helper == "StdcallFn" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+            let cty = self.make_cfunc_sem_ty(cb_ty, cc)
+            return Ok((cb_val, cty))
+        }
+        // `plumb.Func(fn)` / `plumb.Stdcall(fn)` -> 1-word native C-ABI / stdcall function pointer!
+        let cc = if helper == "Stdcall" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+        let arg_e = self.prog.file.exprs[args[0]]
+        if arg_e.kind == front.ExprKind.Ident {
+            if arg_e.text == "nil" {
+                let cty = if hint_ty >= 0 { hint_ty } else { self.make_cfunc_sem_ty(front.TY_VOID, cc) }
+                return Ok((self.emit_const(0), cty))
+            }
+            match self.prog.fn_sigs.get(arg_e.text) {
+                Some(sig_tid) => {
+                    let cty = self.make_cfunc_sem_ty(sig_tid, cc)
+                    match self.prog.linknames.get(arg_e.text) {
+                        Some(ln) => {
+                            let sym = if ln.is_c_export {
+                                ln.target_sym
+                            } else {
+                                self.ensure_c_extern_plt_stub(arg_e.text, ln.target_sym, ln.cc)
+                            }
+                            let p = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, sym))
+                            return Ok((p, cty))
+                        }
+                        None => {
+                            let tsym = self.ensure_cabi_trampoline(arg_e.text)
+                            let p = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym))
+                            return Ok((p, cty))
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        // Non-capturing anonymous FuncLit passed directly to `plumb.Func(func(...) ...)`
+        if arg_e.kind == front.ExprKind.FuncLit {
+            let (clos_ptr, clos_sig_tid) = self.lower_func_lit(args[0], arg_e)?
+            let cty = self.make_cfunc_sem_ty(clos_sig_tid, cc)
+            let sig = self.prog.sem_types[clos_sig_tid]
+            let tsym = f"__plumb_cabi_lit_{self.next_id}"
+            self.next_id += 1
+            let pcnt = len(sig.param_tys)
+            let rw = if len(sig.result_tys) > 0 { cabi_kir_width(self.prog, sig.result_tys[0]) } else { 0 }
+            var tf = MirFunc.new(tsym, cc, pcnt, rw)
+            tf.is_cabi_tramp = true
+            var pw List[Int] = []
+            var pi = 0
+            while pi < pcnt {
+                pw.push(cabi_kir_width(self.prog, sig.param_tys[pi]))
+                pi += 1
+            }
+            tf.param_w = pw
+            let bb = tf.add_block("entry")
+            let st_ptr = tf.emit(bb, make_inst(MirOp.SymAddr, -1, -1, 0, 0, RT_STATE_SYM))
+            var ent = make_inst(MirOp.Call, -1, -1, 0, 0, "plumb_rt_callback_enter")
+            ent.args = [st_ptr]
+            ent.arg_w = [8]
+            discard tf.emit(bb, ent)
+            // Invoke the lowered closure function with env = 0
+            let env0 = tf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+            var gargs List[Int] = [env0]
+            var gw List[Int] = [8]
+            pi = 0
+            while pi < pcnt {
+                let pv = tf.emit(bb, make_inst(MirOp.Param, -1, -1, pi, 0, ""))
+                gargs.push(pv)
+                gw.push(8)
+                pi += 1
+            }
+            let target_fn_sym = match self.prog.find_closure(args[0]) {
+                Some(ci_info) => ci_info.synth_name
+                None => f"__plumb_clos_{args[0]}"
+            }
+            let grw = if len(sig.result_tys) > 0 { 8 } else { 0 }
+            var ci = make_inst(MirOp.Call, -1, -1, grw, 0, target_fn_sym)
+            ci.args = gargs
+            ci.arg_w = gw
+            let rv = tf.emit(bb, ci)
+            var ext = make_inst(MirOp.Call, -1, -1, 0, 0, "plumb_rt_callback_exit")
+            ext.args = [st_ptr]
+            ext.arg_w = [8]
+            discard tf.emit(bb, ext)
+            if rw != 0 {
+                discard tf.emit(bb, make_inst(MirOp.Ret, rv, -1, 0, 0, ""))
+            } else {
+                discard tf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+            }
+            self.pending_funcs.push(tf)
+            discard clos_ptr
+            let p = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym))
+            return Ok((p, cty))
+        }
+        self.lower_expr_with_hint(args[0], hint_ty)
+    }
+
     pure fn lower_call_expr(inout self, e front.ExprNode, hint_ty Int) Result[(Int, Int), Text] {
         let cn = self.prog.file.exprs[e.lhs]
+
+        // 0. Plumb C-interop intrinsics: `plumb.Func(fn)`, `plumb.Stdcall(fn)`, `plumb.Fn(cb)`, `plumb.StdcallFn(cb)`
+        let plumb_helper = self.extract_plumb_helper_name(cn)
+        if !plumb_helper.is_empty() {
+            return self.lower_plumb_helper_call(plumb_helper, e.args, hint_ty)
+        }
 
         // 1. Type conversion `(*T)(x)` via TypeExpr
         if cn.kind == front.ExprKind.TypeExpr && len(e.args) == 1 {
@@ -64,7 +212,7 @@ impl MirBuilder {
         }
 
         // 4. Direct identifier call: builtins, conversions, `C.*` externs, generic inference,
-        //    local closure/NativeFunc variable calls, or direct Go function calls!
+        //    local closure/CFunc variable calls, or direct Go function calls!
         if cn.kind == front.ExprKind.Ident {
             let name = cn.text
             // Builtins
@@ -108,7 +256,7 @@ impl MirBuilder {
                 }
             }
 
-            // Local variable holding closure or 1-word `plumb.NativeFunc[F]`!
+            // Local variable holding closure or 1-word `plumb.CFunc[F]`!
             match self.locals.get(name) {
                 Some(lv) => {
                     return self.lower_indirect_func_call(lv.slot_val, lv.sem_ty, e.args)
@@ -327,7 +475,7 @@ impl MirBuilder {
             return Ok((self.emit(ci), ret_ty))
         }
 
-        // 2. Concrete Struct / Pointer Receiver Method (OR calling a function/NativeFunc struct field `s.cb(...)`!)
+        // 2. Concrete Struct / Pointer Receiver Method (OR calling a function/CFunc struct field `s.cb(...)`!)
         let struct_ty = if rst.kind == layout.GoKind.Pointer && rst.elem_ty >= 0 { rst.elem_ty } else { rty }
         let sname = self.prog.sem_types[struct_ty].name
         let recv_ptr = if rst.kind == layout.GoKind.Pointer { rval } else { rval }
@@ -715,6 +863,15 @@ impl MirBuilder {
                 let bty = self.infer_expr_sem_type_no_emit(e.lhs)
                 let bst = self.prog.sem_types[bty]
                 if bst.elem_ty >= 0 { bst.elem_ty } else { front.TY_INT }
+            }
+            front.ExprKind.Call => {
+                let cn = self.prog.file.exprs[e.lhs]
+                let ph = self.extract_plumb_helper_name(cn)
+                if ph == "Func" || ph == "Stdcall" {
+                    let cc = if ph == "Stdcall" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+                    return self.make_cfunc_sem_ty(front.TY_VOID, cc)
+                }
+                front.TY_INT
             }
             front.ExprKind.Paren => self.infer_expr_sem_type_no_emit(e.lhs)
             front.ExprKind.StringLit => front.TY_STRING

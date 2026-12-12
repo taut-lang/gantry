@@ -8,7 +8,7 @@
                      `byte_match_h2_exact`, `map_swar_match_full_sound` (all 8 lanes)
     3. Probe       : `probe_triangular_injective` — triangular probing `p(k) = (h + k*(k+1)/2) mod 2^m`
                      is injective/bijective on `0 .. 2^m - 1` for ALL `m : Nat`
-    4. Layout      : `layout_align_up_bounds`, `layout_align_up_divisible`, `layout_nativefunc_one_word`
+    4. Layout      : `layout_align_up_bounds`, `layout_align_up_divisible`, `layout_cfunc_one_word`
     5. Escape      : `escape_provenance_sound`
     6. OpenDefer   : `opendefer_bitmask_lifo_sound`
     7. BCE         : `bce_cert_sound`
@@ -235,7 +235,7 @@ theorem probe_triangular_injective (m h1 a b : Nat)
     · exact False.elim (probe_triangular_ne_lt m h1 b a (by omega) ha heq.symm)
 
 -- ============================================================================
--- 4. Canonical Go Physical Layout & `NativeFunc` 1-Word Separation (`Layout`)
+-- 4. Canonical Go Physical Layout & `CFunc` 1-Word Separation (`Layout`)
 -- ============================================================================
 
 def alignUp (offset align : Nat) : Nat :=
@@ -278,7 +278,7 @@ def funcLayoutWords (cc : CallConv) : Nat :=
   | .c => 1
   | .stdcall => 1
 
-theorem layout_nativefunc_one_word :
+theorem layout_cfunc_one_word :
     funcLayoutWords .c = 1 ∧ funcLayoutWords .stdcall = 1 ∧ funcLayoutWords .go = 2 := by
   decide
 
@@ -397,7 +397,7 @@ theorem cabi_vararg_promotion_idempotent (k : CArgKind) :
 #print axioms probe_triangular_injective
 #print axioms layout_align_up_bounds
 #print axioms layout_align_up_divisible
-#print axioms layout_nativefunc_one_word
+#print axioms layout_cfunc_one_word
 #print axioms escape_provenance_sound
 #print axioms opendefer_bitmask_lifo_sound
 #print axioms bce_cert_sound

@@ -7,7 +7,7 @@ It is built around four non-negotiable engineering axioms:
 1. **Zero local `go` compiler binary dependency**: Plumb never invokes `go`, `gofmt`, `go list`, or `cgo`. Module resolution (`go.mod`), `//go:build` constraint evaluation, and official pure-source Go stdlib fetching (`go<ver>.src.tar.gz`) are implemented in pure Taut (`toolchain/`).
 2. **Zero LLVM / C compiler / external linker dependency**: Plumb lowers checked Go directly to flat-arena Go-MIR (`mir/`), verifies per-compile optimization certificates (`mir/cert.taut`), emits Kova KIR v0.1 (`backend/kova/`), and merges + links the Go program with the Pure-Taut Go Runtime via **Kova ThinLTO** into standalone native executables (Mach-O ARM64, ELF, PE-COFF, Wasm32).
 3. **100% Pure-Taut Go Runtime (Zero `.c` files, Zero multi-package overlay merges)**: `runtime/` implements Go strings, slices (`SliceGrow`), SwissTable maps (`MapMatch` SWAR), interface `itab` dispatch, OpenDefer + loop defer + SJLJ `panic`/`recover`, C-interop boundary guards, and memory allocation strictly in verified Taut compiled directly to a standalone pure-KIR runtime (`plumb_rt.kir`, referencing only 7 libc symbols and zero `_taut_*` symbols). All other Go stdlib packages compile from untouched upstream Go `.go` sources.
-4. **Go 1.24–1.28 Only — Zero Legacy Extensions**: Plumb drops Go `< 1.24` (`E_UNSUPPORTED_GO_VERSION`) and rejects legacy `//llgo:*` / `LLGoPackage` / `LLGoFiles` extensions (`E_UNSUPPORTED_DIRECTIVE`). Native C and Windows `stdcall` interop uses standard `//go:linkname` (`C.sym` / `stdcall.sym`) paired with Go 1.24 generic type aliases `github.com/taut-lang/plumb.{NativeFunc,StdcallFunc}[F]`.
+4. **Go 1.24–1.28 Only — Zero Legacy Extensions**: Plumb drops Go `< 1.24` (`E_UNSUPPORTED_GO_VERSION`) and rejects legacy `//llgo:*` / `LLGoPackage` / `LLGoFiles` extensions (`E_UNSUPPORTED_DIRECTIVE`). Native C and Windows `stdcall` interop uses standard `//go:linkname` (`C.sym` / `stdcall.sym`) paired with `github.com/taut-lang/plumb.{CFunc,StdcallFunc}[F]` (`*[0]F`) and helpers `plumb.{Func,Stdcall,Fn,StdcallFn}` — 100% legal standard Go passing `gopls` and `go vet` with zero errors.
 
 ---
 
@@ -25,12 +25,12 @@ It is built around four non-negotiable engineering axioms:
   ┌───────────────────────────┐
   │ front/                    │  Stage-0 Go 1.24-1.28 lexer (ASI + @mem.no_cow),
   │                           │  recursive-descent parser, directives, type checker,
-  │                           │  const/iota, closure capture & NativeFunc validator
+  │                           │  const/iota, closure capture & CFunc validator
   └─────────────┬─────────────┘
                 ▼
   ┌───────────────────────────┐
   │ layout/                   │  Verified TypeLayout (where invariants), pack_bits RTTI,
-  │                           │  NativeFunc 1-word vs Go closure 2-word, HostLayout,
+  │                           │  CFunc 1-word (PtrBytes=0) vs Go closure 2-word, HostLayout,
   │                           │  multi-arch C-ABI & stdcall classifier (cabi.taut)
   └─────────────┬─────────────┘
                 ▼
@@ -55,7 +55,7 @@ It is built around four non-negotiable engineering axioms:
 |---|---|---|
 | `toolchain/` | `langver.taut`, `gomod.taut`, `buildtags.taut`, `fetcher.taut` | Go 1.24–1.28 policy gate, `go.mod` parser, `//go:build` evaluator, `~/.plumb/toolchains/go<ver>/src` resolver & `std.os.http` downloader |
 | `layout/` | `layout.taut`, `cabi.taut` | Formally verified `TypeLayout`, `align_up`, `pack_bits[UInt32]` RTTI headers, `structs.HostLayout`, AAPCS64/SysV/Win64/Win32 `stdcall`/Wasm32 C-ABI classification & C variadic promotion |
-| `front/` | `tokens.taut`, `directives.taut`, `lexer.taut`, `ast.taut`, `parser.taut`, `parser_stmt_expr.taut`, `checker.taut`, `checker_body.taut` | Comptime keyword/precedence/builtin tables, Go 1.24–1.28 scanner & parser, standard Go directives, type checking, closure capture analysis, `NativeFunc`/`StdcallFunc` enforcement |
+| `front/` | `tokens.taut`, `directives.taut`, `lexer.taut`, `ast.taut`, `parser.taut`, `parser_stmt_expr.taut`, `checker.taut`, `checker_body.taut` | Comptime keyword/precedence/builtin tables, Go 1.24–1.28 scanner & parser, standard Go directives, type checking, closure capture analysis, `CFunc`/`StdcallFunc` enforcement |
 | `mir/` | `mir.taut`, `builder.taut`, `builder_stmt.taut`, `builder_expr.taut`, `builder_call.taut`, `passes.taut`, `cert.taut` | Comptime Go-MIR opcode descriptor table, SSA lowering (generics, closures, interfaces, OpenDefer, SJLJ panic/recover, `C.*`/`stdcall.` externs/exports/trampolines), independent `@verify.checkfree` certificate auditor |
 | `backend/kova/` | `kir_emit.taut`, `driver.taut` | Direct Go-MIR -> Kova KIR v0.1 emission (bb0 stack-slot hoisting, BFS dead-block pruning, C variadic `...`, `returns_twice @_setjmp`, `call_indirect`), Kova native ThinLTO exe/obj driver |
 | `runtime/` | `slice_grow.taut`, `map_match.taut`, `alloc_gc.taut`, `str_slice_map.taut`, `iface_defer.taut`, `chan_sched.taut`, `protocols.taut`, `rt_exports.taut` | Verified Pure-Taut runtime (`plumb_rt_*` C-ABI exports) + 4 `@verify.model_check` concurrent protocol models |
@@ -65,30 +65,34 @@ It is built around four non-negotiable engineering axioms:
 
 ---
 
-## 2. First-Class `C.` / `stdcall.` & `plumb.{NativeFunc,StdcallFunc}[F]` Specification
+## 2. First-Class `C.` / `stdcall.` & `plumb.{CFunc,StdcallFunc}[F]` Specification
 
 Plumb achieves full semantic parity with `llgo2`'s native C and Windows `stdcall` calling conventions **without** introducing any non-standard compiler directives (`//llgo:cdecl`, `//llgo:stdcall`, `//llgo:link`):
 
 ### 2.1 Go Package Surface (`github.com/taut-lang/plumb`)
 
-At repository root (`go.mod` + `nativefunc.go`, Go 1.24 generic type aliases):
+At repository root (`go.mod` + `cfunc.go`):
 
 ```go
 package plumb
 
-type NativeFunc[F any] = F
-type StdcallFunc[F any] = F
+type CFunc[F any] *[0]F
+type StdcallFunc[F any] *[0]F
+
+func Func[F any](fn F) CFunc[F]
+func Stdcall[F any](fn F) StdcallFunc[F]
+func Fn[F any](p CFunc[F]) F
+func StdcallFn[F any](p StdcallFunc[F]) F
 ```
 
-Because both are valid Go 1.24 generic type aliases, source files remain 100% standard Go syntax and parse cleanly in any Go 1.24+ IDE/linter (`gopls`, etc.), while Plumb's compiler directly recognizes `github.com/taut-lang/plumb.{NativeFunc,StdcallFunc}[F]`:
+Because `*[0]F` is 100% legal standard Go (1.20–1.28), every Go file using `plumb.CFunc`, `plumb.Func`, and `plumb.Fn` passes `gopls`, `go vet`, and `types2` with zero errors, supports native `nil` comparisons (`cb == nil`) and passing `nil` for C `NULL` callbacks, and has exact 1-word `PointerSize` layout (`PtrBytes = 0` / non-GC-scanned inside Plumb):
 
 | Construct | Semantics & Physical Layout | Diagnostics |
 |---|---|---|
-| `plumb.NativeFunc[F]` | Preserves `CallConv.C` in `SemType`. Physical size = **1-word `PointerSize`** (`8B` on 64-bit, `4B` on 32-bit/Wasm32), distinct from 2-word Go closure `{codePtr, envPtr}` (`16B` on 64-bit). Reflected in `unsafe.Sizeof`/`Alignof`/`Offsetof` and inside `structs.HostLayout` structs. | `E_NATIVEFUNC_ARGS` if != 1 type arg; `E_NATIVEFUNC_NOT_FUNC` if `F` is not `func(...)` |
-| `plumb.StdcallFunc[F]` | Preserves `CallConv.Stdcall` (1-word native pointer). Win64 aliases native Win64 ABI (0 callee cleanup); Win32 emits `stdcall` callee cleanup (`arg_slots * 4` bytes). | `E_STDCALL_NON_WINDOWS` fail-closed on non-Windows targets |
-| Top-level Go `func` -> `NativeFunc[F]` | Automatically synthesizes a C-ABI callback trampoline (`__plumb_cabi_tramp_<fn>`) with `cabi/` parameter/return conversion and `plumb_rt_callback_enter`/`exit` boundary guards. | `E_NATIVEFUNC_CLOSURE` if RHS is a capturing closure (or variable holding a Go closure) |
-| `//go:linkname local C.sym` (no body) -> `NativeFunc[F]` | Direct native C symbol pointer (or 1-instruction local PLT thunk `__plumb_cplt_<sym>` where target PIC requires local `sym_addr`) — zero Go closure wrapper. | — |
-| Direct call `cb(a, b)` on `NativeFunc[F]` | Lowers to Kova `call_indirect` with `cabi/` C-ABI width/type marshaling (supports direct variables, struct fields `tbl.Op(x)`, and `C.*` pointers). | — |
+| `plumb.CFunc[F]` | Preserves `CallConv.C` in `SemType`. Physical size = **1-word `PointerSize`** (`8B` on 64-bit, `4B` on 32-bit/Wasm32), `PtrBytes = 0` (no GC scan), distinct from 2-word Go closure `{codePtr, envPtr}` (`16B` on 64-bit). Supports `nil`, `== nil`, `unsafe.Sizeof`/`Alignof`/`Offsetof`, and `structs.HostLayout` fields. | `E_CFUNC_ARGS` if != 1 type arg; `E_CFUNC_NOT_FUNC` if `F` is not `func(...)` |
+| `plumb.StdcallFunc[F]` | Preserves `CallConv.Stdcall` (1-word native pointer, `PtrBytes = 0`). Win64 aliases native Win64 ABI (0 callee cleanup); Win32 emits `stdcall` callee cleanup (`arg_slots * 4` bytes). | `E_STDCALL_NON_WINDOWS` fail-closed on non-Windows targets |
+| `plumb.Func(fn)` / `plumb.Stdcall(fn)` | Infers `F` automatically (`cb := plumb.Func(myCmp)`). For top-level Go functions, synthesizes a C-ABI (or `stdcall`) callback trampoline (`__plumb_cabi_tramp_<fn>`) with `cabi/` marshaling & `plumb_rt_callback_enter`/`exit` guards. For `C.*` / `stdcall.*` externs, yields direct native symbol address (zero Go trampoline). | `E_CFUNC_CLOSURE` on capturing closures; `E_STDCALL_NON_WINDOWS` on non-Windows |
+| `plumb.Fn(cb)(a, b)` / `plumb.StdcallFn(cb)(a, b)` | Strongly-typed callable view in standard Go; Plumb lowers directly to a zero-overhead native C-ABI / `stdcall` `OP_CALL_INDIRECT` in Kova KIR (supporting variables, `HostLayout` struct fields `plumb.Fn(tbl.Op)(6, 7)`, and `C.*` pointers). | `E_STDCALL_NON_WINDOWS` on non-Windows |
 | `//go:linkname local C.sym` (no body) | Native C-ABI extern import (`extern fn @sym(...) cc(c)`). Variadic Go `args ...any` emits native C variadic `...` with ISO C11 default argument promotion (`promote_c_vararg_kind`) and **zero Go `[]any` slice allocation**. | — |
 | `//go:linkname local C.sym` (with body) | Native C-ABI export (`fn @sym(...) cc(c)` wrapping Go body with `cabi/` parameter/return marshaling and foreign callback boundary guard). | — |
 | `//go:linkname V C.sym` (`var`) | Extern C global storage reference. | `E_EXTERN_VAR_INIT` if a Go initializer is attached |
@@ -129,7 +133,7 @@ Plumb systematically covers the 20-item formal verification taxonomy established
 | 6 | `Probe` triangular sequence bijection | `runtime/map_match.taut` (`probe_group_idx` in-bounds) | — | `PlumbMetatheory.probe_triangular_injective` |
 | 7 | `Layout` alignment bounds & divisibility | `layout/layout.taut` (`align_up`, `TypeLayout where`) | — | `PlumbMetatheory.layout_align_up_{bounds,divisible}` |
 | 8 | `Layout` `ptr_bytes <= size` & field monotonicity | `layout/layout.taut` (`TypeLayout.go_struct` invariants) | — | `plumb_lean_core` |
-| 9 | `Layout` `NativeFunc` 1-word vs Go closure 2-word | `layout/layout.taut` (`TypeLayout.func_value`) | — | `PlumbMetatheory.layout_nativefunc_one_word` |
+| 9 | `Layout` `CFunc` 1-word vs Go closure 2-word | `layout/layout.taut` (`TypeLayout.func_value`) | — | `PlumbMetatheory.layout_cfunc_one_word` |
 | 10 | `Layout` RTTI & GC bitfield bijections | `pack_rtti_header`, `pack_gc_header` (`pack_bits`) | — | `plumb_lean_core` |
 | 11 | `C-ABI` parameter/HFA/return/vararg promotion | `layout/cabi.taut` (`@verify.checkfree`) | — | `PlumbMetatheory.cabi_vararg_promotion_idempotent` |
 | 12 | `C-ABI` Win32 `stdcall` cleanup & target gate | `layout/cabi.taut` (`stdcall_callee_cleanup_bytes`) | — | `plumb_lean_core` |
@@ -154,7 +158,7 @@ Rather than re-implementing every edge case of Go's evolving 1.24–1.28 type in
 2. **Stage-1 (M2 — Multi-file Package Compilation & `libplumb_gofront.a`)**:
    - Multi-file package loader resolving intra-package symbols & stdlib imports from `~/.plumb/toolchains/go<ver>/src` (downloaded via pure-Taut `toolchain/`).
    - Compile the small stdlib slice required by `syntax` + `types2` (`unicode/utf8`, `strconv`, `strings`, `bytes`, `sort`, `io`, `fmt`, `go/constant`, `go/version`) directly from untouched upstream Go 1.24+ sources.
-   - Compile upstream Go `syntax` + `types2` (with minimal `plumb.NativeFunc` recognition hook) into a native Kova static archive **`libplumb_gofront.a`** linked directly into `plumb`, achieving **100% official Go 1.24–1.28 frontend compatibility with zero local `go` binary**!
+   - Compile upstream Go `syntax` + `types2` (with minimal `plumb.CFunc` recognition hook) into a native Kova static archive **`libplumb_gofront.a`** linked directly into `plumb`, achieving **100% official Go 1.24–1.28 frontend compatibility with zero local `go` binary**!
 3. **Stage-2 (M3+ — Full Concurrency, Generational GC & Cross-Target Parity)**:
    - Expand `runtime/` goroutine M:N scheduler (`Runq` + `ChanRing` + `ChanWake` matching the already-proved `protocols.taut` state machines) and concurrent tricolor GC (`GCStw`), while retaining 0 `.c` files.
    - Full cross-compilation tests for `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/386` (`stdcall`), and `wasip1/wasm` via Kova's native multi-target backends.

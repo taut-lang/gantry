@@ -2,7 +2,7 @@
 
 **Plumb** is a formally verified, standalone **Go 1.24–1.28** compiler written in **Taut + Kova** — with **zero local `go` compiler dependency**, **zero LLVM / C compiler / external linker dependency**, and a **100% Pure-Taut Go Runtime (0 `.c` files)**.
 
-> **Design Doc**: See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, `NativeFunc`/`StdcallFunc` & `C.`/`stdcall.` calling convention spec, 20-item formal verification matrix, and Stage-0 -> Stage-1 (`syntax` + `types2`) bootstrap roadmap.
+> **Design Doc**: See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, `CFunc`/`StdcallFunc` & `C.`/`stdcall.` calling convention spec, 20-item formal verification matrix, and Stage-0 -> Stage-1 (`syntax` + `types2`) bootstrap roadmap.
 
 ---
 
@@ -10,15 +10,19 @@
 
 - **Standalone Go 1.24–1.28 Native Compilation**: Compiles Go 1.24–1.28 programs directly to **37 KB** native Mach-O ARM64 executables in ~35–95 ms via **Go-MIR -> Kova KIR v0.1 -> Kova ThinLTO** (zero `go`, `clang`, `llvm`, `ld`, or `codesign`).
 - **Pure-Taut Go Runtime (0 `.c` files, 0 multi-package overlays)**: Go strings, `SliceGrow`, SwissTable SWAR maps, interface `itab` dispatch, OpenDefer + loop defer + SJLJ `panic`/`recover`, and C-interop boundary guards compile from `runtime/` to a standalone 66 KB pure-KIR runtime (`plumb_rt.kir`, 90 functions, 0 `_taut_*` symbols).
-- **First-Class `C.` / `stdcall.` & `plumb.{NativeFunc,StdcallFunc}[F]`** (zero `//llgo:*` extensions):
-  - Standard Go 1.24 generic type aliases at repo root (`nativefunc.go`):
+- **First-Class `C.` / `stdcall.` & `plumb.{CFunc,StdcallFunc}[F]`** (zero `//llgo:*` extensions, 100% `gopls`/`go vet` clean!):
+  - Standard Go package at repo root (`cfunc.go`):
     ```go
     package plumb
-    type NativeFunc[F any] = F
-    type StdcallFunc[F any] = F
+    type CFunc[F any] *[0]F
+    type StdcallFunc[F any] *[0]F
+    func Func[F any](fn F) CFunc[F]
+    func Stdcall[F any](fn F) StdcallFunc[F]
+    func Fn[F any](p CFunc[F]) F
+    func StdcallFn[F any](p StdcallFunc[F]) F
     ```
-  - **1-word native pointer layout** (`unsafe.Sizeof(cb) == 8` on 64-bit, vs 2-word `16B` Go closures), usable directly inside `structs.HostLayout` structs and passed straight to C libraries like libc `qsort`.
-  - Automatic **C-ABI callback trampoline synthesis** for top-level Go functions, static rejection of capturing closures (`E_NATIVEFUNC_CLOSURE`), direct C-ABI exports (`//go:linkname local C.sym` with body), **C variadic `...` default argument promotion** (`C.snprintf`, zero Go `[]any` allocation), and Windows `stdcall.` target gating (`E_STDCALL_NON_WINDOWS`).
+  - **1-word native pointer layout** (`unsafe.Sizeof(cb) == 8` on 64-bit, `PtrBytes = 0` no-scan inside Plumb, vs 2-word `16B` Go closures), native `nil` support (`var cb CmpFn = nil`, `cb == nil`, C NULL callbacks), usable directly inside `structs.HostLayout` structs and passed straight to C libraries like libc `qsort`.
+  - Automatic **C-ABI callback trampoline synthesis** via `plumb.Func(myCmp)`, zero-overhead `OP_CALL_INDIRECT` calls via `plumb.Fn(cb)(a, b)`, static rejection of capturing closures (`E_CFUNC_CLOSURE`), direct C-ABI exports (`//go:linkname local C.sym` with body), **C variadic `...` default argument promotion** (`C.snprintf`, zero Go `[]any` allocation), and Windows `stdcall.` target gating (`E_STDCALL_NON_WINDOWS`).
 - **3-Tier Formal Verification (Covering the 20-Item Marmot Verification Taxonomy)**:
   - **Tier 1 (Taut L0Fast + L1-Z3 + `--strict-overflow`)**: `2,076` L0-fast + `327` L1-Z3 proofs across `cmd/plumb`, `layout/` (`--strict-overflow`: 217 L0 + 98 L1), and `runtime/` (`--strict-overflow`: 165 L0 + 24 L1); `57 @verify.checkfree`, `85 where`, `79 ensures`, `4 @mem.no_cow`.
   - **Tier 2 (`@verify.model_check` + Per-Compile Cert Verifier)**: `8/8` concurrent protocol checks PASS (`ChanRingState`, `ChanWakeState`, `RunqState`, `GcStwState` — 4 exhaustive safety proofs + 4 negative-control fault counterexamples) + fail-closed `mir/cert.taut` auditing BCE, Escape, and OpenDefer LIFO certificates on every compile.
@@ -48,12 +52,12 @@ func cSnprintf(buf unsafe.Pointer, size uintptr, format unsafe.Pointer, args ...
 //go:linkname goMulAdd C.plumb_e2e_mul_add
 func goMulAdd(a, b int32) int32 { return a*10 + b }
 
-type CmpFn = plumb.NativeFunc[func(a, b unsafe.Pointer) int32]
+type CmpFn = plumb.CFunc[func(a, b unsafe.Pointer) int32]
 
 type DispatchTable struct {
 	_   structs.HostLayout
 	Tag int32
-	Cmp CmpFn // 1-word native code pointer at offset 8
+	Cmp CmpFn // 1-word native code pointer (PtrBytes=0) at offset 8
 }
 
 func myCmp(a, b unsafe.Pointer) int32 {
@@ -63,6 +67,7 @@ func myCmp(a, b unsafe.Pointer) int32 {
 	if va > vb { return 1 }
 	return 0
 }
+// Usage: cb := plumb.Func(myCmp); cQsort(..., cb); res := plumb.Fn(cb)(p1, p2)
 ```
 
 Compile and execute directly with Plumb (zero `go`, zero `clang`, zero LLVM):
@@ -140,11 +145,11 @@ Measured on Apple Silicon (`darwin/arm64`) via `taut run tools/bench/main.taut -
 | `fib_rec` | Recursive `fib(38)` (~126M calls) | **48.2 ms** | 128.1 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **117.62 ms** | 93.45 ms | **0.79x** | `39088169` |
 | `slice_grow` | 20 × 100K `append` (2M total) + scan | **55.1 ms** | 131.2 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **18.33 ms** | 8.87 ms | **0.48x** | `2701312` |
 | `map_ops` | 50K SwissTable insert + lookup + delete | **59.3 ms** | 128.9 ms | **36.4 KB** | 1,789 KB / 1,167 KB | **6.82 ms** | 4.85 ms | **0.71x** | `6249965000` |
-| `c_callback_qsort` | 100K `int32` libc `C.qsort` (~1.6M callbacks; `NativeFunc` vs `cgo`) | **56.2 ms** | 843.2 ms | **36.4 KB** | 1,945 KB / 1,202 KB | **12.44 ms** | 56.66 ms | **4.55x faster** | `1461957780` |
+| `c_callback_qsort` | 100K `int32` libc `C.qsort` (~1.6M callbacks; `CFunc` vs `cgo`) | **56.2 ms** | 843.2 ms | **36.4 KB** | 1,945 KB / 1,202 KB | **12.44 ms** | 56.66 ms | **4.55x faster** | `1461957780` |
 
 **Key Takeaways & M2 Optimization Targets:**
 - **Compile speed & binary footprint**: Plumb builds **2.2x–2.7x faster** than Go 1.27 on pure Go (**15.0x faster** than `cgo`) and emits **36.4 KB** standalone Mach-O arm64 binaries (**49x–53x smaller** than raw Go, **32x–33x smaller** than stripped `-s -w` Go). Linking `libkova` in-process (eliminating the `kova check` + `kova exe` subprocess spawns) can cut compile time further to ~20–25 ms.
-- **Zero-cgo C callbacks (`c_callback_qsort`)**: `plumb.NativeFunc` runs **4.55x faster** than Go `cgo` callbacks (`12.44 ms` vs `56.66 ms`) with zero C preamble boilerplate.
+- **Zero-cgo C callbacks (`c_callback_qsort`)**: `plumb.CFunc` / `plumb.Func` runs **4.55x faster** than Go `cgo` callbacks (`12.44 ms` vs `56.66 ms`) with zero C preamble boilerplate.
 - **M2 hot-path bottlenecks identified**:
   1. `slice_grow` (`0.48x`): inline the `len < cap` fast-path of `append` in `mir/builder_call.taut` instead of calling `plumb_rt_slice_append_*` per element, and use uninitialized `malloc` + `memmove` for pointer-free slice growth.
   2. `fib_rec` (`0.79x`): promote scalar locals directly to SSA values instead of `Alloca` stack slots and emit leaf/internal register ABI hints.
