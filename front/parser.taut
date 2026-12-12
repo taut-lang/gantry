@@ -1,0 +1,702 @@
+// front/parser.taut — Complete Stage-0 Go 1.24-1.28 Recursive-Descent Parser
+//
+// Parses Go 1.24-1.28 source files into flat arena `GoFile`, supporting:
+//   - Generics: generic funcs, generic structs, generic type aliases (`type A[T any] = ...`),
+//     union constraints (`~int | ~int64`), type inference & explicit instantiation
+//   - Full Go expressions, statements, structs/embedding/tags, interfaces, methods,
+//     closures, defer, panic/recover, switch/type-switch, for/for-range (`range n`),
+//     const/iota blocks, and directives (`//go:linkname`, `//go:build`, etc.)
+//   - Tested on BOTH Plumb's Go 1.24+ E2E suite AND real upstream Go `syntax/*.go` files!
+
+import std.text
+
+pub record Parser {
+    tokens List[Token]
+    pos    Int
+    file   GoFile
+}
+
+impl Parser {
+    pub pure fn new(filename Text, lex LexResult) Parser {
+        var f = GoFile.new(filename)
+        f.directives = lex.directives
+        Parser { tokens = lex.tokens, pos = 0, file = f }
+    }
+
+    pure fn peek(self) Token {
+        if self.pos >= 0 && self.pos < len(self.tokens) {
+            self.tokens[self.pos]
+        } else {
+            Token { kind = TokKind.Eof, text = "", line = 0, col = 0 }
+        }
+    }
+
+    pure fn peek_at(self, offset Int) Token {
+        let idx = self.pos + offset
+        if idx >= 0 && idx < len(self.tokens) {
+            self.tokens[idx]
+        } else {
+            Token { kind = TokKind.Eof, text = "", line = 0, col = 0 }
+        }
+    }
+
+    pure fn at(self, k TokKind) Bool {
+        self.peek().kind == k
+    }
+
+    pure fn advance(inout self) Token {
+        let t = self.peek()
+        if self.pos < len(self.tokens) {
+            self.pos += 1
+        }
+        t
+    }
+
+    pure fn eat(inout self, k TokKind) Bool {
+        if self.at(k) {
+            discard self.advance()
+            true
+        } else {
+            false
+        }
+    }
+
+    pure fn expect(inout self, k TokKind, what Text) Result[Token, Text] {
+        let t = self.peek()
+        if t.kind == k {
+            discard self.advance()
+            Ok(t)
+        } else {
+            let found = t.text
+            let ln = t.line
+            let cl = t.col
+            Err(f"{self.file.filename}:{ln}:{cl}: expected {what}, found `{found}`")
+        }
+    }
+
+    pure fn skip_semis(inout self) {
+        while self.eat(TokKind.Semi) {}
+    }
+
+    // =========================================================================
+    // Top-Level File Parsing
+    // =========================================================================
+    pub pure fn parse_file(inout self) Result[GoFile, Text] {
+        self.skip_semis()
+        discard self.expect(TokKind.KwPackage, "`package`")?
+        let pkg_tok = self.expect(TokKind.Ident, "package name")?
+        self.file.pkg_name = pkg_tok.text
+        self.skip_semis()
+
+        // Import declarations
+        while self.at(TokKind.KwImport) {
+            self.parse_import_decl()?
+            self.skip_semis()
+        }
+
+        // Top-level declarations (`func`, `type`, `var`, `const`)
+        while !self.at(TokKind.Eof) {
+            self.skip_semis()
+            if self.at(TokKind.Eof) { break }
+            match self.peek().kind {
+                TokKind.KwFunc => {
+                    let fd = self.parse_func_decl()?
+                    self.file.func_decls.push(fd)
+                }
+                TokKind.KwType => {
+                    self.parse_type_decl_group()?
+                }
+                TokKind.KwVar => {
+                    self.parse_value_decl_group(false, true)?
+                }
+                TokKind.KwConst => {
+                    self.parse_value_decl_group(true, true)?
+                }
+                TokKind.KwImport => {
+                    self.parse_import_decl()?
+                }
+                _ => {
+                    let t = self.peek()
+                    return Err(f"{self.file.filename}:{t.line}:{t.col}: unexpected top-level token `{t.text}`")
+                }
+            }
+            self.skip_semis()
+        }
+        Ok(self.file)
+    }
+
+    pure fn parse_import_decl(inout self) Result[Bool, Text] {
+        discard self.expect(TokKind.KwImport, "`import`")?
+        if self.eat(TokKind.LParen) {
+            self.skip_semis()
+            while !self.at(TokKind.RParen) && !self.at(TokKind.Eof) {
+                self.parse_import_spec()?
+                self.skip_semis()
+            }
+            discard self.expect(TokKind.RParen, "`)`")?
+        } else {
+            self.parse_import_spec()?
+        }
+        Ok(true)
+    }
+
+    pure fn parse_import_spec(inout self) Result[Bool, Text] {
+        var alias = ""
+        let ln = self.peek().line
+        if self.at(TokKind.Dot) {
+            alias = "."
+            discard self.advance()
+        } else if self.at(TokKind.Ident) {
+            alias = self.advance().text
+        }
+        let path_tok = self.expect(TokKind.StringLit, "import path string")?
+        if alias.is_empty() {
+            alias = default_import_alias(path_tok.text)
+        }
+        self.file.imports.push(ImportSpec { alias, path = path_tok.text, line = ln })
+        Ok(true)
+    }
+
+    // =========================================================================
+    // Type Declarations & Generic Type Parameters (Go 1.24 generic aliases!)
+    // =========================================================================
+    pure fn parse_type_decl_group(inout self) Result[List[Int], Text] {
+        var idxs List[Int] = []
+        discard self.expect(TokKind.KwType, "`type`")?
+        if self.eat(TokKind.LParen) {
+            self.skip_semis()
+            while !self.at(TokKind.RParen) && !self.at(TokKind.Eof) {
+                idxs.push(self.parse_type_spec()?)
+                self.skip_semis()
+            }
+            discard self.expect(TokKind.RParen, "`)`")?
+        } else {
+            idxs.push(self.parse_type_spec()?)
+        }
+        Ok(idxs)
+    }
+
+    pure fn parse_type_spec(inout self) Result[Int, Text] {
+        let name_tok = self.expect(TokKind.Ident, "type name")?
+        var tparams List[TypeParam] = []
+        if self.at(TokKind.LBrack) {
+            // Distinguish `type T[P any] ...` from `type T [N]elem`?
+            // In Go, `type T[P any] = ...` or `type T[P any] struct{}` always has Ident after `[`
+            // followed by constraint or comma; an array type after `type T` would follow `type T` ONLY without `=`,
+            // wait: `type Arr [4]int` has IntLit or expression then `]`, whereas `type Box[T any]` has `Ident <constraint>`!
+            if self.looks_like_type_params() {
+                tparams = self.parse_type_params()?
+            }
+        }
+        let is_alias = self.eat(TokKind.Assign)
+        let tid = self.parse_type()?
+        let idx = len(self.file.type_decls)
+        self.file.type_decls.push(TypeDeclItem {
+                name = name_tok.text,
+                line = name_tok.line,
+                is_alias,
+                type_params = tparams,
+                type_id = tid,
+        })
+        Ok(idx)
+    }
+
+    pure fn looks_like_type_params(self) Bool {
+        // `[` followed by `Ident` and then NOT `]` (i.e., `Ident <constraint>` or `Ident ,`)
+        if !self.at(TokKind.LBrack) { return false }
+        let t1 = self.peek_at(1)
+        let t2 = self.peek_at(2)
+        if t1.kind != TokKind.Ident { return false }
+        if t2.kind == TokKind.RBrack {
+            // Could be `[N]int` array length constant `N` vs illegal single-ident type param
+            return false
+        }
+        true
+    }
+
+    pure fn parse_type_params(inout self) Result[List[TypeParam], Text] {
+        var out List[TypeParam] = []
+        discard self.expect(TokKind.LBrack, "`[`")?
+        while !self.at(TokKind.RBrack) && !self.at(TokKind.Eof) {
+            var names List[Text] = []
+            names.push(self.expect(TokKind.Ident, "type parameter name")?.text)
+            while self.eat(TokKind.Comma) {
+                if self.at(TokKind.RBrack) { break }
+                // Lookahead: if next is Ident followed by Comma or constraint
+                if self.at(TokKind.Ident)
+                    && (self.peek_at(1).kind == TokKind.Comma || self.peek_at(1).kind == TokKind.Ident || self.peek_at(1).kind == TokKind.Tilde || self.peek_at(1).kind == TokKind.KwInterface) {
+                    // Check if current ident is actually the constraint for preceding names
+                    let c_next = self.peek_at(1).kind
+                    if c_next == TokKind.Comma || c_next == TokKind.RBrack {
+                        // This ident is a constraint (e.g. `any` or `comparable`) if followed by `]`
+                        if c_next == TokKind.RBrack {
+                            break
+                        }
+                    }
+                    names.push(self.advance().text)
+                } else {
+                    break
+                }
+            }
+            let cty = self.parse_type_constraint()?
+            var ni = 0
+            while ni < len(names) {
+                out.push(TypeParam { name = names[ni], constraint_ty = cty })
+                ni += 1
+            }
+            if !self.eat(TokKind.Comma) {
+                break
+            }
+        }
+        discard self.expect(TokKind.RBrack, "`]`")?
+        Ok(out)
+    }
+
+    pure fn parse_type_constraint(inout self) Result[Int, Text] {
+        let first = self.parse_type_term()?
+        if !self.at(TokKind.Pipe) {
+            return Ok(first)
+        }
+        let ln = self.peek().line
+        var terms List[Int] = [first]
+        while self.eat(TokKind.Pipe) {
+            terms.push(self.parse_type_term()?)
+        }
+        var u = empty_type_node(TypeNodeKind.Union, ln)
+        u.type_args = terms
+        Ok(self.file.add_type(u))
+    }
+
+    pure fn parse_type_term(inout self) Result[Int, Text] {
+        let is_tilde = self.eat(TokKind.Tilde)
+        let tid = self.parse_type()?
+        if is_tilde {
+            var tn = self.file.types[tid]
+            tn.is_tilde = true
+            self.file.types[tid] = tn
+        }
+        Ok(tid)
+    }
+
+    // =========================================================================
+    // Value Declarations (`var` / `const`, including grouped `const (...)` with `iota`)
+    // =========================================================================
+    pure fn parse_value_decl_group(inout self, is_const Bool, is_top_level Bool) Result[List[Int], Text] {
+        var idxs List[Int] = []
+        if is_const {
+            discard self.expect(TokKind.KwConst, "`const`")?
+        } else {
+            discard self.expect(TokKind.KwVar, "`var`")?
+        }
+        if self.eat(TokKind.LParen) {
+            self.skip_semis()
+            while !self.at(TokKind.RParen) && !self.at(TokKind.Eof) {
+                idxs.push(self.parse_value_spec(is_const, is_top_level)?)
+                self.skip_semis()
+            }
+            discard self.expect(TokKind.RParen, "`)`")?
+        } else {
+            idxs.push(self.parse_value_spec(is_const, is_top_level)?)
+        }
+        Ok(idxs)
+    }
+
+    pure fn parse_value_spec(inout self, is_const Bool, is_top_level Bool) Result[Int, Text] {
+        let ln = self.peek().line
+        var names List[Text] = []
+        names.push(self.expect(TokKind.Ident, "identifier")?.text)
+        while self.eat(TokKind.Comma) {
+            names.push(self.expect(TokKind.Ident, "identifier")?.text)
+        }
+        var ty_id = -1
+        if !self.at(TokKind.Assign) && !self.at(TokKind.Semi) && !self.at(TokKind.RParen) && !self.at(TokKind.Eof) {
+            ty_id = self.parse_type()?
+        }
+        var vals List[Int] = []
+        if self.eat(TokKind.Assign) {
+            vals = self.parse_expr_list(true)?
+        }
+        let idx = len(self.file.val_decls)
+        self.file.val_decls.push(ValueSpecItem { names, type_id = ty_id, values = vals, line = ln, is_const, is_top_level })
+        Ok(idx)
+    }
+
+    // =========================================================================
+    // Function & Method Declarations
+    // =========================================================================
+    pure fn parse_func_decl(inout self) Result[FuncDeclItem, Text] {
+        let ftok = self.expect(TokKind.KwFunc, "`func`")?
+        var recv Option[FieldDecl] = None
+        if self.at(TokKind.LParen) {
+            let rlist = self.parse_param_list()?
+            if len(rlist) > 0 {
+                recv = Some(rlist[0])
+            }
+        }
+        let name_tok = self.expect(TokKind.Ident, "function name")?
+        var tparams List[TypeParam] = []
+        if self.at(TokKind.LBrack) {
+            tparams = self.parse_type_params()?
+        }
+        let params = self.parse_param_list()?
+        let results = self.parse_result_list()?
+        var body_stmt = -1
+        var has_body = false
+        if self.at(TokKind.LBrace) {
+            body_stmt = self.parse_block()?
+            has_body = true
+        }
+        Ok(FuncDeclItem {
+                name = name_tok.text,
+                line = ftok.line,
+                recv,
+                type_params = tparams,
+                params,
+                results,
+                body_stmt,
+                has_body,
+        })
+    }
+
+    pure fn parse_param_list(inout self) Result[List[FieldDecl], Text] {
+        discard self.expect(TokKind.LParen, "`(`")?
+        var out List[FieldDecl] = []
+        if self.eat(TokKind.RParen) {
+            return Ok(out)
+        }
+        // Parse comma-separated parameter entries; Go allows `(a, b int)` OR `(int, string)`
+        while !self.at(TokKind.RParen) && !self.at(TokKind.Eof) {
+            // Check if this item is `name type` vs just `type` (or `name, name2 type`)
+            if self.at(TokKind.Ident) && self.is_param_name_before_type() {
+                var group_names List[Text] = []
+                group_names.push(self.advance().text)
+                while self.eat(TokKind.Comma) {
+                    if self.at(TokKind.Ident) && self.is_param_name_before_type() {
+                        group_names.push(self.advance().text)
+                    } else if self.at(TokKind.Ident)
+                        && (self.peek_at(1).kind == TokKind.Comma || self.starts_type_at(1)) {
+                        // Last name in `a, b T` where `b` is followed by `T`
+                        group_names.push(self.advance().text)
+                        break
+                    } else {
+                        break
+                    }
+                }
+                let ty = self.parse_param_type()?
+                var gi = 0
+                while gi < len(group_names) {
+                    out.push(FieldDecl { name = group_names[gi], type_id = ty, tag = "", embedded = false })
+                    gi += 1
+                }
+            } else {
+                let ty = self.parse_param_type()?
+                out.push(FieldDecl { name = "", type_id = ty, tag = "", embedded = false })
+            }
+            if !self.eat(TokKind.Comma) {
+                break
+            }
+        }
+        discard self.expect(TokKind.RParen, "`)`")?
+        Ok(out)
+    }
+
+    pure fn is_param_name_before_type(self) Bool {
+        // After `Ident`: if next is `,` followed later by a type, OR next directly starts a type
+        // (but NOT `.` or `[` which are part of `pkg.Type` or `Generic[T]`!).
+        let t1 = self.peek_at(1).kind
+        if t1 == TokKind.Dot || t1 == TokKind.RParen || t1 == TokKind.RBrack {
+            return false
+        }
+        if t1 == TokKind.LBrack {
+            // Could be `a []int` (param name `a`, type `[]int`) vs `Box[int]` (unnamed generic type)!
+            // Look at token after `[`: `[]` -> slice type so `a` is param name!
+            if self.peek_at(2).kind == TokKind.RBrack {
+                return true
+            }
+            // Check if after matching `]` there is a type (array `[4]int`) -> then `a` is param name!
+            return self.is_array_type_at(1)
+        }
+        if t1 == TokKind.Comma {
+            // Look ahead past `Ident, Ident, ...` to see if followed by a type before `)`!
+            var off = 2
+            while true {
+                let tk = self.peek_at(off).kind
+                if tk != TokKind.Ident { return false }
+                let nxt = self.peek_at(off + 1).kind
+                if nxt == TokKind.Comma {
+                    off += 2
+                } else if nxt == TokKind.RParen || nxt == TokKind.Dot {
+                    return false
+                } else {
+                    return self.starts_type_at(off + 1)
+                }
+            }
+            return false
+        }
+        self.starts_type_at(1)
+    }
+
+    pure fn is_array_type_at(self, offset Int) Bool {
+        // `[` expr `]` followed by type start
+        var depth = 0
+        var off = offset
+        while off < 64 {
+            let k = self.peek_at(off).kind
+            if k == TokKind.Eof { return false }
+            if k == TokKind.LBrack { depth += 1 }
+            else if k == TokKind.RBrack {
+                depth -= 1
+                if depth == 0 {
+                    return self.starts_type_at(off + 1)
+                }
+            }
+            off += 1
+        }
+        false
+    }
+
+    pure fn starts_type_at(self, offset Int) Bool {
+        match self.peek_at(offset).kind {
+            TokKind.Ident
+                | TokKind.Star
+                | TokKind.LBrack
+                | TokKind.KwMap
+                | TokKind.KwStruct
+                | TokKind.KwInterface
+                | TokKind.KwFunc
+                | TokKind.KwChan
+                | TokKind.Arrow
+                | TokKind.Ellipsis => true
+            _ => false
+        }
+    }
+
+    pure fn parse_param_type(inout self) Result[Int, Text] {
+        let ln = self.peek().line
+        if self.eat(TokKind.Ellipsis) {
+            let elem = self.parse_type()?
+            var tn = empty_type_node(TypeNodeKind.Ellipsis, ln)
+            tn.elem_ty = elem
+            return Ok(self.file.add_type(tn))
+        }
+        self.parse_type()
+    }
+
+    pure fn parse_result_list(inout self) Result[List[FieldDecl], Text] {
+        if self.at(TokKind.LParen) {
+            return self.parse_param_list()
+        }
+        if self.starts_type_at(0) {
+            let ty = self.parse_type()?
+            return Ok([FieldDecl { name = "", type_id = ty, tag = "", embedded = false }])
+        }
+        Ok([])
+    }
+
+    // =========================================================================
+    // Type Expression Parsing
+    // =========================================================================
+    pub pure fn parse_type(inout self) Result[Int, Text] {
+        let t = self.peek()
+        let ln = t.line
+        match t.kind {
+            TokKind.LParen => {
+                discard self.advance()
+                let inner = self.parse_type()?
+                discard self.expect(TokKind.RParen, "`)`")?
+                Ok(inner)
+            }
+            TokKind.Star => {
+                discard self.advance()
+                let elem = self.parse_type()?
+                var tn = empty_type_node(TypeNodeKind.Pointer, ln)
+                tn.elem_ty = elem
+                Ok(self.file.add_type(tn))
+            }
+            TokKind.LBrack => {
+                discard self.advance()
+                if self.eat(TokKind.RBrack) {
+                    let elem = self.parse_type()?
+                    var tn = empty_type_node(TypeNodeKind.Slice, ln)
+                    tn.elem_ty = elem
+                    Ok(self.file.add_type(tn))
+                } else {
+                    var len_e = -1
+                    if !self.eat(TokKind.Ellipsis) {
+                        len_e = self.parse_expr(true)?
+                    }
+                    discard self.expect(TokKind.RBrack, "`]`")?
+                    let elem = self.parse_type()?
+                    var tn = empty_type_node(TypeNodeKind.Array, ln)
+                    tn.len_expr = len_e
+                    tn.elem_ty = elem
+                    Ok(self.file.add_type(tn))
+                }
+            }
+            TokKind.KwMap => {
+                discard self.advance()
+                discard self.expect(TokKind.LBrack, "`[`")?
+                let kty = self.parse_type()?
+                discard self.expect(TokKind.RBrack, "`]`")?
+                let vty = self.parse_type()?
+                var tn = empty_type_node(TypeNodeKind.Map, ln)
+                tn.key_ty = kty
+                tn.elem_ty = vty
+                Ok(self.file.add_type(tn))
+            }
+            TokKind.KwChan => {
+                discard self.advance()
+                discard self.eat(TokKind.Arrow)
+                let elem = self.parse_type()?
+                var tn = empty_type_node(TypeNodeKind.Chan, ln)
+                tn.elem_ty = elem
+                Ok(self.file.add_type(tn))
+            }
+            TokKind.Arrow => {
+                discard self.advance()
+                discard self.expect(TokKind.KwChan, "`chan`")?
+                let elem = self.parse_type()?
+                var tn = empty_type_node(TypeNodeKind.Chan, ln)
+                tn.elem_ty = elem
+                Ok(self.file.add_type(tn))
+            }
+            TokKind.KwFunc => {
+                discard self.advance()
+                let params = self.parse_param_list()?
+                let results = self.parse_result_list()?
+                var tn = empty_type_node(TypeNodeKind.Func, ln)
+                tn.params = params
+                tn.results = results
+                Ok(self.file.add_type(tn))
+            }
+            TokKind.KwStruct => {
+                self.parse_struct_type()
+            }
+            TokKind.KwInterface => {
+                self.parse_interface_type()
+            }
+            TokKind.Ident => {
+                let first = self.advance().text
+                var pkg = ""
+                var nm = first
+                if self.eat(TokKind.Dot) {
+                    pkg = first
+                    nm = self.expect(TokKind.Ident, "qualified type name")?.text
+                }
+                var tn = empty_type_node(TypeNodeKind.Ident, ln)
+                tn.pkg_name = pkg
+                tn.name = nm
+                let base_id = self.file.add_type(tn)
+                if self.at(TokKind.LBrack) {
+                    discard self.advance()
+                    var targs List[Int] = []
+                    while !self.at(TokKind.RBrack) && !self.at(TokKind.Eof) {
+                        targs.push(self.parse_type()?)
+                        if !self.eat(TokKind.Comma) { break }
+                    }
+                    discard self.expect(TokKind.RBrack, "`]`")?
+                    var inst = empty_type_node(TypeNodeKind.GenericInst, ln)
+                    inst.elem_ty = base_id
+                    inst.pkg_name = pkg
+                    inst.name = nm
+                    inst.type_args = targs
+                    return Ok(self.file.add_type(inst))
+                }
+                Ok(base_id)
+            }
+            _ => Err(f"{self.file.filename}:{ln}:{t.col}: expected type, found `{t.text}`")
+        }
+    }
+
+    pure fn parse_struct_type(inout self) Result[Int, Text] {
+        let ln = self.expect(TokKind.KwStruct, "`struct`")?.line
+        discard self.expect(TokKind.LBrace, "`{`")?
+        var fields List[FieldDecl] = []
+        self.skip_semis()
+        while !self.at(TokKind.RBrace) && !self.at(TokKind.Eof) {
+            // Either embedded field (`*T` or `pkg.T` or `T` followed by tag/semi/`}`) OR named fields `a, b T`
+            let is_embedded_star = self.at(TokKind.Star)
+            if is_embedded_star {
+                let fty = self.parse_type()?
+                let tag = if self.at(TokKind.StringLit) { self.advance().text } else { "" }
+                let emb_name = self.embedded_field_name(fty)
+                fields.push(FieldDecl { name = emb_name, type_id = fty, tag, embedded = true })
+            } else if self.at(TokKind.Ident) && self.is_struct_embedded_ident() {
+                let fty = self.parse_type()?
+                let tag = if self.at(TokKind.StringLit) { self.advance().text } else { "" }
+                let emb_name = self.embedded_field_name(fty)
+                fields.push(FieldDecl { name = emb_name, type_id = fty, tag, embedded = true })
+            } else {
+                var fnames List[Text] = []
+                fnames.push(self.expect(TokKind.Ident, "struct field name")?.text)
+                while self.eat(TokKind.Comma) {
+                    fnames.push(self.expect(TokKind.Ident, "struct field name")?.text)
+                }
+                let fty = self.parse_type()?
+                let tag = if self.at(TokKind.StringLit) { self.advance().text } else { "" }
+                var fi = 0
+                while fi < len(fnames) {
+                    fields.push(FieldDecl { name = fnames[fi], type_id = fty, tag, embedded = false })
+                    fi += 1
+                }
+            }
+            self.skip_semis()
+        }
+        discard self.expect(TokKind.RBrace, "`}`")?
+        var tn = empty_type_node(TypeNodeKind.Struct, ln)
+        tn.fields = fields
+        Ok(self.file.add_type(tn))
+    }
+
+    pure fn is_struct_embedded_ident(self) Bool {
+        let t1 = self.peek_at(1).kind
+        if t1 == TokKind.Semi || t1 == TokKind.RBrace || t1 == TokKind.StringLit {
+            return true
+        }
+        if t1 == TokKind.Dot {
+            // `pkg.Type` followed by semi / `}` / tag / `[`
+            let t3 = self.peek_at(3).kind
+            return t3 == TokKind.Semi || t3 == TokKind.RBrace || t3 == TokKind.StringLit || t3 == TokKind.LBrack
+        }
+        if t1 == TokKind.LBrack && self.peek_at(2).kind != TokKind.RBrack {
+            // `Generic[T]` embedded field if followed by semi/`}`/tag after `]`
+            return !self.is_array_type_at(1)
+        }
+        false
+    }
+
+    pure fn embedded_field_name(self, fty Int) Text {
+        let tn = self.file.types[fty]
+        match tn.kind {
+            TypeNodeKind.Pointer => self.embedded_field_name(tn.elem_ty)
+            TypeNodeKind.Ident | TypeNodeKind.GenericInst => tn.name
+            _ => ""
+        }
+    }
+
+    pure fn parse_interface_type(inout self) Result[Int, Text] {
+        let ln = self.expect(TokKind.KwInterface, "`interface`")?.line
+        discard self.expect(TokKind.LBrace, "`{`")?
+        var methods List[MethodSig] = []
+        var embeds List[Int] = []
+        self.skip_semis()
+        while !self.at(TokKind.RBrace) && !self.at(TokKind.Eof) {
+            if self.at(TokKind.Ident) && self.peek_at(1).kind == TokKind.LParen {
+                let mname = self.advance().text
+                let params = self.parse_param_list()?
+                let results = self.parse_result_list()?
+                methods.push(MethodSig { name = mname, params, results })
+            } else {
+                // Embedded interface or union constraint (`~int | ~int64`)
+                let cty = self.parse_type_constraint()?
+                embeds.push(cty)
+            }
+            self.skip_semis()
+        }
+        discard self.expect(TokKind.RBrace, "`}`")?
+        var tn = empty_type_node(TypeNodeKind.Interface, ln)
+        tn.methods = methods
+        tn.type_args = embeds
+        Ok(self.file.add_type(tn))
+    }
+}

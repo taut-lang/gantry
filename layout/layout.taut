@@ -1,0 +1,512 @@
+// layout/layout.taut — Formally Verified Canonical Go 1.24-1.28 Physical Layout Engine
+//
+// Single source of truth for:
+//   - unsafe.Sizeof / unsafe.Alignof / unsafe.Offsetof
+//   - structs.HostLayout (Go 1.23+)
+//   - NativeFunc[F] / StdcallFunc[F] 1-word native code pointer vs 2-word Go closure {codePtr, envPtr}
+//   - GC pointer prefix invariants (`ptr_bytes <= size`)
+//   - Go RTTI `abi.Type` header bit-packing (`pack_bits[UInt32]` L0Fast invertibility)
+//
+// Verified under `taut check --strict-overflow` and exportable via `--export-lean4`.
+
+import std.ffi
+import std.verify
+
+pub const MAX_LAYOUT_SIZE Int = 1073741824 // 1 GiB upper bound for overflow-free layout math
+
+pub type Pow2Align = Int where 1 <= self && self <= 16
+    && (self == 1 || self == 2 || self == 4 || self == 8 || self == 16)
+pub type LayoutSize = Int where self >= 0 && self <= MAX_LAYOUT_SIZE
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CallConv {
+    Go = 0
+    C = 1
+    Stdcall = 2
+    Intrinsic = 3
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum GoKind {
+    Invalid = 0
+    Bool = 1
+    Int = 2
+    Int8 = 3
+    Int16 = 4
+    Int32 = 5
+    Int64 = 6
+    Uint = 7
+    Uint8 = 8
+    Uint16 = 9
+    Uint32 = 10
+    Uint64 = 11
+    Uintptr = 12
+    Float32 = 13
+    Float64 = 14
+    Complex64 = 15
+    Complex128 = 16
+    Array = 17
+    Chan = 18
+    Func = 19
+    Interface = 20
+    Map = 21
+    Pointer = 22
+    Slice = 23
+    String = 24
+    Struct = 25
+    UnsafePointer = 26
+}
+
+// =========================================================================
+// Go RTTI `abi.Type` Packed Header (`pack_bits[UInt32]`, 100% L0Fast)
+//   bits  0..=5  : GoKind (0..=63)
+//   bits  6..=13 : tflag (8-bit Go abi.TFlag)
+//   bits 14..=17 : align_log2 (0..=15 -> 1..32768B alignment)
+//   bit  18      : has_pointers (0 or 1)
+//   bit  19      : is_native_func (0 or 1: 1-word NativeFunc/StdcallFunc)
+//   bit  20      : is_host_layout (0 or 1: structs.HostLayout)
+//   bits 21..=31 : reserved (0)
+// =========================================================================
+@verify.checkfree
+pub pure fn pack_rtti_header(
+    kind Int where 0 <= self && self <= 63,
+    tflag Int where 0 <= self && self <= 255,
+    align_log2 Int where 0 <= self && self <= 15,
+    has_ptrs Int where 0 <= self && self <= 1,
+    is_native_fn Int where 0 <= self && self <= 1,
+    is_host_layout Int where 0 <= self && self <= 1
+) UInt32
+    ensures ((result as Int) & 63) == kind
+    ensures (((result as Int) >> 6) & 255) == tflag
+    ensures (((result as Int) >> 14) & 15) == align_log2
+    ensures (((result as Int) >> 18) & 1) == has_ptrs
+    ensures (((result as Int) >> 19) & 1) == is_native_fn
+    ensures (((result as Int) >> 20) & 1) == is_host_layout
+{
+    pack_bits[UInt32](
+        31..21: 0,
+        20: is_host_layout,
+        19: is_native_fn,
+        18: has_ptrs,
+        17..14: align_log2,
+        13..6: tflag,
+        5..0: kind,
+    )
+}
+
+@verify.checkfree
+pub pure fn rtti_kind(hdr UInt32) Int
+    ensures 0 <= result && result <= 63
+{
+    (hdr as Int) & 63
+}
+
+@verify.checkfree
+pub pure fn rtti_has_ptrs(hdr UInt32) Bool {
+    (((hdr as Int) >> 18) & 1) != 0
+}
+
+@verify.checkfree
+pub pure fn rtti_is_native_func(hdr UInt32) Bool {
+    (((hdr as Int) >> 19) & 1) != 0
+}
+
+// =========================================================================
+// Core Alignment & Padding Arithmetic (L0 + L1-Z3 + Lean 4 Verified)
+// =========================================================================
+@verify.checkfree
+pub pure fn is_pow2_align(a Int) Bool {
+    a == 1 || a == 2 || a == 4 || a == 8 || a == 16
+}
+
+@verify.checkfree
+pub pure fn clamp_align(a Pow2Align, max_align Pow2Align) Pow2Align
+    ensures result >= 1 && result <= max_align && result <= a
+{
+    if a <= max_align { a } else { max_align }
+}
+
+@verify.checkfree
+pub pure fn align_up(offset LayoutSize, align Pow2Align) Int
+    requires 0 <= offset && offset <= 1073741824
+    requires 1 <= align && align <= 16
+    ensures result >= offset
+    ensures result < offset + align
+    ensures (result % align) == 0
+{
+    let rem = offset % align
+    if rem <= 0 || rem >= align {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+@verify.checkfree
+pub pure fn align_log2_of(a Pow2Align) Int
+    ensures 0 <= result && result <= 4
+{
+    match a {
+        1 => 0
+        2 => 1
+        4 => 2
+        8 => 3
+        _ => 4
+    }
+}
+
+// =========================================================================
+// Target Specification (Comptime Table Driven)
+// =========================================================================
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum TargetId {
+    DarwinArm64 = 0
+    LinuxAmd64 = 1
+    LinuxArm64 = 2
+    WindowsAmd64 = 3
+    Windows386 = 4
+    Wasm32 = 5
+}
+
+pub record TargetSpec {
+    id           TargetId
+    goos         Text
+    goarch       Text
+    kova_target  Text
+    word_size    Pow2Align
+    pointer_size Pow2Align
+    max_align    Pow2Align
+    is_windows   Bool
+    where self.word_size == 4 || self.word_size == 8
+    where self.pointer_size == 4 || self.pointer_size == 8
+}
+
+comptime fn gen_target_spec_arms() Any {
+    // Declarative comptime target specification table:
+    // (Variant, goos, goarch, kova_target, word, ptr, max_align, is_win)
+    let table = [
+        ("DarwinArm64", "darwin", "arm64", "aarch64-macos", 8, 8, 8, false),
+        ("LinuxAmd64", "linux", "amd64", "x86_64-linux", 8, 8, 8, false),
+        ("LinuxArm64", "linux", "arm64", "aarch64-linux", 8, 8, 8, false),
+        ("WindowsAmd64", "windows", "amd64", "x86_64-windows", 8, 8, 8, true),
+        ("Windows386", "windows", "386", "x86_64-windows", 4, 4, 4, true),
+        ("Wasm32", "wasip1", "wasm", "wasm32", 4, 4, 8, false),
+    ]
+    var out = quote match_arms {}
+    var i = 0
+    while i < len(table) {
+        let row = table[i]
+        out = out ++ quote match_arms {
+            TargetId.unquote_ident(row.0) => TargetSpec {
+                id = tid,
+                goos = unquote(row.1),
+                goarch = unquote(row.2),
+                kova_target = unquote(row.3),
+                word_size = unquote(row.4),
+                pointer_size = unquote(row.5),
+                max_align = unquote(row.6),
+                is_windows = unquote(row.7),
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+impl TargetSpec {
+    pub pure fn for_target(tid TargetId) TargetSpec {
+        match tid {
+            comptime { gen_target_spec_arms() }
+        }
+    }
+
+    pub pure fn parse_name(name Text) Result[TargetSpec, Text] {
+        match name {
+            "darwin-arm64" | "aarch64-macos" | "macos-arm64" | "darwin/arm64" | "host" => Ok(
+                TargetSpec.for_target(TargetId.DarwinArm64)
+            )
+            "linux-amd64" | "x86_64-linux" | "linux/amd64" => Ok(TargetSpec.for_target(TargetId.LinuxAmd64))
+            "linux-arm64" | "aarch64-linux" | "linux/arm64" => Ok(TargetSpec.for_target(TargetId.LinuxArm64))
+            "windows-amd64" | "x86_64-windows" | "win64" | "windows/amd64" => Ok(
+                TargetSpec.for_target(TargetId.WindowsAmd64)
+            )
+            "windows-386" | "win32" | "windows/386" => Ok(TargetSpec.for_target(TargetId.Windows386))
+            "wasm32" | "wasi" | "wasip1/wasm" => Ok(TargetSpec.for_target(TargetId.Wasm32))
+            _ => Err(f"unsupported target `{name}`")
+        }
+    }
+}
+
+// =========================================================================
+// Canonical Verified TypeLayout (with invariant `where` clauses!)
+// =========================================================================
+pub record TypeLayout {
+    size         Int
+    align        Pow2Align
+    ptr_bytes    Int
+    has_pointers Bool
+    host_layout  Bool
+    offsets      List[Int]
+    where self.size >= 0
+    where (self.size % self.align) == 0
+    where self.ptr_bytes >= 0 && self.ptr_bytes <= self.size
+}
+
+pub record FieldLayoutInput {
+    size         LayoutSize
+    align        Pow2Align
+    ptr_bytes    LayoutSize
+    has_pointers Bool
+    where self.ptr_bytes <= self.size
+    where (self.size % self.align) == 0
+}
+
+impl TypeLayout {
+    @verify.checkfree
+    pub pure fn empty() TypeLayout {
+        TypeLayout {
+            size = 0,
+            align = 1,
+            ptr_bytes = 0,
+            has_pointers = false,
+            host_layout = false,
+            offsets = [],
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn scalar(sz Int where self == 1 || self == 2 || self == 4 || self == 8 || self == 16, spec TargetSpec) TypeLayout
+        ensures result.size == sz
+        ensures (result.size % result.align) == 0
+        ensures result.ptr_bytes == 0
+    {
+        let al = clamp_align(sz, spec.max_align)
+        TypeLayout {
+            size = sz,
+            align = al,
+            ptr_bytes = 0,
+            has_pointers = false,
+            host_layout = false,
+            offsets = [],
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn pointer(spec TargetSpec) TypeLayout
+        ensures result.size == spec.pointer_size
+        ensures result.ptr_bytes == spec.pointer_size
+        ensures result.has_pointers
+    {
+        let al = clamp_align(spec.pointer_size, spec.max_align)
+        TypeLayout {
+            size = spec.pointer_size,
+            align = al,
+            ptr_bytes = spec.pointer_size,
+            has_pointers = true,
+            host_layout = false,
+            offsets = [],
+        }
+    }
+
+    /// Plumb Option A:
+    ///   - NativeFunc[F] / StdcallFunc[F] -> 1-word native code pointer (no GC ptr!)
+    ///   - Ordinary Go func value         -> 2-word closure `{codePtr, envPtr}` (envPtr at word 1)
+    @verify.checkfree
+    pub pure fn func_value(cc CallConv, spec TargetSpec) TypeLayout
+        ensures (result.size % result.align) == 0
+        ensures result.ptr_bytes <= result.size
+    {
+        if cc == CallConv.C || cc == CallConv.Stdcall {
+            let al = clamp_align(spec.pointer_size, spec.max_align)
+            TypeLayout {
+                size = spec.pointer_size,
+                align = al,
+                ptr_bytes = 0,
+                has_pointers = false,
+                host_layout = false,
+                offsets = [],
+            }
+        } else {
+            let al = clamp_align(spec.word_size, spec.max_align)
+            TypeLayout {
+                size = 2 * spec.word_size,
+                align = al,
+                ptr_bytes = 2 * spec.word_size,
+                has_pointers = true,
+                host_layout = false,
+                offsets = [0, spec.word_size],
+            }
+        }
+    }
+
+    /// Go string header: `{dataPtr, len}` (2 words, ptr prefix = 1 word)
+    @verify.checkfree
+    pub pure fn go_string(spec TargetSpec) TypeLayout
+        ensures result.size == 2 * spec.word_size
+        ensures result.ptr_bytes == spec.word_size
+    {
+        let al = clamp_align(spec.word_size, spec.max_align)
+        TypeLayout {
+            size = 2 * spec.word_size,
+            align = al,
+            ptr_bytes = spec.word_size,
+            has_pointers = true,
+            host_layout = false,
+            offsets = [0, spec.word_size],
+        }
+    }
+
+    /// Go slice header: `{dataPtr, len, cap}` (3 words, ptr prefix = 1 word)
+    @verify.checkfree
+    pub pure fn go_slice(spec TargetSpec) TypeLayout
+        ensures result.size == 3 * spec.word_size
+        ensures result.ptr_bytes == spec.word_size
+    {
+        let al = clamp_align(spec.word_size, spec.max_align)
+        TypeLayout {
+            size = 3 * spec.word_size,
+            align = al,
+            ptr_bytes = spec.word_size,
+            has_pointers = true,
+            host_layout = false,
+            offsets = [0, spec.word_size, 2 * spec.word_size],
+        }
+    }
+
+    /// Go interface header: `{itab/typeId, dataPtr}` (2 words, ptr prefix = 2 words)
+    @verify.checkfree
+    pub pure fn go_interface(spec TargetSpec) TypeLayout
+        ensures result.size == 2 * spec.word_size
+        ensures result.ptr_bytes == 2 * spec.word_size
+    {
+        let al = clamp_align(spec.word_size, spec.max_align)
+        TypeLayout {
+            size = 2 * spec.word_size,
+            align = al,
+            ptr_bytes = 2 * spec.word_size,
+            has_pointers = true,
+            host_layout = false,
+            offsets = [0, spec.word_size],
+        }
+    }
+
+    /// Fixed-size Go array `[N]T` with checked overflow guard.
+    pub pure fn go_array(elem TypeLayout, count Int) Result[TypeLayout, Text] {
+        if count < 0 {
+            return Err("negative array length")
+        }
+        if count == 0 || elem.size == 0 {
+            return Ok(TypeLayout {
+                    size = 0,
+                    align = elem.align,
+                    ptr_bytes = 0,
+                    has_pointers = false,
+                    host_layout = false,
+                    offsets = [],
+            })
+        }
+        if elem.size > MAX_LAYOUT_SIZE / count {
+            return Err("array layout size overflow")
+        }
+        let al = elem.align
+        let units = elem.size / al
+        let total = count * elem.size
+        if (total % al) != 0 {
+            return Err("unaligned array element size")
+        }
+        let pb = if elem.has_pointers { (count - 1) * elem.size + elem.ptr_bytes } else { 0 }
+        if pb < 0 || pb > total {
+            return Err("array pointer prefix overflow")
+        }
+        Ok(TypeLayout {
+                size = total,
+                align = al,
+                ptr_bytes = pb,
+                has_pointers = elem.has_pointers,
+                host_layout = false,
+                offsets = [],
+        })
+    }
+
+    /// Canonical Go struct layout: monotonic field offsets, trailing alignment padding,
+    /// `structs.HostLayout` bit propagation, and exact GC `ptr_bytes <= size`.
+    pub pure fn go_struct(fields List[FieldLayoutInput], host_layout Bool) Result[TypeLayout, Text] {
+        var offs List[Int] = []
+        var cur_off = 0
+        var max_al Pow2Align = 1
+        var ptr_end = 0
+        var has_ptrs = false
+        var i = 0
+        let n = len(fields)
+        while i < n
+            invariant 0 <= i && i <= n
+            invariant cur_off >= 0 && cur_off <= MAX_LAYOUT_SIZE
+            invariant ptr_end >= 0 && ptr_end <= cur_off
+            invariant max_al >= 1 && max_al <= 16
+            invariant max_al == 1 || max_al == 2 || max_al == 4 || max_al == 8 || max_al == 16
+        {
+            let f = fields[i]
+            let fal = f.align
+            if fal > max_al {
+                max_al = fal
+            }
+            if cur_off > MAX_LAYOUT_SIZE - 16 {
+                return Err("struct layout offset overflow")
+            }
+            let aligned_off = align_up(cur_off, fal)
+            assert aligned_off >= cur_off
+            if aligned_off > MAX_LAYOUT_SIZE - f.size {
+                return Err("struct layout size overflow")
+            }
+            offs.push(aligned_off)
+            let next_off = aligned_off + f.size
+            let cand_ptr = if f.has_pointers && f.ptr_bytes > 0 { aligned_off + f.ptr_bytes } else { ptr_end }
+            if f.has_pointers && f.ptr_bytes > 0 {
+                has_ptrs = true
+            }
+            ptr_end = if cand_ptr > ptr_end { cand_ptr } else { ptr_end }
+            cur_off = next_off
+            i += 1
+        }
+        if cur_off > MAX_LAYOUT_SIZE - 16 {
+            return Err("struct layout trailing padding overflow")
+        }
+        let final_size = align_up(cur_off, max_al)
+        assert final_size >= cur_off
+        Ok(TypeLayout {
+                size = final_size,
+                align = max_al,
+                ptr_bytes = ptr_end,
+                has_pointers = has_ptrs,
+                host_layout = host_layout,
+                offsets = offs,
+        })
+    }
+}
+
+pub pure fn layout_basic_kind(kind GoKind, spec TargetSpec) TypeLayout {
+    match kind {
+        GoKind.Bool | GoKind.Int8 | GoKind.Uint8 => TypeLayout.scalar(1, spec)
+        GoKind.Int16 | GoKind.Uint16 => TypeLayout.scalar(2, spec)
+        GoKind.Int32 | GoKind.Uint32 | GoKind.Float32 => TypeLayout.scalar(4, spec)
+        GoKind.Int64 | GoKind.Uint64 | GoKind.Float64 => TypeLayout.scalar(8, spec)
+        GoKind.Complex64 => {
+            let al = clamp_align(4, spec.max_align)
+            TypeLayout { size = 8, align = al, ptr_bytes = 0, has_pointers = false, host_layout = false, offsets = [] }
+        }
+        GoKind.Complex128 => {
+            let al = clamp_align(8, spec.max_align)
+            TypeLayout { size = 16, align = al, ptr_bytes = 0, has_pointers = false, host_layout = false, offsets = [] }
+        }
+        GoKind.Int | GoKind.Uint | GoKind.Uintptr => TypeLayout.scalar(spec.word_size, spec)
+        GoKind.UnsafePointer | GoKind.Pointer | GoKind.Map | GoKind.Chan => TypeLayout.pointer(spec)
+        GoKind.String => TypeLayout.go_string(spec)
+        GoKind.Slice => TypeLayout.go_slice(spec)
+        GoKind.Interface => TypeLayout.go_interface(spec)
+        GoKind.Func => TypeLayout.func_value(CallConv.Go, spec)
+        _ => TypeLayout.empty()
+    }
+}

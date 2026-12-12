@@ -1,0 +1,583 @@
+// backend/kova/kir_emit.taut — Direct Go-MIR -> Kova KIR v0.1 Code Generator (ZERO LLVM!)
+//
+// Emits canonical, Kova-verified `.kir` directly from `mir.MirModule`:
+//   - NUL-terminated `.rodata` string blobs (valid for both Go strings & C `const char*`!)
+//   - BSS globals (`@plumb_rt_state`, package globals)
+//   - Extern C / stdcall / variadic (`...`) / `returns_twice` (`@_setjmp`) declarations
+//   - Automatic `stack_slot` hoisting to `bb0` (entry block) guaranteeing strict SSA dominance
+//     across `OpenDefer` epilogues, loops, and control-flow diamonds!
+//   - Full C-ABI parameter/return width coercion (`i32`/`i64`/`ptr<as0>`), `sym_addr.ptr<as0>`,
+//     and native `call_indirect` for Go closures, `itab` dispatch, and `plumb.NativeFunc[F]`!
+
+import std.collections
+import std.text
+import layout
+import mir
+
+pure fn kir_type_for_w(w Int) Text {
+    match w {
+        0 => "void"
+        1 => "i8"
+        2 => "i16"
+        4 => "i32"
+        9 => "ptr<as0>"
+        _ => "i64"
+    }
+}
+
+pure fn kir_hex_nib(n Int) Text {
+    match n & 15 {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3"
+        4 => "4", 5 => "5", 6 => "6", 7 => "7"
+        8 => "8", 9 => "9", 10 => "a", 11 => "b"
+        12 => "c", 13 => "d", 14 => "e", _ => "f"
+    }
+}
+
+pure fn push_kir_escaped_cstr(tb text.TextBuilder, s Text) {
+    let raw = s.to_bytes()
+    tb.push("\"")
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        match b {
+            10 => tb.push("\\n")
+            13 => tb.push("\\r")
+            9 => tb.push("\\t")
+            34 => tb.push("\\\"")
+            92 => tb.push("\\\\")
+            32..=126 => {
+                var one = Bytes.new(0)
+                one.push(b as UInt8)
+                tb.push(one.to_text())
+            }
+            _ => {
+                tb.push("\\x")
+                tb.push(kir_hex_nib(b >> 4))
+                tb.push(kir_hex_nib(b))
+            }
+        }
+        i += 1
+    }
+    // Always append trailing NUL byte so `unsafe.StringData(s)` is directly C-compatible!
+    tb.push("\\x00\"")
+}
+
+/// Emits a complete, verified Kova KIR v0.1 text module from `mir.MirModule`.
+pub pure fn emit_kir_module(m mir.MirModule) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("module \"")
+    tb.push(m.name)
+    tb.push("\"\n")
+
+    // Collect defined function names so we never duplicate an `extern fn` for a locally defined symbol
+    var defined_fns = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(m.funcs) {
+        defined_fns.insert(m.funcs[fi].name)
+        fi += 1
+    }
+
+    // 1. NUL-terminated `.rodata` string constants
+    var si = 0
+    while si < len(m.strings) {
+        let sc = m.strings[si]
+        tb.push("data @")
+        tb.push(sc.sym_name)
+        tb.push(" = ")
+        push_kir_escaped_cstr(tb, sc.value)
+        tb.push(", align 1\n")
+        si += 1
+    }
+
+    // 2. BSS globals (`@plumb_rt_state`, package vars)
+    var gi = 0
+    while gi < len(m.globals) {
+        let g = m.globals[gi]
+        tb.push("bss @")
+        tb.push(g.name)
+        tb.push(" = ")
+        tb.push(Text.from_int(if g.size > 0 { g.size } else { 8 }))
+        tb.push(", align ")
+        tb.push(Text.from_int(if g.align > 0 { g.align } else { 8 }))
+        tb.push("\n")
+        gi += 1
+    }
+
+    // 3. Extern declarations (`plumb_rt_*`, `C.*`, `stdcall.*`, variadic `...`, `returns_twice @_setjmp`)
+    var ei = 0
+    while ei < len(m.externs) {
+        let ex = m.externs[ei]
+        if defined_fns.contains(ex.name) {
+            ei += 1
+            continue
+        }
+        if ex.ret_twice {
+            tb.push("returns_twice ")
+        }
+        tb.push("extern fn @")
+        tb.push(ex.name)
+        tb.push("(")
+        var pi = 0
+        while pi < len(ex.param_w) {
+            if pi > 0 { tb.push(", ") }
+            tb.push(kir_type_for_w(ex.param_w[pi]))
+            pi += 1
+        }
+        if ex.fixed_param_count >= 0 {
+            if len(ex.param_w) > 0 { tb.push(", ") }
+            tb.push("...")
+        }
+        tb.push(") -> (")
+        if ex.ret_w != 0 {
+            tb.push(kir_type_for_w(ex.ret_w))
+        }
+        tb.push(") cc(")
+        tb.push(layout.kova_cc_name(ex.cc, m.target))
+        tb.push(")\n")
+        ei += 1
+    }
+
+    // 4. Function definitions
+    fi = 0
+    while fi < len(m.funcs) {
+        tb.push("\n")
+        emit_kir_func(tb, m, m.funcs[fi])
+        fi += 1
+    }
+    tb.finish()
+}
+
+pure fn emit_kir_func(tb text.TextBuilder, m mir.MirModule, f mir.MirFunc) {
+    tb.push("fn @")
+    tb.push(f.name)
+    tb.push("(")
+    var pi = 0
+    while pi < f.param_count {
+        if pi > 0 { tb.push(", ") }
+        let pw = if pi < len(f.param_w) { f.param_w[pi] } else { 8 }
+        tb.push(kir_type_for_w(pw))
+        pi += 1
+    }
+    tb.push(") -> (")
+    if f.ret_w != 0 {
+        tb.push(kir_type_for_w(f.ret_w))
+    }
+    tb.push(") cc(")
+    tb.push(layout.kova_cc_name(f.cc, m.target))
+    tb.push(") {\n")
+
+    // Pre-scan all `MirOp.Alloca` across the function so every stack slot is hoisted to `bb0`
+    // (guarantees strict SSA dominance across OpenDefer epilogues, loops, and branches!).
+    var hoisted_allocas List[Int] = []
+    var ai = 0
+    while ai < len(f.insts) {
+        if f.insts[ai].op == mir.MirOp.Alloca {
+            hoisted_allocas.push(ai)
+        }
+        ai += 1
+    }
+
+    // Compute reachable blocks from bb0 (BFS over Jump/Branch) so unreachable dead blocks
+    // (e.g. switch end block when every case returns) are never emitted to Kova's SSA verifier!
+    let nb = len(f.blocks)
+    var reachable List[Bool] = []
+    var ri = 0
+    while ri < nb {
+        reachable.push(false)
+        ri += 1
+    }
+    if nb > 0 {
+        reachable[0] = true
+        var work List[Int] = [0]
+        var wi = 0
+        while wi < len(work) {
+            let bidx = work[wi]
+            wi += 1
+            let blk = f.blocks[bidx]
+            var k = 0
+            while k < len(blk.insts) {
+                let ins = f.insts[blk.insts[k]]
+                if ins.op == mir.MirOp.Jump {
+                    if ins.a0 >= 0 && ins.a0 < nb && !reachable[ins.a0] {
+                        reachable[ins.a0] = true
+                        work.push(ins.a0)
+                    }
+                    break
+                } else if ins.op == mir.MirOp.Branch {
+                    if ins.a1 >= 0 && ins.a1 < nb && !reachable[ins.a1] {
+                        reachable[ins.a1] = true
+                        work.push(ins.a1)
+                    }
+                    if ins.aux >= 0 && ins.aux < nb && !reachable[ins.aux] {
+                        reachable[ins.aux] = true
+                        work.push(ins.aux)
+                    }
+                    break
+                } else if mir.op_is_terminator(ins.op) {
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+
+    // Build lookup of reachable blocks (skip unreachable dead blocks!)
+    var tmp_id = 0
+    var bi = 0
+    while bi < nb {
+        if !reachable[bi] {
+            bi += 1
+            continue
+        }
+        let blk = f.blocks[bi]
+        tb.push("bb")
+        tb.push(Text.from_int(blk.id))
+        tb.push("(")
+        if bi == 0 {
+            pi = 0
+            while pi < f.param_count {
+                if pi > 0 { tb.push(", ") }
+                let pw = if pi < len(f.param_w) { f.param_w[pi] } else { 8 }
+                tb.push(kir_type_for_w(pw))
+                tb.push(" %p")
+                tb.push(Text.from_int(pi))
+                pi += 1
+            }
+        }
+        tb.push("):\n")
+
+        // Emit hoisted stack slots at the top of `bb0`!
+        if bi == 0 {
+            var hi = 0
+            while hi < len(hoisted_allocas) {
+                let ins = f.insts[hoisted_allocas[hi]]
+                let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
+                let al = if ins.aux > 0 { ins.aux } else { 8 }
+                let raw_t = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw_t} = stack_slot.ptr<as0> {sz}, align {al}\n")
+                tb.push(f"    %v{ins.id} = bitcast.i64 %t{raw_t}\n")
+                hi += 1
+            }
+        }
+
+        // Emit block body instructions (skipping hoisted AllocAs)
+        var terminated = false
+        var ii = 0
+        while ii < len(blk.insts) {
+            let ins = f.insts[blk.insts[ii]]
+            if ins.op == mir.MirOp.Alloca || ins.op == mir.MirOp.Nop {
+                ii += 1
+                continue
+            }
+            emit_kir_inst(tb, ins, f, tmp_id)
+            if mir.op_is_terminator(ins.op) {
+                terminated = true
+                break
+            }
+            ii += 1
+        }
+        if !terminated {
+            if f.ret_w == 0 {
+                tb.push("    ret\n")
+            } else {
+                let zt = tmp_id
+                tmp_id += 1
+                let rty = kir_type_for_w(f.ret_w)
+                tb.push(f"    %t{zt} = const.{rty} 0\n")
+                tb.push(f"    ret %t{zt}\n")
+            }
+        }
+        bi += 1
+    }
+    tb.push("}\n")
+}
+
+pure fn emit_kir_inst(tb text.TextBuilder, ins mir.MirInst, f mir.MirFunc, inout tmp_id Int) {
+    let vid = ins.id
+    match ins.op {
+        mir.MirOp.ConstInt => {
+            tb.push(f"    %v{vid} = const.i64 {ins.int_val}\n")
+        }
+        mir.MirOp.ConstStr | mir.MirOp.SymAddr => {
+            let t0 = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{t0} = sym_addr.ptr<as0> @{ins.sym_name}\n")
+            tb.push(f"    %v{vid} = bitcast.i64 %t{t0}\n")
+        }
+        mir.MirOp.Param => {
+            let p_idx = ins.int_val
+            let pw = if p_idx >= 0 && p_idx < len(f.param_w) { f.param_w[p_idx] } else { 8 }
+            if pw == 9 {
+                tb.push(f"    %v{vid} = bitcast.i64 %p{p_idx}\n")
+            } else if pw == 4 {
+                tb.push(f"    %v{vid} = sext.i64 %p{p_idx}\n")
+            } else {
+                let z = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{z} = const.i64 0\n")
+                tb.push(f"    %v{vid} = add.wrap.i64 %p{p_idx}, %t{z}\n")
+            }
+        }
+        mir.MirOp.Add => tb.push(f"    %v{vid} = add.wrap.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.Sub => tb.push(f"    %v{vid} = sub.wrap.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.Mul => tb.push(f"    %v{vid} = mul.wrap.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.SDiv => tb.push(f"    %v{vid} = sdiv.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.UDiv => tb.push(f"    %v{vid} = udiv.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.SRem => tb.push(f"    %v{vid} = srem.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.URem => tb.push(f"    %v{vid} = urem.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.Neg => tb.push(f"    %v{vid} = neg.wrap.i64 %v{ins.a0}\n")
+        mir.MirOp.BitAnd => tb.push(f"    %v{vid} = and.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.BitOr => tb.push(f"    %v{vid} = or.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.BitXor => tb.push(f"    %v{vid} = xor.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.Shl => tb.push(f"    %v{vid} = shl.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.AShr => tb.push(f"    %v{vid} = ashr.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.LShr => tb.push(f"    %v{vid} = lshr.i64 %v{ins.a0}, %v{ins.a1}\n")
+        mir.MirOp.BitNot => {
+            let m1 = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{m1} = const.i64 -1\n")
+            tb.push(f"    %v{vid} = xor.i64 %v{ins.a0}, %t{m1}\n")
+        }
+        mir.MirOp.LogicNot => {
+            let z = tmp_id
+            let c = tmp_id + 1
+            tmp_id += 2
+            tb.push(f"    %t{z} = const.i64 0\n")
+            tb.push(f"    %t{c} = icmp.eq.i1 %v{ins.a0}, %t{z}\n")
+            tb.push(f"    %v{vid} = zext.i64 %t{c}\n")
+        }
+        mir.MirOp.CmpEq
+            | mir.MirOp.CmpNe
+            | mir.MirOp.CmpSlt
+            | mir.MirOp.CmpSle
+            | mir.MirOp.CmpSgt
+            | mir.MirOp.CmpSge
+            | mir.MirOp.CmpUlt
+            | mir.MirOp.CmpUle
+            | mir.MirOp.CmpUgt
+            | mir.MirOp.CmpUge => {
+            let pred = match ins.op {
+                mir.MirOp.CmpEq => "eq"
+                mir.MirOp.CmpNe => "ne"
+                mir.MirOp.CmpSlt => "slt"
+                mir.MirOp.CmpSle => "sle"
+                mir.MirOp.CmpSgt => "sgt"
+                mir.MirOp.CmpSge => "sge"
+                mir.MirOp.CmpUlt => "ult"
+                mir.MirOp.CmpUle => "ule"
+                mir.MirOp.CmpUgt => "ugt"
+                _ => "uge"
+            }
+            let c = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{c} = icmp.{pred}.i1 %v{ins.a0}, %v{ins.a1}\n")
+            tb.push(f"    %v{vid} = zext.i64 %t{c}\n")
+        }
+        mir.MirOp.PtrAdd => {
+            tb.push(f"    %v{vid} = add.wrap.i64 %v{ins.a0}, %v{ins.a1}\n")
+        }
+        mir.MirOp.PtrAddImm => {
+            let off_t = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{off_t} = const.i64 {ins.int_val}\n")
+            tb.push(f"    %v{vid} = add.wrap.i64 %v{ins.a0}, %t{off_t}\n")
+        }
+        mir.MirOp.Load => {
+            let pt = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{pt} = bitcast.ptr<as0> %v{ins.a0}\n")
+            let w = ins.aux
+            if w == 1 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = load.i8 %t{pt}, align 1\n")
+                let ext = if ins.int_val != 0 { "sext" } else { "zext" }
+                tb.push(f"    %v{vid} = {ext}.i64 %t{raw}\n")
+            } else if w == 2 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = load.i16 %t{pt}, align 2\n")
+                let ext = if ins.int_val != 0 { "sext" } else { "zext" }
+                tb.push(f"    %v{vid} = {ext}.i64 %t{raw}\n")
+            } else if w == 4 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = load.i32 %t{pt}, align 4\n")
+                let ext = if ins.int_val != 0 { "sext" } else { "zext" }
+                tb.push(f"    %v{vid} = {ext}.i64 %t{raw}\n")
+            } else {
+                tb.push(f"    %v{vid} = load.i64 %t{pt}, align 8\n")
+            }
+        }
+        mir.MirOp.Store => {
+            let pt = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{pt} = bitcast.ptr<as0> %v{ins.a0}\n")
+            let w = ins.aux
+            if w == 1 {
+                let tv = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{tv} = trunc.i8 %v{ins.a1}\n")
+                tb.push(f"    store %t{pt}, %t{tv}, align 1\n")
+            } else if w == 2 {
+                let tv = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{tv} = trunc.i16 %v{ins.a1}\n")
+                tb.push(f"    store %t{pt}, %t{tv}, align 2\n")
+            } else if w == 4 {
+                let tv = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{tv} = trunc.i32 %v{ins.a1}\n")
+                tb.push(f"    store %t{pt}, %t{tv}, align 4\n")
+            } else {
+                tb.push(f"    store %t{pt}, %v{ins.a1}, align 8\n")
+            }
+        }
+        mir.MirOp.SetJmp => {
+            let pt = tmp_id
+            let jr = tmp_id + 1
+            tmp_id += 2
+            tb.push(f"    %t{pt} = bitcast.ptr<as0> %v{ins.a0}\n")
+            tb.push(f"    %t{jr} = call.i32 @_setjmp(%t{pt})\n")
+            tb.push(f"    %v{vid} = sext.i64 %t{jr}\n")
+        }
+        mir.MirOp.Call => {
+            var coerced_args List[Text] = []
+            var ai = 0
+            while ai < len(ins.args) {
+                let aval = ins.args[ai]
+                let aw = if ai < len(ins.arg_w) { ins.arg_w[ai] } else { 8 }
+                if aw == 9 {
+                    let t = tmp_id
+                    tmp_id += 1
+                    tb.push(f"    %t{t} = bitcast.ptr<as0> %v{aval}\n")
+                    coerced_args.push(f"%t{t}")
+                } else if aw == 4 {
+                    let t = tmp_id
+                    tmp_id += 1
+                    tb.push(f"    %t{t} = trunc.i32 %v{aval}\n")
+                    coerced_args.push(f"%t{t}")
+                } else {
+                    coerced_args.push(f"%v{aval}")
+                }
+                ai += 1
+            }
+            let rw = ins.aux
+            if rw == 0 {
+                tb.push(f"    call.void @{ins.sym_name}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+            } else if rw == 4 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = call.i32 @{ins.sym_name}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+                tb.push(f"    %v{vid} = sext.i64 %t{raw}\n")
+            } else if rw == 9 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = call.ptr<as0> @{ins.sym_name}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+                tb.push(f"    %v{vid} = bitcast.i64 %t{raw}\n")
+            } else {
+                tb.push(f"    %v{vid} = call.i64 @{ins.sym_name}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+            }
+        }
+        mir.MirOp.CallIndirect => {
+            let fpt = tmp_id
+            tmp_id += 1
+            tb.push(f"    %t{fpt} = bitcast.ptr<as0> %v{ins.a0}\n")
+            var coerced_args List[Text] = []
+            var ai = 0
+            while ai < len(ins.args) {
+                let aval = ins.args[ai]
+                let aw = if ai < len(ins.arg_w) { ins.arg_w[ai] } else { 8 }
+                if aw == 9 {
+                    let t = tmp_id
+                    tmp_id += 1
+                    tb.push(f"    %t{t} = bitcast.ptr<as0> %v{aval}\n")
+                    coerced_args.push(f"%t{t}")
+                } else if aw == 4 {
+                    let t = tmp_id
+                    tmp_id += 1
+                    tb.push(f"    %t{t} = trunc.i32 %v{aval}\n")
+                    coerced_args.push(f"%t{t}")
+                } else {
+                    coerced_args.push(f"%v{aval}")
+                }
+                ai += 1
+            }
+            let rw = ins.aux
+            if rw == 0 {
+                tb.push(f"    call_indirect.void %t{fpt}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+            } else if rw == 4 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = call_indirect.i32 %t{fpt}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+                tb.push(f"    %v{vid} = sext.i64 %t{raw}\n")
+            } else if rw == 9 {
+                let raw = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{raw} = call_indirect.ptr<as0> %t{fpt}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+                tb.push(f"    %v{vid} = bitcast.i64 %t{raw}\n")
+            } else {
+                tb.push(f"    %v{vid} = call_indirect.i64 %t{fpt}(")
+                push_comma_list(tb, coerced_args)
+                tb.push(")\n")
+            }
+        }
+        mir.MirOp.Jump => {
+            tb.push(f"    jmp bb{ins.a0}()\n")
+        }
+        mir.MirOp.Branch => {
+            let z = tmp_id
+            let c1 = tmp_id + 1
+            tmp_id += 2
+            tb.push(f"    %t{z} = const.i64 0\n")
+            tb.push(f"    %t{c1} = icmp.ne.i1 %v{ins.a0}, %t{z}\n")
+            tb.push(f"    br %t{c1}, bb{ins.a1}(), bb{ins.aux}()\n")
+        }
+        mir.MirOp.Ret => {
+            if f.ret_w == 0 || ins.a0 < 0 {
+                tb.push("    ret\n")
+            } else if f.ret_w == 4 {
+                let tv = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{tv} = trunc.i32 %v{ins.a0}\n")
+                tb.push(f"    ret %t{tv}\n")
+            } else if f.ret_w == 9 {
+                let tv = tmp_id
+                tmp_id += 1
+                tb.push(f"    %t{tv} = bitcast.ptr<as0> %v{ins.a0}\n")
+                tb.push(f"    ret %t{tv}\n")
+            } else {
+                tb.push(f"    ret %v{ins.a0}\n")
+            }
+        }
+        mir.MirOp.Unreachable => {
+            tb.push("    unreachable\n")
+        }
+        _ => {}
+    }
+}
+
+pure fn push_comma_list(tb text.TextBuilder, items List[Text]) {
+    var i = 0
+    while i < len(items) {
+        if i > 0 { tb.push(", ") }
+        tb.push(items[i])
+        i += 1
+    }
+}

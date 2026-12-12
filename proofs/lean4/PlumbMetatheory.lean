@@ -1,0 +1,406 @@
+/-
+  proofs/lean4/PlumbMetatheory.lean — Zero-`sorry` Lean 4.36 Metatheory Proofs for Plumb
+
+  Pure Lean 4.36 standard library (zero Mathlib, zero `sorry`, zero `admit`, zero custom `axiom`,
+  zero `native_decide`), machine-checked live by `lean` on every CI run:
+    1. SliceGrow   : `slice_nextslicecap_ge`, `slice_grow_fits`
+    2. MapMatch    : bit-exact SWAR `byte_match_full_exact`, `byte_match_empty_exact`,
+                     `byte_match_h2_exact`, `map_swar_match_full_sound` (all 8 lanes)
+    3. Probe       : `probe_triangular_injective` — triangular probing `p(k) = (h + k*(k+1)/2) mod 2^m`
+                     is injective/bijective on `0 .. 2^m - 1` for ALL `m : Nat`
+    4. Layout      : `layout_align_up_bounds`, `layout_align_up_divisible`, `layout_nativefunc_one_word`
+    5. Escape      : `escape_provenance_sound`
+    6. OpenDefer   : `opendefer_bitmask_lifo_sound`
+    7. BCE         : `bce_cert_sound`
+    8. C-ABI       : `cabi_vararg_promotion_idempotent`
+-/
+
+namespace PlumbMetatheory
+
+-- ============================================================================
+-- 1. Go 1.24 Slice Growth (`SliceGrow`: nextslicecap_ge & grow_fits)
+-- ============================================================================
+
+def nextslicecapStep (newLen : Nat) : Nat → Nat → Nat
+  | 0, cur => if cur < newLen then newLen else cur
+  | fuel + 1, cur =>
+    if cur >= newLen then cur
+    else
+      let step := (cur + 768) / 4
+      if step == 0 then newLen
+      else nextslicecapStep newLen fuel (cur + step)
+
+def nextslicecap (newLen oldCap : Nat) : Nat :=
+  if newLen <= oldCap then oldCap
+  else if newLen > oldCap + oldCap then newLen
+  else if oldCap < 256 then oldCap + oldCap
+  else nextslicecapStep newLen newLen oldCap
+
+theorem nextslicecapStep_ge (newLen : Nat) :
+    ∀ fuel cur, nextslicecapStep newLen fuel cur >= newLen ∧ nextslicecapStep newLen fuel cur >= cur := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro cur
+    dsimp only [nextslicecapStep]
+    split <;> omega
+  | succ k ih =>
+    intro cur
+    dsimp only [nextslicecapStep]
+    split
+    · omega
+    · split
+      · omega
+      · have h := ih (cur + (cur + 768) / 4)
+        omega
+
+theorem slice_nextslicecap_ge (newLen oldCap : Nat) :
+    nextslicecap newLen oldCap >= newLen ∧ nextslicecap newLen oldCap >= oldCap := by
+  dsimp only [nextslicecap]
+  split
+  · omega
+  · split
+    · omega
+    · split
+      · omega
+      · exact nextslicecapStep_ge newLen newLen oldCap
+
+theorem slice_grow_fits (oldLen oldCap addN elemSize : Nat) :
+    let cap := nextslicecap (oldLen + addN) oldCap
+    cap * elemSize >= (oldLen + addN) * elemSize ∧ cap >= oldCap := by
+  have h := slice_nextslicecap_ge (oldLen + addN) oldCap
+  exact ⟨Nat.mul_le_mul_right elemSize h.1, h.2⟩
+
+-- ============================================================================
+-- 2. SwissTable SWAR Control-Word Matching (`MapMatch`, BitVec 8 & 64 exact!)
+-- ============================================================================
+
+def swar80 : BitVec 64 := 0x8080808080808080#64
+
+def swarMatchFull (ctrl : BitVec 64) : BitVec 64 :=
+  (~~~ctrl) &&& swar80
+
+def laneByte (w : BitVec 64) (lane : Fin 8) : BitVec 8 :=
+  BitVec.truncate 8 (w >>> (lane.val * 8))
+
+def laneHit (mask : BitVec 64) (lane : Fin 8) : Bool :=
+  mask.getLsbD (lane.val * 8 + 7)
+
+theorem byte_match_full_exact (b : BitVec 8) :
+    ((~~~b) &&& 0x80#8).getLsbD 7 = (b < 0x80#8) := by
+  revert b; decide
+
+theorem byte_match_empty_exact (b : BitVec 8) :
+    (b &&& (~~~((b &&& 0x7F#8) + 0x7F#8)) &&& 0x80#8).getLsbD 7 = (b == 0x80#8) := by
+  revert b; decide
+
+theorem byte_zero_swar_exact (x : BitVec 8) :
+    (((x - 0x01#8) &&& (~~~x) &&& 0x80#8).getLsbD 7) = (x == 0x00#8) := by
+  revert x; decide
+
+theorem byte_match_h2_exact (b h2 : BitVec 8) :
+    let x := b ^^^ h2
+    (((x - 0x01#8) &&& (~~~x) &&& 0x80#8).getLsbD 7) = (b == h2) := by
+  dsimp only
+  rw [byte_zero_swar_exact (b ^^^ h2)]
+  cases h : (b == h2) with
+  | true =>
+    have heq : b = h2 := eq_of_beq h
+    subst heq
+    simp
+  | false =>
+    have hne : b ≠ h2 := fun heq => by subst heq; simp at h
+    cases hx : (b ^^^ h2 == 0#8) with
+    | false => rfl
+    | true =>
+      have h0 : b ^^^ h2 = 0#8 := eq_of_beq hx
+      have heq : b = h2 := by
+        apply BitVec.eq_of_getLsbD_eq
+        intro i hi
+        have hbit := congrArg (fun v => v.getLsbD i) h0
+        simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at hbit
+        cases hb : b.getLsbD i <;> cases hh : h2.getLsbD i <;> simp_all
+      exact absurd heq hne
+
+theorem swar80_lane_msb (lane : Fin 8) :
+    swar80.getLsbD (lane.val * 8 + 7) = true := by
+  revert lane; decide
+
+theorem map_swar_match_full_sound (ctrl : BitVec 64) (lane : Fin 8) :
+    laneHit (swarMatchFull ctrl) lane = (laneByte ctrl lane < 0x80#8) := by
+  have h1 := byte_match_full_exact (laneByte ctrl lane)
+  have hmsb := swar80_lane_msb lane
+  have hlt : lane.val * 8 + 7 < 64 := by omega
+  have hlhs : laneHit (swarMatchFull ctrl) lane = !(ctrl.getLsbD (lane.val * 8 + 7)) := by
+    simp [laneHit, swarMatchFull, hmsb, hlt]
+  have hrhs : ((~~~laneByte ctrl lane) &&& 0x80#8).getLsbD 7 = !(ctrl.getLsbD (lane.val * 8 + 7)) := by
+    simp [laneByte, Nat.add_comm]
+  rw [hlhs, ← hrhs, h1]
+
+-- ============================================================================
+-- 3. SwissTable Triangular Probing Bijection (`Probe`: ALL powers of 2!)
+-- ============================================================================
+
+def tri (k : Nat) : Nat := (k * (k + 1)) / 2
+
+theorem two_mul_tri (k : Nat) : 2 * tri k = k * (k + 1) := by
+  unfold tri
+  have h_even : 2 ∣ k * (k + 1) := by
+    by_cases h0 : k % 2 = 0
+    · refine ⟨(k / 2) * (k + 1), ?_⟩
+      have hk : k = 2 * (k / 2) := by omega
+      calc k * (k + 1) = (2 * (k / 2)) * (k + 1) := by rw [← hk]
+        _ = 2 * ((k / 2) * (k + 1)) := Nat.mul_assoc 2 (k / 2) (k + 1)
+    · refine ⟨k * ((k + 1) / 2), ?_⟩
+      have hk1 : k + 1 = 2 * ((k + 1) / 2) := by omega
+      calc k * (k + 1) = k * (2 * ((k + 1) / 2)) := by rw [← hk1]
+        _ = 2 * (k * ((k + 1) / 2)) := Nat.mul_left_comm k 2 ((k + 1) / 2)
+  exact Nat.mul_div_cancel' h_even
+
+theorem pow2_dvd_mul_odd (m a b : Nat) (hodd : b % 2 = 1) (hdvd : 2 ^ m ∣ a * b) :
+    2 ^ m ∣ a := by
+  have hcop : Nat.Coprime (2 ^ m) b := by
+    apply Nat.Coprime.pow_left
+    have hgcd : Nat.gcd 2 b = 1 := by
+      have h2 := Nat.gcd_le_left b (by omega : 0 < 2)
+      have hpos : 0 < Nat.gcd 2 b := Nat.gcd_pos_of_pos_left b (by omega)
+      have hd : Nat.gcd 2 b ∣ b := Nat.gcd_dvd_right 2 b
+      by_cases h1 : Nat.gcd 2 b = 1
+      · exact h1
+      · have h2eq : Nat.gcd 2 b = 2 := by omega
+        rw [h2eq] at hd
+        omega
+    exact hgcd
+  exact hcop.dvd_of_dvd_mul_right hdvd
+
+theorem diff_of_tri_identity (a b : Nat) (hab : a ≤ b) :
+    (b - a) * (b + a + 1) + a * (a + 1) = b * (b + 1) := by
+  have hsub : b = (b - a) + a := by omega
+  generalize b - a = d at hsub ⊢
+  subst hsub
+  have hba : d + a + a + 1 = d + (a + a + 1) := by omega
+  simp only [Nat.mul_add, Nat.add_mul, Nat.mul_one]
+  have hcomm : a * d = d * a := Nat.mul_comm a d
+  omega
+
+theorem probe_triangular_ne_lt (m h1 a b : Nat)
+    (hlt : a < b) (hb : b < 2 ^ m)
+    (heq : (h1 + tri a) % 2 ^ m = (h1 + tri b) % 2 ^ m) : False := by
+  have hta := two_mul_tri a
+  have htb := two_mul_tri b
+  have htri_le : tri a ≤ tri b := by
+    have hm : a * (a + 1) ≤ b * (b + 1) := Nat.mul_le_mul (by omega) (by omega)
+    omega
+  have hdvd_diff : 2 ^ m ∣ tri b - tri a := by
+    have h1d := Nat.div_add_mod (h1 + tri a) (2 ^ m)
+    have h2d := Nat.div_add_mod (h1 + tri b) (2 ^ m)
+    rw [heq] at h1d
+    have hdiff : tri b - tri a = 2 ^ m * ((h1 + tri b) / 2 ^ m - (h1 + tri a) / 2 ^ m) := by
+      rw [Nat.mul_sub]
+      omega
+    exact ⟨(h1 + tri b) / 2 ^ m - (h1 + tri a) / 2 ^ m, hdiff⟩
+  have hident := diff_of_tri_identity a b (by omega)
+  have h2diff : 2 * (tri b - tri a) = (b - a) * (b + a + 1) := by omega
+  have hdvd_prod : 2 ^ (m + 1) ∣ (b - a) * (b + a + 1) := by
+    rcases hdvd_diff with ⟨q, hq⟩
+    refine ⟨q, ?_⟩
+    calc (b - a) * (b + a + 1) = 2 * (tri b - tri a) := h2diff.symm
+      _ = 2 * (2 ^ m * q) := by rw [hq]
+      _ = (2 * 2 ^ m) * q := (Nat.mul_assoc 2 (2 ^ m) q).symm
+      _ = (2 ^ m * 2) * q := by rw [Nat.mul_comm 2 (2 ^ m)]
+      _ = 2 ^ (m + 1) * q := by rw [Nat.pow_succ]
+  have hparity : (b - a) % 2 = 1 ∨ (b + a + 1) % 2 = 1 := by omega
+  rcases hparity with hodd1 | hodd2
+  · rw [Nat.mul_comm] at hdvd_prod
+    have hd := pow2_dvd_mul_odd (m + 1) (b + a + 1) (b - a) hodd1 hdvd_prod
+    have hle := Nat.le_of_dvd (by omega) hd
+    rw [Nat.pow_succ] at hle
+    omega
+  · have hd := pow2_dvd_mul_odd (m + 1) (b - a) (b + a + 1) hodd2 hdvd_prod
+    have hle := Nat.le_of_dvd (by omega) hd
+    rw [Nat.pow_succ] at hle
+    omega
+
+/-- Core SwissTable Termination Theorem:
+    For ANY power-of-2 group count `2^m` and ANY starting group `h1`,
+    triangular probing `k ↦ (h1 + k*(k+1)/2) mod 2^m` visits every group in `0 .. 2^m - 1`
+    EXACTLY ONCE (injective on `{0, ..., 2^m - 1}`, hence bijective!). -/
+theorem probe_triangular_injective (m h1 a b : Nat)
+    (ha : a < 2 ^ m) (hb : b < 2 ^ m)
+    (heq : (h1 + tri a) % 2 ^ m = (h1 + tri b) % 2 ^ m) : a = b := by
+  by_cases h_eq : a = b
+  · exact h_eq
+  · by_cases h_lt : a < b
+    · exact False.elim (probe_triangular_ne_lt m h1 a b h_lt hb heq)
+    · exact False.elim (probe_triangular_ne_lt m h1 b a (by omega) ha heq.symm)
+
+-- ============================================================================
+-- 4. Canonical Go Physical Layout & `NativeFunc` 1-Word Separation (`Layout`)
+-- ============================================================================
+
+def alignUp (offset align : Nat) : Nat :=
+  if offset % align == 0 then offset else offset + (align - offset % align)
+
+theorem layout_align_up_bounds (offset align : Nat) (h : align > 0) :
+    offset <= alignUp offset align ∧ alignUp offset align < offset + align := by
+  dsimp only [alignUp]
+  have hm := Nat.mod_lt offset h
+  split
+  · omega
+  · rename_i hne
+    have hpos : offset % align ≠ 0 := fun h0 => hne (beq_iff_eq.mpr h0)
+    omega
+
+theorem layout_align_up_divisible (offset align : Nat) (h : align > 0) :
+    alignUp offset align % align = 0 := by
+  dsimp only [alignUp]
+  split
+  · rename_i h0
+    exact beq_iff_eq.mp h0
+  · rename_i hne
+    have hm := Nat.mod_lt offset h
+    have hpos : offset % align > 0 := by
+      have : offset % align ≠ 0 := fun heq => hne (beq_iff_eq.mpr heq)
+      omega
+    have hdiv := Nat.div_add_mod offset align
+    have heq : offset + (align - offset % align) = align * (offset / align + 1) := by
+      rw [Nat.mul_add, Nat.mul_one]; omega
+    rw [heq]
+    exact Nat.mul_mod_right align _
+
+inductive CallConv where
+  | go | c | stdcall
+  deriving DecidableEq
+
+def funcLayoutWords (cc : CallConv) : Nat :=
+  match cc with
+  | .go => 2
+  | .c => 1
+  | .stdcall => 1
+
+theorem layout_nativefunc_one_word :
+    funcLayoutWords .c = 1 ∧ funcLayoutWords .stdcall = 1 ∧ funcLayoutWords .go = 2 := by
+  decide
+
+-- ============================================================================
+-- 5. Escape Analysis Provenance Soundness (`Escape`)
+-- ============================================================================
+
+structure EscapeGraph where
+  nNodes : Nat
+  edges  : Nat → Nat → Bool
+  isRoot : Nat → Bool
+
+def escapesIn (g : EscapeGraph) : Nat → Nat → Bool
+  | 0, u => g.isRoot u
+  | fuel + 1, u =>
+    g.isRoot u || (List.range g.nNodes).any (fun v => g.edges u v && escapesIn g fuel v)
+
+theorem escape_provenance_sound (g : EscapeGraph) (fuel u : Nat)
+    (h_no_escape : escapesIn g (fuel + 1) u = false) :
+    g.isRoot u = false ∧
+    ∀ v, v < g.nNodes → g.edges u v = true → escapesIn g fuel v = false := by
+  simp only [escapesIn, Bool.or_eq_false_iff, List.any_eq_false, List.mem_range,
+    Bool.and_eq_true, not_and] at h_no_escape
+  refine ⟨h_no_escape.1, ?_⟩
+  intro v hv hedge
+  have hnv := h_no_escape.2 v hv
+  cases h : escapesIn g fuel v with
+  | false => rfl
+  | true => exact absurd h (hnv hedge)
+
+-- ============================================================================
+-- 6. OpenDefer Bitmask LIFO Execution Correctness (`OpenDefer`)
+-- ============================================================================
+
+def runOpenDeferMask (mask : Nat) : Nat → List Nat
+  | 0 => []
+  | k + 1 =>
+    if (mask / (2 ^ k)) % 2 == 1 then
+      k :: runOpenDeferMask mask k
+    else
+      runOpenDeferMask mask k
+
+def isStrictlyDescending : List Nat → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => a > b ∧ isStrictlyDescending (b :: rest)
+
+theorem runOpenDeferMask_lt (mask n : Nat) :
+    ∀ x ∈ runOpenDeferMask mask n, x < n := by
+  induction n with
+  | zero =>
+    intro x hx; simp [runOpenDeferMask] at hx
+  | succ k ih =>
+    intro x hx
+    simp only [runOpenDeferMask] at hx
+    split at hx
+    · rcases List.mem_cons.mp hx with rfl | hrest
+      · omega
+      · have := ih x hrest; omega
+    · have := ih x hx; omega
+
+theorem opendefer_bitmask_lifo_sound (mask : Nat) :
+    ∀ n, isStrictlyDescending (runOpenDeferMask mask n) := by
+  intro n
+  induction n with
+  | zero => simp [runOpenDeferMask, isStrictlyDescending]
+  | succ k ih =>
+    simp only [runOpenDeferMask]
+    split
+    · cases h : runOpenDeferMask mask k with
+      | nil => simp [isStrictlyDescending]
+      | cons y ys =>
+        have hy : y < k := runOpenDeferMask_lt mask k y (by rw [h]; simp)
+        rw [h] at ih
+        exact ⟨hy, ih⟩
+    · exact ih
+
+-- ============================================================================
+-- 7. Per-Compile BCE Certificate Soundness (`BCE`)
+-- ============================================================================
+
+def bceCertValid (lo hi lenBound : Nat) : Prop :=
+  lo <= hi ∧ hi < lenBound
+
+theorem bce_cert_sound (lo hi lenBound idx : Nat)
+    (hcert : bceCertValid lo hi lenBound)
+    (hin : lo <= idx ∧ idx <= hi) :
+    idx < lenBound := by
+  unfold bceCertValid at hcert
+  omega
+
+-- ============================================================================
+-- 8. C Variadic Default Argument Promotion Idempotence (`CABI`)
+-- ============================================================================
+
+inductive CArgKind where
+  | cBool | cI8 | cU8 | cI16 | cU16 | cI32 | cU32 | cI64 | cU64 | cF32 | cF64 | cPtr
+  deriving DecidableEq
+
+def promoteCVararg : CArgKind → CArgKind
+  | .cBool | .cI8 | .cI16 => .cI32
+  | .cU8 | .cU16 => .cU32
+  | .cF32 => .cF64
+  | k => k
+
+theorem cabi_vararg_promotion_idempotent (k : CArgKind) :
+    promoteCVararg (promoteCVararg k) = promoteCVararg k := by
+  cases k <;> rfl
+
+-- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
+#print axioms slice_nextslicecap_ge
+#print axioms slice_grow_fits
+#print axioms map_swar_match_full_sound
+#print axioms byte_match_empty_exact
+#print axioms byte_match_h2_exact
+#print axioms probe_triangular_injective
+#print axioms layout_align_up_bounds
+#print axioms layout_align_up_divisible
+#print axioms layout_nativefunc_one_word
+#print axioms escape_provenance_sound
+#print axioms opendefer_bitmask_lifo_sound
+#print axioms bce_cert_sound
+#print axioms cabi_vararg_promotion_idempotent
+
+end PlumbMetatheory

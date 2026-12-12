@@ -1,0 +1,275 @@
+// cmd/plumb/main.taut — Plumb Standalone Verified Go 1.24-1.28 Compiler CLI (Taut + Kova)
+//
+// Zero local `go` compiler binary dependency. Zero LLVM/clang dependency. Pure-Taut Go Runtime.
+// Usage:
+//   plumb build <file.go> [-o <out>] [--target <name>] [--opt O0|O2|O3|Oz]
+//               [--emit-mir <path>] [--emit-kir <path>] [--no-verify-certs] [--stdlib <dir>]
+//   plumb run   <file.go> [--target <name>] [--opt ...] [--emit-mir ...] [--emit-kir ...]
+//   plumb check <file.go> [--target <name>] [--emit-mir ...] [--emit-kir ...] [--stdlib <dir>]
+//   plumb test  <file.go>...
+//   plumb toolchain <path|fetch|check> [go1.24..go1.28]
+//   plumb version | help
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+import toolchain
+import layout
+import front
+import mir
+import backend.kova
+
+const PLUMB_VERSION Text = "0.1.0"
+
+fn print_usage() {
+    io.println(f"plumb {PLUMB_VERSION} — Formally Verified Standalone Go 1.24-1.28 Compiler (Taut + Kova)")
+    io.println("Zero local `go` binary dependency · Zero LLVM dependency · 100% Pure-Taut Runtime")
+    io.println("")
+    io.println("USAGE:")
+    io.println("  plumb build <file.go> [-o <out>] [--target <target>] [--opt O0|O2|O3|Oz]")
+    io.println("                        [--emit-mir <file>] [--emit-kir <file>] [--no-verify-certs] [--stdlib <dir>]")
+    io.println("  plumb run   <file.go> [--target <target>] [--opt ...] [--emit-mir ...] [--emit-kir ...]")
+    io.println("  plumb check <file.go> [--target <target>] [--emit-mir ...] [--emit-kir ...] [--verify-certs]")
+    io.println("  plumb test  <file.go>... [--target <target>]")
+    io.println("  plumb toolchain <path|fetch|check> [1.24..1.28] [--stdlib <dir>]")
+    io.println("  plumb version")
+}
+
+fn parse_build_options(cli args.CliArgs) Result[kova.BuildOptions, Text] {
+    let tname = cli.get_opt_or("target", "host")
+    let target = layout.TargetSpec.parse_name(tname)?
+    let opt_raw = cli.get_opt_or("opt", "O2")
+    let opt_flag = match opt_raw {
+        "O0" | "0" => ""
+        "O2" | "2" => "-O2"
+        "O3" | "3" => "-O3"
+        "Oz" | "z" => "-Oz"
+        _ => "-O2"
+    }
+    Ok(kova.BuildOptions {
+            target,
+            opt_flag,
+            emit_mir = cli.get_opt_or("emit-mir", ""),
+            emit_kir = cli.get_opt_or("emit-kir", ""),
+            verify_certs = !cli.has_flag("no-verify-certs"),
+            stdlib_dir = cli.get_opt_or("stdlib", ""),
+    })
+}
+
+fn compile_go_to_kir(
+    go_path Text,
+    opts kova.BuildOptions
+) Result[(Text, mir.PassSummary, Int), Text] {
+    let src = match fs.read(go_path) {
+        Ok(s) => s
+        Err(e) => { return Err(f"cannot read `{go_path}`: {e.message()}") }
+    }
+    let checked = front.parse_and_check_go(go_path, src, opts.target)?
+    if checked.build_excluded {
+        return Err(f"`{go_path}` excluded by //go:build constraint for {opts.target.goos}/{opts.target.goarch}")
+    }
+    let (mmod, summary) = mir.build_mir(checked, opts.verify_certs)?
+    if !opts.emit_mir.is_empty() {
+        discard fs.write(opts.emit_mir, mir.print_mir_module(mmod))
+    }
+    let kir_text = kova.emit_kir_module(mmod)
+    if !opts.emit_kir.is_empty() {
+        discard fs.write(opts.emit_kir, kir_text)
+    }
+    Ok((kir_text, summary, len(mmod.funcs)))
+}
+
+fn cmd_check(go_path Text, opts kova.BuildOptions) Int {
+    let t0 = time.monotonic_ns()
+    match compile_go_to_kir(go_path, opts) {
+        Ok((kir_text, summary, nfns)) => {
+            let dt = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+            let cr = summary.cert_report
+            io.println(
+                f"CHECK OK {go_path} (target={opts.target.goos}/{opts.target.goarch}, mir_fns={nfns}, kir={kir_text.len()}B, certs: bce={cr.bce_verified} esc={cr.escape_verified} defer={cr.opendefer_verified}, {dt:.2f}ms)"
+            )
+            0
+        }
+        Err(msg) => {
+            io.eprintln(f"ERROR: {msg}")
+            1
+        }
+    }
+}
+
+fn default_out_path(go_path Text) Text {
+    if go_path.ends_with(".go") && go_path.len() > 3 {
+        go_path[..go_path.len() - 3]
+    } else {
+        f"{go_path}.out"
+    }
+}
+
+fn cmd_build(go_path Text, out_path Text, opts kova.BuildOptions) Int {
+    let t0 = time.monotonic_ns()
+    let (kir_text, summary, nfns) = match compile_go_to_kir(go_path, opts) {
+        Ok(v) => v
+        Err(msg) => {
+            io.eprintln(f"ERROR: {msg}")
+            return 1
+        }
+    }
+    let drv = match kova.KovaDriver.discover() {
+        Ok(d) => d
+        Err(msg) => {
+            io.eprintln(f"KOVA DRIVER ERROR: {msg}")
+            return 1
+        }
+    }
+    let tmp_kir = if !opts.emit_kir.is_empty() { opts.emit_kir } else { f"{out_path}.plumb.kir" }
+    match fs.write(tmp_kir, kir_text) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln(f"ERROR writing `{tmp_kir}`: {e.message()}")
+            return 1
+        }
+    }
+    match drv.verify_kir(tmp_kir) {
+        Ok(_) => {}
+        Err(msg) => {
+            io.eprintln(f"KIR VERIFY ERROR: {msg}")
+            return 1
+        }
+    }
+    let link_msg = match drv.build_executable(tmp_kir, out_path, opts) {
+        Ok(s) => s
+        Err(msg) => {
+            io.eprintln(f"KOVA BUILD ERROR: {msg}")
+            return 1
+        }
+    }
+    if opts.emit_kir.is_empty() {
+        discard fs.remove_file(tmp_kir)
+    }
+    let dt = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    let cr = summary.cert_report
+    io.println(
+        f"BUILT {go_path} -> {out_path} (mir_fns={nfns}, certs={cr.total_verified}, {dt:.2f}ms) | {link_msg}"
+    )
+    0
+}
+
+fn cmd_run(go_path Text, opts kova.BuildOptions) Int {
+    let tmp_exe = f"{default_out_path(go_path)}.plumb_run.bin"
+    let rc = cmd_build(go_path, tmp_exe, opts)
+    if rc != 0 {
+        return rc
+    }
+    let run_out = process.Process.spawn_capture(tmp_exe, [])
+    discard fs.remove_file(tmp_exe)
+    if !run_out.stdout.is_empty() {
+        io.print(run_out.stdout)
+    }
+    if !run_out.stderr.is_empty() {
+        io.eprint(run_out.stderr)
+    }
+    run_out.exit_code
+}
+
+fn cmd_toolchain(sub Text, ver Text, stdlib_override Text) Int {
+    let mgr = toolchain.ToolchainManager.new()
+    let target_ver = if ver.is_empty() { "1.24" } else { ver }
+    match sub {
+        "path" | "check" => {
+            match mgr.resolve_stdlib(target_ver, stdlib_override) {
+                Ok(s) => {
+                    io.println(f"TOOLCHAIN OK go{s.version} -> {s.src_dir} (source={s.source_tag})")
+                    0
+                }
+                Err(msg) => {
+                    io.eprintln(f"TOOLCHAIN ERROR: {msg}")
+                    1
+                }
+            }
+        }
+        "fetch" => {
+            match mgr.fetch_stdlib_manifest(target_ver) {
+                Ok(info) => {
+                    io.println(f"TOOLCHAIN FETCH {info}")
+                    0
+                }
+                Err(msg) => {
+                    io.eprintln(f"TOOLCHAIN ERROR: {msg}")
+                    1
+                }
+            }
+        }
+        _ => {
+            io.eprintln(f"unknown toolchain subcommand `{sub}` (expected `path`, `check`, or `fetch`)")
+            1
+        }
+    }
+}
+
+pub fn main() Int {
+    let raw_argv = read_cli_argv()
+    var cli_argv List[Text] = []
+    var i = 1
+    while i < len(raw_argv) {
+        cli_argv.push(raw_argv[i])
+        i += 1
+    }
+    let cli = args.parse_args(cli_argv, ["o", "target", "opt", "emit-mir", "emit-kir", "stdlib"])
+    let pos = cli.positionals
+    if len(pos) == 0 || cli.has_flag("help") || cli.has_flag("h") {
+        print_usage()
+        return 0
+    }
+    let cmd = pos[0]
+    if cmd == "version" || cmd == "--version" {
+        io.println(f"plumb {PLUMB_VERSION}")
+        return 0
+    }
+    if cmd == "help" {
+        print_usage()
+        return 0
+    }
+    if cmd == "toolchain" {
+        let sub = if len(pos) >= 2 { pos[1] } else { "path" }
+        let ver = if len(pos) >= 3 { pos[2] } else { "1.24" }
+        return cmd_toolchain(sub, ver, cli.get_opt_or("stdlib", ""))
+    }
+    let opts = match parse_build_options(cli) {
+        Ok(o) => o
+        Err(msg) => {
+            io.eprintln(f"ERROR: {msg}")
+            return 1
+        }
+    }
+    if len(pos) < 2 {
+        io.eprintln(f"ERROR: `plumb {cmd}` requires a `.go` source file path")
+        return 1
+    }
+    let go_path = pos[1]
+    match cmd {
+        "check" => cmd_check(go_path, opts)
+        "build" => {
+            let out_p = cli.get_opt_or("o", default_out_path(go_path))
+            cmd_build(go_path, out_p, opts)
+        }
+        "run" => cmd_run(go_path, opts)
+        "test" => {
+            var failed = 0
+            var pi = 1
+            while pi < len(pos) {
+                let rc = cmd_run(pos[pi], opts)
+                if rc != 0 { failed += 1 }
+                pi += 1
+            }
+            if failed == 0 { 0 } else { 1 }
+        }
+        _ => {
+            io.eprintln(f"ERROR: unknown command `{cmd}`")
+            print_usage()
+            1
+        }
+    }
+}

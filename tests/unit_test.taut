@@ -1,0 +1,259 @@
+// tests/unit_test.taut — Plumb Pure-Taut Compiler Unit Test Suite (`taut test`, Perceus `live=0`)
+//
+// Exercises every core Plumb subsystem with zero local `go` binary dependency:
+//   - `toolchain`: Go 1.24-1.28 policy gate, `go.mod` parser, `//go:build` evaluator, fetcher URLs
+//   - `layout`: `pack_bits` RTTI roundtrip, `align_up`, `NativeFunc` 1-word vs Go closure 2-word,
+//     `HostLayout` structs, AAPCS64/SysV/Win64/Win32 stdcall C-ABI classification & C variadic promotion
+//   - `runtime`: verified `nextslicecap`, `slice_alloc_bytes`, SwissTable SWAR `match_empty`/`match_full`/
+//     `match_h2`/`probe_group_idx`, GC header bit-packing
+//   - `front`: directive rejection (`//llgo:*`), `E_EXTERN_VAR_INIT`, `E_NATIVEFUNC_CLOSURE`,
+//     `E_NATIVEFUNC_NOT_FUNC`, `E_STDCALL_NON_WINDOWS`, `C.` extern/export & `NativeFunc` type checking
+//   - `mir`: comptime opcode metadata, per-compile certificate verifier PASS + fail-closed tamper rejection
+//   - `backend.kova`: direct Go-MIR -> Kova KIR v0.1 emission with `C.*` variadic + `NativeFunc` callback
+
+import std.text
+import toolchain
+import layout
+import front
+import mir
+import backend.kova
+
+@test
+fn test_toolchain_version_policy_and_gomod() {
+    match toolchain.GoVersion.parse("1.24.2") {
+        Ok(v24) => {
+            assert v24.validate_plumb_policy().is_ok()
+            assert v24.supports_generic_type_aliases()
+            assert v24.supports_range_over_func()
+            assert v24.supports_per_iter_loop_var()
+        }
+        Err(_) => { assert false }
+    }
+
+    match toolchain.GoVersion.parse("1.28") {
+        Ok(v28) => { assert v28.validate_plumb_policy().is_ok() }
+        Err(_) => { assert false }
+    }
+
+    // Go < 1.24 MUST be rejected (no go20compat!)
+    match toolchain.GoVersion.parse("1.23.9") {
+        Ok(v23) => {
+            match v23.validate_plumb_policy() {
+                Ok(_) => { assert false }
+                Err(msg) => { assert msg.contains("E_UNSUPPORTED_GO_VERSION") }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    match toolchain.GoVersion.parse("1.20") {
+        Ok(v20) => { assert v20.validate_plumb_policy().is_err() }
+        Err(_) => { assert false }
+    }
+
+    // Pure-Taut go.mod parsing
+    let gm_src = "module github.com/taut-lang/plumb\n\ngo 1.24.3\ntoolchain go1.24.3\n"
+    match toolchain.GoMod.parse(gm_src) {
+        Ok(gm) => {
+            assert gm.module_path == "github.com/taut-lang/plumb"
+            assert gm.effective_stdlib_version() == "1.24.3"
+        }
+        Err(_) => { assert false }
+    }
+
+    // Fetcher URL check (zero local `go` binary)
+    let mgr = toolchain.ToolchainManager.with_cache_root("/tmp/plumb-tc")
+    assert mgr.cached_src_dir("1.24.3") == "/tmp/plumb-tc/go1.24.3/src"
+    assert toolchain.ToolchainManager.download_url("1.24.3") == "https://go.dev/dl/go1.24.3.src.tar.gz"
+}
+
+@test
+fn test_toolchain_build_tags() {
+    let mac = toolchain.BuildContext.new("darwin", "arm64", 24, false)
+    match mac.eval_build_expr("darwin && arm64 && go1.24 && !cgo") {
+        Ok(b) => { assert b }
+        Err(_) => { assert false }
+    }
+    match mac.eval_build_expr("windows || amd64") {
+        Ok(b) => { assert !b }
+        Err(_) => { assert false }
+    }
+    match mac.eval_build_expr("unix && !go1.25") {
+        Ok(b) => { assert b }
+        Err(_) => { assert false }
+    }
+
+    let win = toolchain.BuildContext.new("windows", "amd64", 26, false)
+    match win.eval_build_expr("windows && amd64 && go1.24") {
+        Ok(b) => { assert b }
+        Err(_) => { assert false }
+    }
+    match win.eval_build_expr("unix") {
+        Ok(b) => { assert !b }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_layout_rtti_nativefunc_and_cabi() {
+    let arm64 = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let win64 = layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64)
+    let win32 = layout.TargetSpec.for_target(layout.TargetId.Windows386)
+    let wasm = layout.TargetSpec.for_target(layout.TargetId.Wasm32)
+
+    // `pack_bits[UInt32]` RTTI header roundtrip
+    let hdr = layout.pack_rtti_header(19, 3, 3, 0, 1, 1)
+    assert layout.rtti_kind(hdr) == 19
+    assert !layout.rtti_has_ptrs(hdr)
+    assert layout.rtti_is_native_func(hdr)
+
+    // Alignment and 1-word NativeFunc vs 2-word Go closure invariant
+    assert layout.align_up(13, 8) == 16
+    assert layout.align_up(0, 16) == 0
+
+    let go_fn_lay = layout.TypeLayout.func_value(layout.CallConv.Go, arm64)
+    let c_fn_lay = layout.TypeLayout.func_value(layout.CallConv.C, arm64)
+    let sc_fn_lay = layout.TypeLayout.func_value(layout.CallConv.Stdcall, win64)
+    assert go_fn_lay.size == 16
+    assert c_fn_lay.size == 8
+    assert sc_fn_lay.size == 8
+    assert layout.TypeLayout.func_value(layout.CallConv.C, wasm).size == 4
+
+    // HostLayout struct with {int32, NativeFunc, int8} -> offsets 0, 8, 16; size 24, align 8
+    let f_i32 = layout.FieldLayoutInput { size = 4, align = 4, ptr_bytes = 0, has_pointers = false }
+    let f_cb = layout.FieldLayoutInput { size = 8, align = 8, ptr_bytes = 0, has_pointers = false }
+    let f_i8 = layout.FieldLayoutInput { size = 1, align = 1, ptr_bytes = 0, has_pointers = false }
+    match layout.TypeLayout.go_struct([f_i32, f_cb, f_i8], true) {
+        Ok(sl) => {
+            assert sl.size == 24
+            assert sl.align == 8
+            assert sl.offsets[0] == 0
+            assert sl.offsets[1] == 8
+            assert sl.offsets[2] == 16
+        }
+        Err(_) => { assert false }
+    }
+
+    // C-ABI classification across targets
+    let p_a64 = layout.classify_param(layout.TargetId.DarwinArm64, 16, false, false)
+    assert p_a64.class == layout.AbiClass.DirectInt
+    assert p_a64.reg_words == 2
+
+    let p_cb = layout.classify_param(layout.TargetId.DarwinArm64, 8, false, true)
+    assert p_cb.class == layout.AbiClass.DirectInt
+    assert p_cb.reg_words == 1
+
+    let p_hfa = layout.classify_hfa_param(layout.TargetId.DarwinArm64, 4, 4)
+    assert p_hfa.class == layout.AbiClass.DirectFp
+    assert p_hfa.reg_words == 2
+    assert p_hfa.byte_size == 16
+
+    let p_win64_big = layout.classify_param(layout.TargetId.WindowsAmd64, 12, false, false)
+    assert p_win64_big.class == layout.AbiClass.Indirect
+
+    let r_big = layout.classify_return(layout.TargetId.DarwinArm64, 32, false)
+    assert r_big.class == layout.AbiClass.SRet
+
+    // C default argument promotions for variadic `...`
+    assert layout.promote_c_vararg_kind(layout.GoKind.Float32) == layout.GoKind.Float64
+    assert layout.promote_c_vararg_kind(layout.GoKind.Int8) == layout.GoKind.Int32
+    assert layout.promote_c_vararg_kind(layout.GoKind.Bool) == layout.GoKind.Int32
+    assert layout.promote_c_vararg_kind(layout.GoKind.Int64) == layout.GoKind.Int64
+
+    // stdcall target guard & Win32 callee stack cleanup
+    assert layout.validate_callconv_for_target(layout.CallConv.Stdcall, arm64).is_err()
+    assert layout.validate_callconv_for_target(layout.CallConv.Stdcall, win64).is_ok()
+    assert layout.validate_callconv_for_target(layout.CallConv.Stdcall, win32).is_ok()
+    assert layout.stdcall_callee_cleanup_bytes(layout.TargetId.Windows386, 4) == 16
+    assert layout.stdcall_callee_cleanup_bytes(layout.TargetId.WindowsAmd64, 4) == 0
+}
+
+@test
+fn test_front_directives_and_nativefunc_diagnostics() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let win = layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64)
+
+    // Reject legacy //llgo:* directives
+    match front.parse_directive_comment("//llgo:link foo C.foo", 1) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_UNSUPPORTED_DIRECTIVE") }
+    }
+
+    // Reject capturing closure -> plumb.NativeFunc[F]
+    let cap_src = "package main\nimport \"github.com/taut-lang/plumb\"\nfunc main() {\n  k := int32(5)\n  var cb plumb.NativeFunc[func(int32) int32] = func(x int32) int32 { return x + k }\n  _ = cb\n}\n"
+    match front.parse_and_check_go("cap.go", cap_src, mac) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_NATIVEFUNC_CLOSURE") }
+    }
+
+    // Reject non-func type argument to plumb.NativeFunc[int]
+    let nonfn_src = "package main\nimport \"github.com/taut-lang/plumb\"\ntype Bad = plumb.NativeFunc[int]\nfunc main() {}\n"
+    match front.parse_and_check_go("nonfn.go", nonfn_src, mac) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_NATIVEFUNC_NOT_FUNC") }
+    }
+
+    // Reject extern C var with Go initializer
+    let extvar_src = "package main\n//go:linkname cErrno C.errno\nvar cErrno int32 = 1\nfunc main() {}\n"
+    match front.parse_and_check_go("extvar.go", extvar_src, mac) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_EXTERN_VAR_INIT") }
+    }
+
+    // Reject stdcall on macOS, accept on windows-amd64
+    let stdcall_src = "package main\n//go:linkname getTick stdcall.GetTickCount\nfunc getTick() uint32\nfunc main() { _ = getTick() }\n"
+    assert front.parse_and_check_go("sc.go", stdcall_src, mac).is_err()
+    assert front.parse_and_check_go("sc.go", stdcall_src, win).is_ok()
+}
+
+@test
+fn test_mir_certs_fail_closed_and_kir_emit() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // Comptime MIR opcode descriptor properties
+    assert mir.op_mnemonic(mir.MirOp.Add) == "add"
+    assert mir.op_is_pure(mir.MirOp.Add)
+    assert !mir.op_has_side_effect(mir.MirOp.Add)
+    assert mir.op_has_side_effect(mir.MirOp.Store)
+    assert mir.op_is_terminator(mir.MirOp.Ret)
+
+    // Build a valid Go program with C variadic + NativeFunc callback, verify certs & KIR emission
+    let src = "package main\nimport \"unsafe\"\nimport \"github.com/taut-lang/plumb\"\n//go:linkname cSnprintf C.snprintf\nfunc cSnprintf(buf unsafe.Pointer, n uintptr, fmt unsafe.Pointer, args ...any) int32\ntype Cmp = plumb.NativeFunc[func(a, b int32) int32]\nfunc myCmp(a, b int32) int32 { return a - b }\nfunc main() {\n  var cb Cmp = myCmp\n  _ = cb(10, 3)\n}\n"
+    match front.parse_and_check_go("ok.go", src, mac) {
+        Ok(checked) => {
+            match mir.build_mir(checked, true) {
+                Ok(built) => {
+                    let m = built.0
+                    let summary = built.1
+                    assert summary.cert_report.escape_verified >= 1
+                    let kir = backend.kova.emit_kir_module(m)
+                    assert kir.contains("extern fn @snprintf(ptr<as0>, i64, ptr<as0>, ...) -> (i32) cc(c)")
+                    assert kir.contains("__plumb_cabi_tramp_myCmp")
+                    assert kir.contains("call_indirect")
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Fail-closed test: tampered EscapeCert (size exceeds stack limit) MUST be rejected!
+    var bad_mod = mir.MirModule.new("tamper_test", mac)
+    var f = mir.MirFunc.new("bad_fn", layout.CallConv.Go, 0, 0)
+    let bb = f.add_block("entry")
+    let slot = f.emit(bb, mir.make_inst(mir.MirOp.Alloca, -1, -1, 16, 16, ""))
+    discard f.emit(bb, mir.make_inst(mir.MirOp.Ret, -1, -1, 0, 0, ""))
+    f.esc_certs.push(mir.EscapeCert {
+            alloca_inst_id = slot,
+            byte_size = 999999,
+            stack_safe = true,
+    })
+    bad_mod.funcs.push(f)
+    assert mir.verify_module_certs(bad_mod).is_err()
+
+    // Fail-closed core certificate predicates
+    assert !mir.opendefer_step_is_lifo(0, 1)
+    assert mir.opendefer_step_is_lifo(2, 1)
+    assert !mir.bce_range_is_safe(0, 8, 8)
+    assert mir.bce_range_is_safe(0, 7, 8)
+}

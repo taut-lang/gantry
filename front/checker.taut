@@ -1,0 +1,908 @@
+// front/checker.taut — Stage-0 Go 1.24-1.28 Type Checker, Const/Iota & Layout Resolver,
+//                      `plumb.NativeFunc`/`StdcallFunc` Validator & Closure Capture Analyzer
+//
+// Integrates directly with Plumb's formally verified `layout/` and `toolchain/` packages:
+//   - Canonical `unsafe.Sizeof` / `unsafe.Alignof` / `unsafe.Offsetof` / `structs.HostLayout`
+//   - `github.com/taut-lang/plumb.{NativeFunc,StdcallFunc}[F]` 1-word native func layout
+//     + static rejection of capturing closures (`E_NATIVEFUNC_CLOSURE`)
+//     + static rejection of `stdcall` on non-Windows targets (`E_STDCALL_NON_WINDOWS`)
+//   - Go 1.24 generic type aliases, generic functions, generic structs & methods
+//   - Go 1.22+ per-iteration loop-variable capture detection
+
+import std.collections
+import std.text
+import layout
+import toolchain
+
+// =========================================================================
+// 1. Canonical Semantic Type Table (`SemType`)
+// =========================================================================
+pub record SemField {
+    name     Text
+    type_id  Int
+    offset   Int
+    embedded Bool
+}
+
+pub record SemMethod {
+    name       Text
+    recv_name  Text
+    ptr_recv   Bool
+    fn_idx     Int // index in GoFile.func_decls
+}
+
+pub record SemType {
+    kind         layout.GoKind
+    name         Text
+    elem_ty      Int
+    key_ty       Int
+    array_len    Int
+    cc           layout.CallConv
+    param_tys    List[Int]
+    result_tys   List[Int]
+    fields       List[SemField]
+    iface_meths  List[Text]
+    type_layout  layout.TypeLayout
+    type_id_tag  Int // unique runtime type id for interfaces / type assertions
+}
+
+// Well-known predefined semantic type indices
+pub const TY_VOID    Int = 0
+pub const TY_BOOL    Int = 1
+pub const TY_INT     Int = 2
+pub const TY_INT8    Int = 3
+pub const TY_INT16   Int = 4
+pub const TY_INT32   Int = 5
+pub const TY_INT64   Int = 6
+pub const TY_UINT    Int = 7
+pub const TY_UINT8   Int = 8
+pub const TY_UINT16  Int = 9
+pub const TY_UINT32  Int = 10
+pub const TY_UINT64  Int = 11
+pub const TY_UINTPTR Int = 12
+pub const TY_FLOAT32 Int = 13
+pub const TY_FLOAT64 Int = 14
+pub const TY_STRING  Int = 15
+pub const TY_UNSAFE_PTR Int = 16
+pub const TY_ANY     Int = 17
+
+pub record LinknameInfo {
+    local_name        Text
+    target_sym        Text
+    cc                layout.CallConv
+    is_c_export       Bool
+    is_c_variadic     Bool
+    fixed_param_count Int
+    is_extern_var     Bool
+}
+
+pub record ClosureInfo {
+    expr_id     Int
+    synth_name  Text
+    captures    List[Text]
+    is_capturing Bool
+}
+
+pub record CheckedProgram {
+    file              GoFile
+    target            layout.TargetSpec
+    sem_types         List[SemType]
+    named_types       collections.Map[Text, Int]
+    const_ints        collections.Map[Text, Int]
+    const_strs        collections.Map[Text, Text]
+    linknames         collections.Map[Text, LinknameInfo]
+    fn_sigs           collections.Map[Text, Int] // fn name -> SemType(Func)
+    methods           List[SemMethod]
+    closures          List[ClosureInfo]
+    captured_vars     collections.Set[Text]
+    trampoline_fns    List[Text] // top-level Go fns converted to NativeFunc[F]
+    plumb_pkg_alias   Text
+    unsafe_pkg_alias  Text
+    structs_pkg_alias Text
+    fmt_pkg_alias     Text
+    build_excluded    Bool
+}
+
+impl CheckedProgram {
+    pub pure fn find_method(self, type_name Text, method_name Text) Option[SemMethod] {
+        var i = 0
+        while i < len(self.methods) {
+            let m = self.methods[i]
+            if m.recv_name == type_name && m.name == method_name {
+                return Some(m)
+            }
+            i += 1
+        }
+        // Check embedded struct promotion recursively (1-2 levels)
+        match self.named_types.get(type_name) {
+            Some(tid) if tid >= 0 && tid < len(self.sem_types) => {
+                let st = self.sem_types[tid]
+                var fi = 0
+                while fi < len(st.fields) {
+                    let f = st.fields[fi]
+                    if f.embedded && f.type_id >= 0 && f.type_id < len(self.sem_types) {
+                        var emb_ty = self.sem_types[f.type_id]
+                        if emb_ty.kind == layout.GoKind.Pointer && emb_ty.elem_ty >= 0 {
+                            emb_ty = self.sem_types[emb_ty.elem_ty]
+                        }
+                        if !emb_ty.name.is_empty() && emb_ty.name != type_name {
+                            match self.find_method(emb_ty.name, method_name) {
+                                Some(em) => { return Some(em) }
+                                None => {}
+                            }
+                        }
+                    }
+                    fi += 1
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub pure fn find_closure(self, expr_id Int) Option[ClosureInfo] {
+        var i = 0
+        while i < len(self.closures) {
+            if self.closures[i].expr_id == expr_id {
+                return Some(self.closures[i])
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_field_path(self, struct_tid Int, field_name Text) Option[(Int, Int)] {
+        // Returns (byte_offset, field_sem_type_id) including promoted embedded struct fields!
+        if struct_tid < 0 || struct_tid >= len(self.sem_types) {
+            return None
+        }
+        var st = self.sem_types[struct_tid]
+        if st.kind == layout.GoKind.Pointer && st.elem_ty >= 0 && st.elem_ty < len(self.sem_types) {
+            st = self.sem_types[st.elem_ty]
+        }
+        if st.kind != layout.GoKind.Struct {
+            return None
+        }
+        // Direct field first
+        var i = 0
+        while i < len(st.fields) {
+            if st.fields[i].name == field_name {
+                return Some((st.fields[i].offset, st.fields[i].type_id))
+            }
+            i += 1
+        }
+        // Embedded struct field promotion
+        i = 0
+        while i < len(st.fields) {
+            let f = st.fields[i]
+            if f.embedded {
+                match self.find_field_path(f.type_id, field_name) {
+                    Some((sub_off, sub_tid)) => {
+                        return Some((f.offset + sub_off, sub_tid))
+                    }
+                    None => {}
+                }
+            }
+            i += 1
+        }
+        None
+    }
+}
+
+record Checker {
+    prog           CheckedProgram
+    type_decl_map  collections.Map[Text, Int]
+    type_param_env collections.Map[Text, Int]
+    local_env      collections.Map[Text, Int]
+    capturing_vars collections.Set[Text] // local vars currently holding capturing closures
+    next_type_tag  Int
+    next_clos_id   Int
+}
+
+pure fn make_sem_type(kind layout.GoKind, name Text, lay layout.TypeLayout, tag Int) SemType {
+    SemType {
+        kind,
+        name,
+        elem_ty = -1,
+        key_ty = -1,
+        array_len = 0,
+        cc = layout.CallConv.Go,
+        param_tys = [],
+        result_tys = [],
+        fields = [],
+        iface_meths = [],
+        type_layout = lay,
+        type_id_tag = tag,
+    }
+}
+
+impl Checker {
+    pure fn new(file GoFile, target layout.TargetSpec) Checker {
+        var sem_types List[SemType] = []
+        var named = collections.Map[Text, Int].new()
+
+        // Register all 18 built-in Go semantic types at fixed indices 0..17
+        let builtins = [
+            (layout.GoKind.Invalid, "void"),
+            (layout.GoKind.Bool, "bool"),
+            (layout.GoKind.Int, "int"),
+            (layout.GoKind.Int8, "int8"),
+            (layout.GoKind.Int16, "int16"),
+            (layout.GoKind.Int32, "int32"),
+            (layout.GoKind.Int64, "int64"),
+            (layout.GoKind.Uint, "uint"),
+            (layout.GoKind.Uint8, "uint8"),
+            (layout.GoKind.Uint16, "uint16"),
+            (layout.GoKind.Uint32, "uint32"),
+            (layout.GoKind.Uint64, "uint64"),
+            (layout.GoKind.Uintptr, "uintptr"),
+            (layout.GoKind.Float32, "float32"),
+            (layout.GoKind.Float64, "float64"),
+            (layout.GoKind.String, "string"),
+            (layout.GoKind.UnsafePointer, "unsafe.Pointer"),
+            (layout.GoKind.Interface, "any"),
+        ]
+        var i = 0
+        while i < len(builtins) {
+            let (gk, nm) = builtins[i]
+            let lay = layout.layout_basic_kind(gk, target)
+            sem_types.push(make_sem_type(gk, nm, lay, i + 1))
+            named.set(nm, i)
+            i += 1
+        }
+        named.set("byte", TY_UINT8)
+        named.set("rune", TY_INT32)
+        named.set("error", TY_ANY)
+        named.set("comparable", TY_ANY)
+
+        // Identify known imports (`github.com/taut-lang/plumb`, `unsafe`, `structs`, `fmt`)
+        var plumb_alias = ""
+        var unsafe_alias = ""
+        var structs_alias = ""
+        var fmt_alias = ""
+        var ii = 0
+        while ii < len(file.imports) {
+            let imp = file.imports[ii]
+            if imp.path == "github.com/taut-lang/plumb" {
+                plumb_alias = imp.alias
+            } else if imp.path == "unsafe" {
+                unsafe_alias = imp.alias
+            } else if imp.path == "structs" {
+                structs_alias = imp.alias
+            } else if imp.path == "fmt" {
+                fmt_alias = imp.alias
+            }
+            ii += 1
+        }
+
+        var td_map = collections.Map[Text, Int].new()
+        var ti = 0
+        while ti < len(file.type_decls) {
+            td_map.set(file.type_decls[ti].name, ti)
+            ti += 1
+        }
+
+        let prog = CheckedProgram {
+            file,
+            target,
+            sem_types,
+            named_types = named,
+            const_ints = collections.Map[Text, Int].new(),
+            const_strs = collections.Map[Text, Text].new(),
+            linknames = collections.Map[Text, LinknameInfo].new(),
+            fn_sigs = collections.Map[Text, Int].new(),
+            methods = [],
+            closures = [],
+            captured_vars = collections.Set[Text].new(),
+            trampoline_fns = [],
+            plumb_pkg_alias = plumb_alias,
+            unsafe_pkg_alias = unsafe_alias,
+            structs_pkg_alias = structs_alias,
+            fmt_pkg_alias = fmt_alias,
+            build_excluded = false,
+        }
+        Checker {
+            prog,
+            type_decl_map = td_map,
+            type_param_env = collections.Map[Text, Int].new(),
+            local_env = collections.Map[Text, Int].new(),
+            capturing_vars = collections.Set[Text].new(),
+            next_type_tag = 100,
+            next_clos_id = 0,
+        }
+    }
+
+    pure fn add_sem_type(inout self, st SemType) Int {
+        let id = len(self.prog.sem_types)
+        self.prog.sem_types.push(st)
+        id
+    }
+
+    pure fn alloc_tag(inout self) Int {
+        let t = self.next_type_tag
+        self.next_type_tag += 1
+        t
+    }
+
+    // =========================================================================
+    // Main Entrypoint: Check File
+    // =========================================================================
+    pure fn check_all(inout self) Result[CheckedProgram, Text] {
+        // 1. Check directives (`//go:build`, `//go:linkname ... C.* / stdcall.*`)
+        self.check_directives()?
+        if self.prog.build_excluded {
+            return Ok(self.prog)
+        }
+
+        // 2. Evaluate top-level `const` declarations (with Go `iota` & implicit repeats)
+        self.eval_top_consts()?
+
+        // 3. Resolve all non-generic named types & type aliases (including `plumb.NativeFunc[F]`)
+        var ti = 0
+        while ti < len(self.prog.file.type_decls) {
+            let td = self.prog.file.type_decls[ti]
+            if len(td.type_params) == 0 {
+                let resolved = self.resolve_type_node(td.type_id, td.name)?
+                self.prog.named_types.set(td.name, resolved)
+            }
+            ti += 1
+        }
+
+        // 4. Register top-level function & method signatures
+        var fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
+            if len(fd.type_params) == 0 {
+                let sig_tid = self.resolve_func_sig(fd)?
+                match fd.recv {
+                    Some(rv) => {
+                        let (rname, is_ptr) = self.extract_recv_name(rv.type_id)
+                        self.prog.methods.push(SemMethod {
+                                name = fd.name,
+                                recv_name = rname,
+                                ptr_recv = is_ptr,
+                                fn_idx = fi,
+                        })
+                        self.prog.fn_sigs.set(f"{rname}.{fd.name}", sig_tid)
+                    }
+                    None => {
+                        self.prog.fn_sigs.set(fd.name, sig_tid)
+                    }
+                }
+            }
+            fi += 1
+        }
+
+        // 5. Register package-level `var` declarations (and validate `//go:linkname V C.* / stdcall.*`)
+        var vi = 0
+        while vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            if !vd.is_const && vd.is_top_level {
+                var vt = TY_INT
+                if vd.type_id >= 0 {
+                    vt = self.resolve_type_node(vd.type_id, "")?
+                } else if len(vd.values) > 0 {
+                    vt = self.infer_expr_type(vd.values[0])?
+                }
+                var ni = 0
+                while ni < len(vd.names) {
+                    let vname = vd.names[ni]
+                    match self.prog.linknames.get(vname) {
+                        Some(ln) if ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall => {
+                            if len(vd.values) > 0 {
+                                return Err(
+                                    f"{self.prog.file.filename}:{vd.line}: E_EXTERN_VAR_INIT: //go:linkname extern variable `{vname}` bound to `{ln.target_sym}` cannot have a Go initializer"
+                                )
+                            }
+                            var upd = ln
+                            upd.is_extern_var = true
+                            self.prog.linknames.set(vname, upd)
+                            // Function-typed extern C/stdcall var uses 1-word native pointer layout
+                            if self.prog.sem_types[vt].kind == layout.GoKind.Func {
+                                var nst = self.prog.sem_types[vt]
+                                nst.cc = ln.cc
+                                nst.type_layout = layout.TypeLayout.func_value(ln.cc, self.prog.target)
+                                vt = self.add_sem_type(nst)
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.local_env.set(vname, vt)
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+
+        // 6. Validate function bodies: NativeFunc/StdcallFunc closure checks, closure captures,
+        //    loop-var capture marking, and trampoline discovery!
+        fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
+            if fd.has_body && len(fd.type_params) == 0 {
+                self.check_func_body(fd)?
+            }
+            fi += 1
+        }
+
+        Ok(self.prog)
+    }
+
+    pure fn check_directives(inout self) Result[Bool, Text] {
+        let bctx = toolchain.BuildContext.new(self.prog.target.goos, self.prog.target.goarch, 24, false)
+        var i = 0
+        while i < len(self.prog.file.directives) {
+            let d = self.prog.file.directives[i]
+            match d.kind {
+                DirectiveKind.Build => {
+                    if !d.arg1.is_empty() {
+                        let ok = bctx.eval_build_expr(d.arg1)?
+                        if !ok {
+                            self.prog.build_excluded = true
+                        }
+                    }
+                }
+                DirectiveKind.Linkname => {
+                    // Validate target calling convention (reject `stdcall.*` on non-Windows!)
+                    discard layout.validate_callconv_for_target(d.link_cc, self.prog.target)?
+                    self.prog.linknames.set(d.arg1, LinknameInfo {
+                            local_name = d.arg1,
+                            target_sym = d.link_sym,
+                            cc = d.link_cc,
+                            is_c_export = false,
+                            is_c_variadic = false,
+                            fixed_param_count = -1,
+                            is_extern_var = false,
+                    })
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        Ok(true)
+    }
+
+    pure fn eval_top_consts(inout self) Result[Bool, Text] {
+        var iota_val = 0
+        var prev_vals List[Int] = []
+        var prev_line = -100
+        var i = 0
+        while i < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[i]
+            if !vd.is_const {
+                i += 1
+                continue
+            }
+            // Reset iota when starting a new const block or non-contiguous single const
+            if len(vd.values) > 0 {
+                if vd.line > prev_line + 4 && len(prev_vals) > 0 {
+                    // Check if previous line gap suggests a new const block
+                    if self.expr_mentions_iota(vd.values[0]) {
+                        iota_val = 0
+                    }
+                }
+                prev_vals = vd.values
+            }
+            let active_vals = if len(vd.values) > 0 { vd.values } else { prev_vals }
+            var ni = 0
+            while ni < len(vd.names) {
+                let nm = vd.names[ni]
+                if nm != "_" && ni < len(active_vals) {
+                    let ev = active_vals[ni]
+                    match self.eval_const_int(ev, iota_val) {
+                        Some(v) => self.prog.const_ints.set(nm, v)
+                        None => {
+                            let en = self.prog.file.exprs[ev]
+                            if en.kind == ExprKind.StringLit {
+                                self.prog.const_strs.set(nm, en.text)
+                            }
+                        }
+                    }
+                }
+                ni += 1
+            }
+            iota_val += 1
+            prev_line = vd.line
+            i += 1
+        }
+        Ok(true)
+    }
+
+    pure fn expr_mentions_iota(self, eid Int) Bool {
+        if eid < 0 || eid >= len(self.prog.file.exprs) { return false }
+        let e = self.prog.file.exprs[eid]
+        if e.kind == ExprKind.Ident && e.text == "iota" { return true }
+        if self.expr_mentions_iota(e.lhs) { return true }
+        if self.expr_mentions_iota(e.rhs) { return true }
+        false
+    }
+
+    pub pure fn eval_const_int(self, eid Int, iota_val Int) Option[Int] {
+        if eid < 0 || eid >= len(self.prog.file.exprs) { return None }
+        let e = self.prog.file.exprs[eid]
+        match e.kind {
+            ExprKind.IntLit | ExprKind.RuneLit => Some(e.int_val)
+            ExprKind.Ident => {
+                if e.text == "iota" { return Some(iota_val) }
+                if e.text == "true" { return Some(1) }
+                if e.text == "false" { return Some(0) }
+                self.prog.const_ints.get(e.text)
+            }
+            ExprKind.Paren => self.eval_const_int(e.lhs, iota_val)
+            ExprKind.Unary => {
+                let v = self.eval_const_int(e.lhs, iota_val)?
+                match e.op {
+                    TokKind.Minus => Some(0 - v)
+                    TokKind.Plus => Some(v)
+                    TokKind.Caret => Some(~v)
+                    TokKind.Bang => Some(if v == 0 { 1 } else { 0 })
+                    _ => None
+                }
+            }
+            ExprKind.Binary => {
+                let a = self.eval_const_int(e.lhs, iota_val)?
+                let b = self.eval_const_int(e.rhs, iota_val)?
+                match e.op {
+                    TokKind.Plus => Some(a.wrapping_add(b))
+                    TokKind.Minus => Some(a.wrapping_sub(b))
+                    TokKind.Star => Some(a.wrapping_mul(b))
+                    TokKind.Slash => if b != 0 { Some(a / b) } else { None }
+                    TokKind.Percent => if b != 0 { Some(a % b) } else { None }
+                    TokKind.Shl => Some(a << (b & 63))
+                    TokKind.Shr => Some(a >> (b & 63))
+                    TokKind.Amp => Some(a & b)
+                    TokKind.Pipe => Some(a | b)
+                    TokKind.Caret => Some(a ^ b)
+                    TokKind.AmpCaret => Some(a & (~b))
+                    _ => None
+                }
+            }
+            ExprKind.Call => {
+                // Compile-time constant folding for `int(x)` / `uint(x)` casts
+                if len(e.args) == 1 {
+                    let cn = self.prog.file.exprs[e.lhs]
+                    if cn.kind == ExprKind.Ident {
+                        match cn.text {
+                            "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
+                                | "uint64" | "byte" | "rune" | "uintptr" => {
+                                return self.eval_const_int(e.args[0], iota_val)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
+            _ => None
+        }
+    }
+
+    // =========================================================================
+    // Type Resolution (including `plumb.NativeFunc[F]` / `StdcallFunc[F]` & Generics!)
+    // =========================================================================
+    pure fn resolve_type_node(inout self, tn_id Int, nominal_name Text) Result[Int, Text] {
+        if tn_id < 0 || tn_id >= len(self.prog.file.types) {
+            return Ok(TY_VOID)
+        }
+        let tn = self.prog.file.types[tn_id]
+        match tn.kind {
+            TypeNodeKind.Ident => {
+                // Qualified `unsafe.Pointer`, `structs.HostLayout`
+                if !tn.pkg_name.is_empty() {
+                    if tn.pkg_name == self.prog.unsafe_pkg_alias && tn.name == "Pointer" {
+                        return Ok(TY_UNSAFE_PTR)
+                    }
+                    if tn.pkg_name == self.prog.structs_pkg_alias && tn.name == "HostLayout" {
+                        var st = make_sem_type(
+                            layout.GoKind.Struct,
+                            "structs.HostLayout",
+                            layout.TypeLayout.empty(),
+                            self.alloc_tag()
+                        )
+                        st.type_layout.host_layout = true
+                        return Ok(self.add_sem_type(st))
+                    }
+                    return Ok(TY_INT)
+                }
+                // Type parameter substitution during generic instantiation
+                match self.type_param_env.get(tn.name) {
+                    Some(sub_tid) => { return Ok(sub_tid) }
+                    None => {}
+                }
+                match self.prog.named_types.get(tn.name) {
+                    Some(tid) => { return Ok(tid) }
+                    None => {}
+                }
+                // Lazy forward resolution for named type decls
+                match self.type_decl_map.get(tn.name) {
+                    Some(td_idx) => {
+                        let td = self.prog.file.type_decls[td_idx]
+                        if len(td.type_params) == 0 {
+                            // Reserve slot first to handle recursive pointer structs
+                            let placeholder = self.add_sem_type(make_sem_type(
+                                    layout.GoKind.Struct,
+                                    td.name,
+                                    layout.TypeLayout.empty(),
+                                    self.alloc_tag(),
+                            ))
+                            self.prog.named_types.set(td.name, placeholder)
+                            let real_tid = self.resolve_type_node(td.type_id, td.name)?
+                            self.prog.sem_types[placeholder] = self.prog.sem_types[real_tid]
+                            return Ok(placeholder)
+                        }
+                    }
+                    None => {}
+                }
+                Ok(TY_INT)
+            }
+            TypeNodeKind.Pointer => {
+                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                var st = make_sem_type(
+                    layout.GoKind.Pointer,
+                    "",
+                    layout.TypeLayout.pointer(self.prog.target),
+                    self.alloc_tag()
+                )
+                st.elem_ty = elem
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Slice => {
+                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                var st = make_sem_type(
+                    layout.GoKind.Slice,
+                    "",
+                    layout.TypeLayout.go_slice(self.prog.target),
+                    self.alloc_tag()
+                )
+                st.elem_ty = elem
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Array => {
+                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                let cnt = match self.eval_const_int(tn.len_expr, 0) {
+                    Some(v) => v
+                    None => 0
+                }
+                let elay = self.prog.sem_types[elem].type_layout
+                let alay = layout.TypeLayout.go_array(elay, cnt)?
+                var st = make_sem_type(layout.GoKind.Array, "", alay, self.alloc_tag())
+                st.elem_ty = elem
+                st.array_len = cnt
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Map => {
+                let kty = self.resolve_type_node(tn.key_ty, "")?
+                let vty = self.resolve_type_node(tn.elem_ty, "")?
+                var st = make_sem_type(
+                    layout.GoKind.Map,
+                    "",
+                    layout.TypeLayout.pointer(self.prog.target),
+                    self.alloc_tag()
+                )
+                st.key_ty = kty
+                st.elem_ty = vty
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Chan => {
+                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                var st = make_sem_type(
+                    layout.GoKind.Chan,
+                    "",
+                    layout.TypeLayout.pointer(self.prog.target),
+                    self.alloc_tag()
+                )
+                st.elem_ty = elem
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Func => {
+                var ptys List[Int] = []
+                var pi = 0
+                while pi < len(tn.params) {
+                    ptys.push(self.resolve_type_node(tn.params[pi].type_id, "")?)
+                    pi += 1
+                }
+                var rtys List[Int] = []
+                var ri = 0
+                while ri < len(tn.results) {
+                    rtys.push(self.resolve_type_node(tn.results[ri].type_id, "")?)
+                    ri += 1
+                }
+                var st = make_sem_type(
+                    layout.GoKind.Func,
+                    nominal_name,
+                    layout.TypeLayout.func_value(layout.CallConv.Go, self.prog.target),
+                    self.alloc_tag(),
+                )
+                st.param_tys = ptys
+                st.result_tys = rtys
+                st.cc = layout.CallConv.Go
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Struct => {
+                var f_inputs List[layout.FieldLayoutInput] = []
+                var f_tids List[Int] = []
+                var host_layout = false
+                var fi = 0
+                while fi < len(tn.fields) {
+                    let f = tn.fields[fi]
+                    let ftid = self.resolve_type_node(f.type_id, "")?
+                    f_tids.push(ftid)
+                    let fsem = self.prog.sem_types[ftid]
+                    if fsem.name == "structs.HostLayout" || fsem.type_layout.host_layout {
+                        host_layout = true
+                    }
+                    let fl = fsem.type_layout
+                    let fsz = if fl.size <= layout.MAX_LAYOUT_SIZE { fl.size } else { layout.MAX_LAYOUT_SIZE }
+                    let fpb = if fl.ptr_bytes <= fsz { fl.ptr_bytes } else { fsz }
+                    f_inputs.push(layout.FieldLayoutInput {
+                            size = fsz,
+                            align = fl.align,
+                            ptr_bytes = fpb,
+                            has_pointers = fl.has_pointers,
+                    })
+                    fi += 1
+                }
+                let slay = layout.TypeLayout.go_struct(f_inputs, host_layout)?
+                var sfields List[SemField] = []
+                fi = 0
+                while fi < len(tn.fields) {
+                    let off = if fi < len(slay.offsets) { slay.offsets[fi] } else { 0 }
+                    sfields.push(SemField {
+                            name = tn.fields[fi].name,
+                            type_id = f_tids[fi],
+                            offset = off,
+                            embedded = tn.fields[fi].embedded,
+                    })
+                    fi += 1
+                }
+                var st = make_sem_type(layout.GoKind.Struct, nominal_name, slay, self.alloc_tag())
+                st.fields = sfields
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.Interface => {
+                var mnames List[Text] = []
+                var mi = 0
+                while mi < len(tn.methods) {
+                    mnames.push(tn.methods[mi].name)
+                    mi += 1
+                }
+                var st = make_sem_type(
+                    layout.GoKind.Interface,
+                    nominal_name,
+                    layout.TypeLayout.go_interface(self.prog.target),
+                    self.alloc_tag(),
+                )
+                st.iface_meths = mnames
+                Ok(self.add_sem_type(st))
+            }
+            TypeNodeKind.GenericInst => {
+                // Plumb Option A: Recognize `github.com/taut-lang/plumb.{NativeFunc,StdcallFunc}[F]`!
+                let is_plumb_pkg = !tn.pkg_name.is_empty() && tn.pkg_name == self.prog.plumb_pkg_alias
+                if is_plumb_pkg && (tn.name == "NativeFunc" || tn.name == "StdcallFunc") {
+                    if len(tn.type_args) != 1 {
+                        return Err(f"line {tn.line}: E_NATIVEFUNC_ARGS: plumb.{tn.name} expects exactly 1 func type argument")
+                    }
+                    let cc = if tn.name == "StdcallFunc" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+                    discard layout.validate_callconv_for_target(cc, self.prog.target)?
+                    let inner_tid = self.resolve_type_node(tn.type_args[0], "")?
+                    let inner = self.prog.sem_types[inner_tid]
+                    if inner.kind != layout.GoKind.Func {
+                        return Err(
+                            f"line {tn.line}: E_NATIVEFUNC_NOT_FUNC: plumb.{tn.name}[F] requires F to be a func(...) type"
+                        )
+                    }
+                    var native_st = inner
+                    native_st.name = nominal_name
+                    native_st.cc = cc
+                    native_st.type_layout = layout.TypeLayout.func_value(cc, self.prog.target)
+                    native_st.type_id_tag = self.alloc_tag()
+                    return Ok(self.add_sem_type(native_st))
+                }
+                // User generic struct / Go 1.24 generic type alias instantiation!
+                match self.type_decl_map.get(tn.name) {
+                    Some(td_idx) => {
+                        let td = self.prog.file.type_decls[td_idx]
+                        var resolved_args List[Int] = []
+                        var ai = 0
+                        while ai < len(tn.type_args) {
+                            resolved_args.push(self.resolve_type_node(tn.type_args[ai], "")?)
+                            ai += 1
+                        }
+                        let saved_env = self.type_param_env
+                        ai = 0
+                        while ai < len(td.type_params) && ai < len(resolved_args) {
+                            self.type_param_env.set(td.type_params[ai].name, resolved_args[ai])
+                            ai += 1
+                        }
+                        let inst_name = if nominal_name.is_empty() {
+                            mangle_generic_name(td.name, resolved_args, self.prog.sem_types)
+                        } else {
+                            nominal_name
+                        }
+                        let inst_tid = self.resolve_type_node(td.type_id, inst_name)?
+                        self.type_param_env = saved_env
+                        self.prog.named_types.set(inst_name, inst_tid)
+                        return Ok(inst_tid)
+                    }
+                    None => {}
+                }
+                Ok(TY_INT)
+            }
+            TypeNodeKind.Ellipsis => {
+                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                var st = make_sem_type(
+                    layout.GoKind.Slice,
+                    "",
+                    layout.TypeLayout.go_slice(self.prog.target),
+                    self.alloc_tag()
+                )
+                st.elem_ty = elem
+                Ok(self.add_sem_type(st))
+            }
+            _ => Ok(TY_ANY)
+        }
+    }
+
+    pure fn resolve_func_sig(inout self, fd FuncDeclItem) Result[Int, Text] {
+        var ptys List[Int] = []
+        var is_variadic = false
+        var pi = 0
+        while pi < len(fd.params) {
+            let ptn_id = fd.params[pi].type_id
+            if ptn_id >= 0 && ptn_id < len(self.prog.file.types)
+                && self.prog.file.types[ptn_id].kind == TypeNodeKind.Ellipsis
+            {
+                is_variadic = true
+            }
+            ptys.push(self.resolve_type_node(ptn_id, "")?)
+            pi += 1
+        }
+        var rtys List[Int] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rtys.push(self.resolve_type_node(fd.results[ri].type_id, "")?)
+            ri += 1
+        }
+        var cc = layout.CallConv.Go
+        match self.prog.linknames.get(fd.name) {
+            Some(ln) => {
+                cc = ln.cc
+                var upd = ln
+                if fd.has_body && (ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall) {
+                    upd.is_c_export = true
+                }
+                if !fd.has_body && is_variadic && (ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall) {
+                    upd.is_c_variadic = true
+                    upd.fixed_param_count = if len(fd.params) > 0 { len(fd.params) - 1 } else { 0 }
+                }
+                self.prog.linknames.set(fd.name, upd)
+            }
+            None => {}
+        }
+        var st = make_sem_type(
+            layout.GoKind.Func,
+            fd.name,
+            layout.TypeLayout.func_value(cc, self.prog.target),
+            self.alloc_tag(),
+        )
+        st.param_tys = ptys
+        st.result_tys = rtys
+        st.cc = cc
+        Ok(self.add_sem_type(st))
+    }
+
+    pure fn extract_recv_name(self, tid Int) (Text, Bool) {
+        if tid < 0 || tid >= len(self.prog.file.types) {
+            return ("", false)
+        }
+        let tn = self.prog.file.types[tid]
+        match tn.kind {
+            TypeNodeKind.Pointer => {
+                let (nm, _) = self.extract_recv_name(tn.elem_ty)
+                (nm, true)
+            }
+            TypeNodeKind.Ident | TypeNodeKind.GenericInst => (tn.name, false)
+            _ => ("", false)
+        }
+    }
+}

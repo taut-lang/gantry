@@ -1,0 +1,203 @@
+// runtime/iface_defer.taut — Pure-Taut Interface Dispatch, Loop Defer Stack & Panic/Recover Runtime
+//
+// Operates on a caller-provided zero-initialized runtime state block (`state_ptr`, 4096 bytes in BSS):
+//   off    0 : panic_active      (Int) — 1 if panic is currently unwinding
+//   off    8 : panic_type_id     (Int) — dynamic type id of panicked value
+//   off   16 : panic_data        (Int) — payload word of panicked value
+//   off   24 : jmp_depth         (Int) — active recover frame stack depth (0..=63)
+//   off   32 : jmp_ptrs[64]      (512B) — pointers to caller stack `jmp_buf` slots
+//   off  544 : defer_depth       (Int) — dynamic loop-defer stack depth (0..=127)
+//   off  552 : defer_entries     (128 * 16B = 2048B) — pairs `{fn_ptr, env_ptr}`
+//   off 2600 : itab_count        (Int) — registered interface method dispatch rows (0..=63)
+//   off 2608 : itab_rows         (64 * 24B = 1536B) — triples `{type_id, method_hash, fn_ptr}`
+//   (total = 4144 bytes -> allocate 8192 bytes BSS `@plumb_rt_state`)
+
+extern "C" fn _longjmp(jmp_buf MutPtr[UInt8], val Int32)
+
+pub const RT_OFF_PANIC_ACTIVE Int = 0
+pub const RT_OFF_PANIC_TYPE   Int = 8
+pub const RT_OFF_PANIC_DATA   Int = 16
+pub const RT_OFF_JMP_DEPTH    Int = 24
+pub const RT_OFF_JMP_PTRS     Int = 32
+pub const RT_OFF_DEFER_DEPTH  Int = 544
+pub const RT_OFF_DEFER_ITEMS  Int = 552
+pub const RT_OFF_ITAB_COUNT    Int = 2600
+pub const RT_OFF_ITAB_ROWS     Int = 2608
+pub const RT_OFF_FOREIGN_DEPTH Int = 4144
+pub const RT_OFF_CB_DEPTH      Int = 4152
+
+// =========================================================================
+// 4. Lightweight Foreign-Call & C-Callback Boundary Guards (Zero-Alloc)
+// =========================================================================
+pub fn rt_enter_c(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_FOREIGN_DEPTH)
+    rt_write_i64(state, RT_OFF_FOREIGN_DEPTH, d.wrapping_add(1))
+}
+
+pub fn rt_exit_c(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_FOREIGN_DEPTH)
+    if d > 0 {
+        rt_write_i64(state, RT_OFF_FOREIGN_DEPTH, d - 1)
+    }
+}
+
+pub fn rt_callback_enter(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_CB_DEPTH)
+    rt_write_i64(state, RT_OFF_CB_DEPTH, d.wrapping_add(1))
+}
+
+pub fn rt_callback_exit(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_CB_DEPTH)
+    if d > 0 {
+        rt_write_i64(state, RT_OFF_CB_DEPTH, d - 1)
+    }
+}
+
+// =========================================================================
+// 1. Panic / Recover SJLJ Unwinding
+// =========================================================================
+pub fn rt_panic_push_jmp(state Int, jmp_buf Int) Int {
+    if state == 0 { return 0 }
+    let d = rt_read_i64(state, RT_OFF_JMP_DEPTH)
+    if d >= 0 && d < 64 {
+        rt_write_i64(state, RT_OFF_JMP_PTRS.wrapping_add(d.wrapping_mul(8)), jmp_buf)
+        rt_write_i64(state, RT_OFF_JMP_DEPTH, d.wrapping_add(1))
+        return d.wrapping_add(1)
+    }
+    d
+}
+
+pub fn rt_panic_pop_jmp(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_JMP_DEPTH)
+    if d > 0 {
+        rt_write_i64(state, RT_OFF_JMP_DEPTH, d - 1)
+    }
+}
+
+pub fn rt_panic_raise(state Int, type_id Int, data Int) {
+    if state != 0 {
+        rt_write_i64(state, RT_OFF_PANIC_ACTIVE, 1)
+        rt_write_i64(state, RT_OFF_PANIC_TYPE, type_id)
+        rt_write_i64(state, RT_OFF_PANIC_DATA, data)
+        let d = rt_read_i64(state, RT_OFF_JMP_DEPTH)
+        if d > 0 && d <= 64 {
+            let jb = rt_read_i64(state, RT_OFF_JMP_PTRS.wrapping_add((d - 1).wrapping_mul(8)))
+            rt_write_i64(state, RT_OFF_JMP_DEPTH, d - 1)
+            if jb != 0 {
+                unsafe { _longjmp(jb as MutPtr[UInt8], 1i32) }
+            }
+        }
+    }
+    // Unhandled panic: write message and exit(2)
+    let buf = rt_alloc_zero(16)
+    rt_write_u8(buf, 0, 112)  // p
+    rt_write_u8(buf, 1, 97)   // a
+    rt_write_u8(buf, 2, 110)  // n
+    rt_write_u8(buf, 3, 105)  // i
+    rt_write_u8(buf, 4, 99)   // c
+    rt_write_u8(buf, 5, 10)   // \n
+    rt_write_raw(buf, 6)
+    unsafe { exit(2i32) }
+}
+
+/// If a panic is active, clears panic state, writes `{type_id, data}` into `out_iface` (16B),
+/// and returns 1. Otherwise zeroes `out_iface` and returns 0.
+pub fn rt_panic_recover(state Int, out_iface Int) Int {
+    if state == 0 { return 0 }
+    let act = rt_read_i64(state, RT_OFF_PANIC_ACTIVE)
+    if act != 0 {
+        let tid = rt_read_i64(state, RT_OFF_PANIC_TYPE)
+        let dat = rt_read_i64(state, RT_OFF_PANIC_DATA)
+        rt_write_i64(state, RT_OFF_PANIC_ACTIVE, 0)
+        rt_write_i64(state, RT_OFF_PANIC_TYPE, 0)
+        rt_write_i64(state, RT_OFF_PANIC_DATA, 0)
+        if out_iface != 0 {
+            rt_write_i64(out_iface, 0, tid)
+            rt_write_i64(out_iface, 8, dat)
+        }
+        return 1
+    }
+    if out_iface != 0 {
+        rt_write_i64(out_iface, 0, 0)
+        rt_write_i64(out_iface, 8, 0)
+    }
+    0
+}
+
+pub fn rt_panic_is_active(state Int) Int {
+    if state == 0 { return 0 }
+    rt_read_i64(state, RT_OFF_PANIC_ACTIVE)
+}
+
+// =========================================================================
+// 2. Dynamic Loop-Defer LIFO Stack (complementing compile-time OpenDefer bitmasks)
+// =========================================================================
+pub fn rt_defer_mark(state Int) Int {
+    if state == 0 { return 0 }
+    rt_read_i64(state, RT_OFF_DEFER_DEPTH)
+}
+
+pub fn rt_defer_push(state Int, fn_ptr Int, arg_val Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_DEFER_DEPTH)
+    if d >= 0 && d < 128 {
+        let off = RT_OFF_DEFER_ITEMS.wrapping_add(d.wrapping_mul(16))
+        rt_write_i64(state, off, fn_ptr)
+        rt_write_i64(state, off.wrapping_add(8), arg_val)
+        rt_write_i64(state, RT_OFF_DEFER_DEPTH, d.wrapping_add(1))
+    }
+}
+
+/// Pops one deferred closure entry `{fn_ptr, arg_val}` above `mark`.
+/// Returns `1` if an entry was popped (written into `out_pair` 16B), else `0`.
+pub fn rt_defer_pop_above(state Int, mark Int, out_pair Int) Int {
+    if state == 0 { return 0 }
+    let d = rt_read_i64(state, RT_OFF_DEFER_DEPTH)
+    if d <= mark || d <= 0 {
+        return 0
+    }
+    let nd = d - 1
+    rt_write_i64(state, RT_OFF_DEFER_DEPTH, nd)
+    let off = RT_OFF_DEFER_ITEMS.wrapping_add(nd.wrapping_mul(16))
+    if out_pair != 0 {
+        rt_write_i64(out_pair, 0, rt_read_i64(state, off))
+        rt_write_i64(out_pair, 8, rt_read_i64(state, off.wrapping_add(8)))
+    }
+    1
+}
+
+// =========================================================================
+// 3. Dynamic Interface Method Dispatch Table (`itab`)
+// =========================================================================
+pub fn rt_itab_register(state Int, type_id Int, method_id Int, fn_ptr Int) {
+    if state == 0 { return }
+    let n = rt_read_i64(state, RT_OFF_ITAB_COUNT)
+    if n >= 0 && n < 64 {
+        let off = RT_OFF_ITAB_ROWS.wrapping_add(n.wrapping_mul(24))
+        rt_write_i64(state, off, type_id)
+        rt_write_i64(state, off.wrapping_add(8), method_id)
+        rt_write_i64(state, off.wrapping_add(16), fn_ptr)
+        rt_write_i64(state, RT_OFF_ITAB_COUNT, n.wrapping_add(1))
+    }
+}
+
+pub fn rt_itab_lookup(state Int, type_id Int, method_id Int) Int {
+    if state == 0 { return 0 }
+    let n = rt_read_i64(state, RT_OFF_ITAB_COUNT)
+    var i = 0
+    while i < n && i < 64 {
+        let off = RT_OFF_ITAB_ROWS.wrapping_add(i.wrapping_mul(24))
+        let tid = rt_read_i64(state, off)
+        let mid = rt_read_i64(state, off.wrapping_add(8))
+        if tid == type_id && mid == method_id {
+            return rt_read_i64(state, off.wrapping_add(16))
+        }
+        i += 1
+    }
+    0
+}
