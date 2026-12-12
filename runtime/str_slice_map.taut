@@ -101,8 +101,51 @@ pub fn rt_slice_grow(
     }
     let new_cap = nextslicecap(nl, oc)
     let alloc_cap = if new_cap <= 0 { 1 } else { new_cap }
+    if alloc_cap > RT_MAX_SINGLE_ALLOC / esz {
+        unsafe { exit(134i32) }
+    }
     let byte_sz = alloc_cap.wrapping_mul(esz)
     let new_ptr = rt_alloc_zero(byte_sz)
+    if old_ptr != 0 && old_len > 0 {
+        let copy_n = if old_len < nl { old_len } else { nl }
+        discard rt_copy_bytes(new_ptr, old_ptr, copy_n.wrapping_mul(esz))
+    }
+    if out_slice_hdr != 0 {
+        rt_write_i64(out_slice_hdr, 0, new_ptr)
+        rt_write_i64(out_slice_hdr, 8, nl)
+        rt_write_i64(out_slice_hdr, 16, alloc_cap)
+    }
+    new_ptr
+}
+
+/// Pointer-free scalar slice growth: uses verified `nextslicecap` + uninitialized `malloc`
+/// + `memmove` (avoids redundant zero-fill of capacity bytes immediately overwritten by `append`).
+pub fn rt_slice_grow_noscan(
+    old_ptr Int,
+    old_len Int,
+    old_cap Int,
+    new_len Int,
+    elem_size Int,
+    out_slice_hdr Int
+) Int {
+    let esz = if elem_size <= 0 { 1 } else { elem_size }
+    let nl = if new_len < 0 { 0 } else if new_len > MAX_SLICE_CAP { MAX_SLICE_CAP } else { new_len }
+    let oc = if old_cap < 0 { 0 } else if old_cap > MAX_SLICE_CAP { MAX_SLICE_CAP } else { old_cap }
+    if nl <= oc && old_ptr != 0 {
+        if out_slice_hdr != 0 {
+            rt_write_i64(out_slice_hdr, 0, old_ptr)
+            rt_write_i64(out_slice_hdr, 8, nl)
+            rt_write_i64(out_slice_hdr, 16, oc)
+        }
+        return old_ptr
+    }
+    let new_cap = nextslicecap(nl, oc)
+    let alloc_cap = if new_cap <= 0 { 1 } else { new_cap }
+    if alloc_cap > RT_MAX_SINGLE_ALLOC / esz {
+        unsafe { exit(134i32) }
+    }
+    let byte_sz = alloc_cap.wrapping_mul(esz)
+    let new_ptr = rt_alloc_uninit(byte_sz)
     if old_ptr != 0 && old_len > 0 {
         let copy_n = if old_len < nl { old_len } else { nl }
         discard rt_copy_bytes(new_ptr, old_ptr, copy_n.wrapping_mul(esz))
@@ -129,12 +172,15 @@ pub fn rt_slice_copy(dst_ptr Int, dst_len Int, src_ptr Int, src_len Int, elem_si
 // =========================================================================
 
 fn map_init_groups(hdr Int, num_groups Int) {
-    let ng = if num_groups < 1 { 1 } else { num_groups }
+    if num_groups < 1 || num_groups > 16777216 {
+        unsafe { exit(134i32) }
+    }
+    let ng = num_groups
     let is_str = rt_read_i64(hdr, 24)
     let val_sz = rt_read_i64(hdr, 16)
     let key_stride = if is_str != 0 { 16 } else { 8 }
     let slots = ng.wrapping_mul(GROUP_SIZE)
-    let ctrl_ptr = rt_alloc_zero(slots)
+    let ctrl_ptr = rt_alloc_uninit(slots)
     // Fill all control words with CTRL_EMPTY (0x8080808080808080)
     let empty_word = swar_broadcast(CTRL_EMPTY)
     var g = 0
@@ -142,8 +188,16 @@ fn map_init_groups(hdr Int, num_groups Int) {
         rt_write_i64(ctrl_ptr, g.wrapping_mul(8), empty_word)
         g += 1
     }
-    let keys_ptr = rt_alloc_zero(slots.wrapping_mul(key_stride))
-    let vals_ptr = rt_alloc_zero(slots.wrapping_mul(val_sz))
+    let keys_ptr = if is_str == 0 {
+        rt_alloc_uninit(slots.wrapping_mul(key_stride))
+    } else {
+        rt_alloc_zero(slots.wrapping_mul(key_stride))
+    }
+    let vals_ptr = if is_str == 0 && val_sz == 8 {
+        rt_alloc_uninit(slots.wrapping_mul(val_sz))
+    } else {
+        rt_alloc_zero(slots.wrapping_mul(val_sz))
+    }
     rt_write_i64(hdr, 0, 0)
     rt_write_i64(hdr, 8, ng)
     rt_write_i64(hdr, 32, ctrl_ptr)
@@ -388,6 +442,217 @@ pub fn rt_map_delete(hdr Int, key_a Int, key_b Int) {
     }
 }
 
+// =========================================================================
+// 3b. Specialized Monomorphized `map[int64]int64` SwissTable Fast Paths
+//     (ZERO `memmove`, ZERO `is_str` dispatch, bitmask power-of-2 probing)
+// =========================================================================
+
+fn map_insert_i64_no_grow(hdr Int, key Int, val Int) {
+    let ng = rt_read_i64(hdr, 8)
+    let ctrl_ptr = rt_read_i64(hdr, 32)
+    let keys_ptr = rt_read_i64(hdr, 40)
+    let vals_ptr = rt_read_i64(hdr, 48)
+    let h = hash_int64(key)
+    let h1 = hash_h1(h)
+    let h2 = hash_h2(h)
+    let mask = ng.wrapping_sub(1)
+
+    var first_avail = -1
+    var step = 0
+    while step < ng {
+        let tri = (step.wrapping_mul(step.wrapping_add(1))) >> 1
+        let g = h1.wrapping_add(tri) & mask
+        let ctrl_word = rt_read_i64(ctrl_ptr, g << 3)
+        var m = match_h2(ctrl_word, h2)
+        while m != 0 {
+            let lane = bitset_first_lane(m)
+            if lane < 0 { break }
+            let slot = (g << 3).wrapping_add(lane)
+            if rt_read_i64(keys_ptr, slot << 3) == key {
+                rt_write_i64(vals_ptr, slot << 3, val)
+                return
+            }
+            m = bitset_clear_lane(m, lane)
+        }
+        if first_avail < 0 {
+            let avail_mask = match_empty_or_deleted(ctrl_word)
+            if avail_mask != 0 {
+                let lane = bitset_first_lane(avail_mask)
+                if lane >= 0 {
+                    first_avail = (g << 3).wrapping_add(lane)
+                }
+            }
+        }
+        if match_empty(ctrl_word) != 0 {
+            break
+        }
+        step = step.wrapping_add(1)
+    }
+    if first_avail >= 0 {
+        let prev_ctrl = rt_read_u8(ctrl_ptr, first_avail)
+        rt_write_u8(ctrl_ptr, first_avail, make_h2_ctrl(h2) as Int)
+        rt_write_i64(keys_ptr, first_avail << 3, key)
+        rt_write_i64(vals_ptr, first_avail << 3, val)
+        let cnt = rt_read_i64(hdr, 0)
+        rt_write_i64(hdr, 0, cnt.wrapping_add(1))
+        if prev_ctrl == CTRL_DELETED {
+            let tombs = rt_read_i64(hdr, 56)
+            if tombs > 0 {
+                rt_write_i64(hdr, 56, tombs - 1)
+            }
+        }
+    }
+}
+
+fn map_rehash_i64(hdr Int, new_ng Int) {
+    let old_ng = rt_read_i64(hdr, 8)
+    let old_ctrl = rt_read_i64(hdr, 32)
+    let old_keys = rt_read_i64(hdr, 40)
+    let old_vals = rt_read_i64(hdr, 48)
+    map_init_groups(hdr, new_ng)
+    let total = old_ng << 3
+    var slot = 0
+    while slot < total {
+        let cb = rt_read_u8(old_ctrl, slot)
+        if (cb & 0x80) == 0 {
+            let kv = rt_read_i64(old_keys, slot << 3)
+            let vv = rt_read_i64(old_vals, slot << 3)
+            map_insert_i64_no_grow(hdr, kv, vv)
+        }
+        slot = slot.wrapping_add(1)
+    }
+    rt_free_raw(old_ctrl)
+    rt_free_raw(old_keys)
+    rt_free_raw(old_vals)
+}
+
+pub fn rt_map_set_i64(hdr Int, key Int, val Int) {
+    if hdr == 0 { return }
+    let cnt = rt_read_i64(hdr, 0)
+    let tombs = rt_read_i64(hdr, 56)
+    let ng = rt_read_i64(hdr, 8)
+    let cap = ng << 3
+    if (cnt.wrapping_add(tombs).wrapping_add(1)).wrapping_mul(8) > cap.wrapping_mul(7) {
+        map_rehash_i64(hdr, ng << 1)
+    }
+    map_insert_i64_no_grow(hdr, key, val)
+}
+
+pub fn rt_map_get_i64(hdr Int, key Int) Int {
+    if hdr == 0 { return 0 }
+    let ng = rt_read_i64(hdr, 8)
+    let ctrl_ptr = rt_read_i64(hdr, 32)
+    let keys_ptr = rt_read_i64(hdr, 40)
+    let vals_ptr = rt_read_i64(hdr, 48)
+    let h = hash_int64(key)
+    let h1 = hash_h1(h)
+    let h2 = hash_h2(h)
+    let mask = ng.wrapping_sub(1)
+
+    var step = 0
+    while step < ng {
+        let tri = (step.wrapping_mul(step.wrapping_add(1))) >> 1
+        let g = h1.wrapping_add(tri) & mask
+        let ctrl_word = rt_read_i64(ctrl_ptr, g << 3)
+        var m = match_h2(ctrl_word, h2)
+        while m != 0 {
+            let lane = bitset_first_lane(m)
+            if lane < 0 { break }
+            let slot = (g << 3).wrapping_add(lane)
+            if rt_read_i64(keys_ptr, slot << 3) == key {
+                return rt_read_i64(vals_ptr, slot << 3)
+            }
+            m = bitset_clear_lane(m, lane)
+        }
+        if match_empty(ctrl_word) != 0 {
+            return 0
+        }
+        step = step.wrapping_add(1)
+    }
+    0
+}
+
+pub fn rt_map_get_i64_ok(hdr Int, key Int, out_ok Int) Int {
+    if hdr == 0 {
+        if out_ok != 0 { rt_write_i64(out_ok, 0, 0) }
+        return 0
+    }
+    let ng = rt_read_i64(hdr, 8)
+    let ctrl_ptr = rt_read_i64(hdr, 32)
+    let keys_ptr = rt_read_i64(hdr, 40)
+    let vals_ptr = rt_read_i64(hdr, 48)
+    let h = hash_int64(key)
+    let h1 = hash_h1(h)
+    let h2 = hash_h2(h)
+    let mask = ng.wrapping_sub(1)
+
+    var step = 0
+    while step < ng {
+        let tri = (step.wrapping_mul(step.wrapping_add(1))) >> 1
+        let g = h1.wrapping_add(tri) & mask
+        let ctrl_word = rt_read_i64(ctrl_ptr, g << 3)
+        var m = match_h2(ctrl_word, h2)
+        while m != 0 {
+            let lane = bitset_first_lane(m)
+            if lane < 0 { break }
+            let slot = (g << 3).wrapping_add(lane)
+            if rt_read_i64(keys_ptr, slot << 3) == key {
+                if out_ok != 0 { rt_write_i64(out_ok, 0, 1) }
+                return rt_read_i64(vals_ptr, slot << 3)
+            }
+            m = bitset_clear_lane(m, lane)
+        }
+        if match_empty(ctrl_word) != 0 {
+            break
+        }
+        step = step.wrapping_add(1)
+    }
+    if out_ok != 0 { rt_write_i64(out_ok, 0, 0) }
+    0
+}
+
+pub fn rt_map_delete_i64(hdr Int, key Int) {
+    if hdr == 0 { return }
+    let ng = rt_read_i64(hdr, 8)
+    let ctrl_ptr = rt_read_i64(hdr, 32)
+    let keys_ptr = rt_read_i64(hdr, 40)
+    let h = hash_int64(key)
+    let h1 = hash_h1(h)
+    let h2 = hash_h2(h)
+    let mask = ng.wrapping_sub(1)
+
+    var step = 0
+    while step < ng {
+        let tri = (step.wrapping_mul(step.wrapping_add(1))) >> 1
+        let g = h1.wrapping_add(tri) & mask
+        let ctrl_word = rt_read_i64(ctrl_ptr, g << 3)
+        var m = match_h2(ctrl_word, h2)
+        while m != 0 {
+            let lane = bitset_first_lane(m)
+            if lane < 0 { break }
+            let slot = (g << 3).wrapping_add(lane)
+            if rt_read_i64(keys_ptr, slot << 3) == key {
+                if match_empty(ctrl_word) != 0 {
+                    rt_write_u8(ctrl_ptr, slot, CTRL_EMPTY)
+                } else {
+                    rt_write_u8(ctrl_ptr, slot, CTRL_DELETED)
+                    rt_write_i64(hdr, 56, rt_read_i64(hdr, 56).wrapping_add(1))
+                }
+                let cnt = rt_read_i64(hdr, 0)
+                if cnt > 0 {
+                    rt_write_i64(hdr, 0, cnt - 1)
+                }
+                return
+            }
+            m = bitset_clear_lane(m, lane)
+        }
+        if match_empty(ctrl_word) != 0 {
+            return
+        }
+        step = step.wrapping_add(1)
+    }
+}
+
 pub fn rt_map_len(hdr Int) Int {
     if hdr == 0 { return 0 }
     rt_read_i64(hdr, 0)
@@ -445,9 +710,7 @@ pub fn rt_map_iter_next(hdr Int, cursor Int, out_key Int, out_val Int) Int {
 // 4. Stdout Output Helpers (`print` / `println` / `fmt.Println`) via OS `write(1, ...)`
 // =========================================================================
 pub fn rt_write_raw(ptr Int, n Int) {
-    if ptr != 0 && n > 0 {
-        unsafe { discard write(1i32, ptr as Ptr[UInt8], n as USize) }
-    }
+    rt_os_write_stdout(ptr, n)
 }
 
 pub fn rt_print_byte(b Int) {

@@ -148,17 +148,36 @@ Plumb systematically covers the 20-item formal verification taxonomy established
 
 ---
 
-## 5. Stage-0 -> Stage-1 Bootstrap Roadmap (`syntax` + `types2`)
+## 5. Stage-0 -> Stage-1 Bootstrap & M2 `purego` -> M3 Pure-Taut `p9kir` Roadmap
 
 Rather than re-implementing every edge case of Go's evolving 1.24–1.28 type inference specification forever in Taut, Plumb follows a **bootstrap-first trajectory**:
 
-1. **Stage-0 (M0 + M1 — Complete)**:
+### 5.1 Stage-0 -> Stage-1 (`syntax` + `types2`) Progress
+
+1. **M0 + M1 (Complete)**:
    - Pure-Taut Go 1.24–1.28 frontend (`front/`), verified `layout/` + `cabi/`, `mir/` + `cert.taut`, direct Kova KIR backend (`backend/kova/`), and Pure-Taut Go Runtime (`runtime/`).
-   - **Live Stage-0 Bootstrap Checkpoint**: All **15/15** non-test files in upstream Go `syntax/*.go` parse cleanly with zero parse errors; **4/15** self-contained files (`nodes.go`, `pos.go`, `tokens.go`, `type.go` — 109 functions, 111 KB KIR, 137 verified escape certificates) already pass full single-file `parse -> check -> MIR -> cert-verify -> Kova KIR emit`.
-2. **Stage-1 (M2 — Multi-file Package Compilation & `libplumb_gofront.a`)**:
-   - Multi-file package loader resolving intra-package symbols & stdlib imports from `~/.plumb/toolchains/go<ver>/src` (downloaded via pure-Taut `toolchain/`).
-   - Compile the small stdlib slice required by `syntax` + `types2` (`unicode/utf8`, `strconv`, `strings`, `bytes`, `sort`, `io`, `fmt`, `go/constant`, `go/version`) directly from untouched upstream Go 1.24+ sources.
-   - Compile upstream Go `syntax` + `types2` (with minimal `plumb.CFunc` recognition hook) into a native Kova static archive **`libplumb_gofront.a`** linked directly into `plumb`, achieving **100% official Go 1.24–1.28 frontend compatibility with zero local `go` binary**!
-3. **Stage-2 (M3+ — Full Concurrency, Generational GC & Cross-Target Parity)**:
-   - Expand `runtime/` goroutine M:N scheduler (`Runq` + `ChanRing` + `ChanWake` matching the already-proved `protocols.taut` state machines) and concurrent tricolor GC (`GCStw`), while retaining 0 `.c` files.
-   - Full cross-compilation tests for `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/386` (`stdcall`), and `wasip1/wasm` via Kova's native multi-target backends.
+2. **M2 (Complete — Performance, Multi-File Packages, `libkova` & Pure-Go Stdlib Bootstrap)**:
+   - **SSA Local Promotion + Fast Paths**: Direct `stack_slot.ptr<as0>` emission + single-def entry SSA promotion (`mir/passes.taut`), in-place `s = append(s, x)` fast-path + uninitialized `malloc` for pointer-free slices, specialized `plumb_rt_map_{get,set,delete}_i64` SwissTable paths, and in-process `libkova` (`dlopen` + ABI >= 700) + binary `plumb_rt.kbc` LTO.
+   - **Multi-File Packages + Local Module Imports (`front/pkg_loader.taut`)**: Directory-level `*.go` merging, `_GOOS`/`_GOARCH` filename filtering, `//go:build` constraint evaluation (including `purego` / `plumb` tags), `go.mod` local module resolution, and pure-source `plumb toolchain fetch <ver>`.
+   - **Live Upstream Bootstrap Checkpoint**:
+     - **15/15** non-test upstream Go `syntax/*.go` files parse AND pass `front/checker` cleanly in multi-file package mode (merging all 15 files + real GOROOT `unicode/utf8`).
+     - **4/15** standalone `syntax/*.go` files (`tokens.go`, `pos.go`, `nodes.go`, `type.go` — 109 functions, 2,838 KIR insts, 86 escape certs) AND **3 real untouched upstream GOROOT 1.27 stdlib packages** (`unicode/utf8` 23 fns / 7,961 KIR insts / 179 certs, `internal/byteorder` 19 fns / 2,336 KIR insts / 42 certs, `cmp`) pass full `parse -> check -> MIR -> cert-verify -> Kova KIR emit -> kova check` with ZERO overlays and ZERO `go` binary!
+3. **M3 (Official `syntax` + `types2` Self-Host + Pure-Taut `p9kir` + Concurrent GC/Scheduler)**:
+   - Add `.rodata` constant-table emission for large stdlib tables (e.g. `unicode/tables.go`), finish remaining stdlib slice (`unicode`, `strconv`, `strings`, `bytes`, `sort`, `io`, `fmt`, `go/constant`, `go/version`), and compile official Go `syntax + types2` into a native Kova static archive **`libplumb_gofront.a`** linked directly into `plumb` (100% official Go 1.24–1.28 frontend with zero local `go` binary!).
+   - Expand `runtime/` M:N goroutine scheduler (`Runq` + `ChanRing` + `ChanWake` matching the already-proved `protocols.taut` state machines) and concurrent tricolor GC (`GCStw`), while retaining 0 `.c` files.
+
+### 5.2 M2 `purego` -> M3 Pure-Taut `p9kir` (`Plan 9 .s` -> Kova KIR) Architecture
+
+Go's upstream standard library (`crypto/*`, `math`, `bytes`, `internal/bytealg`, `syscall`, `runtime/internal/atomic`) pairs pure-Go fallback files (`*_generic.go` / `//go:build purego`) with hand-written Plan 9 assembly (`*.s`). Plumb decouples bootstrap speed from peak SIMD/syscall performance in two clean phases:
+
+- **Phase 1 — M2 `purego` Bootstrap Path (Active Today)**:
+  - `toolchain/buildtags.taut` enables `purego` and `plumb` by default during `//go:build` evaluation, automatically selecting upstream `*_generic.go` / `//go:build purego` implementations across GOROOT without needing a Plan 9 assembler to bootstrap `syntax + types2`, `unicode/utf8`, `internal/byteorder`, `cmp`, `strconv`, or `go/constant`.
+  - Guarantees **zero Plan 9 assembly blocker** during M2/M3 stdlib bring-up across all 6 target architectures (`aarch64-macos`, `x86_64-linux`, `aarch64-linux`, `x86_64-windows`, `aarch64-windows`, `wasm32`).
+- **Phase 2 — M3 Pure-Taut `p9kir` (`Plan 9 .s` -> Kova KIR Direct Translator)**:
+  - A dedicated, formally verified pure-Taut translator (`p9kir/`) lowers Go's Plan 9 assembly (`TEXT ·sym(SB)`, `MOVD`/`ADD`/`EOR`/`CBZ`/NEON/AVX2 vector ops, `RET`) directly into **Kova KIR** — requiring **zero external assembler (`gas`/`clang`/`masm`)**:
+    1. **Metaprogrammed Instruction Tables**: Declarative Taut `comptime` + `quote match_arms` + `pack_bits` tables map Go Plan 9 mnemonics (`arm64` & `amd64`) directly onto Kova KIR SSA ops and Kova SIMD/vector target ops (`x64.avx2_*`, `a64.neon_*`).
+    2. **Darwin Direct Syscall Lowering (`JMP libc_*` -> Kova `tailcall`)**: On macOS (`darwin/arm64` & `darwin/amd64`), Go's `syscall` Plan 9 stubs (`TEXT ·libc_write_trampoline(SB),NOSPLIT,$0; JMP libc_write(SB)`) lower directly to Kova `tailcall` instructions referencing dynamic `libSystem.B.dylib` symbols (eliminating raw Mach syscall numbers and keeping Apple Silicon binary compatibility 100% compliant).
+    3. **Formal Bit-Exact Equivalence (`kova verify-equiv` Alive2 64-Bit Z3 Proofs)**: Every `p9kir`-translated assembly routine (e.g., `bytes.IndexByte`, `crypto/sha256.block`, `math/bits`) is automatically checked bit-for-bit against its upstream `*_generic.go` reference KIR via **Kova's 64-bit `QF_BV` Alive2 Z3 refinement verifier (`kova verify-equiv`)**, failing closed with a concrete bitvector counterexample on any register/flag/overflow discrepancy!
+
+### 5.3 M4 — Wasm32 & Embedded Targets
+- Native `wasip1/wasm` compilation via in-process `libkova` (`target_id = 4`) and bare-metal/embedded Go subsets (`riscv32im`, `riscv64gc`, `arm32-thumb2`, `xtensa-esp32s3`) reusing Kova's verified Target Packs and `compiler-rt`.

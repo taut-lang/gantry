@@ -959,7 +959,12 @@ impl MirBuilder {
             let scap = if len(args) >= 3 { self.lower_expr(args[2])?.0 } else { slen }
             let c_esz = self.emit_const(esz)
             let bytes = self.emit(make_inst(MirOp.Mul, scap, c_esz, 0, 0, ""))
-            let buf = self.emit_rt_call("plumb_rt_alloc", [bytes], 8)
+            let zero_len_noscan = len(args) >= 3
+                && self.prog.file.exprs[args[1]].kind == front.ExprKind.IntLit
+                && self.prog.file.exprs[args[1]].int_val == 0
+                && !self.prog.sem_types[ety].type_layout.has_pointers
+            let alloc_sym = if zero_len_noscan { "plumb_rt_alloc_uninit" } else { "plumb_rt_alloc" }
+            let buf = self.emit_rt_call(alloc_sym, [bytes], 8)
             let hdr = self.emit_alloca(24, 8)
             self.emit_store_w(hdr, buf, 8)
             self.emit_store_w(self.emit_ptr_add_imm(hdr, 8), slen, 8)
@@ -989,6 +994,59 @@ impl MirBuilder {
         Ok((h, self.make_ptr_sem_ty(ety)))
     }
 
+    /// In-place `s = append(s, e1, ...)`: mutates `sl_slot`'s `{ptr, len, cap}` directly,
+    /// eliminating temporary 24-byte header copies on every append iteration!
+    pub pure fn lower_inplace_append(inout self, sl_slot Int, sl_ty Int, args List[Int]) Result[Bool, Text] {
+        let st = self.prog.sem_types[sl_ty]
+        let ety = if st.elem_ty >= 0 { st.elem_ty } else { front.TY_INT }
+        let esz = type_byte_size(self.prog, ety)
+        let add_n = len(args) - 1
+        let len_ptr = self.emit_ptr_add_imm(sl_slot, 8)
+        let cap_ptr = self.emit_ptr_add_imm(sl_slot, 16)
+        let old_ptr = self.emit_load_w(sl_slot, 8, 0)
+        let old_len = self.emit_load_w(len_ptr, 8, 1)
+        let old_cap = self.emit_load_w(cap_ptr, 8, 1)
+        let c_add = self.emit_const(add_n)
+        let new_len = self.emit(make_inst(MirOp.Add, old_len, c_add, 0, 0, ""))
+        let c_esz = self.emit_const(esz)
+
+        // Inline `new_len <= old_cap` fast-path (when `old_ptr == 0`, `old_cap == 0 < new_len`,
+        // so a single signed comparison directly branches without extra bit-ops!)
+        let fits_cap = self.emit(make_inst(MirOp.CmpSle, new_len, old_cap, 0, 0, ""))
+        let fast_bb = self.cur_fn.add_block("app_in_fast")
+        let slow_bb = self.cur_fn.add_block("app_in_slow")
+        let done_bb = self.cur_fn.add_block("app_in_done")
+        discard self.emit(make_inst(MirOp.Branch, fits_cap, fast_bb, slow_bb, 0, ""))
+
+        self.cur_bb = fast_bb
+        self.emit_store_w(len_ptr, new_len, 8)
+        discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        self.cur_bb = slow_bb
+        let grow_sym = if !self.prog.sem_types[ety].type_layout.has_pointers {
+            "plumb_rt_slice_grow_noscan"
+        } else {
+            "plumb_rt_slice_grow"
+        }
+        discard self.emit_rt_call(grow_sym, [old_ptr, old_len, old_cap, new_len, c_esz, sl_slot], 8)
+        discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        self.cur_bb = done_bb
+        let data_ptr = self.emit_load_w(sl_slot, 8, 0)
+        var i = 0
+        while i < add_n {
+            let (ev, ev_ty) = self.lower_expr_with_hint(args[1 + i], ety)?
+            let slot_idx = if i == 0 { old_len } else {
+                self.emit(make_inst(MirOp.Add, old_len, self.emit_const(i), 0, 0, ""))
+            }
+            let boff = self.emit(make_inst(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
+            let dst = self.emit(make_inst(MirOp.PtrAdd, data_ptr, boff, 0, 0, ""))
+            self.store_value_coerced(dst, ety, ev, ev_ty)
+            i += 1
+        }
+        Ok(true)
+    }
+
     pure fn lower_builtin_append(inout self, args List[Int]) Result[(Int, Int), Text] {
         if len(args) == 0 { return Ok((self.emit_const(0), front.TY_INT)) }
         let (sl_val, sl_ty) = self.lower_expr(args[0])?
@@ -1003,12 +1061,40 @@ impl MirBuilder {
         let new_len = self.emit(make_inst(MirOp.Add, old_len, c_add, 0, 0, ""))
         let c_esz = self.emit_const(esz)
         let out_sl = self.emit_alloca(24, 8)
-        let new_ptr = self.emit_rt_call("plumb_rt_slice_grow", [old_ptr, old_len, old_cap, new_len, c_esz, out_sl], 8)
+
+        // Inline `len < cap` fast-path: skip runtime call whenever existing capacity fits!
+        let c_zero = self.emit_const(0)
+        let fits_cap = self.emit(make_inst(MirOp.CmpSle, new_len, old_cap, 0, 0, ""))
+        let non_null = self.emit(make_inst(MirOp.CmpNe, old_ptr, c_zero, 0, 0, ""))
+        let fast_ok = self.emit(make_inst(MirOp.BitAnd, fits_cap, non_null, 0, 0, ""))
+        let fast_bb = self.cur_fn.add_block("app_fast")
+        let slow_bb = self.cur_fn.add_block("app_slow")
+        let done_bb = self.cur_fn.add_block("app_done")
+        discard self.emit(make_inst(MirOp.Branch, fast_ok, fast_bb, slow_bb, 0, ""))
+
+        self.cur_bb = fast_bb
+        self.emit_store_w(out_sl, old_ptr, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(out_sl, 8), new_len, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(out_sl, 16), old_cap, 8)
+        discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        self.cur_bb = slow_bb
+        let grow_sym = if !self.prog.sem_types[ety].type_layout.has_pointers {
+            "plumb_rt_slice_grow_noscan"
+        } else {
+            "plumb_rt_slice_grow"
+        }
+        discard self.emit_rt_call(grow_sym, [old_ptr, old_len, old_cap, new_len, c_esz, out_sl], 8)
+        discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        self.cur_bb = done_bb
+        let new_ptr = self.emit_load_w(out_sl, 8, 0)
         var i = 0
         while i < add_n {
             let (ev, ev_ty) = self.lower_expr_with_hint(args[1 + i], ety)?
-            let c_i = self.emit_const(i)
-            let slot_idx = self.emit(make_inst(MirOp.Add, old_len, c_i, 0, 0, ""))
+            let slot_idx = if i == 0 { old_len } else {
+                self.emit(make_inst(MirOp.Add, old_len, self.emit_const(i), 0, 0, ""))
+            }
             let boff = self.emit(make_inst(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
             let dst = self.emit(make_inst(MirOp.PtrAdd, new_ptr, boff, 0, 0, ""))
             self.store_value_coerced(dst, ety, ev, ev_ty)
@@ -1036,8 +1122,14 @@ impl MirBuilder {
         if len(args) >= 2 {
             let (mval, mty) = self.lower_expr(args[0])?
             let kty = self.prog.sem_types[mty].key_ty
-            let (ka, kb) = self.lower_map_key_pair(args[1], if kty >= 0 { kty } else { front.TY_INT })?
-            discard self.emit_rt_call("plumb_rt_map_delete", [mval, ka, kb], 0)
+            let eff_kty = if kty >= 0 { kty } else { front.TY_INT }
+            if eff_kty != front.TY_STRING && !is_agg_type(self.prog, eff_kty) {
+                let (kv, _) = self.lower_expr_with_hint(args[1], eff_kty)?
+                discard self.emit_rt_call("plumb_rt_map_delete_i64", [mval, kv], 0)
+            } else {
+                let (ka, kb) = self.lower_map_key_pair(args[1], eff_kty)?
+                discard self.emit_rt_call("plumb_rt_map_delete", [mval, ka, kb], 0)
+            }
         }
         Ok((self.emit_const(0), front.TY_VOID))
     }

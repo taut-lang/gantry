@@ -1,0 +1,587 @@
+// front/pkg_loader.taut — Multi-File Go Package Loader & Local Module Cross-Package AST Merger
+//
+// Supports:
+//   - Multi-file Go packages (all non-test `*.go` files in a directory, filtered by `_GOOS`/`_GOARCH`
+//     filename suffixes AND `//go:build` constraints including `purego`/`plumb`)
+//   - Cross-package local module imports resolved from the enclosing `go.mod` (zero `go` binary!)
+//   - Clean flat-arena AST rebasing & deterministic package-prefix mangling (`calc.Add` -> `calc__Add`)
+
+import std.collections
+import std.os.fs
+import std.text
+import layout
+import toolchain
+
+pub record LoadedPackage {
+    display_path Text
+    file_count   Int
+    pkg_count    Int
+    merged_file  GoFile
+}
+
+pure fn sort_texts(xs List[Text]) List[Text] {
+    var out = xs
+    var i = 1
+    while i < len(out) {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+pure fn rebase_id(id Int, off Int) Int {
+    if id >= 0 { id + off } else { -1 }
+}
+
+pure fn rebase_id_list(ids List[Int], off Int) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(ids) {
+        out.push(rebase_id(ids[i], off))
+        i += 1
+    }
+    out
+}
+
+pure fn rebase_field_list(fs_in List[FieldDecl], type_off Int) List[FieldDecl] {
+    var out List[FieldDecl] = []
+    var i = 0
+    while i < len(fs_in) {
+        var fd = fs_in[i]
+        fd.type_id = rebase_id(fd.type_id, type_off)
+        out.push(fd)
+        i += 1
+    }
+    out
+}
+
+pure fn rebase_method_list(ms List[MethodSig], type_off Int) List[MethodSig] {
+    var out List[MethodSig] = []
+    var i = 0
+    while i < len(ms) {
+        var m = ms[i]
+        m.params = rebase_field_list(m.params, type_off)
+        m.results = rebase_field_list(m.results, type_off)
+        out.push(m)
+        i += 1
+    }
+    out
+}
+
+pure fn rebase_tparam_list(tps List[TypeParam], type_off Int) List[TypeParam] {
+    var out List[TypeParam] = []
+    var i = 0
+    while i < len(tps) {
+        var tp = tps[i]
+        tp.constraint_ty = rebase_id(tp.constraint_ty, type_off)
+        out.push(tp)
+        i += 1
+    }
+    out
+}
+
+pure fn file_matches_build(f GoFile, bctx toolchain.BuildContext) Result[Bool, Text] {
+    var i = 0
+    while i < len(f.directives) {
+        let d = f.directives[i]
+        if d.kind == DirectiveKind.Build {
+            let ok = bctx.eval_build_expr(d.arg1)?
+            if !ok {
+                return Ok(false)
+            }
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+/// Rewrites references inside `f` for:
+///   1. Imported local packages (`alias.Sym` -> `alias__Sym` in both expressions and types)
+///   2. Own package-level symbols when `own_prefix` is non-empty (for imported subpackages!)
+pure fn rewrite_file_symbols(
+    inout f GoFile,
+    own_prefix Text,
+    own_types collections.Set[Text],
+    own_vals_fns collections.Set[Text],
+    imported_pkg_prefixes collections.Map[Text, Text]
+) {
+    // 1. Rewrite TypeNodes
+    var ti = 0
+    while ti < len(f.types) {
+        var tn = f.types[ti]
+        if (tn.kind == TypeNodeKind.Ident || tn.kind == TypeNodeKind.GenericInst) && !tn.pkg_name.is_empty() {
+            match imported_pkg_prefixes.get(tn.pkg_name) {
+                Some(pfx) => {
+                    tn.pkg_name = ""
+                    tn.name = f"{pfx}{tn.name}"
+                }
+                None => {}
+            }
+        }
+        if !own_prefix.is_empty() && (tn.kind == TypeNodeKind.Ident || tn.kind == TypeNodeKind.GenericInst) {
+            if tn.pkg_name.is_empty() && own_types.contains(tn.name) {
+                tn.name = f"{own_prefix}{tn.name}"
+            }
+        }
+        f.types[ti] = tn
+        ti += 1
+    }
+
+    // Collect composite-literal field-key expr IDs so struct field names are never mangled
+    var comp_key_eids = collections.Set[Int].new()
+    var ci = 0
+    while ci < len(f.exprs) {
+        let ce = f.exprs[ci]
+        if ce.kind == ExprKind.CompositeLit {
+            var ki = 0
+            while ki < len(ce.kv_keys) {
+                if ce.kv_keys[ki] >= 0 {
+                    comp_key_eids.insert(ce.kv_keys[ki])
+                }
+                ki += 1
+            }
+        }
+        ci += 1
+    }
+
+    // 2. Rewrite ExprNodes
+    var ei = 0
+    while ei < len(f.exprs) {
+        var e = f.exprs[ei]
+        if e.kind == ExprKind.Selector && e.lhs >= 0 && e.lhs < len(f.exprs) {
+            let lhs_e = f.exprs[e.lhs]
+            if lhs_e.kind == ExprKind.Ident {
+                match imported_pkg_prefixes.get(lhs_e.text) {
+                    Some(pfx) => {
+                        e.kind = ExprKind.Ident
+                        e.text = f"{pfx}{e.text}"
+                        e.lhs = -1
+                    }
+                    None => {}
+                }
+            }
+        }
+        if !own_prefix.is_empty() && e.kind == ExprKind.Ident && !comp_key_eids.contains(ei) {
+            if own_vals_fns.contains(e.text) || own_types.contains(e.text) {
+                e.text = f"{own_prefix}{e.text}"
+            }
+        }
+        f.exprs[ei] = e
+        ei += 1
+    }
+
+    // 3. Rewrite top-level declarations when merging an imported subpackage
+    if !own_prefix.is_empty() {
+        var di = 0
+        while di < len(f.type_decls) {
+            var td = f.type_decls[di]
+            td.name = f"{own_prefix}{td.name}"
+            f.type_decls[di] = td
+            di += 1
+        }
+        di = 0
+        while di < len(f.val_decls) {
+            var vd = f.val_decls[di]
+            if vd.is_top_level {
+                var new_names List[Text] = []
+                var ni = 0
+                while ni < len(vd.names) {
+                    let nm = vd.names[ni]
+                    if nm == "_" {
+                        new_names.push(nm)
+                    } else {
+                        new_names.push(f"{own_prefix}{nm}")
+                    }
+                    ni += 1
+                }
+                vd.names = new_names
+                f.val_decls[di] = vd
+            }
+            di += 1
+        }
+        di = 0
+        while di < len(f.func_decls) {
+            var fd = f.func_decls[di]
+            if fd.recv.is_none() && fd.name != "init" {
+                fd.name = f"{own_prefix}{fd.name}"
+                f.func_decls[di] = fd
+            }
+            di += 1
+        }
+    }
+}
+
+/// Merges `src` into `dst`, rebasing all flat-arena TypeNode / ExprNode / StmtNode / Decl indices.
+pub pure fn merge_go_file_into(inout dst GoFile, src GoFile) {
+    let type_off = len(dst.types)
+    let expr_off = len(dst.exprs)
+    let stmt_off = len(dst.stmts)
+    let tdecl_off = len(dst.type_decls)
+    let vdecl_off = len(dst.val_decls)
+
+    if dst.pkg_name.is_empty() {
+        dst.pkg_name = src.pkg_name
+    }
+
+    // Imports (deduplicate by path+alias)
+    var i = 0
+    while i < len(src.imports) {
+        let imp = src.imports[i]
+        var exists = false
+        var j = 0
+        while j < len(dst.imports) {
+            if dst.imports[j].path == imp.path && dst.imports[j].alias == imp.alias {
+                exists = true
+                break
+            }
+            j += 1
+        }
+        if !exists {
+            dst.imports.push(imp)
+        }
+        i += 1
+    }
+
+    // Directives (drop per-file `//go:build` already evaluated; preserve `//go:linkname` etc.)
+    i = 0
+    while i < len(src.directives) {
+        let d = src.directives[i]
+        if d.kind != DirectiveKind.Build {
+            dst.directives.push(d)
+        }
+        i += 1
+    }
+
+    // Types
+    i = 0
+    while i < len(src.types) {
+        var tn = src.types[i]
+        tn.elem_ty = rebase_id(tn.elem_ty, type_off)
+        tn.key_ty = rebase_id(tn.key_ty, type_off)
+        tn.len_expr = rebase_id(tn.len_expr, expr_off)
+        tn.fields = rebase_field_list(tn.fields, type_off)
+        tn.methods = rebase_method_list(tn.methods, type_off)
+        tn.params = rebase_field_list(tn.params, type_off)
+        tn.results = rebase_field_list(tn.results, type_off)
+        tn.type_args = rebase_id_list(tn.type_args, type_off)
+        dst.types.push(tn)
+        i += 1
+    }
+
+    // Exprs
+    i = 0
+    while i < len(src.exprs) {
+        var e = src.exprs[i]
+        e.lhs = rebase_id(e.lhs, expr_off)
+        e.rhs = rebase_id(e.rhs, expr_off)
+        e.extra = rebase_id(e.extra, expr_off)
+        e.type_id = rebase_id(e.type_id, type_off)
+        e.args = rebase_id_list(e.args, expr_off)
+        e.kv_keys = rebase_id_list(e.kv_keys, expr_off)
+        e.type_args = rebase_id_list(e.type_args, type_off)
+        e.params = rebase_field_list(e.params, type_off)
+        e.results = rebase_field_list(e.results, type_off)
+        e.body_stmt = rebase_id(e.body_stmt, stmt_off)
+        dst.exprs.push(e)
+        i += 1
+    }
+
+    // Stmts
+    i = 0
+    while i < len(src.stmts) {
+        var s = src.stmts[i]
+        s.expr = rebase_id(s.expr, expr_off)
+        s.init_stmt = rebase_id(s.init_stmt, stmt_off)
+        s.cond_expr = rebase_id(s.cond_expr, expr_off)
+        s.post_stmt = rebase_id(s.post_stmt, stmt_off)
+        s.body_stmt = rebase_id(s.body_stmt, stmt_off)
+        s.else_stmt = rebase_id(s.else_stmt, stmt_off)
+        s.lhs_list = rebase_id_list(s.lhs_list, expr_off)
+        s.rhs_list = rebase_id_list(s.rhs_list, expr_off)
+        s.stmts = rebase_id_list(s.stmts, stmt_off)
+        var new_cases List[CaseClause] = []
+        var ci = 0
+        while ci < len(s.cases) {
+            var cc = s.cases[ci]
+            cc.exprs = rebase_id_list(cc.exprs, expr_off)
+            cc.type_ids = rebase_id_list(cc.type_ids, type_off)
+            cc.stmts = rebase_id_list(cc.stmts, stmt_off)
+            new_cases.push(cc)
+            ci += 1
+        }
+        s.cases = new_cases
+        if s.kind == StmtKind.TypeDecl && s.decl_idx >= 0 {
+            s.decl_idx = s.decl_idx + tdecl_off
+        } else if (s.kind == StmtKind.VarDecl || s.kind == StmtKind.ConstDecl) && s.decl_idx >= 0 {
+            s.decl_idx = s.decl_idx + vdecl_off
+        }
+        dst.stmts.push(s)
+        i += 1
+    }
+
+    // Top-level decls
+    i = 0
+    while i < len(src.type_decls) {
+        var td = src.type_decls[i]
+        td.type_params = rebase_tparam_list(td.type_params, type_off)
+        td.type_id = rebase_id(td.type_id, type_off)
+        dst.type_decls.push(td)
+        i += 1
+    }
+    i = 0
+    while i < len(src.val_decls) {
+        var vd = src.val_decls[i]
+        vd.type_id = rebase_id(vd.type_id, type_off)
+        vd.values = rebase_id_list(vd.values, expr_off)
+        dst.val_decls.push(vd)
+        i += 1
+    }
+    i = 0
+    while i < len(src.func_decls) {
+        var fd = src.func_decls[i]
+        match fd.recv {
+            Some(rv) => {
+                var r2 = rv
+                r2.type_id = rebase_id(r2.type_id, type_off)
+                fd.recv = Some(r2)
+            }
+            None => {}
+        }
+        fd.type_params = rebase_tparam_list(fd.type_params, type_off)
+        fd.params = rebase_field_list(fd.params, type_off)
+        fd.results = rebase_field_list(fd.results, type_off)
+        fd.body_stmt = rebase_id(fd.body_stmt, stmt_off)
+        dst.func_decls.push(fd)
+        i += 1
+    }
+}
+
+pure fn parent_dir_of(path Text) Text {
+    var clean = path
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[..clean.len() - 1]
+    }
+    let parts = clean.split("/")
+    if len(parts) <= 1 {
+        return "."
+    }
+    var out = ""
+    var i = 0
+    while i < len(parts) - 1 {
+        if i > 0 { out = f"{out}/" }
+        out = f"{out}{parts[i]}"
+        i += 1
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+fn load_pkg_dir_raw(
+    dir Text,
+    bctx toolchain.BuildContext
+) Result[(GoFile, Int), Text] {
+    let entries = sort_texts(fs.read_dir(dir))
+    var merged = GoFile.new(dir)
+    var count = 0
+    var i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if bctx.matches_go_filename(name) {
+            let full = f"{dir}/{name}"
+            if fs.is_file(full) {
+                let src = match fs.read(full) {
+                    Ok(s) => s
+                    Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
+                }
+                let gf = parse_go_source(full, src)?
+                let keep = file_matches_build(gf, bctx)?
+                if keep {
+                    if count == 0 {
+                        merged.filename = full
+                    }
+                    merge_go_file_into(merged, gf)
+                    count += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return Err(f"no buildable `.go` files in `{dir}` for {bctx.goos}/{bctx.goarch}")
+    }
+    Ok((merged, count))
+}
+
+pure fn collect_own_pkg_decls(gf GoFile) (collections.Set[Text], collections.Set[Text]) {
+    var own_types = collections.Set[Text].new()
+    var own_vals_fns = collections.Set[Text].new()
+    var i = 0
+    while i < len(gf.type_decls) {
+        own_types.insert(gf.type_decls[i].name)
+        i += 1
+    }
+    i = 0
+    while i < len(gf.val_decls) {
+        let vd = gf.val_decls[i]
+        if vd.is_top_level {
+            var ni = 0
+            while ni < len(vd.names) {
+                if vd.names[ni] != "_" {
+                    own_vals_fns.insert(vd.names[ni])
+                }
+                ni += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(gf.func_decls) {
+        let fd = gf.func_decls[i]
+        if fd.recv.is_none() && fd.name != "init" {
+            own_vals_fns.insert(fd.name)
+        }
+        i += 1
+    }
+    (own_types, own_vals_fns)
+}
+
+fn load_package_recursive(
+    target_path Text,
+    is_single_file Bool,
+    own_prefix Text,
+    mod_root Text,
+    mod_path Text,
+    stdlib_src_dir Text,
+    bctx toolchain.BuildContext,
+    inout visited collections.Set[Text],
+    inout combined GoFile,
+    inout total_files Int,
+    inout total_pkgs Int
+) Result[Bool, Text] {
+    var cur_pkg = GoFile.new(target_path)
+    var fcnt = 0
+    if is_single_file {
+        let src = match fs.read(target_path) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot read `{target_path}`: {e.message()}") }
+        }
+        let gf = parse_go_source(target_path, src)?
+        let keep = file_matches_build(gf, bctx)?
+        if !keep {
+            return Err(f"`{target_path}` excluded by //go:build constraint for {bctx.goos}/{bctx.goarch}")
+        }
+        cur_pkg = gf
+        fcnt = 1
+    } else {
+        let (gf, n) = load_pkg_dir_raw(target_path, bctx)?
+        cur_pkg = gf
+        fcnt = n
+    }
+
+    // Resolve local module imports AND pure-Go leaf stdlib packages (e.g. `unicode/utf8`) from `stdlib_src_dir`!
+    var imported_prefixes = collections.Map[Text, Text].new()
+    var ii = 0
+    while ii < len(cur_pkg.imports) {
+        let imp = cur_pkg.imports[ii]
+        var sub_dir = ""
+        if !mod_path.is_empty() && imp.path.starts_with(f"{mod_path}/")
+            && imp.path != "github.com/taut-lang/plumb" {
+            let mod_pfx = f"{mod_path}/"
+            let rel = imp.path[mod_pfx.len()..]
+            let cand = f"{mod_root}/{rel}"
+            if fs.is_dir(cand) {
+                sub_dir = cand
+            }
+        } else if !stdlib_src_dir.is_empty() && imp.path == "unicode/utf8" {
+            let cand = f"{stdlib_src_dir}/{imp.path}"
+            if fs.is_dir(cand) {
+                sub_dir = cand
+            }
+        }
+        if !sub_dir.is_empty() {
+            let sub_pfx = f"{imp.alias}__"
+            imported_prefixes.set(imp.alias, sub_pfx)
+            if !visited.contains(sub_dir) {
+                visited.insert(sub_dir)
+                load_package_recursive(
+                    sub_dir,
+                    false,
+                    sub_pfx,
+                    mod_root,
+                    mod_path,
+                    stdlib_src_dir,
+                    bctx,
+                    visited,
+                    combined,
+                    total_files,
+                    total_pkgs,
+                )?
+            }
+        }
+        ii += 1
+    }
+
+    let (own_types, own_vals_fns) = collect_own_pkg_decls(cur_pkg)
+    rewrite_file_symbols(cur_pkg, own_prefix, own_types, own_vals_fns, imported_prefixes)
+    merge_go_file_into(combined, cur_pkg)
+    total_files += fcnt
+    total_pkgs += 1
+    Ok(true)
+}
+
+/// Loads a single `.go` file OR a multi-file Go package directory (plus any local module
+/// subpackage imports from `go.mod`) and returns the unified, type-checked `CheckedProgram`!
+pub fn load_and_check_go_package(
+    raw_path Text,
+    target layout.TargetSpec
+) Result[(CheckedProgram, Int, Int), Text] {
+    var clean = raw_path
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[..clean.len() - 1]
+    }
+    let is_dir = fs.is_dir(clean)
+    let search_dir = if is_dir { clean } else { parent_dir_of(clean) }
+
+    var mod_root = ""
+    var mod_path = ""
+    match toolchain.ToolchainManager.find_gomod_upwards(search_dir) {
+        Some((mr, gm)) => {
+            mod_root = mr
+            mod_path = gm.module_path
+        }
+        None => {}
+    }
+
+    let stdlib_src_dir = match toolchain.ToolchainManager.new().resolve_stdlib_for_dir(search_dir, "") {
+        Ok(s) => s.src_dir
+        Err(_) => ""
+    }
+
+    let bctx = toolchain.BuildContext.new(target.goos, target.goarch, 24, false)
+    var visited = collections.Set[Text].new()
+    visited.insert(clean)
+    var combined = GoFile.new(clean)
+    var total_files = 0
+    var total_pkgs = 0
+
+    load_package_recursive(
+        clean,
+        !is_dir,
+        "",
+        mod_root,
+        mod_path,
+        stdlib_src_dir,
+        bctx,
+        visited,
+        combined,
+        total_files,
+        total_pkgs,
+    )?
+    let checked = check_go_file(combined, target)?
+    Ok((checked, total_files, total_pkgs))
+}
