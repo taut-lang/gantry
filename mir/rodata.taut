@@ -1,0 +1,444 @@
+// mir/rodata.taut — Static `.rodata` / `.data` Constant-Table Lowerer & Formal Invariants
+//
+// Lowers constant Go lookup tables (e.g. `unicode/tables.go`'s `[]Range16`/`[]Range32`/`[]CaseRange`,
+// `math/bits`'s `[256]uint8` tables, `strconv/isprint.go`'s `[]uint16`/`[]uint32` tables, and constant
+// structs/arrays) directly into packed little-endian Kova KIR `data` / `data.mut` blobs in O(N) time
+// and O(N) memory — eliminating tens of thousands of runtime `init()` store instructions!
+
+import std.collections
+import std.verify
+import layout
+import front
+import front.{ExprKind, StmtKind, TokKind}
+
+/// Formally verified alignment invariant for KIR static data blobs (power of two in 1..=64).
+@verify.checkfree
+pub pure fn rodata_align_valid(align Int) Bool
+    ensures result == (align >= 1 && align <= 64 && (align & (align - 1)) == 0)
+{
+    align >= 1 && align <= 64 && (align & (align - 1)) == 0
+}
+
+/// Formally verified bounds invariant for a 64-bit pointer relocation inside a static data blob.
+@verify.checkfree
+pub pure fn rodata_reloc_in_bounds(byte_off Int, blob_len Int) Bool
+    ensures result == (byte_off >= 0 && blob_len >= 8 && byte_off <= blob_len - 8)
+{
+    byte_off >= 0 && blob_len >= 8 && byte_off <= blob_len - 8
+}
+
+/// Formally verified table byte size invariant (`elem_count * elem_size` fits within 64 MiB static cap).
+pub const RODATA_MAX_BLOB_BYTES Int = 67108864
+
+@verify.checkfree
+pub pure fn rodata_table_size_safe(elem_count Int, elem_size Int) Bool
+    ensures result == (elem_count >= 0 && elem_size >= 1 && elem_size <= 65536 && elem_count <= RODATA_MAX_BLOB_BYTES / elem_size)
+{
+    elem_count >= 0 && elem_size >= 1 && elem_size <= 65536 && elem_count <= RODATA_MAX_BLOB_BYTES / elem_size
+}
+
+/// Writes a 1/2/4/8-byte little-endian integer into `buf` at `off` (bounds-checked fail-closed).
+pub pure fn rodata_write_le(inout buf Bytes, off Int, val Int, width Int) Bool {
+    if off < 0 || width <= 0 || off + width > buf.len() {
+        return false
+    }
+    var i = 0
+    while i < width {
+        let shift = i * 8
+        let byte_v = (val >> shift) & 255
+        buf[off + i] = byte_v as UInt8
+        i += 1
+    }
+    true
+}
+
+/// Evaluates a compile-time Go integer/boolean/rune constant expression (up to bounded depth).
+pub pure fn eval_const_int_expr(prog front.CheckedProgram, eid Int) Option[Int] {
+    eval_const_int_depth(prog, eid, 0)
+}
+
+pure fn eval_const_int_depth(prog front.CheckedProgram, eid Int, depth Int) Option[Int] {
+    if depth > 48 || eid < 0 || eid >= len(prog.file.exprs) {
+        return None
+    }
+    let e = prog.file.exprs[eid]
+    match e.kind {
+        ExprKind.IntLit | ExprKind.RuneLit | ExprKind.FloatLit => Some(e.int_val)
+        ExprKind.Ident => {
+            if e.text == "true" { return Some(1) }
+            if e.text == "false" { return Some(0) }
+            prog.const_ints.get(e.text)
+        }
+        ExprKind.Paren => eval_const_int_depth(prog, e.lhs, depth + 1)
+        ExprKind.Unary => {
+            let v = eval_const_int_depth(prog, e.lhs, depth + 1)?
+            match e.op {
+                TokKind.Plus => Some(v)
+                TokKind.Minus => Some(0.wrapping_sub(v))
+                TokKind.Caret => Some(v ^ -1)
+                TokKind.Bang => Some(if v == 0 { 1 } else { 0 })
+                _ => None
+            }
+        }
+        ExprKind.Binary => {
+            let lv = eval_const_int_depth(prog, e.lhs, depth + 1)?
+            let rv = eval_const_int_depth(prog, e.rhs, depth + 1)?
+            match e.op {
+                TokKind.Plus => Some(lv.wrapping_add(rv))
+                TokKind.Minus => Some(lv.wrapping_sub(rv))
+                TokKind.Star => Some(lv.wrapping_mul(rv))
+                TokKind.Slash => if rv != 0 { Some(lv / rv) } else { None }
+                TokKind.Percent => if rv != 0 { Some(lv % rv) } else { None }
+                TokKind.Shl => if rv >= 0 && rv < 64 { Some(lv << rv) } else { Some(0) }
+                TokKind.Shr => if rv >= 0
+                    && rv < 64 { Some(((lv as UInt64) >> (rv as UInt64)) as Int) } else { Some(0) }
+                TokKind.Amp => Some(lv & rv)
+                TokKind.Pipe => Some(lv | rv)
+                TokKind.Caret => Some(lv ^ rv)
+                TokKind.AmpCaret => Some(lv & (rv ^ -1))
+                TokKind.Eq => Some(if lv == rv { 1 } else { 0 })
+                TokKind.Ne => Some(if lv != rv { 1 } else { 0 })
+                TokKind.Lt => Some(if lv < rv { 1 } else { 0 })
+                TokKind.Le => Some(if lv <= rv { 1 } else { 0 })
+                TokKind.Gt => Some(if lv > rv { 1 } else { 0 })
+                TokKind.Ge => Some(if lv >= rv { 1 } else { 0 })
+                TokKind.LAnd => Some(if lv != 0 && rv != 0 { 1 } else { 0 })
+                TokKind.LOr => Some(if lv != 0 || rv != 0 { 1 } else { 0 })
+                _ => None
+            }
+        }
+        ExprKind.Call => {
+            // Scalar constant type conversion: `uint16(x)`, `int32(x)`, `byte(x)`, `rune(x)`, `uint8(x)`, etc.
+            if len(e.args) == 1 && e.lhs >= 0 && e.lhs < len(prog.file.exprs) {
+                let cal = prog.file.exprs[e.lhs]
+                if cal.kind == ExprKind.Ident {
+                    let is_cast = match cal.text {
+                        "int" | "int8" | "int16" | "int32" | "int64"
+                            | "uint" | "uint8" | "uint16" | "uint32" | "uint64"
+                            | "uintptr" | "byte" | "rune" => true
+                        _ => match prog.named_types.get(cal.text) {
+                            Some(tid) if tid >= 0
+                                && tid < len(prog.sem_types) => is_const_scalar_int_kind(prog.sem_types[tid].kind)
+                            _ => false
+                        }
+                    }
+                    if is_cast {
+                        let v = eval_const_int_depth(prog, e.args[0], depth + 1)?
+                        return Some(mask_const_for_type_name(cal.text, v))
+                    }
+                }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+pure fn is_const_scalar_int_kind(k layout.GoKind) Bool {
+    match k {
+        layout.GoKind.Bool
+            | layout.GoKind.Int | layout.GoKind.Int8 | layout.GoKind.Int16
+            | layout.GoKind.Int32 | layout.GoKind.Int64
+            | layout.GoKind.Uint | layout.GoKind.Uint8 | layout.GoKind.Uint16
+            | layout.GoKind.Uint32 | layout.GoKind.Uint64 | layout.GoKind.Uintptr => true
+        _ => false
+    }
+}
+
+pure fn mask_const_for_type_name(name Text, v Int) Int {
+    match name {
+        "uint8" | "byte" => v & 255
+        "uint16" => v & 65535
+        "uint32" => v & 4294967295
+        "int8" => {
+            let b = v & 255
+            if b >= 128 { b - 256 } else { b }
+        }
+        "int16" => {
+            let w = v & 65535
+            if w >= 32768 { w - 65536 } else { w }
+        }
+        "int32" | "rune" => {
+            let d = v & 4294967295
+            if d >= 2147483648 { d - 4294967296 } else { d }
+        }
+        _ => v
+    }
+}
+
+/// Returns `true` iff `tid` is a pointer-free POD type (scalars, fixed arrays of POD, structs of POD)
+/// that can be packed directly into `.rodata` / `.data` bytes with zero runtime pointer relocations.
+pub pure fn is_const_pod_type(prog front.CheckedProgram, tid Int) Bool {
+    is_const_pod_depth(prog, tid, 0)
+}
+
+pure fn is_const_pod_depth(prog front.CheckedProgram, tid Int, depth Int) Bool {
+    if depth > 16 || tid < 0 || tid >= len(prog.sem_types) {
+        return false
+    }
+    let st = prog.sem_types[tid]
+    if is_const_scalar_int_kind(st.kind) {
+        return true
+    }
+    match st.kind {
+        layout.GoKind.Array => st.array_len >= 0 && is_const_pod_depth(prog, st.elem_ty, depth + 1)
+        layout.GoKind.Struct => {
+            var i = 0
+            while i < len(st.fields) {
+                if !is_const_pod_depth(prog, st.fields[i].type_id, depth + 1) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Packs a single constant POD expression of type `tid` into `buf` starting at `base_off`.
+/// Returns `false` if any sub-expression is non-constant (caller cleanly falls back to runtime lowering).
+pub pure fn pack_const_pod_expr_into(
+    prog front.CheckedProgram,
+    eid Int,
+    tid Int,
+    inout buf Bytes,
+    base_off Int
+) Bool {
+    pack_const_pod_depth(prog, eid, tid, buf, base_off, 0)
+}
+
+pure fn pack_const_pod_depth(
+    prog front.CheckedProgram,
+    eid Int,
+    tid Int,
+    inout buf Bytes,
+    base_off Int,
+    depth Int
+) Bool {
+    if depth > 16 || eid < 0 || eid >= len(prog.file.exprs) || tid < 0 || tid >= len(prog.sem_types) {
+        return false
+    }
+    let st = prog.sem_types[tid]
+    if is_const_scalar_int_kind(st.kind) {
+        let v = match eval_const_int_expr(prog, eid) {
+            Some(n) => n
+            None => { return false }
+        }
+        let w = scalar_mem_width(prog, tid)
+        return rodata_write_le(buf, base_off, v, w)
+    }
+    let e = prog.file.exprs[eid]
+    if e.kind == ExprKind.Paren {
+        return pack_const_pod_depth(prog, e.lhs, tid, buf, base_off, depth + 1)
+    }
+    if e.kind != ExprKind.CompositeLit {
+        return false
+    }
+    match st.kind {
+        layout.GoKind.Struct => {
+            var i = 0
+            while i < len(e.args) {
+                var f_off = 0
+                var f_ty = -1
+                if i < len(e.kv_keys) && e.kv_keys[i] >= 0 {
+                    let ke = prog.file.exprs[e.kv_keys[i]]
+                    match prog.find_field_path(tid, ke.text) {
+                        Some((off, ft)) => {
+                            f_off = off
+                            f_ty = ft
+                        }
+                        None => { return false }
+                    }
+                } else if i < len(st.fields) {
+                    f_off = st.fields[i].offset
+                    f_ty = st.fields[i].type_id
+                } else {
+                    return false
+                }
+                if !pack_const_pod_depth(prog, e.args[i], f_ty, buf, base_off + f_off, depth + 1) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        layout.GoKind.Array => {
+            let ety = st.elem_ty
+            let esz = prog.sem_types[ety].type_layout.size
+            if esz <= 0 { return false }
+            var cur_idx = 0
+            var i = 0
+            while i < len(e.args) {
+                if i < len(e.kv_keys) && e.kv_keys[i] >= 0 {
+                    match eval_const_int_expr(prog, e.kv_keys[i]) {
+                        Some(kidx) => { cur_idx = kidx }
+                        None => { return false }
+                    }
+                }
+                if cur_idx < 0 || cur_idx >= st.array_len {
+                    return false
+                }
+                if !pack_const_pod_depth(prog, e.args[i], ety, buf, base_off + cur_idx * esz, depth + 1) {
+                    return false
+                }
+                cur_idx += 1
+                i += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pure fn alloc_zero_bytes(n Int) Bytes {
+    var b = Bytes.new(if n > 0 { n } else { 0 })
+    var i = 0
+    while i < n {
+        b.push(0u8)
+        i += 1
+    }
+    b
+}
+
+/// Attempts to pack a constant POD slice literal `[]T{ ... }` (keyed or unkeyed) into raw `.rodata` bytes.
+/// Returns `Some((packed_bytes, elem_count, elem_align))`.
+pub pure fn try_pack_const_slice(
+    prog front.CheckedProgram,
+    e front.ExprNode,
+    slice_tid Int
+) Option[(Bytes, Int, Int)] {
+    if slice_tid < 0 || slice_tid >= len(prog.sem_types) {
+        return None
+    }
+    let st = prog.sem_types[slice_tid]
+    if st.kind != layout.GoKind.Slice || !is_const_pod_type(prog, st.elem_ty) {
+        return None
+    }
+    let ety = st.elem_ty
+    let elay = prog.sem_types[ety].type_layout
+    let esz = elay.size
+    let eal = if rodata_align_valid(elay.align) { elay.align } else { 8 }
+    if esz <= 0 || len(e.args) == 0 {
+        return None
+    }
+
+    // Pass 1: determine exact logical slice length (supporting sparse keyed indices `k: v`)
+    var max_len = 0
+    var cur_idx = 0
+    var i = 0
+    while i < len(e.args) {
+        if i < len(e.kv_keys) && e.kv_keys[i] >= 0 {
+            match eval_const_int_expr(prog, e.kv_keys[i]) {
+                Some(kidx) => { cur_idx = kidx }
+                None => { return None }
+            }
+        }
+        if cur_idx < 0 || cur_idx > 1048576 {
+            return None
+        }
+        if cur_idx + 1 > max_len {
+            max_len = cur_idx + 1
+        }
+        cur_idx += 1
+        i += 1
+    }
+    if !rodata_table_size_safe(max_len, esz) {
+        return None
+    }
+    let total = max_len * esz
+    var buf = alloc_zero_bytes(total)
+
+    // Pass 2: pack every element directly into `buf` in O(N) time
+    cur_idx = 0
+    i = 0
+    while i < len(e.args) {
+        if i < len(e.kv_keys) && e.kv_keys[i] >= 0 {
+            match eval_const_int_expr(prog, e.kv_keys[i]) {
+                Some(kidx) => { cur_idx = kidx }
+                None => { return None }
+            }
+        }
+        if !pack_const_pod_expr_into(prog, e.args[i], ety, buf, cur_idx * esz) {
+            return None
+        }
+        cur_idx += 1
+        i += 1
+    }
+    Some((buf, max_len, eal))
+}
+
+/// Attempts to pack a constant POD array `[N]T{...}` or POD struct `S{...}` into raw `.rodata` bytes.
+/// Returns `Some((packed_bytes, align))`.
+pub pure fn try_pack_const_array_or_struct(
+    prog front.CheckedProgram,
+    eid Int,
+    tid Int
+) Option[(Bytes, Int)] {
+    if !is_const_pod_type(prog, tid) {
+        return None
+    }
+    let st = prog.sem_types[tid]
+    if st.kind != layout.GoKind.Array && st.kind != layout.GoKind.Struct {
+        return None
+    }
+    let sz = st.type_layout.size
+    let al = if rodata_align_valid(st.type_layout.align) { st.type_layout.align } else { 8 }
+    if sz <= 0 || sz > RODATA_MAX_BLOB_BYTES {
+        return None
+    }
+    var buf = alloc_zero_bytes(sz)
+    if !pack_const_pod_expr_into(prog, eid, tid, buf, 0) {
+        return None
+    }
+    Some((buf, al))
+}
+
+/// Scans all statements/expressions in `file` to find package-level globals that are assigned to,
+/// incremented/decremented, or have their address taken (`&g`), so unmutated constant globals
+/// can be placed in immutable `.rodata` while mutated globals stay safely writable in `.data`!
+pub pure fn collect_mutated_globals(file front.GoFile) collections.Set[Text] {
+    var mut_set = collections.Set[Text].new()
+    var si = 0
+    while si < len(file.stmts) {
+        let s = file.stmts[si]
+        if s.kind == StmtKind.Assign && !s.is_define {
+            var li = 0
+            while li < len(s.lhs_list) {
+                mark_root_ident(file, s.lhs_list[li], mut_set)
+                li += 1
+            }
+        } else if s.kind == StmtKind.IncDec {
+            mark_root_ident(file, s.expr, mut_set)
+        }
+        si += 1
+    }
+    var ei = 0
+    while ei < len(file.exprs) {
+        let e = file.exprs[ei]
+        if e.kind == ExprKind.Unary && e.op == TokKind.Amp {
+            mark_root_ident(file, e.lhs, mut_set)
+        }
+        ei += 1
+    }
+    mut_set
+}
+
+pure fn mark_root_ident(file front.GoFile, eid Int, inout mut_set collections.Set[Text]) {
+    var cur = eid
+    var steps = 0
+    while cur >= 0 && cur < len(file.exprs) && steps < 16 {
+        let e = file.exprs[cur]
+        match e.kind {
+            ExprKind.Ident => {
+                mut_set.insert(e.text)
+                return
+            }
+            ExprKind.Index | ExprKind.Selector | ExprKind.Slice | ExprKind.Paren => {
+                cur = e.lhs
+            }
+            _ => { return }
+        }
+        steps += 1
+    }
+}

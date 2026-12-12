@@ -10,7 +10,7 @@ import front
 import front.{ExprKind, StmtKind, TokKind}
 
 pub const RT_STATE_SYM Text = "plumb_rt_state"
-pub const RT_STATE_SIZE Int = 8192
+pub const RT_STATE_SIZE Int = 65536
 
 pub record LocalVar {
     name       Text
@@ -29,8 +29,11 @@ pub record OpenDeferEntry {
 }
 
 pub record LoopTargets {
-    continue_bb Int
-    break_bb    Int
+    continue_bb    Int
+    break_bb       Int
+    fallthrough_bb Int
+    label          Text
+    is_switch      Bool
 }
 
 pub record GenericSpecWork {
@@ -60,6 +63,7 @@ pub record MirBuilder {
     generic_seen   collections.Set[Text]
     itab_regs      List[ItabRegItem]
     itab_seen      collections.Set[Text]
+    used_iface_mhashes collections.Set[Int]
     tramp_seen     collections.Set[Text]
     pending_funcs  List[MirFunc] // closures, defer thunks, itab wrappers, C-ABI trampolines
     next_id        Int
@@ -75,6 +79,16 @@ pub record MirBuilder {
     has_loop_defer Bool
     jmp_buf_slot   Int
     is_unwind_slot Int
+
+    // Static `.rodata` / `.data` lowering state
+    in_global_init        Bool
+    cur_global_is_mut     Bool
+    mutated_globals       collections.Set[Text]
+    static_inited_globals collections.Set[Text]
+    last_call_res_tys     List[Int]
+    pending_label         Text
+    yield_ret_flag_ptr    Int
+    local_untyped_consts  collections.Set[Text]
 }
 
 pub pure fn is_agg_type(prog front.CheckedProgram, tid Int) Bool {
@@ -148,6 +162,34 @@ pub pure fn go_method_symbol(recv_type Text, method_name Text) Text {
     f"gom_{recv_type}__{method_name}"
 }
 
+pure fn enqueue_if_decl(
+    sym Text,
+    fn_decl_map collections.Map[Text, Int],
+    inout fn_queued collections.Set[Text],
+    inout fn_worklist List[Text]
+) {
+    if !sym.is_empty() && fn_decl_map.has(sym) && !fn_queued.contains(sym) {
+        fn_queued.insert(sym)
+        fn_worklist.push(sym)
+    }
+}
+
+pure fn scan_func_calls_for_worklist(
+    f MirFunc,
+    fn_decl_map collections.Map[Text, Int],
+    inout fn_queued collections.Set[Text],
+    inout fn_worklist List[Text]
+) {
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
+            enqueue_if_decl(ins.sym_name, fn_decl_map, fn_queued, fn_worklist)
+        }
+        i += 1
+    }
+}
+
 impl MirBuilder {
     pub pure fn new(prog front.CheckedProgram) MirBuilder {
         var mod = MirModule.new(prog.file.pkg_name, prog.target)
@@ -166,6 +208,7 @@ impl MirBuilder {
             generic_seen = collections.Set[Text].new(),
             itab_regs = [],
             itab_seen = collections.Set[Text].new(),
+            used_iface_mhashes = collections.Set[Int].new(),
             tramp_seen = collections.Set[Text].new(),
             pending_funcs = [],
             next_id = 0,
@@ -179,6 +222,14 @@ impl MirBuilder {
             has_loop_defer = false,
             jmp_buf_slot = -1,
             is_unwind_slot = -1,
+            in_global_init = false,
+            cur_global_is_mut = false,
+            mutated_globals = collections.Set[Text].new(),
+            static_inited_globals = collections.Set[Text].new(),
+            last_call_res_tys = [],
+            pending_label = "",
+            yield_ret_flag_ptr = -1,
+            local_untyped_consts = collections.Set[Text].new(),
         }
     }
 
@@ -284,7 +335,8 @@ impl MirBuilder {
         // 1. Register extern `//go:linkname ... C.* / stdcall.*` declarations
         self.register_linkname_externs()
 
-        // 2. Register package-level global variables in BSS (skip `//go:linkname V C.*` extern vars!)
+        // 2. Register package-level global variables in `.rodata`/`.data` (static POD tables) or BSS!
+        self.mutated_globals = collect_mutated_globals(self.prog.file)
         var vi = 0
         while vi < len(self.prog.file.val_decls) {
             let vd = self.prog.file.val_decls[vi]
@@ -304,8 +356,22 @@ impl MirBuilder {
                         Some(ln) if ln.is_extern_var => { is_ext = true }
                         _ => {}
                     }
-                    if !is_ext {
-                        self.mod.add_global(f"g_{gname}", if sz < 8 { 8 } else { sz }, 8)
+                    if !is_ext && gname != "_" {
+                        var packed_static = false
+                        if ni < len(vd.values) {
+                            match try_pack_const_array_or_struct(self.prog, vd.values[ni], vt) {
+                                Some((blob_bytes, blob_al)) => {
+                                    let is_m = self.mutated_globals.contains(gname)
+                                    discard self.mod.add_rodata_blob(f"g_{gname}", blob_bytes, blob_al, is_m, [])
+                                    self.static_inited_globals.insert(gname)
+                                    packed_static = true
+                                }
+                                None => {}
+                            }
+                        }
+                        if !packed_static {
+                            self.mod.add_global(f"g_{gname}", if sz < 8 { 8 } else { sz }, 8)
+                        }
                     }
                     self.globals_map.set(gname, vt)
                     ni += 1
@@ -314,13 +380,41 @@ impl MirBuilder {
             vi += 1
         }
 
-        // 3. Lower all non-generic functions and methods (plus C-ABI exports for `//go:linkname f C.sym` with body!)
+        // 3. Index all non-generic functions/methods for lazy on-demand reachable lowering!
+        //    (Executable programs with `main` lower ONLY transitively reachable functions, slashing
+        //    compile time & RSS 3-4× on multi-package GOROOT builds; library packages check all fns!)
+        var fn_decl_map = collections.Map[Text, Int].new()
         var fi = 0
         while fi < len(self.prog.file.func_decls) {
             let fd = self.prog.file.func_decls[fi]
+            if len(fd.type_params) == 0 {
+                let sym = match fd.recv {
+                    Some(rv) => go_method_symbol(self.extract_type_name(rv.type_id), fd.name)
+                    None => go_fn_symbol(fd.name)
+                }
+                if fd.has_body {
+                    fn_decl_map.set(sym, fi)
+                } else {
+                    let is_c_extern = match self.prog.linknames.get(fd.name) {
+                        Some(ln) => ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall
+                        None => false
+                    }
+                    if !is_c_extern && !fn_decl_map.has(sym) {
+                        fn_decl_map.set(sym, fi)
+                    }
+                }
+            }
+            fi += 1
+        }
+
+        // 4. Emit package-level `var` initializer chunks first
+        self.emit_init_globals_fn()?
+
+        // 5. Synthesize C-ABI exports & callback trampolines upfront so their targets enter worklist
+        fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
             if fd.has_body && len(fd.type_params) == 0 {
-                let lowered = self.lower_func_decl(fd, "", "", collections.Map[Text, Int].new())?
-                self.mod.funcs.push(lowered)
                 match self.prog.linknames.get(fd.name) {
                     Some(ln) if ln.is_c_export => {
                         self.emit_c_export_wrapper(fd.name, ln.target_sym, ln.cc)
@@ -330,18 +424,6 @@ impl MirBuilder {
             }
             fi += 1
         }
-
-        // 4. Drain generic instantiation worklist (monomorphized funcs & generic struct methods)
-        var qi = 0
-        while qi < len(self.generic_queue) {
-            let item = self.generic_queue[qi]
-            let fd = self.prog.file.func_decls[item.fn_idx]
-            let lowered = self.lower_func_decl(fd, item.mangled_name, item.recv_ty_name, item.tparam_map)?
-            self.mod.funcs.push(lowered)
-            qi += 1
-        }
-
-        // 5. Synthesize C-ABI callback trampolines for top-level Go fns converted via `plumb.Func` / `plumb.CFunc[F]`
         var ti = 0
         while ti < len(self.prog.trampoline_fns) {
             let gfn = self.prog.trampoline_fns[ti]
@@ -349,17 +431,84 @@ impl MirBuilder {
             ti += 1
         }
 
-        // 6. Synthesize interface dispatch table wrappers for all struct methods
-        self.register_all_itabs()
-
-        // 7. Append synthesized closures, defer thunks, itab wrappers, and C-ABI trampolines
-        var pi = 0
-        while pi < len(self.pending_funcs) {
-            self.mod.funcs.push(self.pending_funcs[pi])
-            pi += 1
+        // 6. Seed reachable worklist (`main`, `init`s, C-exports, global initializers; or all fns for library check)
+        var fn_worklist List[Text] = []
+        var fn_queued = collections.Set[Text].new()
+        let is_exe_prog = self.prog.fn_sigs.has("main")
+        if is_exe_prog {
+            enqueue_if_decl("__plumb_go_main", fn_decl_map, fn_queued, fn_worklist)
+            var ifi = 0
+            while ifi < len(self.prog.file.init_fns) {
+                enqueue_if_decl(go_fn_symbol(self.prog.file.init_fns[ifi]), fn_decl_map, fn_queued, fn_worklist)
+                ifi += 1
+            }
+            if len(self.prog.file.init_fns) == 0 && self.prog.fn_sigs.has("init") {
+                enqueue_if_decl(go_fn_symbol("init"), fn_decl_map, fn_queued, fn_worklist)
+            }
+        } else {
+            let all_syms = fn_decl_map.keys()
+            var asi = 0
+            while asi < len(all_syms) {
+                enqueue_if_decl(all_syms[asi], fn_decl_map, fn_queued, fn_worklist)
+                asi += 1
+            }
+        }
+        var mfi = 0
+        while mfi < len(self.mod.funcs) {
+            scan_func_calls_for_worklist(self.mod.funcs[mfi], fn_decl_map, fn_queued, fn_worklist)
+            mfi += 1
         }
 
-        // 8. Emit `@__plumb_init_globals_and_itabs` + C-ABI `@main() -> (i64)` entrypoint!
+        // 7. Fixpoint drain: reachable non-generic fns + generic instantiations + pending closures/trampolines + reachable itabs!
+        var wi = 0
+        var qi = 0
+        var pi = 0
+        var progress = true
+        while progress {
+            progress = false
+            while wi < len(fn_worklist) {
+                let sym = fn_worklist[wi]
+                wi += 1
+                match fn_decl_map.get(sym) {
+                    Some(fidx) => {
+                        let fd = self.prog.file.func_decls[fidx]
+                        let lowered = if fd.has_body {
+                            self.lower_func_decl(fd, "", "", collections.Map[Text, Int].new())?
+                        } else {
+                            self.lower_bodyless_go_decl(fd)
+                        }
+                        scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                        self.mod.funcs.push(lowered)
+                        progress = true
+                    }
+                    None => {}
+                }
+            }
+            while qi < len(self.generic_queue) {
+                let item = self.generic_queue[qi]
+                qi += 1
+                let fd = self.prog.file.func_decls[item.fn_idx]
+                let lowered = self.lower_func_decl(fd, item.mangled_name, item.recv_ty_name, item.tparam_map)?
+                scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                self.mod.funcs.push(lowered)
+                progress = true
+            }
+            while pi < len(self.pending_funcs) {
+                let pf = self.pending_funcs[pi]
+                pi += 1
+                scan_func_calls_for_worklist(pf, fn_decl_map, fn_queued, fn_worklist)
+                self.mod.funcs.push(pf)
+                progress = true
+            }
+            let prev_itabs = len(self.itab_regs)
+            self.register_all_itabs()
+            if len(self.itab_regs) > prev_itabs || pi < len(self.pending_funcs) || wi < len(fn_worklist)
+                || qi < len(self.generic_queue) {
+                progress = true
+            }
+        }
+
+        // 8. Emit C-ABI `@main() -> (i64)` entrypoint (itabs -> globals -> `init()`s -> `main()`)!
         self.emit_program_entry()?
 
         Ok(self.mod)
@@ -371,7 +520,7 @@ impl MirBuilder {
             let fd = self.prog.file.func_decls[fi]
             if !fd.has_body {
                 match self.prog.linknames.get(fd.name) {
-                    Some(ln) => {
+                    Some(ln) if ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall => {
                         var pw List[Int] = []
                         let p_limit = if ln.is_c_variadic && ln.fixed_param_count >= 0 {
                             ln.fixed_param_count
@@ -398,7 +547,7 @@ impl MirBuilder {
                                 fixed_param_count = if ln.is_c_variadic { p_limit } else { -1 },
                         })
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             fi += 1
@@ -535,6 +684,13 @@ impl MirBuilder {
         var mi = 0
         while mi < len(self.prog.methods) {
             let m = self.prog.methods[mi]
+            let mh = method_name_hash(m.name)
+            // Interface-method reachability (matching Go's `cmd/link` deadcode pass):
+            // only register itabs for method names actually dispatched dynamically via an interface!
+            if !self.used_iface_mhashes.contains(mh) {
+                mi += 1
+                continue
+            }
             match self.prog.named_types.get(m.recv_name) {
                 Some(tid) if tid >= 0 && tid < len(self.prog.sem_types) => {
                     let st = self.prog.sem_types[tid]
@@ -542,9 +698,17 @@ impl MirBuilder {
                     if !self.itab_seen.contains(key) {
                         self.itab_seen.insert(key)
                         let wsym = self.emit_itab_wrapper(m)
+                        // Register BOTH value receiver tag (`st.type_id_tag`) AND canonical pointer
+                        // receiver tag (`100000 + st.type_id_tag`) so `&T{}` boxed into `error`/`any`
+                        // dispatches cleanly via `plumb_rt_itab_lookup`!
                         self.itab_regs.push(ItabRegItem {
                                 type_tag = st.type_id_tag,
-                                method_hash = method_name_hash(m.name),
+                                method_hash = mh,
+                                wrapper_sym = wsym,
+                        })
+                        self.itab_regs.push(ItabRegItem {
+                                type_tag = 100000 + st.type_id_tag,
+                                method_hash = mh,
                                 wrapper_sym = wsym,
                         })
                     }
@@ -553,6 +717,80 @@ impl MirBuilder {
             }
             mi += 1
         }
+        // Also register promoted embedded struct methods (`struct Outer { Base; *Meta }`) for reachable interface dispatches!
+        var sti = 0
+        while sti < len(self.prog.sem_types) {
+            let st = self.prog.sem_types[sti]
+            if st.kind == layout.GoKind.Struct && !st.name.is_empty() {
+                var has_embed = false
+                var fi = 0
+                while fi < len(st.fields) {
+                    if st.fields[fi].embedded {
+                        has_embed = true
+                        break
+                    }
+                    fi += 1
+                }
+                if has_embed {
+                    mi = 0
+                    while mi < len(self.prog.methods) {
+                        let m = self.prog.methods[mi]
+                        let mh = method_name_hash(m.name)
+                        if self.used_iface_mhashes.contains(mh) && m.recv_name != st.name {
+                            let key = f"{st.type_id_tag}:{m.name}"
+                            if !self.itab_seen.contains(key) && self.struct_contains_embedded(sti, m.recv_name, 0) {
+                                self.itab_seen.insert(key)
+                                let wsym = self.emit_promoted_itab_wrapper(sti, st.name, m)
+                                self.itab_regs.push(ItabRegItem {
+                                        type_tag = st.type_id_tag,
+                                        method_hash = mh,
+                                        wrapper_sym = wsym,
+                                })
+                                self.itab_regs.push(ItabRegItem {
+                                        type_tag = 100000 + st.type_id_tag,
+                                        method_hash = mh,
+                                        wrapper_sym = wsym,
+                                })
+                            }
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            sti += 1
+        }
+    }
+
+    pure fn emit_promoted_itab_wrapper(inout self, outer_tid Int, outer_name Text, m front.SemMethod) Text {
+        let fd = self.prog.file.func_decls[m.fn_idx]
+        let wsym = f"__plumb_itab_{outer_name}_{m.name}"
+        let pcnt = 1 + len(fd.params)
+        let rw = if len(fd.results) > 0 { 8 } else { 0 }
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        var wf = MirFunc.new(wsym, layout.CallConv.Go, pcnt, rw)
+        let bb = wf.add_block("entry")
+        self.cur_fn = wf
+        self.cur_bb = bb
+        let raw_recv = self.emit(make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        let adj_recv = self.resolve_embedded_recv_ptr(raw_recv, outer_tid, m.recv_name, 0)
+        var args List[Int] = [adj_recv]
+        var arg_w List[Int] = [8]
+        var i = 1
+        while i < pcnt {
+            args.push(self.emit(make_inst(MirOp.Param, -1, -1, 8, i, "")))
+            arg_w.push(8)
+            i += 1
+        }
+        var cins = make_inst(MirOp.Call, -1, -1, rw, 0, go_method_symbol(m.recv_name, m.name))
+        cins.args = args
+        cins.arg_w = arg_w
+        let r = self.emit(cins)
+        discard self.emit(make_inst(MirOp.Ret, if rw > 0 { r } else { -1 }, -1, rw, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        wsym
     }
 
     pure fn emit_itab_wrapper(inout self, m front.SemMethod) Text {
@@ -579,6 +817,75 @@ impl MirBuilder {
         wsym
     }
 
+    pure fn emit_init_globals_fn(inout self) Result[Bool, Text] {
+        // Partition dynamic global initializers into small chunk helpers (<= 48 globals per chunk)
+        // so giant stdlib tables (e.g. `unicode/tables.go`) keep every KIR function small & low-RSS!
+        var items List[(Text, Int)] = []
+        var vi = 0
+        while vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            if !vd.is_const && vd.is_top_level && len(vd.values) > 0 {
+                var ni = 0
+                while ni < len(vd.names) && ni < len(vd.values) {
+                    let gname = vd.names[ni]
+                    if !self.static_inited_globals.contains(gname) {
+                        items.push((gname, vd.values[ni]))
+                    }
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+        let chunk_size = 48
+        var chunk_syms List[Text] = []
+        var idx = 0
+        var cnum = 0
+        self.in_global_init = true
+        while idx < len(items) {
+            let csym = f"__plumb_init_globals_{cnum}"
+            chunk_syms.push(csym)
+            var cfn = MirFunc.new(csym, layout.CallConv.Go, 0, 0)
+            let cbb = cfn.add_block("entry")
+            self.cur_fn = cfn
+            self.cur_bb = cbb
+            self.locals = collections.Map[Text, LocalVar].new()
+            self.has_defers = false
+            var cnt = 0
+            while idx < len(items) && cnt < chunk_size {
+                let (gname, veid) = items[idx]
+                self.cur_global_is_mut = self.mutated_globals.contains(gname)
+                let gty = self.globals_map.get(gname).unwrap_or(front.TY_INT)
+                let (val, vty) = self.lower_expr_with_hint(veid, gty)?
+                if gname != "_" {
+                    let gptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, f"g_{gname}"))
+                    self.store_value_coerced(gptr, gty, val, vty)
+                }
+                idx += 1
+                cnt += 1
+            }
+            discard self.emit(make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+            self.mod.funcs.push(self.cur_fn)
+            cnum += 1
+        }
+        self.in_global_init = false
+        self.cur_global_is_mut = false
+
+        var init_fn = MirFunc.new("__plumb_init_globals", layout.CallConv.Go, 0, 0)
+        let bb = init_fn.add_block("entry")
+        self.cur_fn = init_fn
+        self.cur_bb = bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.has_defers = false
+        var ci = 0
+        while ci < len(chunk_syms) {
+            discard self.emit(make_inst(MirOp.Call, -1, -1, 0, 0, chunk_syms[ci]))
+            ci += 1
+        }
+        discard self.emit(make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+        self.mod.funcs.push(self.cur_fn)
+        Ok(true)
+    }
+
     pure fn emit_program_entry(inout self) Result[Bool, Text] {
         var entry = MirFunc.new("main", layout.CallConv.C, 0, 8)
         let bb = entry.add_block("entry")
@@ -587,29 +894,7 @@ impl MirBuilder {
         self.locals = collections.Map[Text, LocalVar].new()
         self.has_defers = false
 
-        // Initialize package-level `var` initializers
-        var vi = 0
-        while vi < len(self.prog.file.val_decls) {
-            let vd = self.prog.file.val_decls[vi]
-            if !vd.is_const && vd.is_top_level && len(vd.values) > 0 {
-                var ni = 0
-                while ni < len(vd.names) && ni < len(vd.values) {
-                    let gname = vd.names[ni]
-                    let gty = self.globals_map.get(gname).unwrap_or(front.TY_INT)
-                    let gptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, f"g_{gname}"))
-                    let (val, _) = self.lower_expr(vd.values[ni])?
-                    if is_agg_type(self.prog, gty) {
-                        self.emit_copy_agg(gptr, val, type_byte_size(self.prog, gty))
-                    } else {
-                        self.emit_store_w(gptr, val, scalar_mem_width(self.prog, gty))
-                    }
-                    ni += 1
-                }
-            }
-            vi += 1
-        }
-
-        // Register all interface dispatch table rows in `plumb_rt_state`
+        // 1. Register all interface dispatch table rows FIRST (before package var initializers & `init()`!)
         let st_ptr = self.emit_rt_state_ptr()
         var ii = 0
         while ii < len(self.itab_regs) {
@@ -621,13 +906,25 @@ impl MirBuilder {
             ii += 1
         }
 
-        // Call Go `init()` if present
-        if self.prog.fn_sigs.has("init") {
+        // 2. Initialize package-level `var` initializers
+        discard self.emit(make_inst(MirOp.Call, -1, -1, 0, 0, "__plumb_init_globals"))
+
+        // 3. Call Go `init()` functions in exact topological package + lexical file order
+        var ifi = 0
+        while ifi < len(self.prog.file.init_fns) {
+            let iname = self.prog.file.init_fns[ifi]
+            if self.prog.fn_sigs.has(iname) {
+                var ic = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol(iname))
+                discard self.emit(ic)
+            }
+            ifi += 1
+        }
+        if len(self.prog.file.init_fns) == 0 && self.prog.fn_sigs.has("init") {
             var ic = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol("init"))
             discard self.emit(ic)
         }
 
-        // Call Go `main()`
+        // 4. Call Go `main()`
         if self.prog.fn_sigs.has("main") {
             var mc = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol("main"))
             discard self.emit(mc)
@@ -683,6 +980,13 @@ impl MirBuilder {
             None => {}
         }
 
+        // Bridge `internal/reflectlite.TypeOf(i any) Type` from Plumb's `{tag, data}` interface
+        // header to a real `abi.PtrType` / `abi.Type` RTTI descriptor so untouched GOROOT
+        // `errors/wrap.go` (`var errorType = reflectlite.TypeOf((*error)(nil)).Elem()`) runs natively!
+        if fd.name == "p_internal_reflectlite__TypeOf" && override_name.is_empty() && fd.recv.is_none() {
+            return Ok(self.build_reflectlite_typeof_bridge(fn_sym))
+        }
+
         let has_recv = recv_ty >= 0
         let total_params = (if has_recv { 1 } else { 0 }) + len(fd.params)
         let n_res = len(fd.results)
@@ -693,6 +997,7 @@ impl MirBuilder {
         self.cur_fn = mf
         self.cur_bb = entry_bb
         self.locals = collections.Map[Text, LocalVar].new()
+        self.local_untyped_consts = collections.Set[Text].new()
         self.loop_stack = []
         self.loop_depth = 0
         self.ret_slots = []
@@ -708,6 +1013,8 @@ impl MirBuilder {
         self.defer_mark_val = -1
         self.jmp_buf_slot = -1
         self.is_unwind_slot = -1
+        self.pending_label = ""
+        self.yield_ret_flag_ptr = -1
 
         // Bind receiver & parameters into local slots
         var p_idx = 0

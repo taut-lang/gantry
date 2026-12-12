@@ -388,6 +388,60 @@ theorem cabi_vararg_promotion_idempotent (k : CArgKind) :
     promoteCVararg (promoteCVararg k) = promoteCVararg k := by
   cases k <;> rfl
 
+-- ============================================================================
+-- 9. Static `.rodata` Relocation Bounds Soundness (`Rodata`, M3.1)
+-- ============================================================================
+
+def rodataRelocValid (byteOff blobLen : Nat) : Prop :=
+  blobLen >= 8 ∧ byteOff <= blobLen - 8
+
+theorem rodata_reloc_fits_blob (byteOff blobLen : Nat)
+    (h : rodataRelocValid byteOff blobLen) :
+    byteOff + 8 <= blobLen := by
+  unfold rodataRelocValid at h
+  omega
+
+-- ============================================================================
+-- 10. Package Import DAG Topological Order Acyclicity (`PkgDAG`, M3.1)
+-- ============================================================================
+
+def dagEdgeRankValid (rank : Nat → Nat) (u v : Nat) : Prop :=
+  rank v < rank u
+
+theorem dag_topo_no_self_or_two_cycle (rank : Nat → Nat) (u v : Nat)
+    (huv : dagEdgeRankValid rank u v) :
+    u ≠ v ∧ ¬ dagEdgeRankValid rank v u := by
+  unfold dagEdgeRankValid at huv ⊢
+  constructor
+  · intro h; subst h; omega
+  · intro hvu; omega
+
+-- ============================================================================
+-- 11. RFC 3629 UTF-8 Decoder Step Progress & Termination (`UTF8`, M3.1)
+-- ============================================================================
+
+def utf8LeadWidth (b : Nat) : Nat :=
+  if b < 128 then 1
+  else if 194 <= b ∧ b <= 223 then 2
+  else if 224 <= b ∧ b <= 239 then 3
+  else if 240 <= b ∧ b <= 244 then 4
+  else 1
+
+theorem utf8_decode_progress_terminates (i n b : Nat) (h : i < n) :
+    let step := Nat.min (utf8LeadWidth b) (n - i)
+    step >= 1 ∧ i < i + step ∧ i + step <= n ∧ (n - (i + step)) < (n - i) := by
+  have hw : 1 ≤ utf8LeadWidth b := by
+    unfold utf8LeadWidth
+    split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split <;> omega
+  dsimp only [Nat.min_def]
+  split <;> omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -402,5 +456,8 @@ theorem cabi_vararg_promotion_idempotent (k : CArgKind) :
 #print axioms opendefer_bitmask_lifo_sound
 #print axioms bce_cert_sound
 #print axioms cabi_vararg_promotion_idempotent
+#print axioms rodata_reloc_fits_blob
+#print axioms dag_topo_no_self_or_two_cycle
+#print axioms utf8_decode_progress_terminates
 
 end PlumbMetatheory

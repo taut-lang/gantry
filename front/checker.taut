@@ -42,7 +42,9 @@ pub record SemType {
     param_tys    List[Int]
     result_tys   List[Int]
     fields       List[SemField]
-    iface_meths  List[Text]
+    iface_meths     List[Text]
+    iface_meth_rets List[Int]
+    type_arg_tids   List[Int]
     type_layout  layout.TypeLayout
     type_id_tag  Int // unique runtime type id for interfaces / type assertions
 }
@@ -191,13 +193,15 @@ impl CheckedProgram {
 }
 
 record Checker {
-    prog           CheckedProgram
-    type_decl_map  collections.Map[Text, Int]
-    type_param_env collections.Map[Text, Int]
-    local_env      collections.Map[Text, Int]
-    capturing_vars collections.Set[Text] // local vars currently holding capturing closures
-    next_type_tag  Int
-    next_clos_id   Int
+    prog                CheckedProgram
+    type_decl_map       collections.Map[Text, Int]
+    resolved_type_decls collections.Set[Text]
+    resolving_type_decls collections.Set[Text]
+    type_param_env      collections.Map[Text, Int]
+    local_env           collections.Map[Text, Int]
+    capturing_vars      collections.Set[Text] // local vars currently holding capturing closures
+    next_type_tag       Int
+    next_clos_id        Int
 }
 
 pure fn make_sem_type(kind layout.GoKind, name Text, lay layout.TypeLayout, tag Int) SemType {
@@ -212,6 +216,8 @@ pure fn make_sem_type(kind layout.GoKind, name Text, lay layout.TypeLayout, tag 
         result_tys = [],
         fields = [],
         iface_meths = [],
+        iface_meth_rets = [],
+        type_arg_tids = [],
         type_layout = lay,
         type_id_tag = tag,
     }
@@ -253,10 +259,22 @@ impl Checker {
         }
         named.set("byte", TY_UINT8)
         named.set("rune", TY_INT32)
-        named.set("error", TY_ANY)
+        // Register predeclared `error` interface (`type error interface { Error() string }`)
+        var err_st = make_sem_type(
+            layout.GoKind.Interface,
+            "error",
+            layout.TypeLayout.go_interface(target),
+            19,
+        )
+        err_st.iface_meths = ["Error"]
+        err_st.iface_meth_rets = [TY_STRING]
+        let err_tid = len(sem_types)
+        sem_types.push(err_st)
+        named.set("error", err_tid)
         named.set("comparable", TY_ANY)
 
         // Identify known imports (`github.com/taut-lang/plumb`, `unsafe`, `structs`, `fmt`)
+        // Never allow blank `_` imports to overwrite a real package alias!
         var plumb_alias = ""
         var unsafe_alias = ""
         var structs_alias = ""
@@ -264,14 +282,16 @@ impl Checker {
         var ii = 0
         while ii < len(file.imports) {
             let imp = file.imports[ii]
-            if imp.path == "github.com/taut-lang/plumb" {
-                plumb_alias = imp.alias
-            } else if imp.path == "unsafe" {
-                unsafe_alias = imp.alias
-            } else if imp.path == "structs" {
-                structs_alias = imp.alias
-            } else if imp.path == "fmt" {
-                fmt_alias = imp.alias
+            if imp.alias != "_" {
+                if imp.path == "github.com/taut-lang/plumb" {
+                    plumb_alias = imp.alias
+                } else if imp.path == "unsafe" {
+                    unsafe_alias = imp.alias
+                } else if imp.path == "structs" {
+                    structs_alias = imp.alias
+                } else if imp.path == "fmt" {
+                    fmt_alias = imp.alias
+                }
             }
             ii += 1
         }
@@ -305,6 +325,8 @@ impl Checker {
         Checker {
             prog,
             type_decl_map = td_map,
+            resolved_type_decls = collections.Set[Text].new(),
+            resolving_type_decls = collections.Set[Text].new(),
             type_param_env = collections.Map[Text, Int].new(),
             local_env = collections.Map[Text, Int].new(),
             capturing_vars = collections.Set[Text].new(),
@@ -339,12 +361,29 @@ impl Checker {
         self.eval_top_consts()?
 
         // 3. Resolve all non-generic named types & type aliases (including `plumb.CFunc[F]`)
+        // Pre-allocate placeholder slots FIRST so mutually-recursive & self-recursive pointer
+        // structs (`sync`, `internal/abi`, `container/list`) resolve cleanly, AND resolve
+        // forward value references (e.g. `CaseRange.Delta d` where `type d [3]rune` is declared later)
+        // on demand in exact topological order!
         var ti = 0
         while ti < len(self.prog.file.type_decls) {
             let td = self.prog.file.type_decls[ti]
+            if len(td.type_params) == 0 && !self.prog.named_types.has(td.name) {
+                let ph = self.add_sem_type(make_sem_type(
+                        layout.GoKind.Struct,
+                        td.name,
+                        layout.TypeLayout.empty(),
+                        self.alloc_tag(),
+                ))
+                self.prog.named_types.set(td.name, ph)
+            }
+            ti += 1
+        }
+        ti = 0
+        while ti < len(self.prog.file.type_decls) {
+            let td = self.prog.file.type_decls[ti]
             if len(td.type_params) == 0 {
-                let resolved = self.resolve_type_node(td.type_id, td.name)?
-                self.prog.named_types.set(td.name, resolved)
+                discard self.resolve_named_type_decl(ti)?
             }
             ti += 1
         }
@@ -464,49 +503,66 @@ impl Checker {
     }
 
     pure fn eval_top_consts(inout self) Result[Bool, Text] {
-        var iota_val = 0
-        var prev_vals List[Int] = []
-        var prev_line = -100
-        var i = 0
-        while i < len(self.prog.file.val_decls) {
-            let vd = self.prog.file.val_decls[i]
-            if !vd.is_const {
-                i += 1
-                continue
-            }
-            // Reset iota when starting a new const block or non-contiguous single const
-            if len(vd.values) > 0 {
-                if vd.line > prev_line + 4 && len(prev_vals) > 0 {
-                    // Check if previous line gap suggests a new const block
-                    if self.expr_mentions_iota(vd.values[0]) {
-                        iota_val = 0
-                    }
+        // Run 2 passes so cross-file forward const references resolve regardless of file order
+        var pass = 0
+        while pass < 2 {
+            var iota_val = 0
+            var prev_vals List[Int] = []
+            var i = 0
+            while i < len(self.prog.file.val_decls) {
+                let vd = self.prog.file.val_decls[i]
+                if !vd.is_const || !vd.is_top_level {
+                    i += 1
+                    continue
                 }
-                prev_vals = vd.values
-            }
-            let active_vals = if len(vd.values) > 0 { vd.values } else { prev_vals }
-            var ni = 0
-            while ni < len(vd.names) {
-                let nm = vd.names[ni]
-                if nm != "_" && ni < len(active_vals) {
-                    let ev = active_vals[ni]
-                    match self.eval_const_int(ev, iota_val) {
-                        Some(v) => self.prog.const_ints.set(nm, v)
-                        None => {
-                            let en = self.prog.file.exprs[ev]
-                            if en.kind == ExprKind.StringLit {
-                                self.prog.const_strs.set(nm, en.text)
+                // Go Spec exact `iota` reset at the start of every `const` declaration/group!
+                if vd.const_group_start {
+                    iota_val = 0
+                    prev_vals = []
+                }
+                if len(vd.values) > 0 {
+                    prev_vals = vd.values
+                }
+                let active_vals = if len(vd.values) > 0 { vd.values } else { prev_vals }
+                var ni = 0
+                while ni < len(vd.names) {
+                    let nm = vd.names[ni]
+                    if nm != "_" && ni < len(active_vals) {
+                        let ev = active_vals[ni]
+                        match self.eval_const_int(ev, iota_val) {
+                            Some(v) => self.prog.const_ints.set(nm, v)
+                            None => {
+                                match self.eval_const_str(ev) {
+                                    Some(s) => self.prog.const_strs.set(nm, s)
+                                    None => {}
+                                }
                             }
                         }
                     }
+                    ni += 1
                 }
-                ni += 1
+                iota_val += 1
+                i += 1
             }
-            iota_val += 1
-            prev_line = vd.line
-            i += 1
+            pass += 1
         }
         Ok(true)
+    }
+
+    pure fn eval_const_str(self, eid Int) Option[Text] {
+        if eid < 0 || eid >= len(self.prog.file.exprs) { return None }
+        let e = self.prog.file.exprs[eid]
+        match e.kind {
+            ExprKind.StringLit => Some(e.text)
+            ExprKind.Ident => self.prog.const_strs.get(e.text)
+            ExprKind.Paren => self.eval_const_str(e.lhs)
+            ExprKind.Binary if e.op == TokKind.Plus => {
+                let a = self.eval_const_str(e.lhs)?
+                let b = self.eval_const_str(e.rhs)?
+                Some(f"{a}{b}")
+            }
+            _ => None
+        }
     }
 
     pure fn expr_mentions_iota(self, eid Int) Bool {
@@ -549,8 +605,8 @@ impl Checker {
                     TokKind.Star => Some(a.wrapping_mul(b))
                     TokKind.Slash => if b != 0 { Some(a / b) } else { None }
                     TokKind.Percent => if b != 0 { Some(a % b) } else { None }
-                    TokKind.Shl => Some(a << (b & 63))
-                    TokKind.Shr => Some(a >> (b & 63))
+                    TokKind.Shl => Some(if b >= 64 || b < 0 { 0 } else { a << b })
+                    TokKind.Shr => Some(if b >= 64 || b < 0 { 0 } else { ((a as UInt64) >> (b as UInt64)) as Int })
                     TokKind.Amp => Some(a & b)
                     TokKind.Pipe => Some(a | b)
                     TokKind.Caret => Some(a ^ b)
@@ -578,6 +634,38 @@ impl Checker {
         }
     }
 
+    pure fn resolve_named_type_decl(inout self, td_idx Int) Result[Int, Text] {
+        let td = self.prog.file.type_decls[td_idx]
+        let ph = match self.prog.named_types.get(td.name) {
+            Some(id) => id
+            None => {
+                let nid = self.add_sem_type(make_sem_type(
+                        layout.GoKind.Struct,
+                        td.name,
+                        layout.TypeLayout.empty(),
+                        self.alloc_tag(),
+                ))
+                self.prog.named_types.set(td.name, nid)
+                nid
+            }
+        }
+        if self.resolved_type_decls.contains(td.name) || self.resolving_type_decls.contains(td.name) {
+            return Ok(ph)
+        }
+        self.resolving_type_decls.insert(td.name)
+        let resolved = self.resolve_type_node(td.type_id, td.name)?
+        if ph >= 0 && ph < len(self.prog.sem_types) && resolved >= 0 && resolved < len(self.prog.sem_types) {
+            var st = self.prog.sem_types[resolved]
+            if !td.is_alias {
+                st.name = td.name
+            }
+            st.type_id_tag = self.prog.sem_types[ph].type_id_tag
+            self.prog.sem_types[ph] = st
+        }
+        self.resolved_type_decls.insert(td.name)
+        Ok(ph)
+    }
+
     // =========================================================================
     // Type Resolution (including `plumb.CFunc[F]` / `StdcallFunc[F]` & Generics!)
     // =========================================================================
@@ -590,10 +678,11 @@ impl Checker {
             TypeNodeKind.Ident => {
                 // Qualified `unsafe.Pointer`, `structs.HostLayout`
                 if !tn.pkg_name.is_empty() {
-                    if tn.pkg_name == self.prog.unsafe_pkg_alias && tn.name == "Pointer" {
+                    if (tn.pkg_name == "unsafe" || tn.pkg_name == self.prog.unsafe_pkg_alias) && tn.name == "Pointer" {
                         return Ok(TY_UNSAFE_PTR)
                     }
-                    if tn.pkg_name == self.prog.structs_pkg_alias && tn.name == "HostLayout" {
+                    if (tn.pkg_name == "structs" || tn.pkg_name == self.prog.structs_pkg_alias)
+                        && tn.name == "HostLayout" {
                         var st = make_sem_type(
                             layout.GoKind.Struct,
                             "structs.HostLayout",
@@ -610,39 +699,48 @@ impl Checker {
                     Some(sub_tid) => { return Ok(sub_tid) }
                     None => {}
                 }
+                // On-demand topological resolution for forward-referenced non-generic value types!
+                match self.type_decl_map.get(tn.name) {
+                    Some(td_idx) if len(self.prog.file.type_decls[td_idx].type_params) == 0
+                        && !self.resolved_type_decls.contains(tn.name)
+                        && !self.resolving_type_decls.contains(tn.name) => {
+                        return self.resolve_named_type_decl(td_idx)
+                    }
+                    _ => {}
+                }
                 match self.prog.named_types.get(tn.name) {
                     Some(tid) => { return Ok(tid) }
-                    None => {}
-                }
-                // Lazy forward resolution for named type decls
-                match self.type_decl_map.get(tn.name) {
-                    Some(td_idx) => {
-                        let td = self.prog.file.type_decls[td_idx]
-                        if len(td.type_params) == 0 {
-                            // Reserve slot first to handle recursive pointer structs
-                            let placeholder = self.add_sem_type(make_sem_type(
-                                    layout.GoKind.Struct,
-                                    td.name,
-                                    layout.TypeLayout.empty(),
-                                    self.alloc_tag(),
-                            ))
-                            self.prog.named_types.set(td.name, placeholder)
-                            let real_tid = self.resolve_type_node(td.type_id, td.name)?
-                            self.prog.sem_types[placeholder] = self.prog.sem_types[real_tid]
-                            return Ok(placeholder)
-                        }
-                    }
                     None => {}
                 }
                 Ok(TY_INT)
             }
             TypeNodeKind.Pointer => {
-                let elem = self.resolve_type_node(tn.elem_ty, "")?
+                // Pointer layout (8B) never depends on pointee size; grab pre-allocated placeholder
+                // directly for declared named pointees to prevent cycles across `struct A { p *B }; struct B { a A }`!
+                var elem = -1
+                if tn.elem_ty >= 0 && tn.elem_ty < len(self.prog.file.types) {
+                    let etn = self.prog.file.types[tn.elem_ty]
+                    if etn.kind == TypeNodeKind.Ident && etn.pkg_name.is_empty()
+                        && !self.type_param_env.has(etn.name) {
+                        match self.prog.named_types.get(etn.name) {
+                            Some(tid) => { elem = tid }
+                            None => {}
+                        }
+                    }
+                }
+                if elem < 0 {
+                    elem = self.resolve_type_node(tn.elem_ty, "")?
+                }
+                let etag = if elem >= 0 && elem < len(self.prog.sem_types) {
+                    self.prog.sem_types[elem].type_id_tag
+                } else {
+                    self.alloc_tag()
+                }
                 var st = make_sem_type(
                     layout.GoKind.Pointer,
                     "",
                     layout.TypeLayout.pointer(self.prog.target),
-                    self.alloc_tag()
+                    100000 + etag
                 )
                 st.elem_ty = elem
                 Ok(self.add_sem_type(st))
@@ -762,9 +860,16 @@ impl Checker {
             }
             TypeNodeKind.Interface => {
                 var mnames List[Text] = []
+                var mrets List[Int] = []
                 var mi = 0
                 while mi < len(tn.methods) {
-                    mnames.push(tn.methods[mi].name)
+                    let meth = tn.methods[mi]
+                    mnames.push(meth.name)
+                    if len(meth.results) > 0 {
+                        mrets.push(self.resolve_type_node(meth.results[0].type_id, "")?)
+                    } else {
+                        mrets.push(TY_VOID)
+                    }
                     mi += 1
                 }
                 var st = make_sem_type(
@@ -774,6 +879,7 @@ impl Checker {
                     self.alloc_tag(),
                 )
                 st.iface_meths = mnames
+                st.iface_meth_rets = mrets
                 Ok(self.add_sem_type(st))
             }
             TypeNodeKind.GenericInst => {
@@ -820,10 +926,31 @@ impl Checker {
                         } else {
                             nominal_name
                         }
+                        match self.prog.named_types.get(inst_name) {
+                            Some(existing) => {
+                                self.type_param_env = saved_env
+                                return Ok(existing)
+                            }
+                            None => {}
+                        }
+                        // Reserve placeholder before recursing to handle self-recursive generic structs
+                        // (e.g. `sync/atomic.Pointer[entry[K, V]]`) with zero stack overflow!
+                        let ph = self.add_sem_type(make_sem_type(
+                                layout.GoKind.Struct,
+                                inst_name,
+                                layout.TypeLayout.empty(),
+                                self.alloc_tag(),
+                        ))
+                        self.prog.named_types.set(inst_name, ph)
                         let inst_tid = self.resolve_type_node(td.type_id, inst_name)?
                         self.type_param_env = saved_env
-                        self.prog.named_types.set(inst_name, inst_tid)
-                        return Ok(inst_tid)
+                        if inst_tid >= 0 && inst_tid < len(self.prog.sem_types) {
+                            var st = self.prog.sem_types[inst_tid]
+                            st.type_id_tag = self.prog.sem_types[ph].type_id_tag
+                            st.type_arg_tids = resolved_args
+                            self.prog.sem_types[ph] = st
+                        }
+                        return Ok(ph)
                     }
                     None => {}
                 }
@@ -889,6 +1016,7 @@ impl Checker {
         st.param_tys = ptys
         st.result_tys = rtys
         st.cc = cc
+        st.array_len = if is_variadic { 1 } else { 0 }
         Ok(self.add_sem_type(st))
     }
 

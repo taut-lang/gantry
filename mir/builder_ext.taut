@@ -1,0 +1,1332 @@
+// mir/builder_ext.taut — Go 1.24-1.27 Method Values/Expressions, Range-Over-Func & Generic Inference
+//
+// Clean modular extension of `MirBuilder` (package `mir`) keeping every `.taut` file <= 1,500 LOC:
+//   1. Embedded receiver path resolution (value & pointer embedded structs + prefixed subpackage types)
+//   2. Method Values (`x.M` -> 2-word closure `{thunk, env}`) for concrete & interface receivers
+//   3. Method Expressions (`T.M`, `(*T).M` -> 2-word closure `{thunk, 0}`)
+//   4. Go 1.23+ `range`-over-func (`for [k[, v]] := range seq`) with synchronous zero-heap stack env,
+//      `break`, `continue`, `return` propagation, and full outer-local mutation
+//   5. Compound Generic Type Inference + Go 1.24 Constraint Type-Element Inference (`S ~[]E` -> `E`)
+
+import std.collections
+import std.text
+import layout
+import front
+import front.{ExprKind, StmtKind, TokKind}
+
+impl MirBuilder {
+    // =========================================================================
+    // 1. Embedded Receiver Resolution (Value & Pointer Embedded Structs)
+    // =========================================================================
+    /// Computes the effective receiver pointer when calling a method declared on
+    /// `target_recv_name` through a value/pointer of `struct_ty` (handles value embeds,
+    /// pointer embeds `*Inner`, and multi-level / subpackage-prefixed embedded structs).
+    pure fn resolve_embedded_recv_ptr(
+        inout self,
+        recv_ptr Int,
+        struct_ty Int,
+        target_recv_name Text,
+        depth Int
+    ) Int {
+        if depth > 6 || struct_ty < 0 || struct_ty >= len(self.prog.sem_types) {
+            return recv_ptr
+        }
+        var cur_ptr = recv_ptr
+        var st = self.prog.sem_types[struct_ty]
+        if st.kind == layout.GoKind.Pointer && st.elem_ty >= 0 && st.elem_ty < len(self.prog.sem_types) {
+            st = self.prog.sem_types[st.elem_ty]
+        }
+        if st.name == target_recv_name || st.kind != layout.GoKind.Struct {
+            return cur_ptr
+        }
+        var fi = 0
+        while fi < len(st.fields) {
+            let f = st.fields[fi]
+            if f.embedded && f.type_id >= 0 && f.type_id < len(self.prog.sem_types) {
+                let fst = self.prog.sem_types[f.type_id]
+                let faddr = self.emit_ptr_add_imm(cur_ptr, f.offset)
+                if fst.kind == layout.GoKind.Pointer && fst.elem_ty >= 0 && fst.elem_ty < len(self.prog.sem_types) {
+                    let est = self.prog.sem_types[fst.elem_ty]
+                    if est.name == target_recv_name {
+                        return self.emit_load_w(faddr, 8, 0)
+                    }
+                    match self.prog.find_method(est.name, "") {
+                        _ => {}
+                    }
+                    // Check deeper embed through pointer field
+                    if self.struct_contains_embedded(fst.elem_ty, target_recv_name, depth + 1) {
+                        let dptr = self.emit_load_w(faddr, 8, 0)
+                        return self.resolve_embedded_recv_ptr(dptr, fst.elem_ty, target_recv_name, depth + 1)
+                    }
+                } else {
+                    if fst.name == target_recv_name {
+                        return faddr
+                    }
+                    if self.struct_contains_embedded(f.type_id, target_recv_name, depth + 1) {
+                        return self.resolve_embedded_recv_ptr(faddr, f.type_id, target_recv_name, depth + 1)
+                    }
+                }
+            }
+            fi += 1
+        }
+        recv_ptr
+    }
+
+    pure fn struct_contains_embedded(self, struct_ty Int, target_name Text, depth Int) Bool {
+        if depth > 6 || struct_ty < 0 || struct_ty >= len(self.prog.sem_types) {
+            return false
+        }
+        let st = self.prog.sem_types[struct_ty]
+        if st.name == target_name {
+            return true
+        }
+        if st.kind != layout.GoKind.Struct {
+            return false
+        }
+        var fi = 0
+        while fi < len(st.fields) {
+            let f = st.fields[fi]
+            if f.embedded && f.type_id >= 0 && f.type_id < len(self.prog.sem_types) {
+                let fst = self.prog.sem_types[f.type_id]
+                let next_tid = if fst.kind == layout.GoKind.Pointer
+                    && fst.elem_ty >= 0 { fst.elem_ty } else { f.type_id }
+                if self.struct_contains_embedded(next_tid, target_name, depth + 1) {
+                    return true
+                }
+            }
+            fi += 1
+        }
+        false
+    }
+
+    // =========================================================================
+    // 2. Method Expressions (`T.M`, `(*T).M`) & Method Values (`x.M`)
+    // =========================================================================
+    pure fn make_go_func_sem_ty(inout self, ptys List[Int], rtys List[Int]) Int {
+        let id = len(self.prog.sem_types)
+        self.prog.sem_types.push(front.SemType {
+                kind = layout.GoKind.Func,
+                name = "",
+                elem_ty = -1,
+                key_ty = -1,
+                array_len = 0,
+                cc = layout.CallConv.Go,
+                param_tys = ptys,
+                result_tys = rtys,
+                fields = [],
+                iface_meths = [],
+                iface_meth_rets = [],
+                type_arg_tids = [],
+                type_layout = layout.TypeLayout.func_value(layout.CallConv.Go, self.prog.target),
+                type_id_tag = 500 + id,
+        })
+        id
+    }
+
+    /// Lowers a Method Expression `T.M` or `(*T).M` into a 2-word non-capturing Go closure `{thunk, 0}`
+    /// whose thunk signature is `(env, recv, args...) -> ret`.
+    pure fn try_lower_method_expr(inout self, e front.ExprNode) Result[Option[(Int, Int)], Text] {
+        if e.lhs < 0 || e.lhs >= len(self.prog.file.exprs) {
+            return Ok(None)
+        }
+        let lhs = self.prog.file.exprs[e.lhs]
+        var tname = ""
+        var is_ptr_expr = false
+        if lhs.kind == ExprKind.Ident && !self.locals.has(lhs.text) && !self.globals_map.has(lhs.text) {
+            if self.prog.named_types.has(lhs.text) {
+                tname = lhs.text
+            }
+        } else if lhs.kind == ExprKind.Paren && lhs.lhs >= 0 && lhs.lhs < len(self.prog.file.exprs) {
+            let inner = self.prog.file.exprs[lhs.lhs]
+            if inner.kind == ExprKind.Star && inner.lhs >= 0 && inner.lhs < len(self.prog.file.exprs) {
+                let target = self.prog.file.exprs[inner.lhs]
+                if target.kind == ExprKind.Ident && self.prog.named_types.has(target.text) {
+                    tname = target.text
+                    is_ptr_expr = true
+                }
+            }
+        } else if lhs.kind == ExprKind.TypeExpr && lhs.type_id >= 0 {
+            let rtid = self.resolve_ast_type(lhs.type_id)
+            let rst = self.prog.sem_types[rtid]
+            if rst.kind == layout.GoKind.Pointer && rst.elem_ty >= 0 {
+                tname = self.prog.sem_types[rst.elem_ty].name
+                is_ptr_expr = true
+            } else {
+                tname = rst.name
+            }
+        }
+        if tname.is_empty() {
+            return Ok(None)
+        }
+        match self.prog.find_method(tname, e.text) {
+            Some(m) => {
+                let fd = self.prog.file.func_decls[m.fn_idx]
+                let recv_base_tid = self.prog.named_types.get(tname).unwrap_or(front.TY_INT)
+                let recv_param_tid = if is_ptr_expr { self.make_ptr_sem_ty(recv_base_tid) } else { recv_base_tid }
+                var ptys List[Int] = [recv_param_tid]
+                var pi = 0
+                while pi < len(fd.params) {
+                    ptys.push(self.resolve_ast_type(fd.params[pi].type_id))
+                    pi += 1
+                }
+                var rtys List[Int] = []
+                var ri = 0
+                while ri < len(fd.results) {
+                    rtys.push(self.resolve_ast_type(fd.results[ri].type_id))
+                    ri += 1
+                }
+                let fty = self.make_go_func_sem_ty(ptys, rtys)
+                let tsym = f"__plumb_mexpr_{m.recv_name}_{m.name}_{self.fresh_id()}"
+                let rw = if len(rtys) > 0 { 8 } else { 0 }
+                // Closure thunk takes `(env, recv, param0, ...)`
+                var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + len(ptys), rw)
+                let bb = tf.add_block("entry")
+                var cargs List[Int] = []
+                var cw List[Int] = []
+                var ai = 0
+                while ai < len(ptys) {
+                    let pv = tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, ai + 1, ""))
+                    cargs.push(pv)
+                    cw.push(8)
+                    ai += 1
+                }
+                var ci = make_inst(MirOp.Call, -1, -1, rw, 0, go_method_symbol(m.recv_name, m.name))
+                ci.args = cargs
+                ci.arg_w = cw
+                let rv = tf.emit(bb, ci)
+                if rw == 0 {
+                    discard tf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+                } else {
+                    discard tf.emit(bb, make_inst(MirOp.Ret, rv, -1, 8, 0, ""))
+                }
+                self.pending_funcs.push(tf)
+                let clos = self.emit_alloca(16, 8)
+                let fn_addr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym))
+                self.emit_store_w(clos, fn_addr, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(clos, 8), self.emit_const(0), 8)
+                Ok(Some((clos, fty)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    /// Lowers a Method Value `x.M` (bound to receiver `base_val` of type `base_ty`) into a 2-word
+    /// Go closure `{thunk_code_ptr, env_ptr}`! Supports concrete struct/scalar/embedded receivers
+    /// AND interface receivers (dynamic dispatch via `plumb_rt_itab_lookup`)!
+    pure fn try_lower_method_value(
+        inout self,
+        base_val Int,
+        base_ty Int,
+        mname Text
+    ) Result[Option[(Int, Int)], Text] {
+        if base_ty < 0 || base_ty >= len(self.prog.sem_types) {
+            return Ok(None)
+        }
+        let bst = self.prog.sem_types[base_ty]
+
+        // Case A: Interface receiver method value (`r.Read`, `err.Error`)
+        if bst.kind == layout.GoKind.Interface {
+            var ret_ty = -1
+            var imi = 0
+            while imi < len(bst.iface_meths) && imi < len(bst.iface_meth_rets) {
+                if bst.iface_meths[imi] == mname {
+                    ret_ty = bst.iface_meth_rets[imi]
+                    break
+                }
+                imi += 1
+            }
+            if ret_ty < 0 {
+                // Check if any method with this name exists in program
+                var found_any = false
+                var mi = 0
+                while mi < len(self.prog.methods) {
+                    if self.prog.methods[mi].name == mname {
+                        found_any = true
+                        break
+                    }
+                    mi += 1
+                }
+                if !found_any {
+                    return Ok(None)
+                }
+                ret_ty = self.infer_iface_method_ret(mname)
+            }
+            // Infer parameter count from matching method
+            var n_params = 0
+            var ptys List[Int] = []
+            var mi = 0
+            while mi < len(self.prog.methods) {
+                if self.prog.methods[mi].name == mname {
+                    let mfd = self.prog.file.func_decls[self.prog.methods[mi].fn_idx]
+                    n_params = len(mfd.params)
+                    var pi = 0
+                    while pi < n_params {
+                        ptys.push(self.resolve_ast_type(mfd.params[pi].type_id))
+                        pi += 1
+                    }
+                    break
+                }
+                mi += 1
+            }
+            var rtys List[Int] = []
+            if ret_ty != front.TY_VOID {
+                rtys.push(ret_ty)
+            }
+            let fty = self.make_go_func_sem_ty(ptys, rtys)
+            let env_ptr = self.emit_heap_alloc(16)
+            let dyn_tag = self.emit_load_w(base_val, 8, 0)
+            let dyn_data = self.emit_load_w(self.emit_ptr_add_imm(base_val, 8), 8, 0)
+            self.emit_store_w(env_ptr, dyn_tag, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(env_ptr, 8), dyn_data, 8)
+
+            let tsym = f"__plumb_imval_{mname}_{self.fresh_id()}"
+            let rw = if len(rtys) > 0 { 8 } else { 0 }
+            var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + n_params, rw)
+            let bb = tf.add_block("entry")
+            let env_p = tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+            let t_tag = tf.emit(bb, make_inst(MirOp.Load, env_p, -1, 8, 0, ""))
+            let d_off = tf.emit(bb, make_inst(MirOp.PtrAddImm, env_p, -1, 0, 8, ""))
+            let t_data = tf.emit(bb, make_inst(MirOp.Load, d_off, -1, 8, 0, ""))
+            let st_p = tf.emit(bb, make_inst(MirOp.SymAddr, -1, -1, 0, 0, RT_STATE_SYM))
+            let mh = method_name_hash(mname)
+            self.used_iface_mhashes.insert(mh)
+            let c_mh = tf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, mh, ""))
+            self.mod.ensure_extern(MirExternFn {
+                    name = "plumb_rt_itab_lookup",
+                    cc = layout.CallConv.C,
+                    param_w = [8, 8, 8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            var lk = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_itab_lookup")
+            lk.args = [st_p, t_tag, c_mh]
+            lk.arg_w = [8, 8, 8]
+            let fn_p = tf.emit(bb, lk)
+            var cargs List[Int] = [t_data]
+            var cw List[Int] = [8]
+            var ai = 0
+            while ai < n_params {
+                cargs.push(tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, ai + 1, "")))
+                cw.push(8)
+                ai += 1
+            }
+            var ci = make_inst(MirOp.CallIndirect, fn_p, -1, rw, 0, "")
+            ci.args = cargs
+            ci.arg_w = cw
+            let rv = tf.emit(bb, ci)
+            if rw == 0 {
+                discard tf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+            } else {
+                discard tf.emit(bb, make_inst(MirOp.Ret, rv, -1, 8, 0, ""))
+            }
+            self.pending_funcs.push(tf)
+            let clos = self.emit_alloca(16, 8)
+            self.emit_store_w(clos, self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym)), 8)
+            self.emit_store_w(self.emit_ptr_add_imm(clos, 8), env_ptr, 8)
+            return Ok(Some((clos, fty)))
+        }
+
+        // Case B: Concrete type (pointer or value) with direct or promoted embedded method!
+        let struct_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty >= 0 { bst.elem_ty } else { base_ty }
+        let sname = self.prog.sem_types[struct_ty].name
+        match self.prog.find_method(sname, mname) {
+            Some(m) => {
+                let fd = self.prog.file.func_decls[m.fn_idx]
+                let eff_recv = if m.recv_name != sname {
+                    self.resolve_embedded_recv_ptr(base_val, struct_ty, m.recv_name, 0)
+                } else if !m.ptr_recv && is_agg_type(self.prog, struct_ty) {
+                    // Snapshot value receiver copy onto heap so closure outlives current stack frame!
+                    let sz = type_byte_size(self.prog, struct_ty)
+                    let h = self.emit_heap_alloc(sz)
+                    self.emit_copy_agg(h, base_val, sz)
+                    h
+                } else {
+                    base_val
+                }
+                let env_ptr = self.emit_heap_alloc(8)
+                self.emit_store_w(env_ptr, eff_recv, 8)
+
+                var ptys List[Int] = []
+                var pi = 0
+                while pi < len(fd.params) {
+                    ptys.push(self.resolve_ast_type(fd.params[pi].type_id))
+                    pi += 1
+                }
+                var rtys List[Int] = []
+                var ri = 0
+                while ri < len(fd.results) {
+                    rtys.push(self.resolve_ast_type(fd.results[ri].type_id))
+                    ri += 1
+                }
+                let fty = self.make_go_func_sem_ty(ptys, rtys)
+                let tsym = f"__plumb_mval_{m.recv_name}_{m.name}_{self.fresh_id()}"
+                let rw = if len(rtys) > 0 { 8 } else { 0 }
+                var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + len(ptys), rw)
+                let bb = tf.add_block("entry")
+                let env_p = tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+                let bound_recv = tf.emit(bb, make_inst(MirOp.Load, env_p, -1, 8, 0, ""))
+                var cargs List[Int] = [bound_recv]
+                var cw List[Int] = [8]
+                var ai = 0
+                while ai < len(ptys) {
+                    cargs.push(tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, ai + 1, "")))
+                    cw.push(8)
+                    ai += 1
+                }
+                var ci = make_inst(MirOp.Call, -1, -1, rw, 0, go_method_symbol(m.recv_name, m.name))
+                ci.args = cargs
+                ci.arg_w = cw
+                let rv = tf.emit(bb, ci)
+                if rw == 0 {
+                    discard tf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+                } else {
+                    discard tf.emit(bb, make_inst(MirOp.Ret, rv, -1, 8, 0, ""))
+                }
+                self.pending_funcs.push(tf)
+                let clos = self.emit_alloca(16, 8)
+                self.emit_store_w(clos, self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym)), 8)
+                self.emit_store_w(self.emit_ptr_add_imm(clos, 8), env_ptr, 8)
+                Ok(Some((clos, fty)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    // =========================================================================
+    // 3. Compound Generic Type Inference + Go 1.24 Constraint Inference (`S ~[]E`)
+    // =========================================================================
+    pure fn unify_type_param_pattern(
+        self,
+        pat_tn_id Int,
+        arg_tid Int,
+        tparam_names collections.Set[Text],
+        inout bound collections.Map[Text, Int]
+    ) {
+        if pat_tn_id < 0 || pat_tn_id >= len(self.prog.file.types) { return }
+        if arg_tid < 0 || arg_tid >= len(self.prog.sem_types) { return }
+        let ptn = self.prog.file.types[pat_tn_id]
+        let ast = self.prog.sem_types[arg_tid]
+        match ptn.kind {
+            front.TypeNodeKind.Ident => {
+                if ptn.pkg_name.is_empty() && tparam_names.contains(ptn.name) && !bound.has(ptn.name) {
+                    bound.set(ptn.name, arg_tid)
+                }
+            }
+            front.TypeNodeKind.Slice => {
+                if ast.kind == layout.GoKind.Slice && ast.elem_ty >= 0 {
+                    self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                }
+            }
+            front.TypeNodeKind.Ellipsis => {
+                if ast.kind == layout.GoKind.Slice && ast.elem_ty >= 0 {
+                    self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                } else {
+                    self.unify_type_param_pattern(ptn.elem_ty, arg_tid, tparam_names, bound)
+                }
+            }
+            front.TypeNodeKind.Pointer => {
+                if ast.kind == layout.GoKind.Pointer && ast.elem_ty >= 0 {
+                    self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                }
+            }
+            front.TypeNodeKind.Map => {
+                if ast.kind == layout.GoKind.Map {
+                    if ast.key_ty >= 0 {
+                        self.unify_type_param_pattern(ptn.key_ty, ast.key_ty, tparam_names, bound)
+                    }
+                    if ast.elem_ty >= 0 {
+                        self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                    }
+                }
+            }
+            front.TypeNodeKind.Func => {
+                if ast.kind == layout.GoKind.Func {
+                    var i = 0
+                    while i < len(ptn.params) && i < len(ast.param_tys) {
+                        self.unify_type_param_pattern(ptn.params[i].type_id, ast.param_tys[i], tparam_names, bound)
+                        i += 1
+                    }
+                    i = 0
+                    while i < len(ptn.results) && i < len(ast.result_tys) {
+                        self.unify_type_param_pattern(ptn.results[i].type_id, ast.result_tys[i], tparam_names, bound)
+                        i += 1
+                    }
+                }
+            }
+            front.TypeNodeKind.Union => {
+                var i = 0
+                while i < len(ptn.type_args) {
+                    self.unify_type_param_pattern(ptn.type_args[i], arg_tid, tparam_names, bound)
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pure fn infer_generic_args_full(inout self, fn_idx Int, arg_exprs List[Int]) Result[List[Int], Text] {
+        let fd = self.prog.file.func_decls[fn_idx]
+        var tparam_names = collections.Set[Text].new()
+        var pi = 0
+        while pi < len(fd.type_params) {
+            tparam_names.insert(fd.type_params[pi].name)
+            pi += 1
+        }
+        var bound = collections.Map[Text, Int].new()
+        // Pass 1: Unify argument types against parameter type patterns
+        var ai = 0
+        while ai < len(fd.params) && ai < len(arg_exprs) {
+            let aty = self.infer_expr_sem_type_no_emit(arg_exprs[ai])
+            self.unify_type_param_pattern(fd.params[ai].type_id, aty, tparam_names, bound)
+            ai += 1
+        }
+        // Pass 2: Go 1.24 Constraint Type-Element Inference (e.g. `func Sort[S ~[]E, E Ordered](x S)`:
+        // once `S = []int` is bound, unify `S`'s constraint `~[]E` against `[]int` to infer `E = int`!)
+        var round = 0
+        while round < 3 {
+            pi = 0
+            while pi < len(fd.type_params) {
+                let tp = fd.type_params[pi]
+                match bound.get(tp.name) {
+                    Some(concrete_tid) if tp.constraint_ty >= 0 => {
+                        self.unify_type_param_pattern(tp.constraint_ty, concrete_tid, tparam_names, bound)
+                    }
+                    _ => {}
+                }
+                pi += 1
+            }
+            round += 1
+        }
+        var out List[Int] = []
+        pi = 0
+        while pi < len(fd.type_params) {
+            out.push(bound.get(fd.type_params[pi].name).unwrap_or(front.TY_INT))
+            pi += 1
+        }
+        Ok(out)
+    }
+
+    // =========================================================================
+    // 4. Go 1.23+ `range`-over-func (`for [k[, v]] := range seq`)
+    // =========================================================================
+    /// Lowers `for [k[, v]] := range seq` where `seq` has type `func(func(...) bool)` (including
+    /// `iter.Seq[V]` and `iter.Seq2[K, V]`!) by synthesizing a downward `yield` closure sharing
+    /// the enclosing frame's local slots via a zero-heap stack env.
+    pure fn lower_for_range_func(
+        inout self,
+        s front.StmtNode,
+        seq_val Int,
+        seq_ty Int,
+        loop_label Text
+    ) Result[Bool, Text] {
+        let seq_st = self.prog.sem_types[seq_ty]
+        // Extract yield parameter types from `seq`'s first parameter (`func(...) bool`)
+        var yield_ptys List[Int] = []
+        if len(seq_st.param_tys) > 0 {
+            let ytid = seq_st.param_tys[0]
+            if ytid >= 0 && ytid < len(self.prog.sem_types) {
+                yield_ptys = self.prog.sem_types[ytid].param_tys
+            }
+        }
+        let n_yield_args = len(yield_ptys)
+        let key_name = if len(s.lhs_list) >= 1 { self.prog.file.exprs[s.lhs_list[0]].text } else { "" }
+        let val_name = if len(s.lhs_list) >= 2 { self.prog.file.exprs[s.lhs_list[1]].text } else { "" }
+
+        // Snapshot all currently active local variables into a synchronous stack env array!
+        // Layout of `env_buf`:
+        //   slot 0:                       &ret_flag_slot (1 if `return` executed inside loop body)
+        //   slot 1 .. 1+n_ret:            enclosing function's `ret_slots[0..n_ret]`
+        //   slot 1+n_ret .. 1+n_ret+n_loc: each outer local's `slot_val` pointer
+        var cap_names List[Text] = []
+        var cap_slots List[Int] = []
+        var cap_tys List[Int] = []
+        let loc_keys = self.locals.keys()
+        var li = 0
+        while li < len(loc_keys) {
+            let nm = loc_keys[li]
+            match self.locals.get(nm) {
+                Some(lv) => {
+                    cap_names.push(nm)
+                    cap_slots.push(lv.slot_val)
+                    cap_tys.push(lv.sem_ty)
+                }
+                None => {}
+            }
+            li += 1
+        }
+        let n_ret = len(self.ret_slots)
+        let n_cap = len(cap_names)
+        let ret_flag_slot = self.emit_alloca(8, 8)
+        self.emit_store_w(ret_flag_slot, self.emit_const(0), 8)
+
+        let env_words = 1 + n_ret + n_cap
+        let env_buf = self.emit_alloca(env_words * 8, 8)
+        self.emit_store_w(env_buf, ret_flag_slot, 8)
+        var ri = 0
+        while ri < n_ret {
+            self.emit_store_w(self.emit_ptr_add_imm(env_buf, (1 + ri) * 8), self.ret_slots[ri], 8)
+            ri += 1
+        }
+        var ci = 0
+        while ci < n_cap {
+            self.emit_store_w(self.emit_ptr_add_imm(env_buf, (1 + n_ret + ci) * 8), cap_slots[ci], 8)
+            ci += 1
+        }
+
+        // Save enclosing function builder state
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_locals = self.locals
+        let saved_loops = self.loop_stack
+        let saved_ldepth = self.loop_depth
+        let saved_rslots = self.ret_slots
+        let saved_rtys = self.ret_tys
+        let saved_hdef = self.has_defers
+        let saved_epbb = self.epilogue_bb
+        let saved_yrf = self.yield_ret_flag_ptr
+
+        let ysym = f"__plumb_rangefunc_yield_{self.fresh_id()}"
+        self.cur_fn = MirFunc.new(ysym, layout.CallConv.Go, 1 + n_yield_args, 8)
+        self.cur_bb = self.cur_fn.add_block("entry")
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.loop_stack = []
+        self.loop_depth = 0
+        self.has_defers = false
+        self.epilogue_bb = -1
+
+        let env_p = self.emit(make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        self.yield_ret_flag_ptr = self.emit_load_w(env_p, 8, 0)
+        var y_ret_slots List[Int] = []
+        ri = 0
+        while ri < n_ret {
+            y_ret_slots.push(self.emit_load_w(self.emit_ptr_add_imm(env_p, (1 + ri) * 8), 8, 0))
+            ri += 1
+        }
+        self.ret_slots = y_ret_slots
+        ci = 0
+        while ci < n_cap {
+            let slot_p = self.emit_load_w(self.emit_ptr_add_imm(env_p, (1 + n_ret + ci) * 8), 8, 0)
+            self.locals.set(cap_names[ci], LocalVar {
+                    name = cap_names[ci],
+                    slot_val = slot_p,
+                    sem_ty = cap_tys[ci],
+                    is_boxed = true,
+            })
+            ci += 1
+        }
+
+        // Bind yielded iteration parameters `k` and `v`
+        if !key_name.is_empty() && key_name != "_" && n_yield_args >= 1 {
+            let kty = yield_ptys[0]
+            let kv = self.emit(make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+            self.define_or_assign_var(key_name, kty, kv, kty, true)
+        }
+        if !val_name.is_empty() && val_name != "_" && n_yield_args >= 2 {
+            let vty = yield_ptys[1]
+            let vv = self.emit(make_inst(MirOp.Param, -1, -1, 8, 2, ""))
+            self.define_or_assign_var(val_name, vty, vv, vty, true)
+        }
+
+        let cont_bb = self.cur_fn.add_block("rf_continue")
+        let brk_bb = self.cur_fn.add_block("rf_break")
+        self.loop_stack.push(LoopTargets {
+                continue_bb = cont_bb,
+                break_bb = brk_bb,
+                fallthrough_bb = -1,
+                label = loop_label,
+                is_switch = false,
+        })
+        self.lower_stmt(s.body_stmt)?
+        discard self.loop_stack.pop()
+        if !self.cur_fn.block_has_terminator(self.cur_bb) {
+            discard self.emit(make_inst(MirOp.Jump, cont_bb, -1, 0, 0, ""))
+        }
+
+        // `continue` / normal loop body end => return `true` (1) to keep iterating!
+        self.cur_bb = cont_bb
+        discard self.emit(make_inst(MirOp.Ret, self.emit_const(1), -1, 8, 0, ""))
+
+        // `break` => return `false` (0) to stop iteration!
+        self.cur_bb = brk_bb
+        discard self.emit(make_inst(MirOp.Ret, self.emit_const(0), -1, 8, 0, ""))
+
+        let finished_yield = self.cur_fn
+        self.pending_funcs.push(finished_yield)
+
+        // Restore enclosing function builder state
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.locals = saved_locals
+        self.loop_stack = saved_loops
+        self.loop_depth = saved_ldepth
+        self.ret_slots = saved_rslots
+        self.ret_tys = saved_rtys
+        self.has_defers = saved_hdef
+        self.epilogue_bb = saved_epbb
+        self.yield_ret_flag_ptr = saved_yrf
+
+        // Build 2-word Go closure `{SymAddr(ysym), env_buf}` and invoke `seq_val(yield_clos)`!
+        let yield_clos = self.emit_alloca(16, 8)
+        self.emit_store_w(yield_clos, self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, ysym)), 8)
+        self.emit_store_w(self.emit_ptr_add_imm(yield_clos, 8), env_buf, 8)
+
+        let seq_code = self.emit_load_w(seq_val, 8, 0)
+        let seq_env = self.emit_load_w(self.emit_ptr_add_imm(seq_val, 8), 8, 0)
+        var call_seq = make_inst(MirOp.CallIndirect, seq_code, -1, 0, 0, "")
+        call_seq.args = [seq_env, yield_clos]
+        call_seq.arg_w = [8, 8]
+        discard self.emit(call_seq)
+
+        // Propagate `return` executed inside the loop body cleanly!
+        let rflag = self.emit_load_w(ret_flag_slot, 8, 1)
+        let z = self.emit_const(0)
+        let did_ret = self.emit(make_inst(MirOp.CmpNe, rflag, z, 0, 0, ""))
+        let ret_bb = self.cur_fn.add_block("rf_do_ret")
+        let after_bb = self.cur_fn.add_block("rf_after")
+        discard self.emit(make_inst(MirOp.Branch, did_ret, ret_bb, after_bb, 0, ""))
+
+        self.cur_bb = ret_bb
+        if self.yield_ret_flag_ptr >= 0 {
+            // Nested range-over-func returning out of outer range-over-func!
+            self.emit_store_w(self.yield_ret_flag_ptr, self.emit_const(1), 8)
+            discard self.emit(make_inst(MirOp.Ret, self.emit_const(0), -1, 8, 0, ""))
+        } else if self.has_defers {
+            discard self.emit(make_inst(MirOp.Jump, self.epilogue_bb, -1, 0, 0, ""))
+        } else {
+            self.emit_raw_return()
+        }
+
+        self.cur_bb = after_bb
+        Ok(true)
+    }
+
+    // =========================================================================
+    // 5. Go Variadic Call Argument Packing (`func f(a int, xs ...T)`)
+    // =========================================================================
+    /// Lowers Go call arguments, packing trailing arguments into a fresh `[]T` slice
+    /// whenever `is_variadic && !has_dots` (for `cmp.Or`, `errors.Join`, `strings.NewReplacer`, etc.).
+    pure fn lower_go_call_args_variadic(
+        inout self,
+        param_tys List[Int],
+        is_variadic Bool,
+        arg_exprs List[Int],
+        has_dots Bool
+    ) Result[(List[Int], List[Int]), Text] {
+        var cargs List[Int] = []
+        var cw List[Int] = []
+        if is_variadic && !has_dots && len(param_tys) > 0 {
+            let fixed_n = len(param_tys) - 1
+            var i = 0
+            while i < fixed_n && i < len(arg_exprs) {
+                let pty = param_tys[i]
+                let (av, av_ty) = self.lower_expr_with_hint(arg_exprs[i], pty)?
+                cargs.push(self.coerce_arg_value(av, av_ty, pty))
+                cw.push(8)
+                i += 1
+            }
+            let sl_ty = param_tys[fixed_n]
+            let ety = if sl_ty >= 0 && sl_ty < len(self.prog.sem_types) && self.prog.sem_types[sl_ty].elem_ty >= 0 {
+                self.prog.sem_types[sl_ty].elem_ty
+            } else {
+                front.TY_INT
+            }
+            let esz = type_byte_size(self.prog, ety)
+            let var_n = if len(arg_exprs) > fixed_n { len(arg_exprs) - fixed_n } else { 0 }
+            let sl = self.emit_alloca(24, 8)
+            if var_n == 0 {
+                self.emit_zero_slot(sl, 24)
+            } else {
+                let buf = self.emit_heap_alloc(var_n * esz)
+                var vi = 0
+                while vi < var_n {
+                    let (vv, vty) = self.lower_expr_with_hint(arg_exprs[fixed_n + vi], ety)?
+                    self.store_value_coerced(self.emit_ptr_add_imm(buf, vi * esz), ety, vv, vty)
+                    vi += 1
+                }
+                let cn = self.emit_const(var_n)
+                self.emit_store_w(sl, buf, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(sl, 8), cn, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(sl, 16), cn, 8)
+            }
+            cargs.push(sl)
+            cw.push(8)
+            return Ok((cargs, cw))
+        }
+        var i = 0
+        while i < len(arg_exprs) {
+            let pty = if i < len(param_tys) { param_tys[i] } else { front.TY_INT }
+            let (av, av_ty) = self.lower_expr_with_hint(arg_exprs[i], pty)?
+            cargs.push(self.coerce_arg_value(av, av_ty, pty))
+            cw.push(8)
+            i += 1
+        }
+        Ok((cargs, cw))
+    }
+
+    // =========================================================================
+    // 6. Pure-Taut Runtime & Atomic Lowering for Bodyless GOROOT Decls
+    // =========================================================================
+    /// Lowers bodyless Go stdlib declarations (non-`C.`/`stdcall.`), providing real
+    /// functional implementations for `sync/atomic`, `internal/runtime/atomic`,
+    /// `internal/bytealg.MakeNoZero`, `internal/reflectlite.{maplen,unsafe_New,typedmemmove}`,
+    /// and safe single-threaded stubs for remaining Go runtime hooks.
+    pure fn lower_bodyless_go_decl(inout self, fd front.FuncDeclItem) MirFunc {
+        let fn_sym = match fd.recv {
+            Some(rv) => go_method_symbol(self.extract_type_name(rv.type_id), fd.name)
+            None => go_fn_symbol(fd.name)
+        }
+        let has_recv = fd.recv.is_some()
+        let n_params = (if has_recv { 1 } else { 0 }) + len(fd.params)
+        let n_res = len(fd.results)
+        let rw = if n_res > 0 { 8 } else { 0 }
+        var mf = MirFunc.new(fn_sym, layout.CallConv.Go, n_params, rw)
+        let bb = mf.add_block("entry")
+        let nm = fd.name
+
+        // A. `internal/bytealg.MakeNoZero(n int) []byte`
+        if nm == "p_internal_bytealg__MakeNoZero" && n_params == 1 {
+            let nval = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+            self.mod.ensure_extern(MirExternFn {
+                    name = "plumb_rt_alloc_uninit",
+                    cc = layout.CallConv.C,
+                    param_w = [8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            var ac = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc_uninit")
+            ac.args = [nval]
+            ac.arg_w = [8]
+            let buf = mf.emit(bb, ac)
+            let hdr = mf.emit(bb, make_inst(MirOp.Alloca, -1, -1, 8, 24, ""))
+            discard mf.emit(bb, make_inst(MirOp.Store, hdr, buf, 8, 0, ""))
+            let p8 = mf.emit(bb, make_inst(MirOp.PtrAddImm, hdr, -1, 0, 8, ""))
+            discard mf.emit(bb, make_inst(MirOp.Store, p8, nval, 8, 0, ""))
+            let p16 = mf.emit(bb, make_inst(MirOp.PtrAddImm, hdr, -1, 0, 16, ""))
+            discard mf.emit(bb, make_inst(MirOp.Store, p16, nval, 8, 0, ""))
+            discard mf.emit(bb, make_inst(MirOp.Ret, hdr, -1, 8, 0, ""))
+            return mf
+        }
+
+        // B. `internal/reflectlite.{maplen, unsafe_New, typedmemmove}`
+        if nm == "p_internal_reflectlite__maplen" && n_params == 1 {
+            let mp = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+            self.mod.ensure_extern(MirExternFn {
+                    name = "plumb_rt_map_len",
+                    cc = layout.CallConv.C,
+                    param_w = [8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            var mc = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_map_len")
+            mc.args = [mp]
+            mc.arg_w = [8]
+            let r = mf.emit(bb, mc)
+            discard mf.emit(bb, make_inst(MirOp.Ret, r, -1, 8, 0, ""))
+            return mf
+        }
+
+        // C. `sync/atomic` & `internal/runtime/atomic` real memory semantics!
+        let is_atomic_pkg = nm.starts_with("p_sync_atomic__") || nm.starts_with("p_internal_runtime_atomic__")
+        if is_atomic_pkg && n_params >= 1 {
+            let short = if nm.starts_with("p_sync_atomic__") {
+                nm[15..]
+            } else {
+                nm[27..]
+            }
+            let width = if short.ends_with("8") {
+                1
+            } else if short.ends_with("32") || short == "LoadAcq" || short == "StoreRel"
+                || short == "CasRel" || short == "And" || short == "Or" {
+                4
+            } else {
+                8
+            }
+            let signed = if short.contains("Int") || short.contains("int") { 1 } else { 0 }
+            let addr = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+
+            if short.starts_with("Load") && n_params == 1 && rw > 0 {
+                let v = mf.emit(bb, make_inst(MirOp.Load, addr, -1, width, signed, ""))
+                discard mf.emit(bb, make_inst(MirOp.Ret, v, -1, 8, 0, ""))
+                return mf
+            }
+            if short.starts_with("Store") && n_params == 2 {
+                let v = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+                discard mf.emit(bb, make_inst(MirOp.Store, addr, v, width, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+                return mf
+            }
+            if (short.starts_with("Add") || short.starts_with("Xadd")) && n_params == 2 && rw > 0 {
+                let delta = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+                let old = mf.emit(bb, make_inst(MirOp.Load, addr, -1, width, signed, ""))
+                let nv = mf.emit(bb, make_inst(MirOp.Add, old, delta, 0, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Store, addr, nv, width, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Ret, nv, -1, 8, 0, ""))
+                return mf
+            }
+            if (short.starts_with("Swap") || short.starts_with("Xchg")) && n_params == 2 && rw > 0 {
+                let nv = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+                let old = mf.emit(bb, make_inst(MirOp.Load, addr, -1, width, signed, ""))
+                discard mf.emit(bb, make_inst(MirOp.Store, addr, nv, width, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Ret, old, -1, 8, 0, ""))
+                return mf
+            }
+            if (short.starts_with("And") || short.starts_with("Or")) && n_params == 2 {
+                let mask = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+                let old = mf.emit(bb, make_inst(MirOp.Load, addr, -1, width, signed, ""))
+                let op = if short.starts_with("And") { MirOp.BitAnd } else { MirOp.BitOr }
+                let nv = mf.emit(bb, make_inst(op, old, mask, 0, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Store, addr, nv, width, 0, ""))
+                if rw > 0 {
+                    discard mf.emit(bb, make_inst(MirOp.Ret, old, -1, 8, 0, ""))
+                } else {
+                    discard mf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+                }
+                return mf
+            }
+            if (short.starts_with("CompareAndSwap") || short.starts_with("Cas") || short == "casPointer")
+                && n_params == 3 && rw > 0 {
+                let old_want = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1, ""))
+                let new_val = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 2, ""))
+                let cur = mf.emit(bb, make_inst(MirOp.Load, addr, -1, width, signed, ""))
+                let eq = mf.emit(bb, make_inst(MirOp.CmpEq, cur, old_want, 0, 0, ""))
+                let ok_bb = mf.add_block("cas_ok")
+                let fail_bb = mf.add_block("cas_fail")
+                discard mf.emit(bb, make_inst(MirOp.Branch, eq, ok_bb, fail_bb, 0, ""))
+                discard mf.emit(ok_bb, make_inst(MirOp.Store, addr, new_val, width, 0, ""))
+                let one = mf.emit(ok_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 1, ""))
+                discard mf.emit(ok_bb, make_inst(MirOp.Ret, one, -1, 8, 0, ""))
+                let zero = mf.emit(fail_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                discard mf.emit(fail_bb, make_inst(MirOp.Ret, zero, -1, 8, 0, ""))
+                return mf
+            }
+        }
+
+        // D. Safe zero-returning stub for remaining Go runtime hooks (single-threaded M3.1)
+        if rw == 0 {
+            discard mf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+        } else if n_res > 1 {
+            let tup = mf.emit(bb, make_inst(MirOp.Alloca, -1, -1, 8, n_res * 8, ""))
+            let z = mf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+            var ri = 0
+            while ri < n_res {
+                let p = mf.emit(bb, make_inst(MirOp.PtrAddImm, tup, -1, 0, ri * 8, ""))
+                discard mf.emit(bb, make_inst(MirOp.Store, p, z, 8, 0, ""))
+                ri += 1
+            }
+            discard mf.emit(bb, make_inst(MirOp.Ret, tup, -1, 8, 0, ""))
+        } else {
+            let rty = self.resolve_ast_type(fd.results[0].type_id)
+            if is_agg_type(self.prog, rty) {
+                let sz = type_byte_size(self.prog, rty)
+                let slot = mf.emit(bb, make_inst(MirOp.Alloca, -1, -1, 8, sz, ""))
+                let z = mf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                var off = 0
+                while off < sz {
+                    let p = mf.emit(bb, make_inst(MirOp.PtrAddImm, slot, -1, 0, off, ""))
+                    discard mf.emit(bb, make_inst(MirOp.Store, p, z, 8, 0, ""))
+                    off += 8
+                }
+                discard mf.emit(bb, make_inst(MirOp.Ret, slot, -1, 8, 0, ""))
+            } else {
+                let z = mf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                discard mf.emit(bb, make_inst(MirOp.Ret, z, -1, 8, 0, ""))
+            }
+        }
+        mf
+    }
+
+    /// Synthesizes Plumb's RTTI bridge for untouched GOROOT `internal/reflectlite.TypeOf(i any) Type`:
+    /// translates Plumb's `{dyn_tag, data}` empty interface into a valid `abi.PtrType`/`abi.Type`
+    /// descriptor wrapped in `p_internal_reflectlite__rtype` boxed as `reflectlite.Type`.
+    pure fn build_reflectlite_typeof_bridge(inout self, fn_sym Text) MirFunc {
+        var mf = MirFunc.new(fn_sym, layout.CallConv.Go, 1, 8)
+        let bb = mf.add_block("entry")
+        let iface_p = mf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        let dyn_tag = mf.emit(bb, make_inst(MirOp.Load, iface_p, -1, 8, 0, ""))
+        let z = mf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+        let is_nil = mf.emit(bb, make_inst(MirOp.CmpEq, dyn_tag, z, 0, 0, ""))
+        let nil_bb = mf.add_block("typeof_nil")
+        let non_bb = mf.add_block("typeof_nonnil")
+        discard mf.emit(bb, make_inst(MirOp.Branch, is_nil, nil_bb, non_bb, 0, ""))
+
+        self.mod.ensure_extern(MirExternFn {
+                name = "plumb_rt_alloc",
+                cc = layout.CallConv.C,
+                param_w = [8],
+                ret_w = 8,
+                ret_twice = false,
+                fixed_param_count = -1,
+        })
+
+        // Nil case -> return zeroed 16B interface `{0, 0}`
+        var ac_nil = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc")
+        ac_nil.args = [mf.emit(nil_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 16, ""))]
+        ac_nil.arg_w = [8]
+        let nil_ret = mf.emit(nil_bb, ac_nil)
+        discard mf.emit(nil_bb, make_inst(MirOp.Ret, nil_ret, -1, 8, 0, ""))
+
+        // Non-nil case: allocate valid `abi.PtrType` + `abi.Type` elem descriptor dynamically
+        // using Plumb's exact computed struct layouts for `p_internal_abi__Type` & `PtrType`!
+        let abi_type_tid = self.prog.named_types.get("p_internal_abi__Type").unwrap_or(-1)
+        let abi_ptr_tid = self.prog.named_types.get("p_internal_abi__PtrType").unwrap_or(-1)
+        let rtype_tid = self.prog.named_types.get("p_internal_reflectlite__rtype").unwrap_or(-1)
+        let kind_off = match self.prog.find_field_path(abi_type_tid, "Kind_") {
+            Some((o, _)) => o
+            None => 23
+        }
+        let hash_off = match self.prog.find_field_path(abi_type_tid, "Hash") {
+            Some((o, _)) => o
+            None => 16
+        }
+        let elem_off = match self.prog.find_field_path(abi_ptr_tid, "Elem") {
+            Some((o, _)) => o
+            None => 56
+        }
+        let ptr_sz = if abi_ptr_tid >= 0 { type_byte_size(self.prog, abi_ptr_tid) } else { 64 }
+        let elem_sz = if abi_type_tid >= 0 { type_byte_size(self.prog, abi_type_tid) } else { 64 }
+        let alloc_ptr_sz = if ptr_sz < 64 { 64 } else { ptr_sz }
+        let alloc_elem_sz = if elem_sz < 64 { 64 } else { elem_sz }
+
+        var ac_pt = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc")
+        ac_pt.args = [mf.emit(non_bb, make_inst(MirOp.ConstInt, -1, -1, 0, alloc_ptr_sz, ""))]
+        ac_pt.arg_w = [8]
+        let pt_mem = mf.emit(non_bb, ac_pt)
+
+        var ac_el = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc")
+        ac_el.args = [mf.emit(non_bb, make_inst(MirOp.ConstInt, -1, -1, 0, alloc_elem_sz, ""))]
+        ac_el.arg_w = [8]
+        let el_mem = mf.emit(non_bb, ac_el)
+
+        // Populate `pt_mem.Hash = dyn_tag`, `pt_mem.Elem = el_mem`, `el_mem.Kind_ = 20 (Interface)`
+        let pt_hash_p = mf.emit(non_bb, make_inst(MirOp.PtrAddImm, pt_mem, -1, 0, hash_off, ""))
+        discard mf.emit(non_bb, make_inst(MirOp.Store, pt_hash_p, dyn_tag, 4, 0, ""))
+        let pt_elem_p = mf.emit(non_bb, make_inst(MirOp.PtrAddImm, pt_mem, -1, 0, elem_off, ""))
+        discard mf.emit(non_bb, make_inst(MirOp.Store, pt_elem_p, el_mem, 8, 0, ""))
+        let el_kind_p = mf.emit(non_bb, make_inst(MirOp.PtrAddImm, el_mem, -1, 0, kind_off, ""))
+        let k_iface = mf.emit(non_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 20, ""))
+        discard mf.emit(non_bb, make_inst(MirOp.Store, el_kind_p, k_iface, 1, 0, ""))
+
+        // If `dyn_tag >= 100000`, mark `pt_mem.Kind_ = 22 (Pointer)` else `25 (Struct)`
+        let c100k = mf.emit(non_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 100000, ""))
+        let is_ptr = mf.emit(non_bb, make_inst(MirOp.CmpSge, dyn_tag, c100k, 0, 0, ""))
+        let p_bb = mf.add_block("typeof_ptr")
+        let s_bb = mf.add_block("typeof_val")
+        let done_bb = mf.add_block("typeof_done")
+        discard mf.emit(non_bb, make_inst(MirOp.Branch, is_ptr, p_bb, s_bb, 0, ""))
+
+        let pk_p = mf.emit(p_bb, make_inst(MirOp.PtrAddImm, pt_mem, -1, 0, kind_off, ""))
+        discard mf.emit(p_bb, make_inst(MirOp.Store, pk_p, mf.emit(p_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 22, "")), 1, 0, ""))
+        discard mf.emit(p_bb, make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        let sk_p = mf.emit(s_bb, make_inst(MirOp.PtrAddImm, pt_mem, -1, 0, kind_off, ""))
+        discard mf.emit(s_bb, make_inst(MirOp.Store, sk_p, mf.emit(s_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 25, "")), 1, 0, ""))
+        discard mf.emit(s_bb, make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+        // Wrap `pt_mem` into `rtype{pt_mem}` on heap and return `reflectlite.Type` interface `{rtype_tag, rtype_box}`!
+        var ac_rt = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc")
+        ac_rt.args = [mf.emit(done_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 8, ""))]
+        ac_rt.arg_w = [8]
+        let rtype_box = mf.emit(done_bb, ac_rt)
+        discard mf.emit(done_bb, make_inst(MirOp.Store, rtype_box, pt_mem, 8, 0, ""))
+
+        var ac_res = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_alloc")
+        ac_res.args = [mf.emit(done_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 16, ""))]
+        ac_res.arg_w = [8]
+        let out_iface = mf.emit(done_bb, ac_res)
+        let rtype_tag = if rtype_tid >= 0 && rtype_tid < len(self.prog.sem_types) {
+            self.prog.sem_types[rtype_tid].type_id_tag
+        } else {
+            1
+        }
+        let c_rtag = mf.emit(done_bb, make_inst(MirOp.ConstInt, -1, -1, 0, rtype_tag, ""))
+        discard mf.emit(done_bb, make_inst(MirOp.Store, out_iface, c_rtag, 8, 0, ""))
+        let d_off = mf.emit(done_bb, make_inst(MirOp.PtrAddImm, out_iface, -1, 0, 8, ""))
+        discard mf.emit(done_bb, make_inst(MirOp.Store, d_off, rtype_box, 8, 0, ""))
+        discard mf.emit(done_bb, make_inst(MirOp.Ret, out_iface, -1, 8, 0, ""))
+        mf
+    }
+
+    // =========================================================================
+    // 7. Closure Literal (`func(...) { ... }`) Lowering (incl. Generic-Fn Captures!)
+    // =========================================================================
+    pub pure fn lower_func_lit(inout self, eid Int, e front.ExprNode) Result[(Int, Int), Text] {
+        var is_dyn_generic = false
+        var synth_name = ""
+        var captures List[Text] = []
+        match self.prog.find_closure(eid) {
+            Some(c) => {
+                synth_name = c.synth_name
+                captures = c.captures
+            }
+            None => {
+                // Inside a monomorphized generic function (e.g. `maps.Keys`, `maps.Values`, `slices.All`):
+                // snapshot all currently live outer locals (excluding closure params) onto heap cells!
+                is_dyn_generic = true
+                synth_name = f"__plumb_clos_dyn_{self.fresh_id()}"
+                var param_names = collections.Set[Text].new()
+                var pni = 0
+                while pni < len(e.params) {
+                    if !e.params[pni].name.is_empty() {
+                        param_names.insert(e.params[pni].name)
+                    }
+                    pni += 1
+                }
+                let outer_keys = self.locals.keys()
+                var oki = 0
+                while oki < len(outer_keys) {
+                    let ok = outer_keys[oki]
+                    if !param_names.contains(ok) {
+                        captures.push(ok)
+                    }
+                    oki += 1
+                }
+            }
+        }
+
+        // Build closure environment `{ptr_to_cell_0, ptr_to_cell_1, ...}` on heap
+        let n_cap = len(captures)
+        var cap_tys List[Int] = []
+        let env_ptr = if n_cap > 0 {
+            let ep = self.emit_heap_alloc(n_cap * 8)
+            var ci = 0
+            while ci < n_cap {
+                let cname = captures[ci]
+                match self.locals.get(cname) {
+                    Some(lv) => {
+                        let cell_ptr = if is_dyn_generic && !lv.is_boxed {
+                            // Heap-copy unboxed stack slot so returned closures (e.g. `maps.Keys`) stay valid!
+                            let csz = type_byte_size(self.prog, lv.sem_ty)
+                            let hc = self.emit_heap_alloc(csz)
+                            if is_agg_type(self.prog, lv.sem_ty) {
+                                self.emit_copy_agg(hc, lv.slot_val, csz)
+                            } else {
+                                let w = scalar_mem_width(self.prog, lv.sem_ty)
+                                let sv = self.emit_load_w(lv.slot_val, w, scalar_is_signed(self.prog, lv.sem_ty))
+                                self.emit_store_w(hc, sv, w)
+                            }
+                            hc
+                        } else {
+                            lv.slot_val
+                        }
+                        self.emit_store_w(self.emit_ptr_add_imm(ep, ci * 8), cell_ptr, 8)
+                        cap_tys.push(lv.sem_ty)
+                    }
+                    None => {
+                        let z = self.emit_const(0)
+                        self.emit_store_w(self.emit_ptr_add_imm(ep, ci * 8), z, 8)
+                        cap_tys.push(front.TY_INT)
+                    }
+                }
+                ci += 1
+            }
+            ep
+        } else {
+            self.emit_const(0)
+        }
+
+        // Synthesize closure body function `(env_ptr, params...) -> result`!
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_locals = self.locals
+        let saved_uc = self.local_untyped_consts
+        let saved_loops = self.loop_stack
+        let saved_ld = self.loop_depth
+        let saved_rslots = self.ret_slots
+        let saved_rtys = self.ret_tys
+        let saved_hd = self.has_defers
+        let saved_ep = self.epilogue_bb
+        let saved_dm = self.defer_mask_slot
+        let saved_dmk = self.defer_mark_val
+        let saved_od = self.open_defers
+        let saved_hld = self.has_loop_defer
+        let saved_jb = self.jmp_buf_slot
+        let saved_unw = self.is_unwind_slot
+
+        let pcnt = len(e.params)
+        let nres = len(e.results)
+        let rw = if nres > 0 { 8 } else { 0 }
+        var cf = MirFunc.new(synth_name, layout.CallConv.Go, 1 + pcnt, rw)
+        let entry_bb = cf.add_block("entry")
+        self.cur_fn = cf
+        self.cur_bb = entry_bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.local_untyped_consts = collections.Set[Text].new()
+        self.loop_stack = []
+        self.loop_depth = 0
+        self.ret_slots = []
+        self.ret_tys = []
+        self.has_defers = false
+        self.epilogue_bb = -1
+        self.open_defers = []
+
+        // Param 0: `env_ptr` -> unpack captured outer variable cell pointers!
+        let env_param = self.emit(make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        var ci = 0
+        while ci < n_cap {
+            let cell_ptr = self.emit_load_w(self.emit_ptr_add_imm(env_param, ci * 8), 8, 0)
+            self.locals.set(captures[ci], LocalVar {
+                    name = captures[ci],
+                    slot_val = cell_ptr,
+                    sem_ty = cap_tys[ci],
+                    is_boxed = true,
+            })
+            ci += 1
+        }
+        // User parameters 1..=pcnt
+        var ptys List[Int] = []
+        var pi = 0
+        while pi < pcnt {
+            let p = e.params[pi]
+            let pt = self.resolve_ast_type(p.type_id)
+            ptys.push(pt)
+            let pv = self.emit(make_inst(MirOp.Param, -1, -1, 8, pi + 1, ""))
+            if !p.name.is_empty() && p.name != "_" {
+                self.bind_param_var(p.name, pt, pv)
+            }
+            pi += 1
+        }
+        var rtys List[Int] = []
+        var ri = 0
+        while ri < nres {
+            let r = e.results[ri]
+            let rt = self.resolve_ast_type(r.type_id)
+            rtys.push(rt)
+            let rsz = type_byte_size(self.prog, rt)
+            let rslot = self.emit_alloca(rsz, 8)
+            self.emit_zero_slot(rslot, rsz)
+            self.ret_slots.push(rslot)
+            self.ret_tys.push(rt)
+            if !r.name.is_empty() && r.name != "_" {
+                self.locals.set(r.name, LocalVar { name = r.name, slot_val = rslot, sem_ty = rt, is_boxed = false })
+            }
+            ri += 1
+        }
+
+        self.lower_stmt(e.body_stmt)?
+        if !self.cur_fn.block_has_terminator(self.cur_bb) {
+            self.emit_raw_return()
+        }
+        self.pending_funcs.push(self.cur_fn)
+
+        // Restore caller builder context
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.locals = saved_locals
+        self.local_untyped_consts = saved_uc
+        self.loop_stack = saved_loops
+        self.loop_depth = saved_ld
+        self.ret_slots = saved_rslots
+        self.ret_tys = saved_rtys
+        self.has_defers = saved_hd
+        self.epilogue_bb = saved_ep
+        self.defer_mask_slot = saved_dm
+        self.defer_mark_val = saved_dmk
+        self.open_defers = saved_od
+        self.has_loop_defer = saved_hld
+        self.jmp_buf_slot = saved_jb
+        self.is_unwind_slot = saved_unw
+
+        // Construct 2-word closure value `{code_ptr, env_ptr}`
+        let code_ptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, synth_name))
+        let clos_slot = self.emit_alloca(16, 8)
+        self.emit_store_w(clos_slot, code_ptr, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(clos_slot, 8), env_ptr, 8)
+
+        let fty_id = len(self.prog.sem_types)
+        self.prog.sem_types.push(front.SemType {
+                kind = layout.GoKind.Func,
+                name = "",
+                elem_ty = -1,
+                key_ty = -1,
+                array_len = 0,
+                cc = layout.CallConv.Go,
+                param_tys = ptys,
+                result_tys = rtys,
+                fields = [],
+                iface_meths = [],
+                iface_meth_rets = [],
+                type_arg_tids = [],
+                type_layout = layout.TypeLayout.func_value(layout.CallConv.Go, self.prog.target),
+                type_id_tag = 700 + fty_id,
+        })
+        Ok((clos_slot, fty_id))
+    }
+
+    /// Resolves field address on a struct (or `*Struct`) including value-embedded AND
+    /// pointer-embedded (`*Embedded`) field promotion (emitting pointer loads as needed!).
+    pub pure fn lower_field_addr(
+        inout self,
+        base_ptr Int,
+        base_ty Int,
+        field_name Text,
+        depth Int
+    ) Option[(Int, Int)] {
+        if depth > 8 || base_ty < 0 || base_ty >= len(self.prog.sem_types) {
+            return None
+        }
+        let bst = self.prog.sem_types[base_ty]
+        let st_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty >= 0 { bst.elem_ty } else { base_ty }
+        if st_ty < 0 || st_ty >= len(self.prog.sem_types) {
+            return None
+        }
+        let st = self.prog.sem_types[st_ty]
+        if st.kind != layout.GoKind.Struct {
+            return None
+        }
+        // 1. Direct fields take precedence over embedded fields
+        var i = 0
+        while i < len(st.fields) {
+            if st.fields[i].name == field_name {
+                return Some((self.emit_ptr_add_imm(base_ptr, st.fields[i].offset), st.fields[i].type_id))
+            }
+            i += 1
+        }
+        // 2. Embedded struct fields (both value embeds `Base` and pointer embeds `*Meta`!)
+        i = 0
+        while i < len(st.fields) {
+            let f = st.fields[i]
+            if f.embedded && f.type_id >= 0 && f.type_id < len(self.prog.sem_types) {
+                let fst = self.prog.sem_types[f.type_id]
+                let fptr = self.emit_ptr_add_imm(base_ptr, f.offset)
+                if fst.kind == layout.GoKind.Pointer && fst.elem_ty >= 0 {
+                    if self.has_promoted_field(fst.elem_ty, field_name, depth + 1) {
+                        let loaded = self.emit_load_w(fptr, 8, 0)
+                        return self.lower_field_addr(loaded, fst.elem_ty, field_name, depth + 1)
+                    }
+                } else {
+                    match self.lower_field_addr(fptr, f.type_id, field_name, depth + 1) {
+                        Some(res) => { return Some(res) }
+                        None => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        None
+    }
+
+    pure fn has_promoted_field(self, tid Int, field_name Text, depth Int) Bool {
+        if depth > 8 || tid < 0 || tid >= len(self.prog.sem_types) { return false }
+        let st = self.prog.sem_types[tid]
+        let s_tid = if st.kind == layout.GoKind.Pointer && st.elem_ty >= 0 { st.elem_ty } else { tid }
+        let sst = self.prog.sem_types[s_tid]
+        if sst.kind != layout.GoKind.Struct { return false }
+        var i = 0
+        while i < len(sst.fields) {
+            if sst.fields[i].name == field_name { return true }
+            i += 1
+        }
+        i = 0
+        while i < len(sst.fields) {
+            let f = sst.fields[i]
+            if f.embedded && self.has_promoted_field(f.type_id, field_name, depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+}
