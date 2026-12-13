@@ -46,6 +46,9 @@ func TestSubtestsAndCleanup(t *testing.T) {
 }
 
 func TestTempDir(t *testing.T) {
+	if len(os.TempDir()) == 0 {
+		t.Fatal("os.TempDir returned empty path")
+	}
 	dir := t.TempDir()
 	if len(dir) == 0 {
 		t.Fatal("TempDir returned empty path")
