@@ -1,0 +1,910 @@
+// mir/coro_lower.taut — Phase-2 Frontend MIR Stackless Coroutine State-Machine Lowering
+//
+// Transforms eligible pure-Go `go` statements (`plumb_rt_go_spawn`) into zero-OS-thread
+// stackless coroutine state machines (`fn @<sym>__coro_resume(i64 %frame) -> (i64) cc(c)`):
+//   - Packs all local `Alloca`s (pointer/aggregate `ptrdata` prefix first, then scalars) and
+//     cross-suspend live SSA values into a single 16B-aligned `CoroFrame` (`kernels.coro_frame_align_size`).
+//   - Splits basic blocks at every channel / `select` suspend point into `TrySync` fast-path +
+//     O(1) park (`ret 1 = CORO_PARKED`) + direct resume-by-`state_id` retry blocks.
+//   - Preserves static `OpenDefer` epilogues (e.g. `defer wg.Done()`) while eliding `_setjmp`
+//     boilerplate when the coroutine body has no `recover()` or loop-dynamic `defer`.
+//   - Automatically falls back to OS-thread `plumb_rt_go_spawn` for blocking FFI / mutex / recover funcs.
+
+import std.collections
+import kernels
+import layout
+
+pub record CoroLowerStats {
+    lowered_fns    Int
+    rewritten_gos  Int
+    suspend_points Int
+}
+
+const CORO_CF_OFF_STATE_ID Int = 8
+const CORO_CF_OFF_ENV_PTR  Int = 40
+const CORO_CF_HDR_BYTES    Int = 48
+
+pure fn is_elided_coro_rt_call(sym Text) Bool {
+    sym == "plumb_rt_call_enter"
+        || sym == "plumb_rt_call_leave"
+        || sym == "plumb_rt_defer_mark"
+        || sym == "plumb_rt_defer_pop_above"
+        || sym == "plumb_rt_panic_push_jmp"
+        || sym == "plumb_rt_panic_pop_jmp"
+        || sym == "plumb_rt_panic_epilogue_begin"
+        || sym == "plumb_rt_panic_should_reraise"
+}
+
+pure fn is_unsupported_coro_rt_call(sym Text) Bool {
+    sym == "plumb_rt_sync_mutex_lock"
+        || sym == "plumb_rt_sync_rw_lock"
+        || sym == "plumb_rt_sync_rw_rlock"
+        || sym == "plumb_rt_sync_wg_wait"
+        || sym == "plumb_rt_sync_cond_wait"
+        || sym == "plumb_rt_time_sleep_ns"
+        || sym == "plumb_rt_panic_recover"
+        || sym == "plumb_rt_defer_push"
+        || sym == "plumb_rt_gc_push_frame"
+        || sym == "plumb_rt_gc_pop_frame"
+        || sym == "plumb_rt_go_spawn"
+}
+
+pure fn is_float_producing_op(op MirOp) Bool {
+    op == MirOp.FAdd
+        || op == MirOp.FSub
+        || op == MirOp.FMul
+        || op == MirOp.FDiv
+        || op == MirOp.FNeg
+        || op == MirOp.SIToFP
+        || op == MirOp.UIToFP
+        || op == MirOp.FExt
+        || op == MirOp.FTrunc
+}
+
+pure fn inst_produces_value(ins MirInst) Bool {
+    match ins.op {
+        MirOp.Nop | MirOp.Store | MirOp.MemCopy | MirOp.AtomicStore
+            | MirOp.Jump | MirOp.Branch | MirOp.Ret | MirOp.Unreachable => false
+        MirOp.Call | MirOp.CallIndirect => ins.aux > 0
+        _ => true
+    }
+}
+
+pure fn inst_uses_a0_val(op MirOp) Bool {
+    op != MirOp.Nop
+        && op != MirOp.ConstInt
+        && op != MirOp.ConstStr
+        && op != MirOp.SymAddr
+        && op != MirOp.Param
+        && op != MirOp.Alloca
+        && op != MirOp.Call
+        && op != MirOp.Jump
+        && op != MirOp.Unreachable
+}
+
+pure fn inst_uses_a1_val(op MirOp) Bool {
+    op != MirOp.Nop
+        && op != MirOp.ConstInt
+        && op != MirOp.ConstStr
+        && op != MirOp.SymAddr
+        && op != MirOp.Param
+        && op != MirOp.Alloca
+        && op != MirOp.Call
+        && op != MirOp.CallIndirect
+        && op != MirOp.SetJmp
+        && op != MirOp.Load
+        && op != MirOp.PtrAddImm
+        && op != MirOp.Neg
+        && op != MirOp.FNeg
+        && op != MirOp.BitNot
+        && op != MirOp.LogicNot
+        && op != MirOp.SIToFP
+        && op != MirOp.UIToFP
+        && op != MirOp.FPToSI
+        && op != MirOp.FPToUI
+        && op != MirOp.FExt
+        && op != MirOp.FTrunc
+        && op != MirOp.AtomicLoad
+        && op != MirOp.Jump
+        && op != MirOp.Branch
+        && op != MirOp.Ret
+        && op != MirOp.Unreachable
+}
+
+/// Checks if `src` can be cleanly lowered into a zero-OS-thread stackless coroutine resume function.
+pure fn is_coro_split_eligible(
+    src MirFunc,
+    sym_idx collections.Map[Text, Int],
+    may_susp_set collections.Set[Int]
+) Bool {
+    if src.cc != layout.CallConv.Go || src.ret_w != 0 || src.is_cabi_tramp || len(src.blocks) == 0 {
+        return false
+    }
+    var n_susp = 0
+    var total_alloca_bytes = 0
+    var ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if is_float_producing_op(ins.op) {
+            return false
+        }
+        if ins.op == MirOp.Alloca {
+            if ins.int_val != 512 {
+                total_alloca_bytes += if ins.int_val > 8 { ins.int_val } else { 8 }
+            }
+        } else if ins.op == MirOp.Call {
+            if is_unsupported_coro_rt_call(ins.sym_name) {
+                return false
+            }
+            if is_coro_lowerable_suspend(ins.sym_name) {
+                n_susp += 1
+            } else if !ins.sym_name.is_empty() && !is_elided_coro_rt_call(ins.sym_name) {
+                match sym_idx.get(ins.sym_name) {
+                    Some(ci) if may_susp_set.contains(ci) => { return false }
+                    _ => {}
+                }
+            }
+        } else if ins.op == MirOp.CallIndirect {
+            // Allow only the dead loop-defer indirect call inside `ep_drain_loop_defers`
+            // (which is provably dead since `plumb_rt_defer_push` is forbidden above).
+            let mut_ok = ii >= 4 && src.insts[ii - 1].op == MirOp.Load
+            var in_drain_bb = false
+            var bi = 0
+            while bi < len(src.blocks) {
+                if src.blocks[bi].label == "ep_ld_run" || src.blocks[bi].label == "ep_drain_loop_defers"
+                    || src.blocks[bi].label == "ep_run_loop_defer" {
+                    var ki = 0
+                    while ki < len(src.blocks[bi].insts) {
+                        if src.blocks[bi].insts[ki] == ii {
+                            in_drain_bb = true
+                            break
+                        }
+                        ki += 1
+                    }
+                }
+                bi += 1
+            }
+            if !in_drain_bb && !mut_ok {
+                return false
+            }
+            if !in_drain_bb {
+                return false
+            }
+        }
+        ii += 1
+    }
+    n_susp >= 1 && total_alloca_bytes <= 2048
+}
+
+/// Identifies `Alloca` slots used ONLY by `SetJmp` / `plumb_rt_panic_push_jmp` so 512B `jmp_buf` is omitted.
+pure fn find_elided_jmpbuf_allocas(src MirFunc) collections.Set[Int] {
+    var jmp_slots = collections.Set[Int].new()
+    var other_uses = collections.Set[Int].new()
+    var ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if ins.op == MirOp.SetJmp && ins.a0 >= 0 {
+            jmp_slots.insert(ins.a0)
+        } else if ins.op == MirOp.Call && ins.sym_name == "plumb_rt_panic_push_jmp" && len(ins.args) >= 2 {
+            jmp_slots.insert(ins.args[1])
+        } else {
+            if inst_uses_a0_val(ins.op) && ins.a0 >= 0 { other_uses.insert(ins.a0) }
+            if inst_uses_a1_val(ins.op) && ins.a1 >= 0 { other_uses.insert(ins.a1) }
+            var ai = 0
+            while ai < len(ins.args) {
+                if ins.args[ai] >= 0 { other_uses.insert(ins.args[ai]) }
+                ai += 1
+            }
+        }
+        ii += 1
+    }
+    var out = collections.Set[Int].new()
+    ii = 0
+    while ii < len(src.insts) {
+        if src.insts[ii].op == MirOp.Alloca && jmp_slots.contains(ii) && !other_uses.contains(ii) {
+            out.insert(ii)
+        }
+        ii += 1
+    }
+    out
+}
+
+/// Resolves an operand `v` in the current segment: rematerializes `Alloca` via `PtrAddImm`,
+/// uses local `seg_map` if defined in the same segment, or reloads from `%frame + spill_off[v]`.
+pure fn coro_resolve_val(
+    inout rf MirFunc,
+    cur_bb Int,
+    frame_val Int,
+    v Int,
+    alloca_off List[Int],
+    spill_off List[Int],
+    seg_map collections.Map[Int, Int]
+) Int {
+    if v < 0 || v >= len(alloca_off) {
+        return rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+    }
+    let ao = alloca_off[v]
+    if ao >= 0 {
+        return rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, ao, ""))
+    }
+    match seg_map.get(v) {
+        Some(nv) => nv
+        None => {
+            let so = spill_off[v]
+            if so >= 0 {
+                let sp = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, so, ""))
+                rf.emit(cur_bb, make_inst(MirOp.Load, sp, -1, 8, 0, ""))
+            } else {
+                rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+            }
+        }
+    }
+}
+
+pure fn coro_record_def(
+    inout rf MirFunc,
+    cur_bb Int,
+    frame_val Int,
+    orig_v Int,
+    new_v Int,
+    spill_off List[Int],
+    inout seg_map collections.Map[Int, Int]
+) {
+    seg_map.set(orig_v, new_v)
+    if orig_v >= 0 && orig_v < len(spill_off) && spill_off[orig_v] >= 0 {
+        let sp = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, spill_off[orig_v], ""))
+        discard rf.emit(cur_bb, make_inst(MirOp.Store, sp, new_v, 8, 0, ""))
+    }
+}
+
+/// Lowers `src` into a complete `fn @<resume_name>(i64 %frame) -> (i64) cc(c)` state machine.
+/// Returns `(resume_func, aligned_frame_bytes, suspend_count)`.
+pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (MirFunc, Int, Int) {
+    let n_inst = len(src.insts)
+    let n_bb = len(src.blocks)
+    let elided_jmp = find_elided_jmpbuf_allocas(src)
+
+    // 1. Tag each instruction with its `(orig_bb, seg_id)` so cross-segment SSA values get spill slots
+    var def_seg List[Int] = []
+    var i = 0
+    while i < n_inst {
+        def_seg.push(-1)
+        i += 1
+    }
+    var cur_seg = 0
+    var suspend_inst_ids List[Int] = []
+    var bi = 0
+    while bi < n_bb {
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let iid = ids[ki]
+            let ins = src.insts[iid]
+            if ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
+                suspend_inst_ids.push(iid)
+                cur_seg += 1
+                def_seg[iid] = cur_seg
+            } else {
+                def_seg[iid] = cur_seg
+            }
+            ki += 1
+        }
+        cur_seg += 1
+        bi += 1
+    }
+
+    var needs_spill List[Bool] = []
+    i = 0
+    while i < n_inst {
+        needs_spill.push(false)
+        i += 1
+    }
+    cur_seg = 0
+    bi = 0
+    while bi < n_bb {
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let iid = ids[ki]
+            let ins = src.insts[iid]
+            let use_seg = cur_seg
+            if inst_uses_a0_val(ins.op) && ins.a0 >= 0 && ins.a0 < n_inst && def_seg[ins.a0] != use_seg {
+                needs_spill[ins.a0] = true
+            }
+            if inst_uses_a1_val(ins.op) && ins.a1 >= 0 && ins.a1 < n_inst && def_seg[ins.a1] != use_seg {
+                needs_spill[ins.a1] = true
+            }
+            var ai = 0
+            while ai < len(ins.args) {
+                let av = ins.args[ai]
+                if av >= 0 && av < n_inst && def_seg[av] != use_seg {
+                    needs_spill[av] = true
+                }
+                ai += 1
+            }
+            if ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
+                cur_seg += 1
+            }
+            ki += 1
+        }
+        cur_seg += 1
+        bi += 1
+    }
+
+    // 2. Compute compact 8B-aligned frame layout:
+    //    [0..48) header | [48..ptr_end) ptr/agg allocas | scalar allocas | SSA spills | shared suspend scratch (40B)
+    var alloca_off List[Int] = []
+    var spill_off List[Int] = []
+    i = 0
+    while i < n_inst {
+        alloca_off.push(-1)
+        spill_off.push(-1)
+        i += 1
+    }
+    var off = CORO_CF_HDR_BYTES
+    // Pass 2a: aggregate / pointer-sized allocas (`int_val >= 16`)
+    i = 0
+    while i < n_inst {
+        let ins = src.insts[i]
+        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && ins.int_val >= 16 {
+            let sz = ((ins.int_val + 7) / 8) * 8
+            alloca_off[i] = off
+            off += sz
+        }
+        i += 1
+    }
+    // Pass 2b: small scalar allocas (`int_val < 16`)
+    i = 0
+    while i < n_inst {
+        let ins = src.insts[i]
+        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && ins.int_val < 16 {
+            alloca_off[i] = off
+            off += 8
+        }
+        i += 1
+    }
+    // Pass 2c: cross-segment SSA spills
+    i = 0
+    while i < n_inst {
+        let ins = src.insts[i]
+        if needs_spill[i] && ins.op != MirOp.Alloca && inst_produces_value(ins) {
+            spill_off[i] = off
+            off += 8
+        }
+        i += 1
+    }
+    // Pass 2d: shared suspend scratch (40B: arg0, arg1, pair[16B], ok_slot[8B])
+    let scr_arg0 = off
+    let scr_arg1 = off + 8
+    let scr_pair = off + 16
+    let scr_ok = off + 32
+    off += 40
+    let clamped_off = if off < CORO_CF_HDR_BYTES {
+        CORO_CF_HDR_BYTES
+    } else if off > 65536 {
+        65536
+    } else {
+        off
+    }
+    let frame_bytes = kernels.coro_frame_align_size(clamped_off)
+
+    // 3. Create resume function + entry dispatcher + park block + pre-allocated retry & entry blocks
+    var rf = MirFunc.new(resume_name, layout.CallConv.C, 1, 8)
+    let bb_disp = rf.add_block("coro_disp")
+    let frame_val = rf.emit(bb_disp, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+    let st_addr = rf.emit(bb_disp, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, CORO_CF_OFF_STATE_ID, ""))
+    let state_val = rf.emit(bb_disp, make_inst(MirOp.Load, st_addr, -1, 8, 0, ""))
+
+    let n_susp = len(suspend_inst_ids)
+    var disp_checks List[Int] = []
+    disp_checks.push(bb_disp)
+    var si = 1
+    while si < n_susp {
+        disp_checks.push(rf.add_block(f"coro_disp_{si}"))
+        si += 1
+    }
+    let bb_park = rf.add_block("coro_park")
+    let one_park = rf.emit(bb_park, make_inst(MirOp.ConstInt, -1, -1, 0, 1, ""))
+    discard rf.emit(bb_park, make_inst(MirOp.Ret, one_park, -1, 8, 0, ""))
+
+    var retry_bbs List[Int] = []
+    si = 0
+    while si < n_susp {
+        retry_bbs.push(rf.add_block(f"coro_retry_{si + 1}"))
+        si += 1
+    }
+    var orig_entry_bbs List[Int] = []
+    bi = 0
+    while bi < n_bb {
+        orig_entry_bbs.push(rf.add_block(f"coro_bb_{bi}"))
+        bi += 1
+    }
+
+    // Wire `bb_disp` switch chain: state == 1..n_susp -> retry_bbs[s-1]; default (0) -> orig_entry_bbs[0]
+    si = 0
+    while si < n_susp {
+        let chk_bb = disp_checks[si]
+        let next_bb = if si + 1 < n_susp { disp_checks[si + 1] } else { orig_entry_bbs[0] }
+        let sid_c = rf.emit(chk_bb, make_inst(MirOp.ConstInt, -1, -1, 0, si + 1, ""))
+        let is_s = rf.emit(chk_bb, make_inst(MirOp.CmpEq, state_val, sid_c, 0, 0, ""))
+        discard rf.emit(chk_bb, make_inst(MirOp.Branch, is_s, retry_bbs[si], next_bb, 0, ""))
+        si += 1
+    }
+
+    // 4. Lower every original block, splitting at each suspend call
+    var next_sid = 0
+    bi = 0
+    while bi < n_bb {
+        var cur_bb = orig_entry_bbs[bi]
+        var seg_map = collections.Map[Int, Int].new()
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let iid = ids[ki]
+            let ins = src.insts[iid]
+            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop {
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.SetJmp {
+                let z = rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                coro_record_def(rf, cur_bb, frame_val, iid, z, spill_off, seg_map)
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Call && is_elided_coro_rt_call(ins.sym_name) {
+                if ins.aux > 0 {
+                    let z = rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                    coro_record_def(rf, cur_bb, frame_val, iid, z, spill_off, seg_map)
+                }
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Param {
+                let ep_a = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, CORO_CF_OFF_ENV_PTR, ""))
+                let ep = rf.emit(cur_bb, make_inst(MirOp.Load, ep_a, -1, 8, 0, ""))
+                let slot_a = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, ep, -1, 0, env_word_off + ins.int_val * 8, ""))
+                let pv = rf.emit(cur_bb, make_inst(MirOp.Load, slot_a, -1, 8, 0, ""))
+                coro_record_def(rf, cur_bb, frame_val, iid, pv, spill_off, seg_map)
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
+                let rbb = retry_bbs[next_sid]
+                let sid = next_sid + 1
+                next_sid += 1
+                let cbb = rf.add_block(f"coro_cont_{sid}")
+                var rargs List[Int] = []
+                var ai = 0
+                while ai < len(ins.args) {
+                    rargs.push(coro_resolve_val(rf, cur_bb, frame_val, ins.args[ai], alloca_off, spill_off, seg_map))
+                    ai += 1
+                }
+                if ins.sym_name == "plumb_rt_chan_send_i64" || ins.sym_name == "plumb_rt_chan_send" {
+                    let p0 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    let p1 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p1, rargs[1], 8, 0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Jump, rbb, -1, 0, 0, ""))
+
+                    let r_p0 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, make_inst(MirOp.Load, r_p0, -1, 8, 0, ""))
+                    let r_p1 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    let r_val = rf.emit(rbb, make_inst(MirOp.Load, r_p1, -1, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, sid, ""))
+                    let csym = if ins.sym_name == "plumb_rt_chan_send_i64" {
+                        "plumb_rt_coro_chan_send_i64"
+                    } else {
+                        "plumb_rt_coro_chan_send"
+                    }
+                    var ci = make_inst(MirOp.Call, -1, -1, 8, 0, csym)
+                    ci.args = [frame_val, r_ch, r_val, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                    let ok = rf.emit(rbb, make_inst(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, make_inst(MirOp.Branch, ok, cbb, bb_park, 0, ""))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[Int, Int].new()
+                } else if ins.sym_name == "plumb_rt_chan_recv_i64" {
+                    let p0 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    let p1 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p1, rargs[1], 8, 0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Jump, rbb, -1, 0, 0, ""))
+
+                    let r_p0 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, make_inst(MirOp.Load, r_p0, -1, 8, 0, ""))
+                    let r_pair = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair, ""))
+                    let sid_v = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, sid, ""))
+                    var ci = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_coro_chan_recv_i64")
+                    ci.args = [frame_val, r_ch, r_pair, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                    let ok = rf.emit(rbb, make_inst(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, make_inst(MirOp.Branch, ok, cbb, bb_park, 0, ""))
+
+                    // Post-resume: write `ok` to `ok_ptr` if non-null, then reload `val`
+                    let c_ok_wr = rf.add_block(f"coro_okw_{sid}")
+                    let c_done = rf.add_block(f"coro_okd_{sid}")
+                    let c_p1 = rf.emit(cbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    let c_okp = rf.emit(cbb, make_inst(MirOp.Load, c_p1, -1, 8, 0, ""))
+                    let cz0 = rf.emit(cbb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                    let has_okp = rf.emit(cbb, make_inst(MirOp.CmpNe, c_okp, cz0, 0, 0, ""))
+                    discard rf.emit(cbb, make_inst(MirOp.Branch, has_okp, c_ok_wr, c_done, 0, ""))
+
+                    let w_okp_a = rf.emit(c_ok_wr, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    let w_okp = rf.emit(c_ok_wr, make_inst(MirOp.Load, w_okp_a, -1, 8, 0, ""))
+                    let w_oka = rf.emit(c_ok_wr, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair + 8, ""))
+                    let w_okv = rf.emit(c_ok_wr, make_inst(MirOp.Load, w_oka, -1, 8, 0, ""))
+                    discard rf.emit(c_ok_wr, make_inst(MirOp.Store, w_okp, w_okv, 8, 0, ""))
+                    discard rf.emit(c_ok_wr, make_inst(MirOp.Jump, c_done, -1, 0, 0, ""))
+
+                    cur_bb = c_done
+                    seg_map = collections.Map[Int, Int].new()
+                    let d_va = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair, ""))
+                    let d_val = rf.emit(cur_bb, make_inst(MirOp.Load, d_va, -1, 8, 0, ""))
+                    coro_record_def(rf, cur_bb, frame_val, iid, d_val, spill_off, seg_map)
+                } else if ins.sym_name == "plumb_rt_chan_recv" {
+                    let p0 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    let pp0 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, pp0, rargs[1], 8, 0, ""))
+                    let ok_addr = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_ok, ""))
+                    let pp1 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair + 8, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, pp1, ok_addr, 8, 0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Jump, rbb, -1, 0, 0, ""))
+
+                    let r_p0 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, make_inst(MirOp.Load, r_p0, -1, 8, 0, ""))
+                    let r_pair = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_pair, ""))
+                    let sid_v = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, sid, ""))
+                    var ci = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_coro_chan_recv")
+                    ci.args = [frame_val, r_ch, r_pair, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                    let ok = rf.emit(rbb, make_inst(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, make_inst(MirOp.Branch, ok, cbb, bb_park, 0, ""))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[Int, Int].new()
+                    let c_oka = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_ok, ""))
+                    let c_okv = rf.emit(cur_bb, make_inst(MirOp.Load, c_oka, -1, 8, 0, ""))
+                    coro_record_def(rf, cur_bb, frame_val, iid, c_okv, spill_off, seg_map)
+                } else {
+                    // `plumb_rt_select_run(state, cases_ptr, n_cases, has_default)`
+                    let p0 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p0, rargs[1], 8, 0, ""))
+                    let one_sh = rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 1, ""))
+                    let n_sh = rf.emit(cur_bb, make_inst(MirOp.Shl, rargs[2], one_sh, 0, 0, ""))
+                    let packed = rf.emit(cur_bb, make_inst(MirOp.BitOr, n_sh, rargs[3], 0, 0, ""))
+                    let p1 = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Store, p1, packed, 8, 0, ""))
+                    discard rf.emit(cur_bb, make_inst(MirOp.Jump, rbb, -1, 0, 0, ""))
+
+                    let r_p0 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg0, ""))
+                    let r_cases = rf.emit(rbb, make_inst(MirOp.Load, r_p0, -1, 8, 0, ""))
+                    let r_p1 = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_arg1, ""))
+                    let r_pk = rf.emit(rbb, make_inst(MirOp.Load, r_p1, -1, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, sid, ""))
+                    var ci = make_inst(MirOp.Call, -1, -1, 8, 0, "plumb_rt_coro_select")
+                    ci.args = [frame_val, r_cases, r_pk, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let res = rf.emit(rbb, ci)
+                    let r_out = rf.emit(rbb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_ok, ""))
+                    discard rf.emit(rbb, make_inst(MirOp.Store, r_out, res, 8, 0, ""))
+                    let neg2 = rf.emit(rbb, make_inst(MirOp.ConstInt, -1, -1, 0, -2, ""))
+                    let parked = rf.emit(rbb, make_inst(MirOp.CmpEq, res, neg2, 0, 0, ""))
+                    discard rf.emit(rbb, make_inst(MirOp.Branch, parked, bb_park, cbb, 0, ""))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[Int, Int].new()
+                    let c_oa = rf.emit(cur_bb, make_inst(MirOp.PtrAddImm, frame_val, -1, 0, scr_ok, ""))
+                    let c_ov = rf.emit(cur_bb, make_inst(MirOp.Load, c_oa, -1, 8, 0, ""))
+                    coro_record_def(rf, cur_bb, frame_val, iid, c_ov, spill_off, seg_map)
+                }
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Jump {
+                discard rf.emit(cur_bb, make_inst(MirOp.Jump, orig_entry_bbs[ins.a0], -1, 0, 0, ""))
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Branch {
+                let cv = coro_resolve_val(rf, cur_bb, frame_val, ins.a0, alloca_off, spill_off, seg_map)
+                discard rf.emit(cur_bb, make_inst(MirOp.Branch, cv, orig_entry_bbs[ins.a1], orig_entry_bbs[ins.aux], 0, ""))
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Ret {
+                let z0 = rf.emit(cur_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+                discard rf.emit(cur_bb, make_inst(MirOp.Ret, z0, -1, 8, 0, ""))
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Unreachable {
+                discard rf.emit(cur_bb, make_inst(MirOp.Unreachable, -1, -1, 0, 0, ""))
+                ki += 1
+                continue
+            }
+
+            // General instruction copy with operand resolution
+            let na0 = if inst_uses_a0_val(ins.op) && ins.a0 >= 0 {
+                coro_resolve_val(rf, cur_bb, frame_val, ins.a0, alloca_off, spill_off, seg_map)
+            } else {
+                ins.a0
+            }
+            let na1 = if inst_uses_a1_val(ins.op) && ins.a1 >= 0 {
+                coro_resolve_val(rf, cur_bb, frame_val, ins.a1, alloca_off, spill_off, seg_map)
+            } else {
+                ins.a1
+            }
+            var nargs List[Int] = []
+            var ai = 0
+            while ai < len(ins.args) {
+                nargs.push(coro_resolve_val(rf, cur_bb, frame_val, ins.args[ai], alloca_off, spill_off, seg_map))
+                ai += 1
+            }
+            var copy_i = make_inst(ins.op, na0, na1, ins.aux, ins.int_val, ins.sym_name)
+            copy_i.args = nargs
+            copy_i.arg_w = ins.arg_w
+            let nv = rf.emit(cur_bb, copy_i)
+            if inst_produces_value(ins) {
+                coro_record_def(rf, cur_bb, frame_val, iid, nv, spill_off, seg_map)
+            }
+            ki += 1
+        }
+        bi += 1
+    }
+
+    (rf, frame_bytes, n_susp)
+}
+
+/// Traces `env_ptr` at a `plumb_rt_go_spawn` site inside `caller` back to the statically known
+/// closure target symbol (e.g. `@__plumb_clos_6`), returning `""` if dynamic/unknown.
+pure fn trace_closure_sym_in_caller(caller MirFunc, env_ptr Int, spawn_iid Int) Text {
+    // Find `Store(env_ptr, fn_val)` immediately preceding `spawn_iid`
+    var fn_val = -1
+    var k = spawn_iid - 1
+    let min_k = if spawn_iid > 48 { spawn_iid - 48 } else { 0 }
+    while k >= min_k {
+        let ins = caller.insts[k]
+        if ins.op == MirOp.Store && ins.a0 == env_ptr {
+            fn_val = ins.a1
+            break
+        }
+        if ins.op == MirOp.Store && ins.a0 >= 0 && ins.a0 < len(caller.insts) {
+            let p_ins = caller.insts[ins.a0]
+            if p_ins.op == MirOp.PtrAddImm && p_ins.a0 == env_ptr && p_ins.int_val == 0 {
+                fn_val = ins.a1
+                break
+            }
+        }
+        k -= 1
+    }
+    if fn_val < 0 || fn_val >= len(caller.insts) { return "" }
+    let fv_ins = caller.insts[fn_val]
+    if fv_ins.op == MirOp.SymAddr {
+        return fv_ins.sym_name
+    }
+    if fv_ins.op == MirOp.Load && fv_ins.a0 >= 0 {
+        let clos_slot = fv_ins.a0
+        var j = fn_val - 1
+        let min_j = if fn_val > 32 { fn_val - 32 } else { 0 }
+        while j >= min_j {
+            let s_ins = caller.insts[j]
+            if s_ins.op == MirOp.Store && s_ins.a0 == clos_slot && s_ins.a1 >= 0 && s_ins.a1 < len(caller.insts) {
+                let src_i = caller.insts[s_ins.a1]
+                if src_i.op == MirOp.SymAddr {
+                    return src_i.sym_name
+                }
+                break
+            }
+            j -= 1
+        }
+    }
+    ""
+}
+
+pure fn ensure_coro_externs(inout m MirModule) {
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_spawn",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 0,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_chan_send_i64",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 8,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_chan_recv_i64",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 8,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_chan_send",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 8,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_chan_recv",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 8,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "plumb_rt_coro_select",
+            cc = layout.CallConv.C,
+            param_w = [8, 8, 8, 8],
+            ret_w = 8,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+}
+
+/// Phase-2 stackless coroutine lowering pass: rewrites eligible `plumb_rt_go_spawn` sites to
+/// zero-OS-thread `plumb_rt_coro_spawn` with synthesized state-machine resume functions.
+pub pure fn lower_stackless_coros(inout m MirModule, rep CoroAnalysisReport) CoroLowerStats {
+    let nf = len(m.funcs)
+    var sym_idx = collections.Map[Text, Int].new()
+    var i = 0
+    while i < nf {
+        sym_idx.set(m.funcs[i].name, i)
+        i += 1
+    }
+    var may_susp_set = collections.Set[Int].new()
+    i = 0
+    while i < len(rep.plans) {
+        match sym_idx.get(rep.plans[i].fn_name) {
+            Some(fi) => { may_susp_set.insert(fi) }
+            None => {}
+        }
+        i += 1
+    }
+
+    var lowered_cache = collections.Map[Text, (Text, Int)].new()
+    var new_funcs List[MirFunc] = []
+    var total_rewrites = 0
+    var total_susp = 0
+
+    var fi = 0
+    while fi < nf {
+        var f = m.funcs[fi]
+        var modified = false
+        var bi = 0
+        while bi < len(f.blocks) {
+            let ids = f.blocks[bi].insts
+            var new_ids List[Int] = []
+            var ki = 0
+            while ki < len(ids) {
+                let iid = ids[ki]
+                let ins = f.insts[iid]
+                if ins.op == MirOp.Call && ins.sym_name == "plumb_rt_go_spawn" && len(ins.args) == 3 {
+                    let st_v = ins.args[0]
+                    let thunk_v = ins.args[1]
+                    let env_v = ins.args[2]
+                    var target_sym = ""
+                    var env_off = 0
+                    if thunk_v >= 0 && thunk_v < len(f.insts) && f.insts[thunk_v].op == MirOp.SymAddr {
+                        match sym_idx.get(f.insts[thunk_v].sym_name) {
+                            Some(ti) => {
+                                let tf = m.funcs[ti]
+                                var tii = 0
+                                while tii < len(tf.insts) {
+                                    let tins = tf.insts[tii]
+                                    if tins.op == MirOp.Call && tins.sym_name != "plumb_rt_go_done" {
+                                        target_sym = tins.sym_name
+                                        env_off = 0
+                                        break
+                                    }
+                                    if tins.op == MirOp.CallIndirect {
+                                        target_sym = trace_closure_sym_in_caller(f, env_v, iid)
+                                        env_off = 8
+                                        break
+                                    }
+                                    tii += 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if !target_sym.is_empty() {
+                        let cache_key = f"{target_sym}@{env_off}"
+                        var resume_sym = ""
+                        var fbytes = 0
+                        match lowered_cache.get(cache_key) {
+                            Some(entry) => {
+                                resume_sym = entry.0
+                                fbytes = entry.1
+                            }
+                            None => {
+                                match sym_idx.get(target_sym) {
+                                    Some(tgt_i) => {
+                                        let tgt_f = m.funcs[tgt_i]
+                                        if is_coro_split_eligible(tgt_f, sym_idx, may_susp_set) {
+                                            let sfx = if env_off == 8 { "c" } else { "d" }
+                                            let rname = f"{target_sym}__coro_resume_{sfx}"
+                                            let (rf, fb, ns) = build_coro_resume_fn(tgt_f, rname, env_off)
+                                            new_funcs.push(rf)
+                                            total_susp += ns
+                                            lowered_cache.set(cache_key, (rname, fb))
+                                            resume_sym = rname
+                                            fbytes = fb
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        if !resume_sym.is_empty() {
+                            // Rewrite `plumb_rt_go_spawn(st, thunk, env)` -> `plumb_rt_coro_spawn(st, resume_fn, env, frame_bytes)`
+                            let raddr_id = len(f.insts)
+                            var raddr_i = make_inst(MirOp.SymAddr, -1, -1, 0, 0, resume_sym)
+                            raddr_i.id = raddr_id
+                            f.insts.push(raddr_i)
+                            let fb_id = len(f.insts)
+                            var fb_i = make_inst(MirOp.ConstInt, -1, -1, 0, fbytes, "")
+                            fb_i.id = fb_id
+                            f.insts.push(fb_i)
+                            var spawn_i = ins
+                            spawn_i.sym_name = "plumb_rt_coro_spawn"
+                            spawn_i.args = [st_v, raddr_id, env_v, fb_id]
+                            spawn_i.arg_w = [8, 8, 8, 8]
+                            f.insts[iid] = spawn_i
+                            new_ids.push(raddr_id)
+                            new_ids.push(fb_id)
+                            new_ids.push(iid)
+                            modified = true
+                            total_rewrites += 1
+                            ki += 1
+                            continue
+                        }
+                    }
+                }
+                new_ids.push(iid)
+                ki += 1
+            }
+            if modified {
+                f.blocks[bi].insts = new_ids
+            }
+            bi += 1
+        }
+        if modified {
+            m.funcs[fi] = f
+        }
+        fi += 1
+    }
+
+    if len(new_funcs) > 0 {
+        ensure_coro_externs(m)
+        var nfi = 0
+        while nfi < len(new_funcs) {
+            m.funcs.push(new_funcs[nfi])
+            nfi += 1
+        }
+    }
+    CoroLowerStats {
+        lowered_fns = len(new_funcs),
+        rewritten_gos = total_rewrites,
+        suspend_points = total_susp,
+    }
+}

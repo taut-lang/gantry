@@ -1,0 +1,1407 @@
+// front/const_big.taut — Pure-Taut Arbitrary-Precision Go Constant Evaluator (BigInt + >=540-bit BigFloat)
+//
+// Satisfies the Go specification requirement (>= 256-bit mantissa, exact untyped shifts & decimal
+// powers like `1e302 >> 1000 == 9`, exact IEEE-754 round-to-nearest-even for `float32`/`float64`
+// near `MaxFloat32`/`MaxFloat64` boundaries, and typed float/complex constant rounding).
+
+import std.collections
+import layout
+
+const BN_BASE Int = 1073741824 // 2^30 (so limb * limb < 2^60, zero Int64 overflow)
+const BN_MASK Int = 1073741823 // 2^30 - 1
+const BN_PREC_LIMBS Int = 20   // 600-bit precision (> 2x Go spec 256-bit minimum)
+
+/// Arbitrary-precision dyadic number: `(-1)^neg * mant * 2^exp` (with `sticky` bit below LSB of `mant`).
+/// `prec_bits`: `0` = untyped arbitrary precision, `24` = typed float32/complex64, `53` = typed float64/complex128.
+pub record BigNum {
+    is_zero   Bool
+    neg       Bool
+    exp       Int
+    limbs     List[Int]
+    sticky    Bool
+    is_float  Bool
+    prec_bits Int
+}
+
+impl BigNum {
+    pub pure fn zero(is_float Bool) BigNum {
+        BigNum {
+            is_zero = true,
+            neg = false,
+            exp = 0,
+            limbs = [],
+            sticky = false,
+            is_float,
+            prec_bits = 0,
+        }
+    }
+
+    pub pure fn from_int(v Int) BigNum {
+        if v == 0 {
+            return BigNum.zero(false)
+        }
+        var neg = false
+        var u = v
+        if v < 0 {
+            neg = true
+            // Handle INT64_MIN safely without overflow
+            if v == -9223372036854775807 - 1 {
+                return BigNum {
+                    is_zero = false,
+                    neg = true,
+                    exp = 63,
+                    limbs = [1],
+                    sticky = false,
+                    is_float = false,
+                    prec_bits = 0,
+                }
+            }
+            u = -v
+        }
+        var limbs List[Int] = []
+        while u > 0 {
+            limbs.push(u & BN_MASK)
+            u = u >> 30
+        }
+        bn_norm(BigNum {
+                is_zero = false,
+                neg,
+                exp = 0,
+                limbs,
+                sticky = false,
+                is_float = false,
+                prec_bits = 0,
+        })
+    }
+}
+
+pure fn bn_trim_limbs(inout limbs List[Int]) {
+    while len(limbs) > 0 && limbs[len(limbs) - 1] == 0 {
+        discard limbs.pop()
+    }
+}
+
+pure fn bn_bit_len(limbs List[Int]) Int {
+    let n = len(limbs)
+    if n == 0 { return 0 }
+    var top = limbs[n - 1]
+    var b = 0
+    while top > 0 {
+        b += 1
+        top = top >> 1
+    }
+    (n - 1) * 30 + b
+}
+
+pure fn bn_get_bit(limbs List[Int], bit_idx Int) Int {
+    if bit_idx < 0 { return 0 }
+    let li = bit_idx / 30
+    if li >= len(limbs) { return 0 }
+    let bi = bit_idx % 30
+    (limbs[li] >> bi) & 1
+}
+
+pure fn bn_any_bit_below(limbs List[Int], bit_idx Int) Bool {
+    if bit_idx <= 0 { return false }
+    let full_limbs = bit_idx / 30
+    let rem_bits = bit_idx % 30
+    var i = 0
+    while i < full_limbs && i < len(limbs) {
+        if limbs[i] != 0 { return true }
+        i += 1
+    }
+    if full_limbs < len(limbs) && rem_bits > 0 {
+        let mask = (1 << rem_bits) - 1
+        if (limbs[full_limbs] & mask) != 0 { return true }
+    }
+    false
+}
+
+pure fn bn_shl_limbs(limbs List[Int], bits Int) List[Int] {
+    if len(limbs) == 0 || bits <= 0 { return limbs }
+    let wshift = bits / 30
+    let bshift = bits % 30
+    var out List[Int] = []
+    var i = 0
+    while i < wshift {
+        out.push(0)
+        i += 1
+    }
+    var carry = 0
+    i = 0
+    while i < len(limbs) {
+        let v = (limbs[i] << bshift) | carry
+        out.push(v & BN_MASK)
+        carry = v >> 30
+        i += 1
+    }
+    if carry > 0 { out.push(carry) }
+    out
+}
+
+pure fn bn_shr_limbs(limbs List[Int], bits Int) (List[Int], Bool) {
+    if len(limbs) == 0 || bits <= 0 { return (limbs, false) }
+    let dropped = bn_any_bit_below(limbs, bits)
+    let wshift = bits / 30
+    let bshift = bits % 30
+    if wshift >= len(limbs) {
+        return ([], dropped)
+    }
+    var out List[Int] = []
+    var i = wshift
+    while i < len(limbs) {
+        var v = limbs[i] >> bshift
+        if bshift > 0 && i + 1 < len(limbs) {
+            v = v | ((limbs[i + 1] << (30 - bshift)) & BN_MASK)
+        }
+        out.push(v)
+        i += 1
+    }
+    bn_trim_limbs(out)
+    (out, dropped)
+}
+
+pure fn bn_norm(a BigNum) BigNum {
+    var limbs = a.limbs
+    bn_trim_limbs(limbs)
+    if len(limbs) == 0 {
+        return BigNum {
+            is_zero = true,
+            neg = false,
+            exp = 0,
+            limbs = [],
+            sticky = false,
+            is_float = a.is_float,
+            prec_bits = a.prec_bits,
+        }
+    }
+    var exp = a.exp
+    var sticky = a.sticky
+    // Strip trailing zero limbs if not needed for integer precision
+    if !sticky {
+        var tz = 0
+        while tz < len(limbs) && limbs[tz] == 0 {
+            tz += 1
+        }
+        if tz > 0 {
+            var nl List[Int] = []
+            var k = tz
+            while k < len(limbs) {
+                nl.push(limbs[k])
+                k += 1
+            }
+            limbs = nl
+            exp += tz * 30
+        }
+    }
+    // Cap huge float mantissas at ~600 bits (20 limbs) while keeping exact sticky bit
+    if a.is_float && len(limbs) > BN_PREC_LIMBS + 4 {
+        let drop_bits = (len(limbs) - BN_PREC_LIMBS) * 30
+        let (nl, dr) = bn_shr_limbs(limbs, drop_bits)
+        limbs = nl
+        exp += drop_bits
+        sticky = sticky || dr
+    }
+    BigNum {
+        is_zero = len(limbs) == 0,
+        neg = a.neg,
+        exp,
+        limbs,
+        sticky,
+        is_float = a.is_float,
+        prec_bits = a.prec_bits,
+    }
+}
+
+pure fn bn_cmp_abs_limbs(a List[Int], b List[Int]) Int {
+    if len(a) != len(b) {
+        return if len(a) > len(b) { 1 } else { -1 }
+    }
+    var i = len(a) - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] > b[i] { 1 } else { -1 }
+        }
+        i -= 1
+    }
+    0
+}
+
+pure fn bn_add_limbs(a List[Int], b List[Int]) List[Int] {
+    let n = if len(a) > len(b) { len(a) } else { len(b) }
+    var out List[Int] = []
+    var carry = 0
+    var i = 0
+    while i < n || carry > 0 {
+        let av = if i < len(a) { a[i] } else { 0 }
+        let bv = if i < len(b) { b[i] } else { 0 }
+        let s = av + bv + carry
+        out.push(s & BN_MASK)
+        carry = s >> 30
+        i += 1
+    }
+    out
+}
+
+/// Computes `a - b` assuming `a >= b`.
+pure fn bn_sub_limbs(a List[Int], b List[Int]) List[Int] {
+    var out List[Int] = []
+    var borrow = 0
+    var i = 0
+    while i < len(a) {
+        let av = a[i]
+        let bv = if i < len(b) { b[i] } else { 0 }
+        var d = av - bv - borrow
+        if d < 0 {
+            d += BN_BASE
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out.push(d)
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_mul_limbs(a List[Int], b List[Int]) List[Int] {
+    let na = len(a)
+    let nb = len(b)
+    if na == 0 || nb == 0 { return [] }
+    var out List[Int] = []
+    var k = 0
+    while k < na + nb {
+        out.push(0)
+        k += 1
+    }
+    var i = 0
+    while i < na {
+        var carry = 0
+        let ai = a[i]
+        var j = 0
+        while j < nb {
+            let prod = out[i + j] + ai * b[j] + carry
+            out[i + j] = prod & BN_MASK
+            carry = prod >> 30
+            j += 1
+        }
+        var p = i + nb
+        while carry > 0 {
+            let s = out[p] + carry
+            out[p] = s & BN_MASK
+            carry = s >> 30
+            p += 1
+        }
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_mul_small(a List[Int], m Int) List[Int] {
+    if len(a) == 0 || m == 0 { return [] }
+    var out List[Int] = []
+    var carry = 0
+    var i = 0
+    while i < len(a) {
+        let prod = a[i] * m + carry
+        out.push(prod & BN_MASK)
+        carry = prod >> 30
+        i += 1
+    }
+    while carry > 0 {
+        out.push(carry & BN_MASK)
+        carry = carry >> 30
+    }
+    out
+}
+
+/// Binary long division: returns `(q, rem_nonzero)` for `a / b` (`b > 0`).
+pure fn bn_divmod_limbs(a List[Int], b List[Int]) (List[Int], Bool) {
+    if len(a) == 0 || len(b) == 0 { return ([], false) }
+    let cmp0 = bn_cmp_abs_limbs(a, b)
+    if cmp0 < 0 { return ([], true) }
+    if cmp0 == 0 { return ([1], false) }
+    let ba = bn_bit_len(a)
+    let bb = bn_bit_len(b)
+    var diff = ba - bb
+    var rem = a
+    var shifted_b = bn_shl_limbs(b, diff)
+    let q_limbs = (diff / 30) + 1
+    var q List[Int] = []
+    var k = 0
+    while k < q_limbs {
+        q.push(0)
+        k += 1
+    }
+    var bit = diff
+    while bit >= 0 {
+        if bn_cmp_abs_limbs(rem, shifted_b) >= 0 {
+            rem = bn_sub_limbs(rem, shifted_b)
+            let li = bit / 30
+            let bi = bit % 30
+            q[li] = q[li] | (1 << bi)
+        }
+        let (sb2, _) = bn_shr_limbs(shifted_b, 1)
+        shifted_b = sb2
+        bit -= 1
+    }
+    bn_trim_limbs(q)
+    (q, len(rem) > 0)
+}
+
+/// Computes `5^n` as exact base-`2^30` limbs via binary exponentiation.
+pure fn bn_pow5(n Int) List[Int] {
+    var res List[Int] = [1]
+    var base List[Int] = [5]
+    var e = n
+    while e > 0 {
+        if (e & 1) != 0 {
+            res = bn_mul_limbs(res, base)
+        }
+        e = e >> 1
+        if e > 0 {
+            base = bn_mul_limbs(base, base)
+        }
+    }
+    res
+}
+
+pure fn bn_round_prec(a BigNum, prec Int) BigNum {
+    if a.is_zero || prec <= 0 {
+        return BigNum {
+            is_zero = a.is_zero,
+            neg = a.neg,
+            exp = a.exp,
+            limbs = a.limbs,
+            sticky = a.sticky,
+            is_float = true,
+            prec_bits = prec,
+        }
+    }
+    let bl = bn_bit_len(a.limbs)
+    if bl <= prec && !a.sticky {
+        return BigNum {
+            is_zero = false,
+            neg = a.neg,
+            exp = a.exp,
+            limbs = a.limbs,
+            sticky = false,
+            is_float = true,
+            prec_bits = prec,
+        }
+    }
+    let drop = bl - prec
+    if drop <= 0 {
+        return BigNum {
+            is_zero = false,
+            neg = a.neg,
+            exp = a.exp,
+            limbs = a.limbs,
+            sticky = false,
+            is_float = true,
+            prec_bits = prec,
+        }
+    }
+    let guard = bn_get_bit(a.limbs, drop - 1)
+    let rem_st = a.sticky || bn_any_bit_below(a.limbs, drop - 1)
+    let (q0, _) = bn_shr_limbs(a.limbs, drop)
+    let lsb = bn_get_bit(q0, 0)
+    let round_up = guard == 1 && (rem_st || lsb == 1)
+    let q1 = if round_up { bn_add_limbs(q0, [1]) } else { q0 }
+    bn_norm(BigNum {
+            is_zero = false,
+            neg = a.neg,
+            exp = a.exp + drop,
+            limbs = q1,
+            sticky = false,
+            is_float = true,
+            prec_bits = prec,
+    })
+}
+
+pure fn bn_apply_prec(a BigNum, prec Int) BigNum {
+    if prec > 0 { bn_round_prec(a, prec) } else { a }
+}
+
+pub pure fn bn_neg(a BigNum) BigNum {
+    if a.is_zero { return a }
+    BigNum {
+        is_zero = false,
+        neg = !a.neg,
+        exp = a.exp,
+        limbs = a.limbs,
+        sticky = a.sticky,
+        is_float = a.is_float,
+        prec_bits = a.prec_bits,
+    }
+}
+
+pub pure fn bn_add(a BigNum, b BigNum) BigNum {
+    let is_f = a.is_float || b.is_float
+    let prec = if a.prec_bits > 0 { a.prec_bits } else { b.prec_bits }
+    if a.is_zero {
+        var r = b
+        r.is_float = is_f
+        return bn_apply_prec(r, prec)
+    }
+    if b.is_zero {
+        var r = a
+        r.is_float = is_f
+        return bn_apply_prec(r, prec)
+    }
+    // Align exponents; cap alignment shift to 1400 bits (preserving sticky bit if wider)
+    var al = a.limbs
+    var bl = b.limbs
+    var exp = a.exp
+    var st_a = a.sticky
+    var st_b = b.sticky
+    if a.exp > b.exp {
+        let diff = a.exp - b.exp
+        if diff <= 1400 {
+            al = bn_shl_limbs(al, diff)
+            exp = b.exp
+        } else {
+            // `b` is negligible relative to `a`: collapse `b` into sticky bit below `a`'s LSB
+            al = bn_shl_limbs(al, 4)
+            bl = []
+            st_b = true
+            exp = a.exp - 4
+        }
+    } else if b.exp > a.exp {
+        let diff = b.exp - a.exp
+        if diff <= 1400 {
+            bl = bn_shl_limbs(bl, diff)
+            exp = a.exp
+        } else {
+            bl = bn_shl_limbs(bl, 4)
+            al = []
+            st_a = true
+            exp = b.exp - 4
+        }
+    }
+    var out BigNum = BigNum.zero(is_f)
+    if a.neg == b.neg {
+        out = bn_norm(BigNum {
+                is_zero = false,
+                neg = a.neg,
+                exp,
+                limbs = bn_add_limbs(al, bl),
+                sticky = st_a || st_b,
+                is_float = is_f,
+                prec_bits = prec,
+        })
+    } else {
+        let c = bn_cmp_abs_limbs(al, bl)
+        if c == 0 && st_a == st_b {
+            out = BigNum.zero(is_f)
+            out.prec_bits = prec
+        } else if c > 0 || (c == 0 && st_a) {
+            var res_l = bn_sub_limbs(al, bl)
+            var res_st = st_a
+            if st_b && !st_a {
+                // Subtracting a tiny epsilon below LSB borrows 1 from LSB and leaves sticky = true!
+                if len(res_l) > 0 {
+                    res_l = bn_sub_limbs(res_l, [1])
+                }
+                res_st = true
+            }
+            out = bn_norm(BigNum {
+                    is_zero = false,
+                    neg = a.neg,
+                    exp,
+                    limbs = res_l,
+                    sticky = res_st,
+                    is_float = is_f,
+                    prec_bits = prec,
+            })
+        } else {
+            var res_l = bn_sub_limbs(bl, al)
+            var res_st = st_b
+            if st_a && !st_b {
+                if len(res_l) > 0 {
+                    res_l = bn_sub_limbs(res_l, [1])
+                }
+                res_st = true
+            }
+            out = bn_norm(BigNum {
+                    is_zero = false,
+                    neg = b.neg,
+                    exp,
+                    limbs = res_l,
+                    sticky = res_st,
+                    is_float = is_f,
+                    prec_bits = prec,
+            })
+        }
+    }
+    bn_apply_prec(out, prec)
+}
+
+pub pure fn bn_sub(a BigNum, b BigNum) BigNum {
+    bn_add(a, bn_neg(b))
+}
+
+pub pure fn bn_mul(a BigNum, b BigNum) BigNum {
+    let is_f = a.is_float || b.is_float
+    let prec = if a.prec_bits > 0 { a.prec_bits } else { b.prec_bits }
+    if a.is_zero || b.is_zero {
+        var z = BigNum.zero(is_f)
+        z.prec_bits = prec
+        return z
+    }
+    let out = bn_norm(BigNum {
+            is_zero = false,
+            neg = a.neg != b.neg,
+            exp = a.exp + b.exp,
+            limbs = bn_mul_limbs(a.limbs, b.limbs),
+            sticky = a.sticky || b.sticky,
+            is_float = is_f,
+            prec_bits = prec,
+    })
+    bn_apply_prec(out, prec)
+}
+
+pub pure fn bn_div(a BigNum, b BigNum) Option[BigNum] {
+    if b.is_zero { return None }
+    let is_f = a.is_float || b.is_float
+    let prec = if a.prec_bits > 0 { a.prec_bits } else { b.prec_bits }
+    if a.is_zero {
+        var z = BigNum.zero(is_f)
+        z.prec_bits = prec
+        return Some(z)
+    }
+    if !is_f {
+        // Exact Go integer division (truncating toward zero)
+        let al = if a.exp > 0 { bn_shl_limbs(a.limbs, a.exp) } else { a.limbs }
+        let bl = if b.exp > 0 { bn_shl_limbs(b.limbs, b.exp) } else { b.limbs }
+        let (q, _) = bn_divmod_limbs(al, bl)
+        return Some(bn_norm(BigNum {
+                    is_zero = len(q) == 0,
+                    neg = a.neg != b.neg,
+                    exp = 0,
+                    limbs = q,
+                    sticky = false,
+                    is_float = false,
+                    prec_bits = 0,
+        }))
+    }
+    // High-precision float division (~600 bits + sticky bit)
+    let ba = bn_bit_len(a.limbs)
+    let bb = bn_bit_len(b.limbs)
+    let shift = 600 + bb - ba
+    let (num, sh_used) = if shift > 0 {
+        (bn_shl_limbs(a.limbs, shift), shift)
+    } else {
+        (a.limbs, 0)
+    }
+    let (q, rem_nz) = bn_divmod_limbs(num, b.limbs)
+    let out = bn_norm(BigNum {
+            is_zero = len(q) == 0,
+            neg = a.neg != b.neg,
+            exp = a.exp - b.exp - sh_used,
+            limbs = q,
+            sticky = rem_nz || a.sticky,
+            is_float = true,
+            prec_bits = prec,
+    })
+    Some(bn_apply_prec(out, prec))
+}
+
+pub pure fn bn_shl(a BigNum, k Int) BigNum {
+    if a.is_zero || k <= 0 { return a }
+    bn_norm(BigNum {
+            is_zero = false,
+            neg = a.neg,
+            exp = a.exp + k,
+            limbs = a.limbs,
+            sticky = a.sticky,
+            is_float = false,
+            prec_bits = 0,
+    })
+}
+
+pub pure fn bn_shr(a BigNum, k Int) BigNum {
+    if a.is_zero || k <= 0 { return a }
+    let ne = a.exp - k
+    if ne >= 0 {
+        return bn_norm(BigNum {
+                is_zero = false,
+                neg = a.neg,
+                exp = ne,
+                limbs = a.limbs,
+                sticky = false,
+                is_float = false,
+                prec_bits = 0,
+        })
+    }
+    // Truncate fractional bits (`drop = -ne` bits below 2^0)
+    let drop = -ne
+    let (ql, _) = bn_shr_limbs(a.limbs, drop)
+    bn_norm(BigNum {
+            is_zero = len(ql) == 0,
+            neg = a.neg,
+            exp = 0,
+            limbs = ql,
+            sticky = false,
+            is_float = false,
+            prec_bits = 0,
+    })
+}
+
+pub pure fn bn_cmp(a BigNum, b BigNum) Int {
+    let diff = bn_sub(a, b)
+    if diff.is_zero { return 0 }
+    if diff.neg { -1 } else { 1 }
+}
+
+pub pure fn bn_to_i64(a BigNum) Option[Int] {
+    if a.is_zero { return Some(0) }
+    var limbs = a.limbs
+    var exp = a.exp
+    if exp < 0 {
+        // Must have zero fractional part to represent exact integer
+        if a.sticky || bn_any_bit_below(limbs, -exp) {
+            return None
+        }
+        let (nl, _) = bn_shr_limbs(limbs, -exp)
+        limbs = nl
+        exp = 0
+    } else if exp > 0 {
+        if bn_bit_len(limbs) + exp > 64 { return None }
+        limbs = bn_shl_limbs(limbs, exp)
+        exp = 0
+    }
+    let bl = bn_bit_len(limbs)
+    if bl > 64 { return None }
+    if bl == 64 && !a.neg { return None }
+    var v = 0
+    var i = len(limbs) - 1
+    while i >= 0 {
+        v = (v << 30) | limbs[i]
+        i -= 1
+    }
+    if a.neg {
+        if bl == 64 {
+            // Only exact `-2^63` fits
+            if v == -9223372036854775807 - 1 { return Some(v) }
+            return None
+        }
+        if bl == 63 && v == (1 << 63) { return Some(v) }
+        return Some(-v)
+    }
+    if bl > 63 { return None }
+    Some(v)
+}
+
+/// Exact non-negative 64-bit unsigned integer `[0, 2^64 - 1]` as 64-bit bit pattern.
+pub pure fn bn_to_u64_bits(a BigNum) Option[Int] {
+    if a.is_zero { return Some(0) }
+    if a.neg { return None }
+    var limbs = a.limbs
+    var exp = a.exp
+    if exp < 0 {
+        if a.sticky || bn_any_bit_below(limbs, -exp) { return None }
+        let (nl, _) = bn_shr_limbs(limbs, -exp)
+        limbs = nl
+        exp = 0
+    } else if exp > 0 {
+        if bn_bit_len(limbs) + exp > 64 { return None }
+        limbs = bn_shl_limbs(limbs, exp)
+        exp = 0
+    }
+    if bn_bit_len(limbs) > 64 { return None }
+    var v = 0
+    var i = len(limbs) - 1
+    while i >= 0 {
+        v = (v << 30) | limbs[i]
+        i -= 1
+    }
+    Some(v)
+}
+
+/// Exact 64-bit signed (`[-2^63, 2^63-1]`) or unsigned (`[2^63, 2^64-1]`) two's-complement bit pattern.
+pub pure fn bn_to_int64_bits(a BigNum) Option[Int] {
+    match bn_to_i64(a) {
+        Some(v) => Some(v)
+        None => bn_to_u64_bits(a)
+    }
+}
+
+/// Extracts exact integer limbs (`exp == 0`, no fractional bits) for Go integer constant ops.
+pure fn bn_exact_int_limbs(a BigNum) Option[List[Int]] {
+    if a.is_zero { return Some([]) }
+    if a.exp < 0 {
+        if a.sticky || bn_any_bit_below(a.limbs, -a.exp) { return None }
+        let (nl, _) = bn_shr_limbs(a.limbs, -a.exp)
+        return Some(nl)
+    }
+    if a.exp > 0 {
+        if bn_bit_len(a.limbs) + a.exp > 4096 { return None }
+        return Some(bn_shl_limbs(a.limbs, a.exp))
+    }
+    Some(a.limbs)
+}
+
+/// Exact Go integer constant division (truncated toward zero) for untyped integer `BigNum`s.
+pub pure fn bn_idiv(a BigNum, b BigNum) Option[BigNum] {
+    if b.is_zero { return None }
+    if a.is_zero { return Some(BigNum.zero(false)) }
+    let al = bn_exact_int_limbs(a)?
+    let bl = bn_exact_int_limbs(b)?
+    if len(bl) == 0 { return None }
+    let (q, _) = bn_divmod_limbs(al, bl)
+    Some(bn_norm(BigNum {
+                is_zero = len(q) == 0,
+                neg = a.neg != b.neg,
+                exp = 0,
+                limbs = q,
+                sticky = false,
+                is_float = false,
+                prec_bits = 0,
+    }))
+}
+
+/// Exact Go integer constant remainder (`a % b`, truncated toward zero).
+pub pure fn bn_irem(a BigNum, b BigNum) Option[BigNum] {
+    let q = bn_idiv(a, b)?
+    Some(bn_sub(a, bn_mul(q, b)))
+}
+
+pure fn bn_limbs_bitand(a List[Int], b List[Int]) List[Int] {
+    let n = if len(a) < len(b) { len(a) } else { len(b) }
+    var out List[Int] = []
+    var i = 0
+    while i < n {
+        out.push(a[i] & b[i])
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_limbs_bitor(a List[Int], b List[Int]) List[Int] {
+    let n = if len(a) > len(b) { len(a) } else { len(b) }
+    var out List[Int] = []
+    var i = 0
+    while i < n {
+        let av = if i < len(a) { a[i] } else { 0 }
+        let bv = if i < len(b) { b[i] } else { 0 }
+        out.push(av | bv)
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_limbs_bitxor(a List[Int], b List[Int]) List[Int] {
+    let n = if len(a) > len(b) { len(a) } else { len(b) }
+    var out List[Int] = []
+    var i = 0
+    while i < n {
+        let av = if i < len(a) { a[i] } else { 0 }
+        let bv = if i < len(b) { b[i] } else { 0 }
+        out.push(av ^ bv)
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_limbs_bitclear(a List[Int], b List[Int]) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(a) {
+        let bv = if i < len(b) { b[i] } else { 0 }
+        out.push(a[i] & (~bv & BN_MASK))
+        i += 1
+    }
+    bn_trim_limbs(out)
+    out
+}
+
+pure fn bn_twos_comp_limbs(mag List[Int], width Int) List[Int] {
+    let pow2 = bn_shl_limbs([1], width)
+    bn_sub_limbs(pow2, mag)
+}
+
+/// Exact infinite two's-complement Go constant bitwise `&`, `|`, `^`, `&^`.
+pub pure fn bn_bitop(op TokKind, a BigNum, b BigNum) Option[BigNum] {
+    let al = bn_exact_int_limbs(a)?
+    let bl = bn_exact_int_limbs(b)?
+    let wa = bn_bit_len(al)
+    let wb = bn_bit_len(bl)
+    let w = (if wa > wb { wa } else { wb }) + 2
+    if w > 4096 { return None }
+    let an = a.neg && len(al) > 0
+    let bn = b.neg && len(bl) > 0
+    let ea = if an { bn_twos_comp_limbs(al, w) } else { al }
+    let eb = if bn { bn_twos_comp_limbs(bl, w) } else { bl }
+    let res_neg = match op {
+        TokKind.Amp => an && bn
+        TokKind.Pipe => an || bn
+        TokKind.Caret => an != bn
+        TokKind.AmpCaret => an && !bn
+        _ => return None
+    }
+    let rl = match op {
+        TokKind.Amp => bn_limbs_bitand(ea, eb)
+        TokKind.Pipe => bn_limbs_bitor(ea, eb)
+        TokKind.Caret => bn_limbs_bitxor(ea, eb)
+        TokKind.AmpCaret => bn_limbs_bitclear(ea, eb)
+        _ => return None
+    }
+    let mag = if res_neg {
+        // Negative result in `w`-bit two's complement -> magnitude is `2^w - rl`
+        let mask_limbs = bn_sub_limbs(bn_shl_limbs([1], w), [1])
+        let clamped = bn_limbs_bitand(rl, mask_limbs)
+        bn_sub_limbs(bn_shl_limbs([1], w), clamped)
+    } else {
+        rl
+    }
+    Some(bn_norm(BigNum {
+                is_zero = len(mag) == 0,
+                neg = res_neg && len(mag) > 0,
+                exp = 0,
+                limbs = mag,
+                sticky = false,
+                is_float = false,
+                prec_bits = 0,
+    }))
+}
+
+/// Exact IEEE-754 round-to-nearest-even conversion to 64-bit `float64` bit pattern.
+pub pure fn bn_to_f64_bits(a BigNum) Int {
+    if a.is_zero {
+        return 0
+    }
+    let sign = if a.neg { 1 << 63 } else { 0 }
+    let bl = bn_bit_len(a.limbs)
+    // Value is `1.xxxx * 2^e2` where `e2 = a.exp + bl - 1`
+    var e2 = a.exp + bl - 1
+    if e2 > 1023 {
+        return sign | 0x7FF0000000000000 // +/-Inf
+    }
+    if e2 < -1075 {
+        return sign // underflow to +/-0.0
+    }
+    // Number of significand bits to keep: 53 for normal (`e2 >= -1022`), fewer for subnormal
+    let keep = if e2 >= -1022 { 53 } else { e2 + 1075 }
+    var sig = 0
+    let drop = bl - keep
+    if drop <= 0 {
+        // Exact: shift left by `-drop`
+        var v = 0
+        var i = len(a.limbs) - 1
+        while i >= 0 {
+            v = (v << 30) | a.limbs[i]
+            i -= 1
+        }
+        sig = v << (-drop)
+    } else {
+        let guard = bn_get_bit(a.limbs, drop - 1)
+        let st = a.sticky || bn_any_bit_below(a.limbs, drop - 1)
+        let (ql, _) = bn_shr_limbs(a.limbs, drop)
+        var v = 0
+        var i = len(ql) - 1
+        while i >= 0 {
+            v = (v << 30) | ql[i]
+            i -= 1
+        }
+        let lsb = v & 1
+        if guard == 1 && (st || lsb == 1) {
+            v += 1
+        }
+        sig = v
+    }
+    if e2 < -1022 {
+        // Subnormal (may have rounded up to smallest normal `1 << 52`)
+        if sig >= (1 << 52) {
+            return sign | (1 << 52)
+        }
+        return sign | sig
+    }
+    if sig >= (1 << 53) {
+        sig = sig >> 1
+        e2 += 1
+        if e2 > 1023 {
+            return sign | 0x7FF0000000000000
+        }
+    }
+    let biased = (e2 + 1023) & 0x7FF
+    sign | (biased << 52) | (sig & 0xFFFFFFFFFFFFF)
+}
+
+/// Exact IEEE-754 round-to-nearest-even conversion to 32-bit `float32` bit pattern (in low 32 bits).
+pub pure fn bn_to_f32_bits(a BigNum) Int {
+    if a.is_zero {
+        return 0
+    }
+    let sign = if a.neg { 0x80000000 } else { 0 }
+    let bl = bn_bit_len(a.limbs)
+    var e2 = a.exp + bl - 1
+    if e2 > 127 {
+        return sign | 0x7F800000 // +/-Inf
+    }
+    if e2 < -150 {
+        return sign
+    }
+    let keep = if e2 >= -126 { 24 } else { e2 + 150 }
+    var sig = 0
+    let drop = bl - keep
+    if drop <= 0 {
+        var v = 0
+        var i = len(a.limbs) - 1
+        while i >= 0 {
+            v = (v << 30) | a.limbs[i]
+            i -= 1
+        }
+        sig = v << (-drop)
+    } else {
+        let guard = bn_get_bit(a.limbs, drop - 1)
+        let st = a.sticky || bn_any_bit_below(a.limbs, drop - 1)
+        let (ql, _) = bn_shr_limbs(a.limbs, drop)
+        var v = 0
+        var i = len(ql) - 1
+        while i >= 0 {
+            v = (v << 30) | ql[i]
+            i -= 1
+        }
+        let lsb = v & 1
+        if guard == 1 && (st || lsb == 1) {
+            v += 1
+        }
+        sig = v
+    }
+    if e2 < -126 {
+        if sig >= (1 << 23) {
+            return sign | (1 << 23)
+        }
+        return sign | sig
+    }
+    if sig >= (1 << 24) {
+        sig = sig >> 1
+        e2 += 1
+        if e2 > 127 {
+            return sign | 0x7F800000
+        }
+    }
+    let biased = (e2 + 127) & 0xFF
+    sign | (biased << 23) | (sig & 0x7FFFFF)
+}
+
+/// Parses any Go integer or floating-point literal (decimal, `1e302`, hex `0x...`, hex float `0x1p127`,
+/// binary `0b...`, octal `0o...`) into an exact `BigNum`.
+pub pure fn bn_parse_lit(raw Text, is_float_tok Bool) Option[BigNum] {
+    let n = len(raw)
+    if n == 0 || raw.ends_with("i") { return None }
+    // Hex integer or hex float (`0x...` / `0X...`)
+    if n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 120 || raw.byte_at(1) == 88) {
+        var limbs List[Int] = []
+        var frac_hex = 0
+        var in_frac = false
+        var exp2 = 0
+        var has_p = false
+        var i = 2
+        while i < n {
+            let b = raw.byte_at(i)
+            if b == 95 { // '_'
+                i += 1
+                continue
+            }
+            if b == 46 { // '.'
+                in_frac = true
+                i += 1
+                continue
+            }
+            if b == 112 || b == 80 { // 'p'/'P'
+                has_p = true
+                i += 1
+                var eneg = false
+                if i < n && (raw.byte_at(i) == 45 || raw.byte_at(i) == 43) {
+                    eneg = raw.byte_at(i) == 45
+                    i += 1
+                }
+                var ev = 0
+                while i < n {
+                    let eb = raw.byte_at(i)
+                    if eb == 95 {
+                        i += 1
+                        continue
+                    }
+                    if eb >= 48 && eb <= 57 { ev = ev * 10 + ((eb as Int) - 48) }
+                    i += 1
+                }
+                exp2 = if eneg { -ev } else { ev }
+                break
+            }
+            var dv = -1
+            if b >= 48 && b <= 57 { dv = (b as Int) - 48 }
+            else if b >= 97 && b <= 102 { dv = (b as Int) - 97 + 10 }
+            else if b >= 65 && b <= 70 { dv = (b as Int) - 65 + 10 }
+            if dv >= 0 {
+                limbs = bn_add_limbs(bn_shl_limbs(limbs, 4), if dv > 0 { [dv] } else { [] })
+                if in_frac { frac_hex += 1 }
+            }
+            i += 1
+        }
+        return Some(bn_norm(BigNum {
+                    is_zero = len(limbs) == 0,
+                    neg = false,
+                    exp = exp2 - frac_hex * 4,
+                    limbs,
+                    sticky = false,
+                    is_float = is_float_tok || in_frac || has_p,
+                    prec_bits = 0,
+        }))
+    }
+    // Binary (`0b`) or Octal (`0o` or leading `0` integer)
+    if !is_float_tok && n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 98 || raw.byte_at(1) == 66) {
+        var limbs List[Int] = []
+        var i = 2
+        while i < n {
+            let b = raw.byte_at(i)
+            if b == 48 || b == 49 {
+                limbs = bn_add_limbs(bn_shl_limbs(limbs, 1), if b == 49 { [1] } else { [] })
+            }
+            i += 1
+        }
+        return Some(bn_norm(BigNum { is_zero = len(limbs) == 0, neg = false, exp = 0, limbs, sticky = false, is_float = false, prec_bits = 0 }))
+    }
+    if !is_float_tok && n >= 2 && raw.byte_at(0) == 48
+        && !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+        && (raw.byte_at(1) == 111 || raw.byte_at(1) == 79 || raw.byte_at(1) == 95
+        || (raw.byte_at(1) >= 48 && raw.byte_at(1) <= 55))
+    {
+        var limbs List[Int] = []
+        var i = if raw.byte_at(1) == 111 || raw.byte_at(1) == 79 { 2 } else { 1 }
+        while i < n {
+            let b = raw.byte_at(i)
+            if b == 95 {
+                i += 1
+                continue
+            }
+            if b >= 48 && b <= 55 {
+                let dv = (b as Int) - 48
+                limbs = bn_add_limbs(bn_shl_limbs(limbs, 3), if dv > 0 { [dv] } else { [] })
+            }
+            i += 1
+        }
+        return Some(bn_norm(BigNum { is_zero = len(limbs) == 0, neg = false, exp = 0, limbs, sticky = false, is_float = false, prec_bits = 0 }))
+    }
+    // Decimal integer or float (`123`, `3.14`, `1e302`, `1.5e-20`)
+    var limbs List[Int] = []
+    var frac_dec = 0
+    var in_frac = false
+    var exp10 = 0
+    var has_exp = false
+    var i = 0
+    while i < n {
+        let b = raw.byte_at(i)
+        if b == 95 {
+            i += 1
+            continue
+        }
+        if b == 46 {
+            in_frac = true
+            i += 1
+            continue
+        }
+        if b == 101 || b == 69 { // 'e'/'E'
+            has_exp = true
+            i += 1
+            var eneg = false
+            if i < n && (raw.byte_at(i) == 45 || raw.byte_at(i) == 43) {
+                eneg = raw.byte_at(i) == 45
+                i += 1
+            }
+            var ev = 0
+            while i < n {
+                let eb = raw.byte_at(i)
+                if eb == 95 {
+                    i += 1
+                    continue
+                }
+                if eb >= 48 && eb <= 57 { ev = ev * 10 + ((eb as Int) - 48) }
+                i += 1
+            }
+            exp10 = if eneg { -ev } else { ev }
+            break
+        }
+        if b >= 48 && b <= 57 {
+            let dv = (b as Int) - 48
+            limbs = bn_add_limbs(bn_mul_small(limbs, 10), if dv > 0 { [dv] } else { [] })
+            if in_frac { frac_dec += 1 }
+        }
+        i += 1
+    }
+    let eff_e10 = exp10 - frac_dec
+    let is_f = is_float_tok || in_frac || has_exp
+    if len(limbs) == 0 {
+        return Some(BigNum.zero(is_f))
+    }
+    if eff_e10 == 0 {
+        return Some(bn_norm(BigNum { is_zero = false, neg = false, exp = 0, limbs, sticky = false, is_float = is_f, prec_bits = 0 }))
+    }
+    if eff_e10 > 0 {
+        if eff_e10 > 400 { return None }
+        // Exact `limbs * 10^eff_e10 = (limbs * 5^eff_e10) * 2^eff_e10`!
+        let p5 = bn_pow5(eff_e10)
+        let prod = bn_mul_limbs(limbs, p5)
+        return Some(bn_norm(BigNum {
+                    is_zero = false,
+                    neg = false,
+                    exp = eff_e10,
+                    limbs = prod,
+                    sticky = false,
+                    is_float = is_f,
+                    prec_bits = 0,
+        }))
+    }
+    let neg_e = -eff_e10
+    if neg_e > 400 { return None }
+    let p5 = bn_pow5(neg_e)
+    let ba = bn_bit_len(limbs)
+    let bb = bn_bit_len(p5)
+    let sh = 600 + bb - ba
+    let (num, sh_u) = if sh > 0 { (bn_shl_limbs(limbs, sh), sh) } else { (limbs, 0) }
+    let (q, rem_nz) = bn_divmod_limbs(num, p5)
+    Some(bn_norm(BigNum {
+                is_zero = len(q) == 0,
+                neg = false,
+                exp = -neg_e - sh_u,
+                limbs = q,
+                sticky = rem_nz,
+                is_float = true,
+                prec_bits = 0,
+    }))
+}
+
+/// Evaluates a Go constant expression in full arbitrary precision (`BigNum`).
+pub pure fn eval_const_big_expr(prog CheckedProgram, eid Int, iota_val Int) Option[BigNum] {
+    eval_const_big_depth(prog, eid, iota_val, 0)
+}
+
+pure fn unsigned_const_bit_width(prog CheckedProgram, eid Int, depth Int) Int {
+    if depth > 8 || eid < 0 || eid >= len(prog.file.exprs) { return 0 }
+    let e = prog.file.exprs[eid]
+    if e.kind == ExprKind.Paren {
+        return unsigned_const_bit_width(prog, e.lhs, depth + 1)
+    }
+    if e.kind == ExprKind.Call && len(e.args) == 1 && e.lhs >= 0 && e.lhs < len(prog.file.exprs) {
+        let cal = prog.file.exprs[e.lhs]
+        if cal.kind == ExprKind.Ident {
+            if cal.text == "uint" || cal.text == "uint64" || cal.text == "uintptr" { return 64 }
+            if cal.text == "uint32" { return 32 }
+            if cal.text == "uint16" { return 16 }
+            if cal.text == "uint8" || cal.text == "byte" { return 8 }
+        }
+    }
+    if e.kind == ExprKind.Ident {
+        match prog.const_types.get(e.text) {
+            Some(tid) if tid >= 0 && tid < len(prog.sem_types) => {
+                match prog.sem_types[tid].kind {
+                    layout.GoKind.Uint | layout.GoKind.Uint64 | layout.GoKind.Uintptr => return 64
+                    layout.GoKind.Uint32 => return 32
+                    layout.GoKind.Uint16 => return 16
+                    layout.GoKind.Uint8 => return 8
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+pure fn eval_const_big_depth(prog CheckedProgram, eid Int, iota_val Int, depth Int) Option[BigNum] {
+    if depth > 40 || eid < 0 || eid >= len(prog.file.exprs) {
+        return None
+    }
+    let e = prog.file.exprs[eid]
+    match e.kind {
+        ExprKind.IntLit => bn_parse_lit(e.text, false)
+        ExprKind.FloatLit => bn_parse_lit(e.text, true)
+        ExprKind.RuneLit => Some(BigNum.from_int(e.int_val))
+        ExprKind.Ident => {
+            if e.text == "iota" { return Some(BigNum.from_int(iota_val)) }
+            match prog.const_bigs.get(e.text) {
+                Some(b) => Some(b)
+                None => {
+                    match prog.const_ints.get(e.text) {
+                        Some(v) => Some(BigNum.from_int(v))
+                        None => None
+                    }
+                }
+            }
+        }
+        ExprKind.Paren => eval_const_big_depth(prog, e.lhs, iota_val, depth + 1)
+        ExprKind.Unary => {
+            let v = eval_const_big_depth(prog, e.lhs, iota_val, depth + 1)?
+            match e.op {
+                TokKind.Plus => Some(v)
+                TokKind.Minus => Some(bn_neg(v))
+                TokKind.Caret => {
+                    let uw = unsigned_const_bit_width(prog, e.lhs, 0)
+                    if uw > 0 {
+                        // Go spec: `^uint(x)` = `(2^W - 1) ^ (x & (2^W - 1))`
+                        let max_u = bn_sub(bn_shl(BigNum.from_int(1), uw), BigNum.from_int(1))
+                        let masked = bn_bitop(TokKind.Amp, v, max_u)?
+                        return Some(bn_sub(max_u, masked))
+                    }
+                    // Untyped integer bitwise complement: `^x == -1 - x`
+                    Some(bn_sub(BigNum.from_int(-1), v))
+                }
+                _ => None
+            }
+        }
+        ExprKind.Binary => {
+            let a = eval_const_big_depth(prog, e.lhs, iota_val, depth + 1)?
+            let b = eval_const_big_depth(prog, e.rhs, iota_val, depth + 1)?
+            match e.op {
+                TokKind.Plus => Some(bn_add(a, b))
+                TokKind.Minus => Some(bn_sub(a, b))
+                TokKind.Star => Some(bn_mul(a, b))
+                TokKind.Slash => {
+                    if !a.is_float && !b.is_float && a.prec_bits == 0 && b.prec_bits == 0 {
+                        bn_idiv(a, b)
+                    } else {
+                        bn_div(a, b)
+                    }
+                }
+                TokKind.Shl => {
+                    let k = bn_to_i64(b)?
+                    if k < 0 || k > 4096 { return None }
+                    Some(bn_shl(a, k))
+                }
+                TokKind.Shr => {
+                    let k = bn_to_i64(b)?
+                    if k < 0 || k > 4096 { return None }
+                    Some(bn_shr(a, k))
+                }
+                TokKind.Percent => bn_irem(a, b)
+                TokKind.Amp | TokKind.Pipe | TokKind.Caret | TokKind.AmpCaret => bn_bitop(e.op, a, b)
+                _ => None
+            }
+        }
+        ExprKind.Call => {
+            if len(e.args) == 1 && e.lhs >= 0 && e.lhs < len(prog.file.exprs) {
+                let cal = prog.file.exprs[e.lhs]
+                if cal.kind == ExprKind.Ident {
+                    if cal.text == "float32" || cal.text == "complex64" {
+                        let v = eval_const_big_depth(prog, e.args[0], iota_val, depth + 1)?
+                        return Some(bn_round_prec(v, 24))
+                    }
+                    if cal.text == "float64" || cal.text == "complex128" {
+                        let v = eval_const_big_depth(prog, e.args[0], iota_val, depth + 1)?
+                        return Some(bn_round_prec(v, 53))
+                    }
+                    if cal.text == "int" || cal.text == "int64" || cal.text == "int32"
+                        || cal.text == "uint" || cal.text == "uint64" || cal.text == "uint32"
+                        || cal.text == "uintptr" || cal.text == "byte" || cal.text == "rune"
+                    {
+                        return eval_const_big_depth(prog, e.args[0], iota_val, depth + 1)
+                    }
+                } else if cal.kind == ExprKind.Selector && cal.text == "Sizeof" {
+                    let base = prog.file.exprs[cal.lhs]
+                    if base.kind == ExprKind.Ident && base.text == prog.unsafe_pkg_alias {
+                        // Support `unsafe.Sizeof(uintptr(0))` / `unsafe.Sizeof(int(0))` inside const expressions
+                        let ae = prog.file.exprs[e.args[0]]
+                        if ae.kind == ExprKind.Call && ae.lhs >= 0 && ae.lhs < len(prog.file.exprs) {
+                            let tc = prog.file.exprs[ae.lhs]
+                            if tc.kind == ExprKind.Ident {
+                                if tc.text == "uintptr" || tc.text == "int" || tc.text == "uint"
+                                    || tc.text == "int64" || tc.text == "uint64" || tc.text == "float64" {
+                                    return Some(BigNum.from_int(prog.target.pointer_size))
+                                }
+                                if tc.text == "int32" || tc.text == "uint32" || tc.text == "float32"
+                                    || tc.text == "rune" {
+                                    return Some(BigNum.from_int(4))
+                                }
+                                if tc.text == "int16" || tc.text == "uint16" { return Some(BigNum.from_int(2)) }
+                                if tc.text == "int8" || tc.text == "uint8" || tc.text == "byte" || tc.text == "bool" {
+                                    return Some(BigNum.from_int(1))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+/// Evaluates a constant numeric comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) in full arbitrary precision.
+pub pure fn eval_const_big_cmp(prog CheckedProgram, op TokKind, lhs_eid Int, rhs_eid Int) Option[Bool] {
+    let a = eval_const_big_expr(prog, lhs_eid, 0)?
+    let b = eval_const_big_expr(prog, rhs_eid, 0)?
+    let c = bn_cmp(a, b)
+    match op {
+        TokKind.Eq => Some(c == 0)
+        TokKind.Ne => Some(c != 0)
+        TokKind.Lt => Some(c < 0)
+        TokKind.Le => Some(c <= 0)
+        TokKind.Gt => Some(c > 0)
+        TokKind.Ge => Some(c >= 0)
+        _ => None
+    }
+}
+
+impl Checker {
+    /// Evaluates a top-level Go `const` binding using arbitrary-precision `BigNum` first,
+    /// falling back to `eval_const_int` / `eval_const_float` / `eval_const_str` for bool/sizeof/string consts.
+    pub pure fn eval_and_store_top_const(inout self, nm Text, ev Int, decl_type_id Int, iota_val Int) {
+        var explicit_prec = 0
+        var explicit_float = false
+        if decl_type_id >= 0 && decl_type_id < len(self.prog.file.types) {
+            let tn = self.prog.file.types[decl_type_id]
+            if tn.kind == TypeNodeKind.Ident {
+                if tn.name == "float32" || tn.name == "complex64" {
+                    explicit_prec = 24
+                    explicit_float = true
+                } else if tn.name == "float64" || tn.name == "complex128" {
+                    explicit_prec = 53
+                    explicit_float = true
+                }
+            }
+        }
+        match eval_const_big_expr(self.prog, ev, iota_val) {
+            Some(bn0) => {
+                let bn = if explicit_prec > 0 { bn_round_prec(bn0, explicit_prec) } else { bn0 }
+                self.prog.const_bigs.set(nm, bn)
+                if !explicit_float && !bn.is_float && bn.prec_bits == 0 {
+                    match bn_to_int64_bits(bn) {
+                        Some(iv) => {
+                            self.prog.const_ints.set(nm, iv)
+                            return
+                        }
+                        None => {
+                            // Exact untyped integer > 2^64-1 (e.g. `1 << 64`): keep in `const_bigs` ONLY!
+                            return
+                        }
+                    }
+                }
+                self.prog.const_floats.set(nm, bn_to_f64_bits(bn))
+                return
+            }
+            None => {}
+        }
+        match self.eval_const_int(ev, iota_val) {
+            Some(v) => self.prog.const_ints.set(nm, v)
+            None => {
+                match self.eval_const_float(ev, iota_val) {
+                    Some(fv) => self.prog.const_floats.set(nm, fv.to_bits() as Int)
+                    None => {
+                        match self.eval_const_str(ev, iota_val) {
+                            Some(s) => self.prog.const_strs.set(nm, s)
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

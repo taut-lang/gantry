@@ -1,38 +1,55 @@
-// mir/coro.taut — Phase-1 Frontend MIR Stackless Coroutine Analysis & Frame Planning
+// mir/coro.taut — Phase-2 Frontend MIR Stackless Coroutine Analysis, Frame Fusion & Planning
 //
-// Implements the `MaySuspend` + `TrySync` + `CoroFrame` (`ptrdata` prefix) pipeline on Go-MIR:
-//   1. Bottom-up call-graph fixpoint classifying every `MirFunc` into `Plain` vs `MaySuspend`
-//      (strictly maintaining `Scheduler -> Async* -> Plain*` so leaf/compute functions pay 0% overhead).
-//   2. `TrySync` fast-path recognition for non-blocking channel / mutex ops before frame materialization.
-//   3. Verified 16-byte aligned `CoroFramePlan` sizing via `@verify.checkfree` `kernels.coro_frame_align_size`,
-//      packing live pointer slots ahead of scalar slots (`ptrdata` prefix) for exact GC frame scanning.
+// Implements the 3-point `CoroEffect` lattice (`Plain < StaticParam < MaySuspend`) aligned with
+// `taut-kit/coro_kit` (`kernels.coro_effect_join`, `kernels.coro_ptr_prefix_valid`,
+// `kernels.coro_fused_frame_bytes`, `kernels.coro_frame_align_size`):
+//   1. Whole-module bottom-up fixpoint classifying every `MirFunc` into:
+//      - `0` (`Plain`): never suspends (0% coroutine overhead)
+//      - `1` (`StaticParam`): depends on indirect call / closure param
+//      - `2` (`MaySuspend`): directly or transitively suspends on channel / select / sync
+//   2. `TrySync` fast-path recognition for non-blocking channel / mutex ops before frame suspension.
+//   3. Verified 16-byte aligned `CoroFramePlan` sizing with `ptrdata` prefix (`[40..ptr_end)`)
+//      and Structured Frame Fusion (`kernels.coro_fused_frame_bytes`) for nested non-recursive callees.
 
 import std.collections
 import kernels
 
+pub const CORO_EFF_PLAIN        Int = 0
+pub const CORO_EFF_STATIC_PARAM Int = 1
+pub const CORO_EFF_MAY_SUSPEND  Int = 2
+
 pub record CoroFramePlan {
     fn_name      Text
+    effect       Int
     may_suspend  Bool
     suspend_pts  Int
     trysync_pts  Int
     ptr_slots    Int
     scalar_slots Int
+    ptr_end_off  Int
     frame_bytes  Int
+    fused_callees Int
 }
 
 pub record CoroAnalysisReport {
     plain_fns       Int
+    static_param_fns Int
     may_suspend_fns Int
     trysync_sites   Int
+    fused_sites     Int
     plans           List[CoroFramePlan]
 }
 
-pure fn is_suspending_rt_call(sym Text) Bool {
+pub pure fn is_coro_lowerable_suspend(sym Text) Bool {
     sym == "plumb_rt_chan_send"
         || sym == "plumb_rt_chan_recv"
         || sym == "plumb_rt_chan_send_i64"
         || sym == "plumb_rt_chan_recv_i64"
         || sym == "plumb_rt_select_run"
+}
+
+pub pure fn is_suspending_rt_call(sym Text) Bool {
+    is_coro_lowerable_suspend(sym)
         || sym == "plumb_rt_sync_mutex_lock"
         || sym == "plumb_rt_sync_rw_lock"
         || sym == "plumb_rt_sync_rw_rlock"
@@ -46,14 +63,23 @@ pure fn is_trysync_candidate(sym Text) Bool {
         || sym == "plumb_rt_chan_recv"
         || sym == "plumb_rt_chan_send_i64"
         || sym == "plumb_rt_chan_recv_i64"
+        || sym == "plumb_rt_select_run"
         || sym == "plumb_rt_sync_mutex_lock"
 }
 
-/// Runs bottom-up `MaySuspend` + `TrySync` + `CoroFrame` layout analysis across a `MirModule`.
+pure fn clamp_coro_eff(e Int) Int {
+    if e <= 0 { 0 } else if e >= 2 { 2 } else { 1 }
+}
+
+pure fn clamp_frame_raw(raw Int) Int {
+    if raw < 0 { 0 } else if raw > 65536 { 65536 } else { raw }
+}
+
+/// Runs bottom-up 3-point `CoroEffect` lattice + `TrySync` + Structured Frame Fusion analysis.
 pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
     let nf = len(m.funcs)
     var sym_idx = collections.Map[Text, Int].new()
-    var may_susp List[Bool] = []
+    var effects List[Int] = []
     var direct_susp List[Int] = []
     var direct_trysync List[Int] = []
     var i = 0
@@ -62,6 +88,7 @@ pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
         sym_idx.set(f.name, i)
         var spts = 0
         var tpts = 0
+        var has_indirect = false
         var ii = 0
         while ii < len(f.insts) {
             let ins = f.insts[ii]
@@ -72,36 +99,50 @@ pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
                 if is_trysync_candidate(ins.sym_name) {
                     tpts += 1
                 }
+            } else if ins.op == MirOp.CallIndirect && ins.int_val == 0 {
+                has_indirect = true
             }
             ii += 1
         }
-        may_susp.push(spts > 0)
+        let eff0 = if spts > 0 {
+            CORO_EFF_MAY_SUSPEND
+        } else if has_indirect {
+            CORO_EFF_STATIC_PARAM
+        } else {
+            CORO_EFF_PLAIN
+        }
+        effects.push(eff0)
         direct_susp.push(spts)
         direct_trysync.push(tpts)
         i += 1
     }
 
-    // Bottom-up call-graph fixpoint: propagate `MaySuspend` to callers of `MaySuspend` callees
+    // Bottom-up monotonic 3-point lattice fixpoint via verified `kernels.coro_effect_join`
     var changed = true
     var rounds = 0
-    while changed && rounds < 16 {
+    while changed && rounds < 24 {
         changed = false
         rounds += 1
         i = 0
         while i < nf {
-            if !may_susp[i] {
+            if effects[i] < CORO_EFF_MAY_SUSPEND {
                 let f = m.funcs[i]
                 var ii = 0
                 while ii < len(f.insts) {
                     let ins = f.insts[ii]
                     if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
                         match sym_idx.get(ins.sym_name) {
-                            Some(ci) if may_susp[ci] => {
-                                may_susp[i] = true
-                                changed = true
-                                break
+                            Some(ci) => {
+                                let joined = kernels.coro_effect_join(
+                                    clamp_coro_eff(effects[i]),
+                                    clamp_coro_eff(effects[ci])
+                                )
+                                if joined > effects[i] {
+                                    effects[i] = joined
+                                    changed = true
+                                }
                             }
-                            _ => {}
+                            None => {}
                         }
                     }
                     ii += 1
@@ -111,51 +152,94 @@ pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
         }
     }
 
-    // Build 16-byte aligned `CoroFramePlan` (compact `ptrdata` prefix + scalar tail) for `MaySuspend` fns
+    // Compute per-function raw frame bytes (48B header + `ptrdata` prefix + scalar tail)
+    var base_bytes List[Int] = []
+    var ptr_counts List[Int] = []
+    var scl_counts List[Int] = []
+    i = 0
+    while i < nf {
+        let f = m.funcs[i]
+        var ptr_slots = 0
+        var scalar_slots = 0
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Alloca {
+                if ins.int_val >= 16 {
+                    ptr_slots += 1
+                } else {
+                    scalar_slots += 1
+                }
+            }
+            ii += 1
+        }
+        ptr_counts.push(ptr_slots)
+        scl_counts.push(scalar_slots)
+        // Header (48B: {resume_fn, state_id, wait_head, frame_sz, queued, env_ptr}) + ptr prefix + scalar tail
+        let raw_b = 48 + ptr_slots * 16 + scalar_slots * 8
+        base_bytes.push(kernels.coro_frame_align_size(clamp_frame_raw(raw_b)))
+        i += 1
+    }
+
+    // Structured Frame Fusion: inline max non-recursive `MaySuspend` callee frame size into parent plan
     var plain_cnt = 0
+    var static_cnt = 0
     var susp_cnt = 0
     var total_ts = 0
+    var total_fused = 0
     var plans List[CoroFramePlan] = []
     i = 0
     while i < nf {
-        if !may_susp[i] {
+        let eff = effects[i]
+        if eff == CORO_EFF_PLAIN {
             plain_cnt += 1
+        } else if eff == CORO_EFF_STATIC_PARAM {
+            static_cnt += 1
         } else {
             susp_cnt += 1
             let f = m.funcs[i]
-            var ptr_slots = 0
-            var scalar_slots = 0
+            var max_child = 0
+            var fused_n = 0
             var ii = 0
             while ii < len(f.insts) {
                 let ins = f.insts[ii]
-                if ins.op == MirOp.Alloca {
-                    if ins.int_val >= 16 {
-                        ptr_slots += 1
-                    } else {
-                        scalar_slots += 1
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() && ins.sym_name != f.name {
+                    match sym_idx.get(ins.sym_name) {
+                        Some(ci) if effects[ci] == CORO_EFF_MAY_SUSPEND => {
+                            let cb = base_bytes[ci]
+                            if cb > max_child { max_child = cb }
+                            fused_n += 1
+                        }
+                        _ => {}
                     }
                 }
                 ii += 1
             }
-            // Frame header (32B: {resume_fn, state_id, next_task, done_flag}) + compact ptr prefix + scalar slots
-            let raw_bytes = 32 + ptr_slots * 16 + scalar_slots * 8
-            let clamped = if raw_bytes < 0 {
-                0
-            } else if raw_bytes > 65536 {
-                65536
+            let own_b = base_bytes[i]
+            let final_b = if max_child > 0 && own_b >= 48 && own_b <= 32768 && max_child <= 32768 {
+                total_fused += fused_n
+                kernels.coro_fused_frame_bytes(own_b, max_child)
             } else {
-                raw_bytes
+                own_b
             }
-            let aligned = kernels.coro_frame_align_size(clamped)
+            let ptr_end_raw = 48 + ptr_counts[i] * 16
+            let ptr_end = if ptr_end_raw <= final_b && kernels.coro_ptr_prefix_valid(ptr_end_raw, final_b) {
+                ptr_end_raw
+            } else {
+                final_b
+            }
             total_ts += direct_trysync[i]
             plans.push(CoroFramePlan {
                     fn_name = f.name,
+                    effect = eff,
                     may_suspend = true,
                     suspend_pts = direct_susp[i],
                     trysync_pts = direct_trysync[i],
-                    ptr_slots,
-                    scalar_slots,
-                    frame_bytes = aligned,
+                    ptr_slots = ptr_counts[i],
+                    scalar_slots = scl_counts[i],
+                    ptr_end_off = ptr_end,
+                    frame_bytes = final_b,
+                    fused_callees = fused_n,
             })
         }
         i += 1
@@ -163,8 +247,10 @@ pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
 
     CoroAnalysisReport {
         plain_fns = plain_cnt,
+        static_param_fns = static_cnt,
         may_suspend_fns = susp_cnt,
         trysync_sites = total_ts,
+        fused_sites = total_fused,
         plans,
     }
 }

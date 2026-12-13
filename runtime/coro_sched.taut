@@ -1,0 +1,774 @@
+// runtime/coro_sched.taut — Pure-Taut Phase-2 Stackless Coroutine M:N Scheduler & O(1) Channel Waiter Queue
+//
+// Zero `.c` files, zero OS thread spawn for pure-Go stackless goroutines, zero `.ovf` ops under `--strict-overflow`.
+// Implements:
+//   - Bounded power-of-two ring deque (`CoroSched`) verified via `kernels.coro_deque_push_ok`
+//   - Recycled intrusive doubly-linked `WaitNode` pool (O(1) park, O(1) wake, O(1) multi-case `select` unlink!)
+//   - Lock-free single-threaded cooperative fast path when `RT_OFF_GO_ACTIVE == 0` (ZERO pthread mutex/condvar syscalls!)
+//   - Full mutex-synchronized interoperability whenever OS-thread goroutines (`RT_OFF_GO_ACTIVE > 0`) coexist
+
+import kernels
+
+// Shared runtime state offsets (inside `@plumb_rt_state`, after `RT_OFF_NAN_NONCE = 202392`)
+pub const RT_OFF_CORO_SCHED_PTR Int = 202400 // 8B -> `CoroSched*`
+pub const RT_OFF_CORO_ACTIVE    Int = 202408 // 8B -> live stackless coroutine count
+pub const RT_OFF_GC_MTX         Int = 202416 // 96B -> GC lock (used only when `RT_OFF_GO_ACTIVE > 0`)
+pub const RT_OFF_GC_MTX_INIT    Int = 202512 // 8B -> 1 once `RT_OFF_GC_MTX` initialized
+
+// `CoroFrame` header offsets (48 bytes, 16-byte aligned; `[40..ptrdata)` = GC-traced pointers)
+pub const CF_OFF_RESUME_FN Int = 0
+pub const CF_OFF_STATE_ID  Int = 8
+pub const CF_OFF_WAIT_HEAD Int = 16
+pub const CF_OFF_FRAME_SZ  Int = 24
+pub const CF_OFF_QUEUED    Int = 32
+pub const CF_OFF_ENV_PTR   Int = 40
+pub const CF_HDR_BYTES     Int = 48
+
+// `WaitNode` offsets (56 bytes, recycled via intrusive freelist `CS_OFF_WN_FREE`)
+const WN_OFF_NEXT    Int = 0
+const WN_OFF_PREV    Int = 8
+const WN_OFF_CHAN    Int = 16
+const WN_OFF_IS_SND  Int = 24
+const WN_OFF_FRAME   Int = 32
+const WN_OFF_SIB     Int = 40
+const WN_OFF_OUT_PTR Int = 48
+const WN_BYTES       Int = 56
+
+// `CoroSched` header offsets (160 bytes)
+const CS_OFF_RING_PTR Int = 0
+const CS_OFF_RING_CAP Int = 8
+const CS_OFF_HEAD     Int = 16
+const CS_OFF_TAIL     Int = 24
+const CS_OFF_WN_FREE  Int = 32
+const CS_OFF_DRIVING  Int = 40
+const CS_OFF_SEL_SEED Int = 48
+const CS_OFF_STATE    Int = 56
+const CS_OFF_MTX      Int = 64 // 96B mutex (locked ONLY when `RT_OFF_GO_ACTIVE > 0`)
+const CS_HDR_BYTES    Int = 160
+
+fn coro_ensure_sched(state Int) Int {
+    if state == 0 { return 0 }
+    let existing = rt_read_i64(state, RT_OFF_CORO_SCHED_PTR)
+    if existing != 0 { return existing }
+    let cs = rt_alloc_zero(CS_HDR_BYTES)
+    let init_cap = 4096
+    let ring = rt_alloc_zero(init_cap.wrapping_mul(8))
+    rt_write_i64(cs, CS_OFF_RING_PTR, ring)
+    rt_write_i64(cs, CS_OFF_RING_CAP, init_cap)
+    rt_write_i64(cs, CS_OFF_HEAD, 0)
+    rt_write_i64(cs, CS_OFF_TAIL, 0)
+    rt_write_i64(cs, CS_OFF_WN_FREE, 0)
+    rt_write_i64(cs, CS_OFF_DRIVING, 0)
+    rt_write_i64(cs, CS_OFF_SEL_SEED, 0x9e3779b97f4a7c15)
+    rt_write_i64(cs, CS_OFF_STATE, state)
+    rt_os_mutex_init(cs.wrapping_add(CS_OFF_MTX))
+    rt_write_i64(state, RT_OFF_CORO_SCHED_PTR, cs)
+    cs
+}
+
+fn coro_wn_alloc(cs Int) Int {
+    let f = rt_read_i64(cs, CS_OFF_WN_FREE)
+    if f != 0 {
+        rt_write_i64(cs, CS_OFF_WN_FREE, rt_read_i64(f, WN_OFF_NEXT))
+        rt_write_i64(f, WN_OFF_NEXT, 0)
+        rt_write_i64(f, WN_OFF_PREV, 0)
+        rt_write_i64(f, WN_OFF_SIB, 0)
+        return f
+    }
+    rt_alloc_zero(WN_BYTES)
+}
+
+fn coro_wn_free(cs Int, wn Int) {
+    if cs == 0 || wn == 0 { return }
+    rt_write_i64(wn, WN_OFF_NEXT, rt_read_i64(cs, CS_OFF_WN_FREE))
+    rt_write_i64(cs, CS_OFF_WN_FREE, wn)
+}
+
+fn coro_ring_push(cs Int, frame Int) {
+    if cs == 0 || frame == 0 { return }
+    if rt_read_i64(frame, CF_OFF_QUEUED) != 0 { return }
+    let head = rt_read_i64(cs, CS_OFF_HEAD)
+    let tail = rt_read_i64(cs, CS_OFF_TAIL)
+    var cap = rt_read_i64(cs, CS_OFF_RING_CAP)
+    var ring = rt_read_i64(cs, CS_OFF_RING_PTR)
+    let count = tail.wrapping_sub(head)
+    let cap_clamped = if cap <= 0 { 1 } else if cap > 1048576 { 1048576 } else { cap }
+    let h_c = if count >= 0 && count < cap_clamped { 0 } else { cap_clamped }
+    if !kernels.coro_deque_push_ok(0, h_c, cap_clamped) || count >= cap {
+        let new_cap = cap.wrapping_mul(2)
+        let new_ring = rt_alloc_zero(new_cap.wrapping_mul(8))
+        let old_mask = cap.wrapping_sub(1)
+        var i = 0
+        while i < count {
+            let old_idx = head.wrapping_add(i) & old_mask
+            rt_write_i64(new_ring, i.wrapping_mul(8), rt_read_i64(ring, old_idx.wrapping_mul(8)))
+            i = i.wrapping_add(1)
+        }
+        rt_free_raw(ring)
+        rt_write_i64(cs, CS_OFF_RING_PTR, new_ring)
+        rt_write_i64(cs, CS_OFF_RING_CAP, new_cap)
+        rt_write_i64(cs, CS_OFF_HEAD, 0)
+        rt_write_i64(cs, CS_OFF_TAIL, count)
+        ring = new_ring
+        cap = new_cap
+        let idx0 = count & cap.wrapping_sub(1)
+        rt_write_i64(ring, idx0.wrapping_mul(8), frame)
+        rt_write_i64(cs, CS_OFF_TAIL, count.wrapping_add(1))
+        rt_write_i64(frame, CF_OFF_QUEUED, 1)
+        return
+    }
+    let idx = tail & cap.wrapping_sub(1)
+    rt_write_i64(ring, idx.wrapping_mul(8), frame)
+    rt_write_i64(cs, CS_OFF_TAIL, tail.wrapping_add(1))
+    rt_write_i64(frame, CF_OFF_QUEUED, 1)
+}
+
+fn coro_ring_pop(cs Int) Int {
+    if cs == 0 { return 0 }
+    let head = rt_read_i64(cs, CS_OFF_HEAD)
+    let tail = rt_read_i64(cs, CS_OFF_TAIL)
+    if head >= tail { return 0 }
+    let cap = rt_read_i64(cs, CS_OFF_RING_CAP)
+    let ring = rt_read_i64(cs, CS_OFF_RING_PTR)
+    let idx = head & cap.wrapping_sub(1)
+    let frame = rt_read_i64(ring, idx.wrapping_mul(8))
+    rt_write_i64(cs, CS_OFF_HEAD, head.wrapping_add(1))
+    if frame != 0 {
+        rt_write_i64(frame, CF_OFF_QUEUED, 0)
+    }
+    frame
+}
+
+pub fn rt_coro_has_runnable(state Int) Int {
+    if state == 0 { return 0 }
+    let cs = rt_read_i64(state, RT_OFF_CORO_SCHED_PTR)
+    if cs == 0 { return 0 }
+    if rt_read_i64(cs, CS_OFF_TAIL) > rt_read_i64(cs, CS_OFF_HEAD) { 1 } else { 0 }
+}
+
+/// Links a `WaitNode` for `frame` onto channel `ch`'s send (`is_snd=1`) or recv (`is_snd=0`) doubly-linked list in O(1).
+fn coro_chan_link_waiter(cs Int, ch Int, is_snd Int, frame Int, out_ptr Int) {
+    if cs == 0 || ch == 0 || frame == 0 { return }
+    let wn = coro_wn_alloc(cs)
+    rt_write_i64(wn, WN_OFF_CHAN, ch)
+    rt_write_i64(wn, WN_OFF_IS_SND, is_snd)
+    rt_write_i64(wn, WN_OFF_FRAME, frame)
+    rt_write_i64(wn, WN_OFF_OUT_PTR, out_ptr)
+    rt_write_i64(wn, WN_OFF_SIB, rt_read_i64(frame, CF_OFF_WAIT_HEAD))
+    rt_write_i64(frame, CF_OFF_WAIT_HEAD, wn)
+
+    let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
+    let t_off = if is_snd != 0 { CH_OFF_CORO_SND_TAIL } else { CH_OFF_CORO_RCV_TAIL }
+    let old_tail = rt_read_i64(ch, t_off)
+    rt_write_i64(wn, WN_OFF_PREV, old_tail)
+    rt_write_i64(wn, WN_OFF_NEXT, 0)
+    if old_tail != 0 {
+        rt_write_i64(old_tail, WN_OFF_NEXT, wn)
+    } else {
+        rt_write_i64(ch, h_off, wn)
+    }
+    rt_write_i64(ch, t_off, wn)
+    let wc = rt_read_i64(ch, CH_OFF_CORO_WAIT_CNT)
+    let wc_c = if wc < 0 { 0 } else if wc > 1048576 { 1048576 } else { wc }
+    rt_write_i64(ch, CH_OFF_CORO_WAIT_CNT, kernels.chan_waitq_count_after(wc_c, 1))
+}
+
+/// Unlinks ALL active `WaitNode`s owned by `frame` (single-channel OR multi-case `select`) in O(k_cases) = O(1)!
+fn coro_unlink_all_waiters(cs Int, frame Int) {
+    if frame == 0 { return }
+    var wn = rt_read_i64(frame, CF_OFF_WAIT_HEAD)
+    rt_write_i64(frame, CF_OFF_WAIT_HEAD, 0)
+    while wn != 0 {
+        let sib = rt_read_i64(wn, WN_OFF_SIB)
+        let ch = rt_read_i64(wn, WN_OFF_CHAN)
+        let is_snd = rt_read_i64(wn, WN_OFF_IS_SND)
+        let prv = rt_read_i64(wn, WN_OFF_PREV)
+        let nxt = rt_read_i64(wn, WN_OFF_NEXT)
+        if ch != 0 {
+            let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
+            let t_off = if is_snd != 0 { CH_OFF_CORO_SND_TAIL } else { CH_OFF_CORO_RCV_TAIL }
+            if prv != 0 {
+                rt_write_i64(prv, WN_OFF_NEXT, nxt)
+            } else {
+                rt_write_i64(ch, h_off, nxt)
+            }
+            if nxt != 0 {
+                rt_write_i64(nxt, WN_OFF_PREV, prv)
+            } else {
+                rt_write_i64(ch, t_off, prv)
+            }
+            let wc = rt_read_i64(ch, CH_OFF_CORO_WAIT_CNT)
+            let wc_c = if wc < 0 { 0 } else if wc > 1048576 { 1048576 } else { wc }
+            rt_write_i64(ch, CH_OFF_CORO_WAIT_CNT, kernels.chan_waitq_count_after(wc_c, -1))
+        }
+        coro_wn_free(cs, wn)
+        wn = sib
+    }
+}
+
+/// Wakes ONE parked stackless coroutine waiting on channel `ch` (`is_snd=1` wakes a sender, `is_snd=0` wakes a receiver) in O(1).
+pub fn rt_coro_wake_one(state Int, ch Int, is_snd Int) Int {
+    if state == 0 || ch == 0 { return 0 }
+    let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
+    let head_wn = rt_read_i64(ch, h_off)
+    if head_wn == 0 { return 0 }
+    let frame = rt_read_i64(head_wn, WN_OFF_FRAME)
+    let cs = coro_ensure_sched(state)
+    let use_lock = rt_read_i64(state, RT_OFF_GO_ACTIVE) > 0
+    if use_lock { rt_os_mutex_lock(cs.wrapping_add(CS_OFF_MTX)) }
+    coro_unlink_all_waiters(cs, frame)
+    coro_ring_push(cs, frame)
+    if use_lock { rt_os_mutex_unlock(cs.wrapping_add(CS_OFF_MTX)) }
+    1
+}
+
+/// Wakes ALL parked stackless coroutines waiting on channel `ch` (called on `close(ch)`).
+pub fn rt_coro_wake_all(state Int, ch Int) {
+    if state == 0 || ch == 0 { return }
+    while rt_coro_wake_one(state, ch, 0) != 0 {}
+    while rt_coro_wake_one(state, ch, 1) != 0 {}
+}
+
+/// Spawns a stackless coroutine frame (16B-aligned via `kernels.coro_frame_align_size`) onto the M:N ring deque.
+/// Zero OS thread creation!
+pub fn rt_coro_spawn(state Int, resume_fn Int, env_ptr Int, frame_bytes Int) {
+    if state == 0 || resume_fn == 0 { return }
+    let cs = coro_ensure_sched(state)
+    let clamped = if frame_bytes < CF_HDR_BYTES {
+        CF_HDR_BYTES
+    } else if frame_bytes > 65536 {
+        65536
+    } else {
+        frame_bytes
+    }
+    let fsz = kernels.coro_frame_align_size(clamped)
+    let frame = rt_alloc_zero(fsz)
+    rt_write_i64(frame, CF_OFF_RESUME_FN, resume_fn)
+    rt_write_i64(frame, CF_OFF_STATE_ID, 0)
+    rt_write_i64(frame, CF_OFF_WAIT_HEAD, 0)
+    rt_write_i64(frame, CF_OFF_FRAME_SZ, fsz)
+    rt_write_i64(frame, CF_OFF_QUEUED, 0)
+    rt_write_i64(frame, CF_OFF_ENV_PTR, env_ptr)
+    let use_lock = rt_read_i64(state, RT_OFF_GO_ACTIVE) > 0
+    if use_lock { rt_os_mutex_lock(cs.wrapping_add(CS_OFF_MTX)) }
+    let act = rt_read_i64(state, RT_OFF_CORO_ACTIVE)
+    rt_write_i64(state, RT_OFF_CORO_ACTIVE, act.wrapping_add(1))
+    coro_ring_push(cs, frame)
+    if use_lock { rt_os_mutex_unlock(cs.wrapping_add(CS_OFF_MTX)) }
+}
+
+/// Executes ONE ready stackless coroutine step directly on the current OS thread (zero context switch!).
+pub fn rt_coro_drive_one(state Int) Int {
+    if state == 0 { return 0 }
+    let cs = rt_read_i64(state, RT_OFF_CORO_SCHED_PTR)
+    if cs == 0 { return 0 }
+    let use_lock = rt_read_i64(state, RT_OFF_GO_ACTIVE) > 0
+    if use_lock { rt_os_mutex_lock(cs.wrapping_add(CS_OFF_MTX)) }
+    let frame = coro_ring_pop(cs)
+    if use_lock { rt_os_mutex_unlock(cs.wrapping_add(CS_OFF_MTX)) }
+    if frame == 0 { return 0 }
+    let rfn = rt_read_i64(frame, CF_OFF_RESUME_FN)
+    let status = if rfn != 0 {
+        unsafe { c_call_ptr(rfn, frame) }
+    } else {
+        0
+    }
+    if status == 0 {
+        // CORO_DONE: unlink any leftover waiters, free frame, decrement active count
+        let ul2 = rt_read_i64(state, RT_OFF_GO_ACTIVE) > 0
+        if ul2 { rt_os_mutex_lock(cs.wrapping_add(CS_OFF_MTX)) }
+        coro_unlink_all_waiters(cs, frame)
+        let act = rt_read_i64(state, RT_OFF_CORO_ACTIVE)
+        if act > 0 { rt_write_i64(state, RT_OFF_CORO_ACTIVE, act.wrapping_sub(1)) }
+        if ul2 { rt_os_mutex_unlock(cs.wrapping_add(CS_OFF_MTX)) }
+        rt_free_raw(frame)
+    } else if status == 2 {
+        // CORO_YIELD: reschedule at back of ring deque
+        let ul2 = rt_read_i64(state, RT_OFF_GO_ACTIVE) > 0
+        if ul2 { rt_os_mutex_lock(cs.wrapping_add(CS_OFF_MTX)) }
+        coro_ring_push(cs, frame)
+        if ul2 { rt_os_mutex_unlock(cs.wrapping_add(CS_OFF_MTX)) }
+    }
+    // status == 1 (CORO_PARKED): already linked on channel waiter list(s)
+    1
+}
+
+/// Pumps all ready stackless coroutines until the ring deque drains (re-entrancy safe).
+pub fn rt_coro_drive(state Int) Int {
+    if state == 0 { return 0 }
+    let cs = rt_read_i64(state, RT_OFF_CORO_SCHED_PTR)
+    if cs == 0 || rt_read_i64(cs, CS_OFF_DRIVING) != 0 { return 0 }
+    rt_write_i64(cs, CS_OFF_DRIVING, 1)
+    var steps = 0
+    while rt_coro_drive_one(state) != 0 {
+        steps = steps.wrapping_add(1)
+    }
+    rt_write_i64(cs, CS_OFF_DRIVING, 0)
+    steps
+}
+
+/// Coroutine `TrySync` + O(1) park for `ch <- val` (`chan int64` fast path).
+/// Returns `1` on immediate non-blocking completion; returns `0` after parking `frame` at `state_id`.
+pub fn rt_coro_chan_send_i64(frame Int, ch Int, val Int, state_id Int) Int {
+    if ch == 0 {
+        if frame != 0 { rt_write_i64(frame, CF_OFF_STATE_ID, state_id) }
+        return 0
+    }
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        rt_panic_raise(st, 3, 1)
+    }
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt < cap {
+            let tail = rt_read_i64(ch, CH_OFF_TAIL)
+            rt_write_i64(buf, tail.wrapping_mul(8), val)
+            let nxt = tail.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_add(1))
+            discard rt_coro_wake_one(st, ch, 0)
+            if use_lock {
+                let wr = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+                let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+                if wr > 0 && kernels.chan_needs_wake(wr) { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_RCV)) }
+                rt_os_mutex_unlock(mtx)
+                if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
+            }
+            return 1
+        }
+        // Buffer full: park stackless frame on send waiter list in O(1)
+        let cs = coro_ensure_sched(st)
+        rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+        coro_chan_link_waiter(cs, ch, 1, frame, 0)
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    // Unbuffered `cap == 0`: direct handoff (`UNBUF_ST = 3` so receiver resets directly to 0)
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 0
+        && (rt_read_i64(ch, CH_OFF_CORO_RCV_HEAD) != 0 || rt_read_i64(ch, CH_OFF_UNBUF_RCV) > 0) {
+        rt_write_i64(buf, 0, val)
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 3)
+        discard rt_coro_wake_one(st, ch, 0)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_RCV))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    let cs = coro_ensure_sched(st)
+    rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+    coro_chan_link_waiter(cs, ch, 1, frame, 0)
+    if use_lock { rt_os_mutex_unlock(mtx) }
+    0
+}
+
+/// Coroutine `TrySync` + O(1) park for `v, ok := <-ch` (`chan int64` fast path).
+/// `out_pair` is 16B `{val, ok}`. Returns `1` on immediate hit, `0` when parked.
+pub fn rt_coro_chan_recv_i64(frame Int, ch Int, out_pair Int, state_id Int) Int {
+    if ch == 0 {
+        if frame != 0 { rt_write_i64(frame, CF_OFF_STATE_ID, state_id) }
+        return 0
+    }
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt > 0 {
+            let head = rt_read_i64(ch, CH_OFF_HEAD)
+            let v = rt_read_i64(buf, head.wrapping_mul(8))
+            let nxt = head.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+            if out_pair != 0 {
+                rt_write_i64(out_pair, 0, v)
+                rt_write_i64(out_pair, 8, 1)
+            }
+            discard rt_coro_wake_one(st, ch, 1)
+            if use_lock {
+                let ws = rt_read_i64(ch, CH_OFF_WAIT_SND)
+                let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+                if ws > 0 && kernels.chan_needs_wake(ws) { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_SND)) }
+                rt_os_mutex_unlock(mtx)
+                if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
+            }
+            return 1
+        }
+        if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+            if out_pair != 0 {
+                rt_write_i64(out_pair, 0, 0)
+                rt_write_i64(out_pair, 8, 0)
+            }
+            if use_lock { rt_os_mutex_unlock(mtx) }
+            return 1
+        }
+        let cs = coro_ensure_sched(st)
+        rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+        coro_chan_link_waiter(cs, ch, 0, frame, 0)
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    // Unbuffered `cap == 0`: accept OS-thread handoff (`1 -> 2`) OR coro handoff (`3 -> 0`)
+    let ust = rt_read_i64(ch, CH_OFF_UNBUF_ST)
+    if ust == 1 || ust == 3 {
+        let v = rt_read_i64(buf, 0)
+        if out_pair != 0 {
+            rt_write_i64(out_pair, 0, v)
+            rt_write_i64(out_pair, 8, 1)
+        }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
+        discard rt_coro_wake_one(st, ch, 1)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_SND))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        if out_pair != 0 {
+            rt_write_i64(out_pair, 0, 0)
+            rt_write_i64(out_pair, 8, 0)
+        }
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 1
+    }
+    let cs = coro_ensure_sched(st)
+    rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+    coro_chan_link_waiter(cs, ch, 0, frame, 0)
+    // If a sender is already parked on unbuffered send, wake it now!
+    discard rt_coro_wake_one(st, ch, 1)
+    if use_lock {
+        rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_SND))
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+    }
+    0
+}
+
+/// Coroutine `TrySync` + O(1) park for generic `esz`-byte `ch <- *val_ptr`.
+pub fn rt_coro_chan_send(frame Int, ch Int, val_ptr Int, state_id Int) Int {
+    if ch == 0 {
+        if frame != 0 { rt_write_i64(frame, CF_OFF_STATE_ID, state_id) }
+        return 0
+    }
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        rt_panic_raise(st, 3, 1)
+    }
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt < cap {
+            let tail = rt_read_i64(ch, CH_OFF_TAIL)
+            let dst = buf.wrapping_add(tail.wrapping_mul(esz))
+            if esz == 8 { rt_write_i64(dst, 0, rt_read_i64(val_ptr, 0)) } else { discard rt_copy_bytes(dst, val_ptr, esz) }
+            let nxt = tail.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_add(1))
+            discard rt_coro_wake_one(st, ch, 0)
+            if use_lock {
+                if rt_read_i64(ch, CH_OFF_WAIT_RCV) > 0 { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_RCV)) }
+                rt_os_mutex_unlock(mtx)
+                if rt_read_i64(ch, CH_OFF_SEL_WAIT) > 0 { rt_select_notify(st) }
+            }
+            return 1
+        }
+        let cs = coro_ensure_sched(st)
+        rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+        coro_chan_link_waiter(cs, ch, 1, frame, 0)
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 0
+        && (rt_read_i64(ch, CH_OFF_CORO_RCV_HEAD) != 0 || rt_read_i64(ch, CH_OFF_UNBUF_RCV) > 0) {
+        if esz == 8 { rt_write_i64(buf, 0, rt_read_i64(val_ptr, 0)) } else { discard rt_copy_bytes(buf, val_ptr, esz) }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 3)
+        discard rt_coro_wake_one(st, ch, 0)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_RCV))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    let cs = coro_ensure_sched(st)
+    rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+    coro_chan_link_waiter(cs, ch, 1, frame, 0)
+    if use_lock { rt_os_mutex_unlock(mtx) }
+    0
+}
+
+/// Coroutine `TrySync` + O(1) park for generic `esz`-byte `<-ch` (`out_pair = {out_ptr, ok_ptr}`).
+pub fn rt_coro_chan_recv(frame Int, ch Int, out_pair Int, state_id Int) Int {
+    if ch == 0 {
+        if frame != 0 { rt_write_i64(frame, CF_OFF_STATE_ID, state_id) }
+        return 0
+    }
+    let out_ptr = if out_pair != 0 { rt_read_i64(out_pair, 0) } else { 0 }
+    let ok_ptr = if out_pair != 0 { rt_read_i64(out_pair, 8) } else { 0 }
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt > 0 {
+            let head = rt_read_i64(ch, CH_OFF_HEAD)
+            let src = buf.wrapping_add(head.wrapping_mul(esz))
+            if out_ptr != 0 {
+                if esz == 8 { rt_write_i64(out_ptr, 0, rt_read_i64(src, 0)) } else { discard rt_copy_bytes(out_ptr, src, esz) }
+            }
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+            let nxt = head.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+            discard rt_coro_wake_one(st, ch, 1)
+            if use_lock {
+                if rt_read_i64(ch, CH_OFF_WAIT_SND) > 0 { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_SND)) }
+                rt_os_mutex_unlock(mtx)
+                if rt_read_i64(ch, CH_OFF_SEL_WAIT) > 0 { rt_select_notify(st) }
+            }
+            return 1
+        }
+        if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+            rt_zero_bytes(out_ptr, esz)
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+            if use_lock { rt_os_mutex_unlock(mtx) }
+            return 1
+        }
+        let cs = coro_ensure_sched(st)
+        rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+        coro_chan_link_waiter(cs, ch, 0, frame, 0)
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    let ust = rt_read_i64(ch, CH_OFF_UNBUF_ST)
+    if ust == 1 || ust == 3 {
+        if out_ptr != 0 {
+            if esz == 8 { rt_write_i64(out_ptr, 0, rt_read_i64(buf, 0)) } else { discard rt_copy_bytes(out_ptr, buf, esz) }
+        }
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
+        discard rt_coro_wake_one(st, ch, 1)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_SND))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_zero_bytes(out_ptr, esz)
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 1
+    }
+    let cs = coro_ensure_sched(st)
+    rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+    coro_chan_link_waiter(cs, ch, 0, frame, 0)
+    discard rt_coro_wake_one(st, ch, 1)
+    if use_lock {
+        rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_SND))
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+    }
+    0
+}
+
+/// Coroutine `select` step with O(k_cases) doubly-linked waiter registration & O(1) cancel!
+/// `packed_n_def = (n_cases << 1) | has_default`.
+/// Returns `0..n-1` on ready case, `-1` on default, or `-2` after parking `frame` on all case channels.
+pub fn rt_coro_select(frame Int, cases_ptr Int, packed_n_def Int, state_id Int) Int {
+    let n_cases = packed_n_def >> 1
+    let has_default = packed_n_def & 1
+    if n_cases <= 0 {
+        return if has_default != 0 { -1 } else { -2 }
+    }
+    // Locate `@plumb_rt_state` from first non-nil channel
+    var st = 0
+    var fi = 0
+    while fi < n_cases {
+        let ch0 = rt_read_i64(cases_ptr.wrapping_add(fi.wrapping_mul(SC_STRIDE)), SC_OFF_CH)
+        if ch0 != 0 {
+            st = rt_read_i64(ch0, CH_OFF_RT_STATE)
+            break
+        }
+        fi = fi.wrapping_add(1)
+    }
+    if st == 0 {
+        return if has_default != 0 { -1 } else { -2 }
+    }
+    let cs = coro_ensure_sched(st)
+    let seed = rt_read_i64(cs, CS_OFF_SEL_SEED).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    rt_write_i64(cs, CS_OFF_SEL_SEED, seed)
+    let raw_start = (seed >> 16) & 0x7fffffff
+    let start = if n_cases > 0 { raw_start % n_cases } else { 0 }
+    var k = 0
+    while k < n_cases {
+        let sum = start.wrapping_add(k)
+        let idx = if sum >= n_cases { sum.wrapping_sub(n_cases) } else { sum }
+        let cp = cases_ptr.wrapping_add(idx.wrapping_mul(SC_STRIDE))
+        let dir = rt_read_i64(cp, SC_OFF_DIR)
+        let ch = rt_read_i64(cp, SC_OFF_CH)
+        let vp = rt_read_i64(cp, SC_OFF_VAL_PTR)
+        let okp = rt_read_i64(cp, SC_OFF_OK_PTR)
+        if ch != 0 {
+            let hit = if dir == 1 {
+                coro_try_send_nonblock(st, ch, vp)
+            } else {
+                coro_try_recv_nonblock(st, ch, vp, okp)
+            }
+            if hit != 0 {
+                return idx
+            }
+        }
+        k = k.wrapping_add(1)
+    }
+    if has_default != 0 {
+        return -1
+    }
+    // Park `frame` onto EVERY case channel's O(1) doubly-linked waiter list!
+    rt_write_i64(frame, CF_OFF_STATE_ID, state_id)
+    var pi = 0
+    while pi < n_cases {
+        let cp = cases_ptr.wrapping_add(pi.wrapping_mul(SC_STRIDE))
+        let dir = rt_read_i64(cp, SC_OFF_DIR)
+        let ch = rt_read_i64(cp, SC_OFF_CH)
+        if ch != 0 {
+            coro_chan_link_waiter(cs, ch, dir, frame, pi)
+            if dir == 0 && rt_read_i64(ch, CH_OFF_CAP) == 0 {
+                discard rt_coro_wake_one(st, ch, 1)
+            }
+        }
+        pi = pi.wrapping_add(1)
+    }
+    -2
+}
+
+fn coro_try_send_nonblock(st Int, ch Int, val_ptr Int) Int {
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        rt_panic_raise(st, 3, 1)
+    }
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt < cap {
+            let tail = rt_read_i64(ch, CH_OFF_TAIL)
+            let dst = buf.wrapping_add(tail.wrapping_mul(esz))
+            if esz == 8 { rt_write_i64(dst, 0, rt_read_i64(val_ptr, 0)) } else { discard rt_copy_bytes(dst, val_ptr, esz) }
+            let nxt = tail.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_add(1))
+            discard rt_coro_wake_one(st, ch, 0)
+            if use_lock {
+                if rt_read_i64(ch, CH_OFF_WAIT_RCV) > 0 { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_RCV)) }
+                rt_os_mutex_unlock(mtx)
+                if rt_read_i64(ch, CH_OFF_SEL_WAIT) > 0 { rt_select_notify(st) }
+            }
+            return 1
+        }
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 0
+        && (rt_read_i64(ch, CH_OFF_CORO_RCV_HEAD) != 0 || rt_read_i64(ch, CH_OFF_UNBUF_RCV) > 0) {
+        if esz == 8 { rt_write_i64(buf, 0, rt_read_i64(val_ptr, 0)) } else { discard rt_copy_bytes(buf, val_ptr, esz) }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 3)
+        discard rt_coro_wake_one(st, ch, 0)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_RCV))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    if use_lock { rt_os_mutex_unlock(mtx) }
+    0
+}
+
+fn coro_try_recv_nonblock(st Int, ch Int, out_ptr Int, ok_ptr Int) Int {
+    let use_lock = st != 0 && rt_read_i64(st, RT_OFF_GO_ACTIVE) > 0
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    if use_lock { rt_os_mutex_lock(mtx) }
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt > 0 {
+            let head = rt_read_i64(ch, CH_OFF_HEAD)
+            let src = buf.wrapping_add(head.wrapping_mul(esz))
+            if out_ptr != 0 {
+                if esz == 8 { rt_write_i64(out_ptr, 0, rt_read_i64(src, 0)) } else { discard rt_copy_bytes(out_ptr, src, esz) }
+            }
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+            let nxt = head.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+            discard rt_coro_wake_one(st, ch, 1)
+            if use_lock {
+                if rt_read_i64(ch, CH_OFF_WAIT_SND) > 0 { rt_os_cond_signal(ch.wrapping_add(CH_OFF_COND_SND)) }
+                rt_os_mutex_unlock(mtx)
+                if rt_read_i64(ch, CH_OFF_SEL_WAIT) > 0 { rt_select_notify(st) }
+            }
+            return 1
+        }
+        if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+            rt_zero_bytes(out_ptr, esz)
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+            if use_lock { rt_os_mutex_unlock(mtx) }
+            return 1
+        }
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 0
+    }
+    let ust = rt_read_i64(ch, CH_OFF_UNBUF_ST)
+    if ust == 1 || ust == 3 {
+        if out_ptr != 0 {
+            if esz == 8 { rt_write_i64(out_ptr, 0, rt_read_i64(buf, 0)) } else { discard rt_copy_bytes(out_ptr, buf, esz) }
+        }
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
+        discard rt_coro_wake_one(st, ch, 1)
+        if use_lock {
+            rt_os_cond_broadcast(ch.wrapping_add(CH_OFF_COND_SND))
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+        }
+        return 1
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_zero_bytes(out_ptr, esz)
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+        if use_lock { rt_os_mutex_unlock(mtx) }
+        return 1
+    }
+    if use_lock { rt_os_mutex_unlock(mtx) }
+    0
+}

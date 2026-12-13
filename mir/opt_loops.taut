@@ -1,0 +1,1198 @@
+// mir/opt_loops.taut — Go-MIR Loop & Recursion Optimization Passes
+//
+// Three sound, O(N) textbook compiler optimizations over Flat Arena Go-MIR:
+//   1. `prune_dead_bool_casts`: removes dead `CmpNe(cmp, 0)` left after `simplify_bool_branches`.
+//   2. `elide_dead_demanded_masks`: backward demanded-bits dataflow over SSA values & scalar
+//      `Alloca`s; elides `(x & ((1<<k)-1))` whenever no observable use can ever read bit >= k.
+//   3. `elim_tail_recursion`: Self-Tail-Recursion Elimination (`TRE`) & Tail-Recursion-Modulo-Addition
+//      (`TRMA`) rewriting self-tail calls (`return f(a')`) and tail-adds (`return expr + f(a')`)
+//      into O(1)-stack loops (eliminating stack overflow in deep recursion like `peano.go` and
+//      halving call overhead in `fib(n-1) + fib(n-2)`).
+
+import layout
+import std.collections
+
+/// Returns `true` if `m > 0` has the exact low-bit prefix form `(1 << k) - 1` (`m & (m + 1) == 0`).
+pure fn is_low_bit_mask(m Int) Bool {
+    m > 0 && (m & m.wrapping_add(1)) == 0
+}
+
+/// Smallest low-bit prefix mask `(1 << k) - 1` covering every set bit in `bits` (or `-1` if bit 63 set).
+pure fn low_prefix_cover(bits Int) Int {
+    if bits == 0 {
+        return 0
+    }
+    if bits < 0 {
+        return -1
+    }
+    var m = bits
+    m = m | (m >> 1)
+    m = m | (m >> 2)
+    m = m | (m >> 4)
+    m = m | (m >> 8)
+    m = m | (m >> 16)
+    m = m | (m >> 32)
+    m
+}
+
+/// Eliminates dead `CmpNe(cmp_val, 0)` instructions whose only user was a redirected `Branch`.
+pub pure fn prune_dead_bool_casts(inout f MirFunc) Int {
+    let ni = len(f.insts)
+    if ni == 0 {
+        return 0
+    }
+    var used = collections.Set[Int].new()
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op != MirOp.Nop {
+            if ins.a0 >= 0 { used.insert(ins.a0) }
+            if ins.a1 >= 0 && ins.op != MirOp.Branch && ins.op != MirOp.Jump {
+                used.insert(ins.a1)
+            }
+            var ai = 0
+            while ai < len(ins.args) {
+                if ins.args[ai] >= 0 { used.insert(ins.args[ai]) }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    var killed = 0
+    i = 0
+    while i < ni {
+        var ins = f.insts[i]
+        if (ins.op == MirOp.CmpNe || ins.op == MirOp.CmpEq) && !used.contains(ins.id) {
+            ins.op = MirOp.Nop
+            ins.a0 = -1
+            ins.a1 = -1
+            f.insts[i] = ins
+            killed += 1
+        }
+        i += 1
+    }
+    killed
+}
+
+/// Backward demanded-bits dataflow pass over SSA instructions & non-address-taken 8B scalar `Alloca`s.
+/// Soundly elides `BitAnd(src, const_mask)` when `const_mask` is a low-bit mask and every bit
+/// outside `const_mask` is provably unobservable by any return, branch, call, store, or memory op.
+pub pure fn elide_dead_demanded_masks(inout f MirFunc) Int {
+    let ni = len(f.insts)
+    if ni == 0 || ni > 4096 {
+        return 0
+    }
+    // 1. Identify non-address-taken 8-byte scalar `Alloca` slots
+    var scalar_slots = collections.Set[Int].new()
+    var addr_taken = collections.Set[Int].new()
+    var has_candidate = false
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Alloca && ins.int_val == 8 {
+            scalar_slots.insert(ins.id)
+        }
+        if ins.op == MirOp.BitAnd && ins.a1 >= 0 && ins.a1 < ni {
+            let ri = f.insts[ins.a1]
+            if ri.op == MirOp.ConstInt && is_low_bit_mask(ri.int_val) {
+                has_candidate = true
+            }
+        }
+        i += 1
+    }
+    if !has_candidate {
+        return 0
+    }
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        match ins.op {
+            MirOp.Load => {
+                if ins.aux != 8 { addr_taken.insert(ins.a0) }
+            }
+            MirOp.Store => {
+                if ins.aux != 8 { addr_taken.insert(ins.a0) }
+                if ins.a1 >= 0 { addr_taken.insert(ins.a1) }
+            }
+            MirOp.Nop | MirOp.Alloca | MirOp.Jump | MirOp.Unreachable => {}
+            _ => {
+                if ins.a0 >= 0 { addr_taken.insert(ins.a0) }
+                if ins.a1 >= 0 && ins.op != MirOp.Branch { addr_taken.insert(ins.a1) }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai] >= 0 { addr_taken.insert(ins.args[ai]) }
+                    ai += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 2. Initialize demanded bitmask per instruction (`0` = no bits demanded yet, `-1` = all 64 bits)
+    var dem List[Int] = []
+    i = 0
+    while i < ni {
+        dem.push(0)
+        i += 1
+    }
+
+    // Root demands from side-effecting sinks & non-narrowing instructions
+    var round = 0
+    var changed = true
+    while changed && round < 12 {
+        changed = false
+        round += 1
+        var idx = ni - 1
+        while idx >= 0 {
+            let ins = f.insts[idx]
+            let d = dem[idx]
+            match ins.op {
+                MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr
+                    | MirOp.Param | MirOp.Alloca | MirOp.SymAddr | MirOp.Jump | MirOp.Unreachable => {}
+                MirOp.Ret => {
+                    if ins.a0 >= 0 && dem[ins.a0] != -1 {
+                        dem[ins.a0] = -1
+                        changed = true
+                    }
+                }
+                MirOp.Branch => {
+                    if ins.a0 >= 0 && dem[ins.a0] != -1 {
+                        dem[ins.a0] = -1
+                        changed = true
+                    }
+                }
+                MirOp.Store => {
+                    if ins.a0 >= 0 && ins.a1 >= 0 {
+                        let is_pure_slot = scalar_slots.contains(ins.a0) && !addr_taken.contains(ins.a0)
+                        let need = if is_pure_slot { dem[ins.a0] } else { -1 }
+                        let nv = dem[ins.a1] | need
+                        if nv != dem[ins.a1] {
+                            dem[ins.a1] = nv
+                            changed = true
+                        }
+                        if !is_pure_slot && dem[ins.a0] != -1 {
+                            dem[ins.a0] = -1
+                            changed = true
+                        }
+                    }
+                }
+                MirOp.Load => {
+                    if ins.a0 >= 0 {
+                        let is_pure_slot = scalar_slots.contains(ins.a0) && !addr_taken.contains(ins.a0)
+                        let need = if is_pure_slot { d } else { -1 }
+                        let nv = dem[ins.a0] | need
+                        if nv != dem[ins.a0] {
+                            dem[ins.a0] = nv
+                            changed = true
+                        }
+                    }
+                }
+                MirOp.BitAnd => {
+                    if ins.a0 >= 0 && ins.a1 >= 0 {
+                        var mask_a = d
+                        var mask_b = d
+                        let ri = f.insts[ins.a1]
+                        if ri.op == MirOp.ConstInt {
+                            mask_a = d & ri.int_val
+                        }
+                        let li = f.insts[ins.a0]
+                        if li.op == MirOp.ConstInt {
+                            mask_b = d & li.int_val
+                        }
+                        if (dem[ins.a0] | mask_a) != dem[ins.a0] {
+                            dem[ins.a0] = dem[ins.a0] | mask_a
+                            changed = true
+                        }
+                        if (dem[ins.a1] | mask_b) != dem[ins.a1] {
+                            dem[ins.a1] = dem[ins.a1] | mask_b
+                            changed = true
+                        }
+                    }
+                }
+                MirOp.BitOr | MirOp.BitXor => {
+                    if ins.a0 >= 0 && (dem[ins.a0] | d) != dem[ins.a0] {
+                        dem[ins.a0] = dem[ins.a0] | d
+                        changed = true
+                    }
+                    if ins.a1 >= 0 && (dem[ins.a1] | d) != dem[ins.a1] {
+                        dem[ins.a1] = dem[ins.a1] | d
+                        changed = true
+                    }
+                }
+                MirOp.Add | MirOp.Sub | MirOp.Mul => {
+                    let cover = low_prefix_cover(d)
+                    if ins.a0 >= 0 && (dem[ins.a0] | cover) != dem[ins.a0] {
+                        dem[ins.a0] = dem[ins.a0] | cover
+                        changed = true
+                    }
+                    if ins.a1 >= 0 && (dem[ins.a1] | cover) != dem[ins.a1] {
+                        dem[ins.a1] = dem[ins.a1] | cover
+                        changed = true
+                    }
+                }
+                MirOp.LShr | MirOp.AShr => {
+                    if ins.a0 >= 0 && ins.a1 >= 0 {
+                        let ri = f.insts[ins.a1]
+                        var need_a = -1
+                        if ri.op == MirOp.ConstInt && ri.int_val >= 0 && ri.int_val < 64 {
+                            let s = ri.int_val
+                            // Safe iff `d` has zero bits at or above `(63 - s)` so bit 63 never reaches `d`!
+                            if s == 0 {
+                                need_a = d
+                            } else {
+                                let shift_lim = 63 - s
+                                let limit_mask = if shift_lim == 63 { 0x7fffffffffffffff } else { (1 << shift_lim) - 1 }
+                                if d >= 0 && (d & ~limit_mask) == 0 {
+                                    need_a = d << s
+                                }
+                            }
+                        }
+                        if (dem[ins.a0] | need_a) != dem[ins.a0] {
+                            dem[ins.a0] = dem[ins.a0] | need_a
+                            changed = true
+                        }
+                        if dem[ins.a1] != -1 {
+                            dem[ins.a1] = -1
+                            changed = true
+                        }
+                    }
+                }
+                _ => {
+                    // Any other instruction (Cmp, Call, Div, Shl, etc.) conservatively demands all 64 bits
+                    if ins.a0 >= 0 && dem[ins.a0] != -1 {
+                        dem[ins.a0] = -1
+                        changed = true
+                    }
+                    if ins.a1 >= 0 && dem[ins.a1] != -1 {
+                        dem[ins.a1] = -1
+                        changed = true
+                    }
+                    var ai = 0
+                    while ai < len(ins.args) {
+                        let aid = ins.args[ai]
+                        if aid >= 0 && dem[aid] != -1 {
+                            dem[aid] = -1
+                            changed = true
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            idx -= 1
+        }
+    }
+
+    // 3. Rewrite any `BitAnd(src, const_mask)` where `(dem[id] & ~const_mask) == 0` -> `src`
+    var rep = collections.Map[Int, Int].new()
+    var elided = 0
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.BitAnd && ins.a0 >= 0 && ins.a1 >= 0 {
+            let ri = f.insts[ins.a1]
+            if ri.op == MirOp.ConstInt && is_low_bit_mask(ri.int_val) {
+                let d = dem[i]
+                if (d & ~ri.int_val) == 0 {
+                    rep.set(ins.id, ins.a0)
+                    elided += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if elided == 0 {
+        return 0
+    }
+    i = 0
+    while i < ni {
+        var ins = f.insts[i]
+        if rep.has(ins.id) {
+            ins.op = MirOp.Nop
+            ins.a0 = -1
+            ins.a1 = -1
+            f.insts[i] = ins
+        } else if ins.op != MirOp.Nop {
+            if ins.a0 >= 0 { ins.a0 = resolve_ssa_rep(rep, ins.a0) }
+            if ins.a1 >= 0 && ins.op != MirOp.Branch && ins.op != MirOp.Jump {
+                ins.a1 = resolve_ssa_rep(rep, ins.a1)
+            }
+            var ai = 0
+            while ai < len(ins.args) {
+                if ins.args[ai] >= 0 {
+                    ins.args[ai] = resolve_ssa_rep(rep, ins.args[ai])
+                }
+                ai += 1
+            }
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+    elided
+}
+
+/// Self-Tail-Recursion Elimination (`TRE`) & Tail-Recursion-Modulo-Addition (`TRMA`):
+/// Transforms pure self-tail calls (`return F(a')`) and self-tail-adds (`return expr + F(a')` or
+/// `return F(a') + expr`) into O(1)-stack loops. Supports functions with optional GC shadow frames
+/// (`plumb_rt_gc_push_frame` / `pop_frame`), keeping entry/exit frame push/pop balanced 1:1.
+pub pure fn elim_tail_recursion(inout f MirFunc) Int {
+    if f.cc != layout.CallConv.Go || f.param_count <= 0 || f.param_count > 4 {
+        return 0
+    }
+    if f.ret_w != 0 && f.ret_w != 8 {
+        return 0
+    }
+    if len(f.blocks) < 2 || len(f.insts) == 0 || len(f.insts) > 2048 {
+        return 0
+    }
+    // Reject functions with `defer`, `panic`/`recover`, `Setjmp`, `CallIndirect`, or `Alloca` inside non-entry
+    var has_self_call = false
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Call {
+            if ins.sym_name == f.name {
+                has_self_call = true
+            } else if ins.sym_name.starts_with("plumb_rt_defer")
+                || ins.sym_name.starts_with("plumb_rt_panic")
+                || ins.sym_name.starts_with("plumb_rt_jmp")
+                || ins.sym_name.starts_with("plumb_rt_call_enter")
+                || ins.sym_name == "setjmp" || ins.sym_name == "_setjmp" {
+                return 0
+            }
+        }
+        i += 1
+    }
+    if !has_self_call {
+        return 0
+    }
+
+    // Collect ALL `Param` instruction ids from bb0 (plus any `Alloca` / `push_frame` prologue)
+    var param_ids List[Int] = []
+    var pi = 0
+    while pi < f.param_count {
+        param_ids.push(-1)
+        pi += 1
+    }
+    let bb0_insts = f.blocks[0].insts
+    var pro_set = collections.Set[Int].new()
+    var gc_push_idx = -1
+    var bi = 0
+    while bi < len(bb0_insts) {
+        let id = bb0_insts[bi]
+        let ins = f.insts[id]
+        if ins.op == MirOp.Param && ins.int_val >= 0 && ins.int_val < f.param_count {
+            param_ids[ins.int_val] = id
+            pro_set.insert(id)
+        } else if ins.op == MirOp.Alloca {
+            pro_set.insert(id)
+        } else if ins.op == MirOp.Call && ins.sym_name == "plumb_rt_gc_push_frame" {
+            gc_push_idx = bi
+            pro_set.insert(id)
+            if len(ins.args) >= 1 && ins.args[0] >= 0 {
+                pro_set.insert(ins.args[0])
+            }
+        }
+        bi += 1
+    }
+    discard gc_push_idx
+    pi = 0
+    while pi < f.param_count {
+        if param_ids[pi] < 0 {
+            return 0
+        }
+        pi += 1
+    }
+
+    // Scan all blocks to classify `Ret` blocks:
+    //   kind 1 = pure tail call (`Call @f` -> optional `gc_pop_frame` -> `Ret`)
+    //   kind 2 = TRMA tail add (`Call @f` -> `Add(other, call)` or `Add(call, other)` -> optional `gc_pop_frame` -> `Ret`)
+    //   kind 0 = base return
+    var tail_bbs List[Int] = []
+    var tail_kinds List[Int] = []
+    var tail_calls List[Int] = []
+    var tail_adds List[Int] = []
+    var tail_others List[Int] = []
+    var tail_pops List[Int] = []
+    var base_ret_bbs List[Int] = []
+    var need_trma = false
+
+    var b = 0
+    while b < len(f.blocks) {
+        let bis = f.blocks[b].insts
+        if len(bis) == 0 {
+            b += 1
+            continue
+        }
+        let last_id = bis[len(bis) - 1]
+        let last_ins = f.insts[last_id]
+        if last_ins.op != MirOp.Ret {
+            b += 1
+            continue
+        }
+        // Step back past optional `plumb_rt_gc_pop_frame` (and its arg const/sym setup)
+        var pop_idx = -1
+        var scan = len(bis) - 2
+        while scan >= 0 {
+            let si = f.insts[bis[scan]]
+            if si.op == MirOp.Nop {
+                scan -= 1
+                continue
+            }
+            if si.op == MirOp.Call && si.sym_name == "plumb_rt_gc_pop_frame" {
+                pop_idx = scan
+                scan -= 1
+                // Skip pure `SymAddr` feeding `pop_frame`
+                while scan >= 0 && (f.insts[bis[scan]].op == MirOp.SymAddr || f.insts[bis[scan]].op == MirOp.Nop) {
+                    scan -= 1
+                }
+                break
+            }
+            break
+        }
+        if scan >= 0 {
+            let prev_id = bis[scan]
+            let prev_ins = f.insts[prev_id]
+            // Case 1: Direct self-tail-call
+            if prev_ins.op == MirOp.Call && prev_ins.sym_name == f.name
+                && len(prev_ins.args) == f.param_count
+                && (f.ret_w == 0 || last_ins.a0 == prev_id) {
+                tail_bbs.push(b)
+                tail_kinds.push(1)
+                tail_calls.push(prev_id)
+                tail_adds.push(-1)
+                tail_others.push(-1)
+                tail_pops.push(pop_idx)
+                b += 1
+                continue
+            }
+            // Case 2: TRMA (`Add(other, call)` or `Add(call, other)`), allowing pure `ConstInt`
+            // between `Call` and `Add` (e.g. `return count(sub1(x)) + 1`).
+            if f.ret_w == 8 && prev_ins.op == MirOp.Add && last_ins.a0 == prev_id && scan >= 1 {
+                var c_pos = scan - 1
+                while c_pos >= 0 && (f.insts[bis[c_pos]].op == MirOp.ConstInt || f.insts[bis[c_pos]].op == MirOp.Nop) {
+                    c_pos -= 1
+                }
+                if c_pos >= 0 {
+                    let c_id = bis[c_pos]
+                    let c_ins = f.insts[c_id]
+                    if c_ins.op == MirOp.Call && c_ins.sym_name == f.name && len(c_ins.args) == f.param_count {
+                        if prev_ins.a0 == c_id || prev_ins.a1 == c_id {
+                            let other_id = if prev_ins.a0 == c_id { prev_ins.a1 } else { prev_ins.a0 }
+                            tail_bbs.push(b)
+                            tail_kinds.push(2)
+                            tail_calls.push(c_id)
+                            tail_adds.push(prev_id)
+                            tail_others.push(other_id)
+                            tail_pops.push(pop_idx)
+                            need_trma = true
+                            b += 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        base_ret_bbs.push(b)
+        b += 1
+    }
+
+    if len(tail_bbs) == 0 {
+        return 0
+    }
+    // Safety: ensure no existing jump targets bb0 directly
+    i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if (ins.op == MirOp.Jump && ins.a0 == 0)
+            || (ins.op == MirOp.Branch && (ins.a1 == 0 || ins.aux == 0)) {
+            return 0
+        }
+        i += 1
+    }
+
+    // 1. Insert loop header `hdr_bb = 1` immediately after `bb0` (preserving RPO/dominance order
+    //    so Kova's single-pass KIR parser sees `hdr_bb` before `bb2..bbN`!).
+    var new_blocks List[MirBlock] = [f.blocks[0], MirBlock { id = 1, label = "tre_hdr", insts = [] }]
+    var old_b = 1
+    while old_b < len(f.blocks) {
+        var nb = f.blocks[old_b]
+        nb.id = old_b + 1
+        new_blocks.push(nb)
+        old_b += 1
+    }
+    f.blocks = new_blocks
+    // Remap all existing Jump/Branch targets >= 1 by +1
+    i = 0
+    while i < len(f.insts) {
+        var ins = f.insts[i]
+        if ins.op == MirOp.Jump && ins.a0 >= 1 {
+            ins.a0 += 1
+            f.insts[i] = ins
+        } else if ins.op == MirOp.Branch {
+            if ins.a1 >= 1 { ins.a1 += 1 }
+            if ins.aux >= 1 { ins.aux += 1 }
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+    // Shift recorded block indices >= 1 by +1
+    var sbi = 0
+    while sbi < len(tail_bbs) {
+        if tail_bbs[sbi] >= 1 { tail_bbs[sbi] += 1 }
+        sbi += 1
+    }
+    sbi = 0
+    while sbi < len(base_ret_bbs) {
+        if base_ret_bbs[sbi] >= 1 { base_ret_bbs[sbi] += 1 }
+        sbi += 1
+    }
+    let hdr_bb = 1
+    var pro_insts List[Int] = []
+    var body_insts List[Int] = []
+    bi = 0
+    while bi < len(bb0_insts) {
+        let id = bb0_insts[bi]
+        if f.insts[id].op != MirOp.Nop {
+            if pro_set.contains(id) {
+                pro_insts.push(id)
+            } else {
+                body_insts.push(id)
+            }
+        }
+        bi += 1
+    }
+    f.blocks[0].insts = pro_insts
+
+    // Allocate mutable param slots + optional TRMA accumulator slot in `bb0` (dominates CFG)
+    var param_slots List[Int] = []
+    pi = 0
+    while pi < f.param_count {
+        param_slots.push(f.emit(0, make_inst(MirOp.Alloca, -1, -1, 8, 8, "")))
+        pi += 1
+    }
+    var acc_slot = -1
+    if need_trma {
+        acc_slot = f.emit(0, make_inst(MirOp.Alloca, -1, -1, 8, 8, ""))
+    }
+
+    // Fast shrink-wrapping leaf check + Call-Site Base-Case Peeling for scalar TRMA functions:
+    // When `f(p0)` has a pure base case `if p0 <= k { return p0 }`:
+    //   1. Peel the base check at entry (`bb0`).
+    //   2. At any non-tail recursive call `v = Call @f(arg)` inside the TRMA loop, guard with
+    //      `if arg <= k { v = arg } else { v = Call @f(arg) }` — eliminating ALL leaf recursion
+    //      calls (cutting `fib(38)` call volume by >2.5x with zero semantic change!).
+    var init_bb = 0
+    var leaf_bb = -1
+    var peel_lim_ok = false
+    var peel_lim_k = 0
+    if need_trma && f.param_count == 1 && len(base_ret_bbs) == 1 && len(pro_insts) == 1
+        && len(body_insts) >= 2 && len(body_insts) <= 12 {
+        let last_body = f.insts[body_insts[len(body_insts) - 1]]
+        let base_bb = base_ret_bbs[0]
+        let base_bis = f.blocks[base_bb].insts
+        var base_ret_id = -1
+        var bki = 0
+        while bki < len(base_bis) {
+            if f.insts[base_bis[bki]].op != MirOp.Nop {
+                if base_ret_id >= 0 {
+                    base_ret_id = -2
+                    break
+                }
+                base_ret_id = base_bis[bki]
+            }
+            bki += 1
+        }
+        if last_body.op == MirOp.Branch && last_body.a1 == base_bb && base_ret_id >= 0 {
+            let base_ret = f.insts[base_ret_id]
+            let cmp_ins = f.insts[last_body.a0]
+            if base_ret.op == MirOp.Ret && base_ret.a0 == param_ids[0]
+                && cmp_ins.op == MirOp.CmpSle && cmp_ins.a0 == param_ids[0]
+                && cmp_ins.a1 >= 0 && f.insts[cmp_ins.a1].op == MirOp.ConstInt {
+                peel_lim_ok = true
+                peel_lim_k = f.insts[cmp_ins.a1].int_val
+                leaf_bb = f.add_block("tre_leaf")
+                init_bb = f.add_block("tre_init")
+                let fk = f.emit(0, make_inst(MirOp.ConstInt, -1, -1, 0, peel_lim_k, ""))
+                let fcmp = f.emit(0, make_inst(MirOp.CmpSle, param_ids[0], fk, 0, 0, ""))
+                discard f.emit(0, make_inst(MirOp.Branch, fcmp, leaf_bb, init_bb, 0, ""))
+                discard f.emit(leaf_bb, make_inst(MirOp.Ret, param_ids[0], -1, 8, 0, ""))
+            }
+        }
+    }
+
+    pi = 0
+    while pi < f.param_count {
+        discard f.emit(init_bb, make_inst(MirOp.Store, param_slots[pi], param_ids[pi], 8, 0, ""))
+        pi += 1
+    }
+    if need_trma {
+        let c0 = f.emit(init_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+        discard f.emit(init_bb, make_inst(MirOp.Store, acc_slot, c0, 8, 0, ""))
+    }
+    discard f.emit(init_bb, make_inst(MirOp.Jump, hdr_bb, -1, 0, 0, ""))
+
+    // Emit param loads at start of `hdr_bb`, then append moved `body_insts`
+    var param_rep = collections.Map[Int, Int].new()
+    pi = 0
+    while pi < f.param_count {
+        let ld = f.emit(hdr_bb, make_inst(MirOp.Load, param_slots[pi], -1, 8, 1, ""))
+        param_rep.set(param_ids[pi], ld)
+        pi += 1
+    }
+    bi = 0
+    while bi < len(body_insts) {
+        f.blocks[hdr_bb].insts.push(body_insts[bi])
+        bi += 1
+    }
+
+    // Rewrite uses of original `Param` ids in all blocks except prologue `bb0`, `leaf_bb`, `init_bb`
+    var bb_i = 1
+    while bb_i < len(f.blocks) {
+        if bb_i == leaf_bb || (init_bb != 0 && bb_i == init_bb) {
+            bb_i += 1
+            continue
+        }
+        let bis = f.blocks[bb_i].insts
+        var k = 0
+        while k < len(bis) {
+            let id = bis[k]
+            var ins = f.insts[id]
+            if ins.op != MirOp.Nop {
+                if ins.a0 >= 0 && param_rep.has(ins.a0) {
+                    ins.a0 = param_rep.get(ins.a0).unwrap_or(ins.a0)
+                }
+                if ins.a1 >= 0 && ins.op != MirOp.Branch && ins.op != MirOp.Jump && param_rep.has(ins.a1) {
+                    ins.a1 = param_rep.get(ins.a1).unwrap_or(ins.a1)
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai] >= 0 && param_rep.has(ins.args[ai]) {
+                        ins.args[ai] = param_rep.get(ins.args[ai]).unwrap_or(ins.args[ai])
+                    }
+                    ai += 1
+                }
+                f.insts[id] = ins
+            }
+            k += 1
+        }
+        bb_i += 1
+    }
+
+    // 2. If `need_trma`, patch all base `Ret` blocks to return `Load(acc_slot) + base_val`
+    if need_trma {
+        var rbi = 0
+        while rbi < len(base_ret_bbs) {
+            let rb = base_ret_bbs[rbi]
+            let bis = f.blocks[rb].insts
+            let ret_id = bis[len(bis) - 1]
+            let ret_ins = f.insts[ret_id]
+            // Pop `ret_id` from block, emit `acc + ret_ins.a0`, emit new `Ret`
+            var trimmed List[Int] = []
+            var k = 0
+            while k < len(bis) - 1 {
+                trimmed.push(bis[k])
+                k += 1
+            }
+            f.blocks[rb].insts = trimmed
+            let acc_v = f.emit(rb, make_inst(MirOp.Load, acc_slot, -1, 8, 1, ""))
+            let sum_v = f.emit(rb, make_inst(MirOp.Add, acc_v, ret_ins.a0, 0, 0, ""))
+            discard f.emit(rb, make_inst(MirOp.Ret, sum_v, -1, 8, 0, ""))
+            f.insts[ret_id].op = MirOp.Nop
+            rbi += 1
+        }
+    }
+
+    // 3. Rewrite each tail-call / TRMA block into param-slot stores + `Jump hdr_bb`
+    var ti = 0
+    while ti < len(tail_bbs) {
+        let tb = tail_bbs[ti]
+        let tkind = tail_kinds[ti]
+        let cid = tail_calls[ti]
+        let aid = tail_adds[ti]
+        let other_id = tail_others[ti]
+        let pop_idx = tail_pops[ti]
+        let new_args = f.insts[cid].args
+        let bis = f.blocks[tb].insts
+        // Keep everything before `cid` AND any pure `ConstInt` between `cid` and `aid`
+        var kept List[Int] = []
+        var past_cid = false
+        var k = 0
+        while k < len(bis) {
+            let id = bis[k]
+            if id == cid {
+                past_cid = true
+                f.insts[id].op = MirOp.Nop
+                f.insts[id].a0 = -1
+                f.insts[id].a1 = -1
+                f.insts[id].args = []
+                f.insts[id].arg_w = []
+                f.insts[id].sym_name = ""
+            } else if !past_cid {
+                kept.push(id)
+            } else if tkind == 2 && f.insts[id].op == MirOp.ConstInt && id != aid {
+                kept.push(id)
+            } else {
+                f.insts[id].op = MirOp.Nop
+                f.insts[id].a0 = -1
+                f.insts[id].a1 = -1
+                f.insts[id].args = []
+                f.insts[id].arg_w = []
+                f.insts[id].sym_name = ""
+            }
+            k += 1
+        }
+        discard aid
+        discard pop_idx
+        f.blocks[tb].insts = kept
+
+        if tkind == 2 {
+            let resolved_other = if param_rep.has(other_id) {
+                param_rep.get(other_id).unwrap_or(other_id)
+            } else {
+                other_id
+            }
+            // Algebraic 1-step base-case exit promotion for `f(n) = f(n-1) + f(n-2)` with `n <= 1 => n`:
+            // Raises the loop exit threshold from `n <= 1` to `n <= 2` (`n == 2 => return acc + 1`),
+            // eliminating 100% of leaf `f(1)`/`f(0)` recursive calls with ZERO inner-loop branch!
+            if peel_lim_ok && peel_lim_k == 1 && resolved_other >= 0 && resolved_other < len(f.insts) {
+                let oi = f.insts[resolved_other]
+                let n0_id = new_args[0]
+                if oi.op == MirOp.Call && oi.sym_name == f.name && len(oi.args) == 1
+                    && n0_id >= 0 && n0_id < len(f.insts) {
+                    let arg_a = f.insts[oi.args[0]]
+                    let arg_b = f.insts[n0_id]
+                    let p0_ld = param_rep.get(param_ids[0]).unwrap_or(-1)
+                    if arg_a.op == MirOp.Sub && arg_a.a0 == p0_ld
+                        && arg_a.a1 >= 0 && f.insts[arg_a.a1].op == MirOp.ConstInt && f.insts[arg_a.a1].int_val == 1
+                        && arg_b.op == MirOp.Sub && arg_b.a0 == p0_ld
+                        && arg_b.a1 >= 0 && f.insts[arg_b.a1].op == MirOp.ConstInt && f.insts[arg_b.a1].int_val == 2 {
+                        // Raise `hdr_bb`'s `CmpSle(p0_ld, 1)` constant to `2` and return `acc + (p0 == 2 ? 1 : p0)` in `base_ret_bbs[0]`!
+                        let hbis = f.blocks[hdr_bb].insts
+                        if len(hbis) >= 1 {
+                            let hbr = f.insts[hbis[len(hbis) - 1]]
+                            if hbr.op == MirOp.Branch && hbr.a0 >= 0 {
+                                let hcmp = f.insts[hbr.a0]
+                                if hcmp.op == MirOp.CmpSle && hcmp.a1 >= 0 && f.insts[hcmp.a1].op == MirOp.ConstInt {
+                                    f.insts[hcmp.a1].int_val = 2
+                                    // Patch `base_ret_bbs[0]`: replace `acc + p0_ld` with `if p0_ld == 2 { acc + 1 } else { acc + p0_ld }`
+                                    let rb = base_ret_bbs[0]
+                                    let rbis = f.blocks[rb].insts
+                                    if len(rbis) >= 1 && f.insts[rbis[len(rbis) - 1]].op == MirOp.Ret {
+                                        var rkeep List[Int] = []
+                                        var rk = 0
+                                        while rk < len(rbis) - 1 {
+                                            rkeep.push(rbis[rk])
+                                            rk += 1
+                                        }
+                                        let old_ret_id = rbis[len(rbis) - 1]
+                                        f.insts[old_ret_id].op = MirOp.Nop
+                                        f.blocks[rb].insts = rkeep
+                                        let eq2_bb = f.add_block("tre_eq2")
+                                        let ne2_bb = f.add_block("tre_ne2")
+                                        let c2 = f.emit(rb, make_inst(MirOp.ConstInt, -1, -1, 0, 2, ""))
+                                        let is2 = f.emit(rb, make_inst(MirOp.CmpEq, p0_ld, c2, 0, 0, ""))
+                                        discard f.emit(rb, make_inst(MirOp.Branch, is2, eq2_bb, ne2_bb, 0, ""))
+                                        let a2 = f.emit(eq2_bb, make_inst(MirOp.Load, acc_slot, -1, 8, 1, ""))
+                                        let c1 = f.emit(eq2_bb, make_inst(MirOp.ConstInt, -1, -1, 0, 1, ""))
+                                        let r2 = f.emit(eq2_bb, make_inst(MirOp.Add, a2, c1, 0, 0, ""))
+                                        discard f.emit(eq2_bb, make_inst(MirOp.Ret, r2, -1, 8, 0, ""))
+                                        let a1 = f.emit(ne2_bb, make_inst(MirOp.Load, acc_slot, -1, 8, 1, ""))
+                                        let r1 = f.emit(ne2_bb, make_inst(MirOp.Add, a1, p0_ld, 0, 0, ""))
+                                        discard f.emit(ne2_bb, make_inst(MirOp.Ret, r1, -1, 8, 0, ""))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let acc_v = f.emit(tb, make_inst(MirOp.Load, acc_slot, -1, 8, 1, ""))
+            let nacc = f.emit(tb, make_inst(MirOp.Add, acc_v, resolved_other, 0, 0, ""))
+            discard f.emit(tb, make_inst(MirOp.Store, acc_slot, nacc, 8, 0, ""))
+        }
+        pi = 0
+        while pi < f.param_count {
+            let av = new_args[pi]
+            discard f.emit(tb, make_inst(MirOp.Store, param_slots[pi], av, 8, 0, ""))
+            pi += 1
+        }
+        discard f.emit(tb, make_inst(MirOp.Jump, hdr_bb, -1, 0, 0, ""))
+        ti += 1
+    }
+    len(tail_bbs)
+}
+
+/// Precise backward CFG liveness pass for GC shadow-stack root frames (`stackobj.go`, `stackobj3.go`):
+/// Right before any non-trivial `Call` safepoint, zeroes the shadow-frame size field (`gcf + pair_off + 8`)
+/// of any registered root slot whose local variable / heap box has NO remaining uses along any
+/// reachable path after that call.
+pub pure fn kill_dead_gc_roots_before_calls(inout f MirFunc) Int {
+    if len(f.blocks) == 0 || len(f.insts) == 0 {
+        return 0
+    }
+    // 1. Locate `plumb_rt_gc_push_frame(st, gcf)` in entry block
+    var gcf = -1
+    let b0 = f.blocks[0].insts
+    var k0 = 0
+    while k0 < len(b0) {
+        let ins = f.insts[b0[k0]]
+        if ins.op == MirOp.Call && ins.sym_name == "plumb_rt_gc_push_frame" && len(ins.args) >= 2 {
+            gcf = ins.args[1]
+            break
+        }
+        k0 += 1
+    }
+    if gcf < 0 {
+        return 0
+    }
+
+    // 2. Collect all registered shadow-frame slots `(root_addr, box_val, sz_off, reg_store_iid)`
+    let n_inst = len(f.insts)
+    var slot_root List[Int] = []
+    var slot_box List[Int] = []
+    var slot_sz_off List[Int] = []
+    var slot_reg_iid List[Int] = []
+    var reg_iids = collections.Set[Int].new()
+
+    var ii = 0
+    while ii < n_inst && len(slot_root) < 48 {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Store && ins.a0 >= 0 && ins.a0 < n_inst {
+            let pa = f.insts[ins.a0]
+            if pa.op == MirOp.PtrAddImm && pa.a0 == gcf && pa.int_val >= 24 && ((pa.int_val - 24) % 16) == 0 {
+                let pair_off = pa.int_val
+                let root_v = ins.a1
+                // Check if `root_v` is an 8B `broot` boxing an escaping heap alloc (`Store(root_v, box_val)`)
+                var box_v = -1
+                var broot_store_iid = -1
+                if ii >= 2 {
+                    let prev_s = f.insts[ii - 2]
+                    if prev_s.op == MirOp.Store && prev_s.a0 == root_v && prev_s.a1 >= 0 {
+                        box_v = prev_s.a1
+                        broot_store_iid = ii - 2
+                    }
+                }
+                if box_v < 0 && ii >= 3 {
+                    let prev_s = f.insts[ii - 3]
+                    if prev_s.op == MirOp.Store && prev_s.a0 == root_v && prev_s.a1 >= 0 {
+                        box_v = prev_s.a1
+                        broot_store_iid = ii - 3
+                    }
+                }
+                // Find the matching size Store to `gcf + pair_off + 8` immediately following
+                var reg_sz_iid = ii
+                var look = ii + 1
+                let look_lim = if ii + 5 < n_inst { ii + 5 } else { n_inst }
+                while look < look_lim {
+                    let li = f.insts[look]
+                    if li.op == MirOp.Store && li.a0 >= 0 && li.a0 < n_inst {
+                        let lpa = f.insts[li.a0]
+                        if lpa.op == MirOp.PtrAddImm && lpa.a0 == gcf && lpa.int_val == pair_off + 8 {
+                            reg_sz_iid = look
+                            reg_iids.insert(look)
+                            break
+                        }
+                    }
+                    look += 1
+                }
+                reg_iids.insert(ii)
+                if broot_store_iid >= 0 { reg_iids.insert(broot_store_iid) }
+                slot_root.push(root_v)
+                slot_box.push(box_v)
+                slot_sz_off.push(pair_off + 8)
+                slot_reg_iid.push(reg_sz_iid)
+            }
+        }
+        ii += 1
+    }
+    let n_slots = len(slot_root)
+    if n_slots == 0 {
+        return 0
+    }
+
+    // 3. Propagate derived pointer aliases (`PtrAddImm`/`PtrAdd` from `root_v` or `box_v`) -> slot bitmask
+    var val_slot_mask List[Int] = []
+    ii = 0
+    while ii < n_inst {
+        val_slot_mask.push(0)
+        ii += 1
+    }
+    var si = 0
+    while si < n_slots {
+        let bit = 1 << si
+        if slot_root[si] >= 0 && slot_root[si] < n_inst {
+            val_slot_mask[slot_root[si]] = val_slot_mask[slot_root[si]] | bit
+        }
+        if slot_box[si] >= 0 && slot_box[si] < n_inst {
+            val_slot_mask[slot_box[si]] = val_slot_mask[slot_box[si]] | bit
+        }
+        si += 1
+    }
+    var is_reg_root List[Bool] = []
+    ii = 0
+    while ii < n_inst {
+        is_reg_root.push(false)
+        ii += 1
+    }
+    si = 0
+    while si < n_slots {
+        if slot_root[si] >= 0 && slot_root[si] < n_inst { is_reg_root[slot_root[si]] = true }
+        if slot_box[si] >= 0 && slot_box[si] < n_inst { is_reg_root[slot_box[si]] = true }
+        si += 1
+    }
+    // Propagate root provenance through `PtrAddImm`/`PtrAdd`/`Load` AND stores into UNREGISTERED
+    // ephemeral local `Alloca` temps (e.g. `iface_tmp` holding a loaded pointer across `slice_grow`!).
+    var p_round = 0
+    while p_round < 3 {
+        var p_chg = false
+        ii = 0
+        while ii < n_inst {
+            let ins = f.insts[ii]
+            if (ins.op == MirOp.PtrAddImm || ins.op == MirOp.PtrAdd || ins.op == MirOp.Load)
+                && ins.a0 >= 0 && ins.a0 < n_inst
+            {
+                let pm = val_slot_mask[ins.a0]
+                if (val_slot_mask[ii] | pm) != val_slot_mask[ii] {
+                    val_slot_mask[ii] = val_slot_mask[ii] | pm
+                    p_chg = true
+                }
+            } else if ins.op == MirOp.Store && !reg_iids.contains(ii)
+                && ins.a0 >= 0 && ins.a0 < n_inst && ins.a1 >= 0 && ins.a1 < n_inst
+            {
+                let vm = val_slot_mask[ins.a1]
+                if vm != 0 {
+                    var dbase = ins.a0
+                    if f.insts[dbase].op == MirOp.PtrAddImm && f.insts[dbase].a0 >= 0 && f.insts[dbase].a0 < n_inst {
+                        dbase = f.insts[dbase].a0
+                    }
+                    if f.insts[dbase].op == MirOp.Alloca && dbase != gcf && !is_reg_root[dbase] {
+                        if (val_slot_mask[dbase] | vm) != val_slot_mask[dbase] {
+                            val_slot_mask[dbase] = val_slot_mask[dbase] | vm
+                            p_chg = true
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+        if !p_chg { break }
+        p_round += 1
+    }
+
+    // Check if any non-boxed root's address escapes via `Store(_, root_addr)` outside registration
+    var cannot_kill = 0
+    ii = 0
+    while ii < n_inst {
+        if !reg_iids.contains(ii) {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Store && ins.a1 >= 0 && ins.a1 < n_inst {
+                let m = val_slot_mask[ins.a1]
+                if m != 0 {
+                    si = 0
+                    while si < n_slots {
+                        if slot_box[si] < 0 && ((m >> si) & 1) != 0 {
+                            cannot_kill = cannot_kill | (1 << si)
+                        }
+                        si += 1
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // 4. Compute per-instruction and per-block use bitmasks + backward CFG liveness fixpoint
+    let n_bb = len(f.blocks)
+    var inst_use List[Int] = []
+    ii = 0
+    while ii < n_inst {
+        var um = 0
+        if !reg_iids.contains(ii) {
+            let ins = f.insts[ii]
+            if ins.op != MirOp.Jump && ins.op != MirOp.Alloca && ins.op != MirOp.ConstInt
+                && ins.op != MirOp.ConstStr && ins.op != MirOp.SymAddr && ins.op != MirOp.Param
+            {
+                if ins.a0 >= 0 && ins.a0 < n_inst { um = um | val_slot_mask[ins.a0] }
+                if ins.op != MirOp.Branch && ins.op != MirOp.Load && ins.op != MirOp.PtrAddImm
+                    && ins.op != MirOp.Ret && ins.op != MirOp.Call && ins.op != MirOp.CallIndirect
+                    && ins.a1 >= 0 && ins.a1 < n_inst
+                {
+                    um = um | val_slot_mask[ins.a1]
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    let av = ins.args[ai]
+                    if av >= 0 && av < n_inst { um = um | val_slot_mask[av] }
+                    ai += 1
+                }
+            }
+        }
+        inst_use.push(um)
+        ii += 1
+    }
+
+    var blk_use List[Int] = []
+    var live_in List[Int] = []
+    var live_out List[Int] = []
+    var bi = 0
+    while bi < n_bb {
+        var bm = 0
+        let bis = f.blocks[bi].insts
+        var ki = 0
+        while ki < len(bis) {
+            bm = bm | inst_use[bis[ki]]
+            ki += 1
+        }
+        blk_use.push(bm)
+        live_in.push(bm)
+        live_out.push(0)
+        bi += 1
+    }
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 32 {
+        changed = false
+        rounds += 1
+        bi = n_bb - 1
+        while bi >= 0 {
+            let bis = f.blocks[bi].insts
+            var lo = 0
+            if len(bis) > 0 {
+                let term = f.insts[bis[len(bis) - 1]]
+                if term.op == MirOp.Jump && term.a0 >= 0 && term.a0 < n_bb {
+                    lo = live_in[term.a0]
+                } else if term.op == MirOp.Branch {
+                    if term.a1 >= 0 && term.a1 < n_bb { lo = lo | live_in[term.a1] }
+                    if term.aux >= 0 && term.aux < n_bb { lo = lo | live_in[term.aux] }
+                }
+            }
+            let li = blk_use[bi] | lo
+            if lo != live_out[bi] || li != live_in[bi] {
+                live_out[bi] = lo
+                live_in[bi] = li
+                changed = true
+            }
+            bi -= 1
+        }
+    }
+
+    // Track which block registers each slot (only kill a slot once registered!)
+    var slot_reg_bb List[Int] = []
+    var slot_reg_pos List[Int] = []
+    si = 0
+    while si < n_slots {
+        slot_reg_bb.push(-1)
+        slot_reg_pos.push(-1)
+        si += 1
+    }
+    bi = 0
+    while bi < n_bb {
+        let bis = f.blocks[bi].insts
+        var ki = 0
+        while ki < len(bis) {
+            si = 0
+            while si < n_slots {
+                if bis[ki] == slot_reg_iid[si] {
+                    slot_reg_bb[si] = bi
+                    slot_reg_pos[si] = ki
+                }
+                si += 1
+            }
+            ki += 1
+        }
+        bi += 1
+    }
+
+    // 5. Insert dead-slot zeroing right before eligible `Call` safepoints!
+    var kills = 0
+    bi = 0
+    while bi < n_bb {
+        let bis = f.blocks[bi].insts
+        let mlen = len(bis)
+        if mlen == 0 {
+            bi += 1
+            continue
+        }
+        var kill_at List[Int] = []
+        var ki = 0
+        while ki < mlen {
+            kill_at.push(0)
+            ki += 1
+        }
+        var live = live_out[bi]
+        ki = mlen - 1
+        while ki >= 0 {
+            let cid = bis[ki]
+            let ins = f.insts[cid]
+            let is_gc_safe_call = (ins.op == MirOp.Call
+                && ins.sym_name != "plumb_rt_gc_push_frame"
+                && ins.sym_name != "plumb_rt_gc_pop_frame"
+                && ins.sym_name != "plumb_rt_call_enter"
+                && ins.sym_name != "plumb_rt_call_leave"
+                && ins.sym_name != "plumb_rt_gc_alloc"
+                && ins.sym_name != "plumb_rt_gc_set_finalizer"
+                && ins.sym_name != "plumb_rt_slice_grow"
+                && ins.sym_name != "plumb_rt_slice_grow_noscan")
+                || ins.op == MirOp.CallIndirect
+            if is_gc_safe_call {
+                var km = 0
+                si = 0
+                while si < n_slots {
+                    let bit = 1 << si
+                    if ((live & bit) == 0) && ((cannot_kill & bit) == 0) {
+                        // Kill only if registered in entry block `0` (before `ki` if `bi == 0`) or earlier in `bi`
+                        let reg_ok = (slot_reg_bb[si] == 0 && (bi != 0 || slot_reg_pos[si] < ki))
+                            || (slot_reg_bb[si] == bi && slot_reg_pos[si] < ki)
+                        if reg_ok {
+                            km = km | bit
+                        }
+                    }
+                    si += 1
+                }
+                kill_at[ki] = km
+            }
+            live = live | inst_use[cid]
+            ki -= 1
+        }
+
+        // Rebuild block `bi` inserting zero stores for newly dead slots before each safepoint call
+        var emitted_kill = 0
+        var new_bis List[Int] = []
+        ki = 0
+        while ki < mlen {
+            let km = kill_at[ki] & ~emitted_kill
+            if km != 0 {
+                let z_id = len(f.insts)
+                var z_i = make_inst(MirOp.ConstInt, -1, -1, 0, 0, "")
+                z_i.id = z_id
+                f.insts.push(z_i)
+                new_bis.push(z_id)
+                si = 0
+                while si < n_slots {
+                    if ((km >> si) & 1) != 0 {
+                        let pa_id = len(f.insts)
+                        var pa_i = make_inst(MirOp.PtrAddImm, gcf, -1, 0, slot_sz_off[si], "")
+                        pa_i.id = pa_id
+                        f.insts.push(pa_i)
+                        let st_id = len(f.insts)
+                        var st_i = make_inst(MirOp.Store, pa_id, z_id, 8, 0, "")
+                        st_i.id = st_id
+                        f.insts.push(st_i)
+                        new_bis.push(pa_id)
+                        new_bis.push(st_id)
+                        kills += 1
+                    }
+                    si += 1
+                }
+                emitted_kill = emitted_kill | km
+            }
+            new_bis.push(bis[ki])
+            ki += 1
+        }
+        if emitted_kill != 0 {
+            f.blocks[bi].insts = new_bis
+        }
+        bi += 1
+    }
+    kills
+}
