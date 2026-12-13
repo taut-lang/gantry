@@ -1161,6 +1161,30 @@ theorem gc_dead_root_liveness_kill_sound (liveAfter liveTempRef : Nat → Bool) 
   unfold gcSlotReachableAfter
   simp [hdead, htemp]
 
+/-- Mutable `.data` 16-byte padding guarantees 0-offset `.bss` alignment & Linux `sys_futex` alignment
+    (`kernels/kernels.taut:rwdata_pad_to_align` + `backend/kova/kir_emit.taut`):
+    padding mutable `.data` to `rwPadded = rwBytes + rwdataPadToAlign rwBytes` ensures
+    `alignUp rwPadded 8 - rwPadded = 0`, so every 8-byte-aligned POSIX mutex/condvar inside
+    `@plumb_rt_state` (`RT_OFF_SEL_MTX = 200776`, `RT_OFF_SEL_COND = 200872`) is strictly
+    4-byte and 8-byte aligned (`% 4 = 0`, `% 8 = 0`) for Linux kernel `sys_futex`! -/
+def rwdataPadToAlign (rwBytes : Nat) : Nat :=
+  let rem := rwBytes % 16
+  if rem = 0 then 0 else 16 - rem
+
+theorem bss_futex_aligned_after_rwdata_pad (rwBytes bssBase mtxOff : Nat)
+    (hbss : bssBase % 8 = 0) (hmtx : mtxOff % 8 = 0) :
+    let pad := rwdataPadToAlign rwBytes
+    let rwPadded := rwBytes + pad
+    let bssSymOff := alignUp rwPadded 8 - rwPadded
+    pad < 16 ∧
+    rwPadded % 16 = 0 ∧
+    bssSymOff = 0 ∧
+    (bssBase + bssSymOff + mtxOff) % 8 = 0 ∧
+    (bssBase + bssSymOff + mtxOff) % 4 = 0 := by
+  unfold rwdataPadToAlign alignUp
+  dsimp only
+  split <;> split <;> simp_all <;> omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1203,5 +1227,6 @@ theorem gc_dead_root_liveness_kill_sound (liveAfter liveTempRef : Nat → Bool) 
 #print axioms coro_deque_push_pop_bounded
 #print axioms demanded_bits_low_mask_elision_sound
 #print axioms gc_dead_root_liveness_kill_sound
+#print axioms bss_futex_aligned_after_rwdata_pad
 
 end PlumbMetatheory
