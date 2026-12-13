@@ -5,18 +5,103 @@
 //   sync/atomic, sync, fmt, encoding/json
 //
 // Works on BOTH:
-//   - External unmodified `llgo2/test/std` (`--dir /path/to/llgo2/test/std`)
-//   - Self-contained in-repo CI gate (`--dir tests/std_compat`, default)
+//   - External unmodified `llgo2/test/std` (`PLUMB_STD_DIR=/path/to/llgo2/test/std`)
+//   - Self-contained in-repo CI gate (`PLUMB_STD_DIR=tests/std_compat`, default)
 //
-// Enforces a strict per-package wall-clock timeout (`timeout -k 2 <sec>`, default 20s)
-// so a deadlocked goroutine or slow test can never stall a run.
+// Supports bounded multi-worker parallel execution (`PLUMB_JOBS`, default `min(hw_concurrency, 4)`,
+// `PLUMB_JOBS=1` for serial) via isolated single-threaded self-worker processes with per-worker
+// `TMPDIR`, atomic `fs.rename` dynamic work-claiming, deterministic table ordering, and strict
+// per-package wall-clock timeout (`timeout -k 2 <sec>`, default 15s).
 
 import std.os.env
 import std.os.fs
 import std.os.io
 import std.os.process
+import std.sync
 import std.text
 import std.time
+
+@target(os = "macos")
+extern "C" fn _NSGetArgc() Ptr[Int32]
+
+@target(os = "macos")
+extern "C" fn _NSGetArgv() Ptr[UInt8]
+
+@target(os = "windows")
+extern "C" fn __p___argc() Ptr[Int32]
+
+@target(os = "windows")
+extern "C" fn __p___argv() Ptr[UInt8]
+
+fn read_c_argv_table(argc Int, argv_ptr Int) List[Text] {
+    var out List[Text] = []
+    if argc <= 0 || argv_ptr == 0 {
+        return out
+    }
+    var i = 0
+    while i < argc {
+        let s_ptr = unsafe { ((argv_ptr + i * 8) as Ptr[Int]).read() }
+        if s_ptr != 0 {
+            let tb = text.TextBuilder.new()
+            var j = 0
+            while true {
+                let b = unsafe { ((s_ptr + j) as Ptr[UInt8]).read() as Int }
+                if b == 0 { break }
+                tb.push_byte(b)
+                j += 1
+            }
+            out.push(tb.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "macos")
+fn read_tool_argv() List[Text] {
+    let p_argc = unsafe { _NSGetArgc() }
+    let p_argv = unsafe { _NSGetArgv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 {
+        return []
+    }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "linux")
+fn read_tool_argv() List[Text] {
+    var out List[Text] = []
+    let Ok(f) = fs.File.open("/proc/self/cmdline", "r") else {
+        return out
+    }
+    let raw = f.read(65536)
+    var cur = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        if b == 0 {
+            out.push(cur.finish())
+            cur = text.TextBuilder.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "windows")
+fn read_tool_argv() List[Text] {
+    let p_argc = unsafe { __p___argc() }
+    let p_argv = unsafe { __p___argv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 {
+        return []
+    }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
 
 record PkgResult {
     pkg        Text
@@ -55,6 +140,36 @@ fn find_timeout_bin() Text {
         i += 1
     }
     ""
+}
+
+pure fn strip_trailing_slash(p Text) Text {
+    var s = p
+    while s.len() > 1 && (s.ends_with("/") || s.ends_with("\\")) {
+        s = s[..s.len() - 1]
+    }
+    s
+}
+
+fn base_tmp_dir() Text {
+    let raw = env.Env.get("TMPDIR").unwrap_or(
+        env.Env.get("TEMP").unwrap_or(env.Env.get("TMP").unwrap_or("/tmp"))
+    )
+    strip_trailing_slash(raw)
+}
+
+pure fn single_line(s Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i) as Int
+        if b == 10 || b == 13 {
+            tb.push_byte(32)
+        } else {
+            tb.push_byte(b)
+        }
+        i += 1
+    }
+    tb.finish()
 }
 
 fn extract_tests_info(out Text) Text {
@@ -172,11 +287,104 @@ pure fn parse_pos_int(s Text, def_val Int) Int {
     v
 }
 
+fn resolve_jobs() Int {
+    let raw = env.Env.get("PLUMB_JOBS").unwrap_or("")
+    if !raw.is_empty() {
+        let v = parse_pos_int(raw, 1)
+        if v < 1 { return 1 }
+        if v > 16 { return 16 }
+        return v
+    }
+    let hc = sync.hw_concurrency()
+    if hc <= 1 { return 1 }
+    if hc > 4 { return 4 }
+    hc
+}
+
+fn write_pkg_result(res_dir Text, idx Int, r PkgResult) {
+    let ms_i = r.elapsed_ms as Int
+    let body = f"{single_line(r.status)}\n{single_line(r.tests_info)}\n{ms_i}\n{single_line(r.note)}\n"
+    let tmp_p = f"{res_dir}/{idx}.tmp"
+    let dst_p = f"{res_dir}/{idx}.txt"
+    discard fs.write(tmp_p, body)
+    discard fs.rename(tmp_p, dst_p)
+}
+
+fn read_pkg_result(res_dir Text, idx Int, pkg Text, source_tag Text) PkgResult {
+    let dst_p = f"{res_dir}/{idx}.txt"
+    match fs.read(dst_p) {
+        Ok(raw) => {
+            let lines = raw.split("\n")
+            let st = if len(lines) > 0 && !lines[0].is_empty() { lines[0] } else { "FAIL" }
+            let ti = if len(lines) > 1 { lines[1] } else { "-" }
+            let ms_i = if len(lines) > 2 { parse_pos_int(lines[2], 0) } else { 0 }
+            let note = if len(lines) > 3 { lines[3] } else { "" }
+            PkgResult {
+                pkg,
+                source_tag,
+                status = st,
+                tests_info = ti,
+                elapsed_ms = ms_i as Float,
+                note,
+            }
+        }
+        Err(_) => PkgResult {
+            pkg,
+            source_tag,
+            status = "FAIL",
+            tests_info = "-",
+            elapsed_ms = 0.0,
+            note = "worker failed to produce result",
+        }
+    }
+}
+
+fn run_worker(run_dir Text, wid Text) Int {
+    let suite_dir = env.Env.get("PLUMB_STD_DIR").unwrap_or("tests/std_compat")
+    let plumb_bin = env.Env.get("PLUMB_BIN").unwrap_or("./plumb")
+    let timeout_s = parse_pos_int(env.Env.get("PLUMB_STD_TIMEOUT").unwrap_or("15"), 15)
+    let timeout_bin = find_timeout_bin()
+    let pkgs = core_gate_packages()
+    let n = len(pkgs)
+
+    let worker_tmp = f"{run_dir}/tmp_{wid}"
+    discard fs.mkdir_all(worker_tmp)
+    discard env.Env.set("TMPDIR", worker_tmp)
+    discard env.Env.set("TEMP", worker_tmp)
+    discard env.Env.set("TMP", worker_tmp)
+
+    let todo_dir = f"{run_dir}/todo"
+    let claimed_dir = f"{run_dir}/claimed"
+    let res_dir = f"{run_dir}/res"
+
+    // Claim in reverse order so heavier packages (`encoding/json`, `fmt`, `sync`, `io`) start
+    // first while tiny packages (`errors`, `math/bits`, `sort`) backfill worker tails.
+    var i = n - 1
+    while i >= 0 {
+        let src_tok = f"{todo_dir}/{i}"
+        let dst_tok = f"{claimed_dir}/{i}"
+        if fs.rename(src_tok, dst_tok) {
+            let (pkg, src_tag) = pkgs[i]
+            let r = run_one_pkg(plumb_bin, suite_dir, pkg, src_tag, timeout_bin, timeout_s)
+            write_pkg_result(res_dir, i, r)
+        }
+        i -= 1
+    }
+    discard fs.remove_dir_all(worker_tmp)
+    0
+}
+
 pub fn main() Int {
+    let argv = read_tool_argv()
+    if len(argv) >= 4 && argv[1] == "--worker" {
+        return run_worker(argv[2], argv[3])
+    }
+
     let suite_dir = env.Env.get("PLUMB_STD_DIR").unwrap_or("tests/std_compat")
     let plumb_bin = env.Env.get("PLUMB_BIN").unwrap_or("./plumb")
     let timeout_s = parse_pos_int(env.Env.get("PLUMB_STD_TIMEOUT").unwrap_or("15"), 15)
     let min_pass = parse_pos_int(env.Env.get("PLUMB_STD_MIN_PASS").unwrap_or("0"), 0)
+    let jobs = resolve_jobs()
 
     if !fs.is_file(plumb_bin) {
         io.eprintln(f"ERROR: plumb binary not found at `{plumb_bin}`")
@@ -184,8 +392,69 @@ pub fn main() Int {
     }
     let timeout_bin = find_timeout_bin()
     let pkgs = core_gate_packages()
+    let n = len(pkgs)
+    let self_exe = if len(argv) > 0 { argv[0] } else { "" }
+    let use_parallel = jobs > 1 && n > 1 && !self_exe.is_empty() && fs.is_file(self_exe)
+    let eff_jobs = if use_parallel {
+        if jobs < n { jobs } else { n }
+    } else {
+        1
+    }
 
-    io.println(f"=== Plumb 13-Core Go Stdlib Compatibility Scoreboard (dir={suite_dir}) ===")
+    let t_wall0 = time.monotonic_ns()
+    var results List[PkgResult] = []
+    if use_parallel {
+        let run_dir = f"{base_tmp_dir()}/plumb_std_par_{t_wall0}"
+        let todo_dir = f"{run_dir}/todo"
+        let claimed_dir = f"{run_dir}/claimed"
+        let res_dir = f"{run_dir}/res"
+        discard fs.mkdir_all(todo_dir)
+        discard fs.mkdir_all(claimed_dir)
+        discard fs.mkdir_all(res_dir)
+        var ti = 0
+        while ti < n {
+            discard fs.write(f"{todo_dir}/{ti}", "1")
+            ti += 1
+        }
+        var threads List[sync.Thread] = []
+        var w = 0
+        while w < eff_jobs {
+            let wid = w
+            let exe = self_exe
+            let rdir = run_dir
+            let th = sync.thread_start(|| {
+                    if wid > 0 {
+                        sync.sleep_ms(wid * 15)
+                    }
+                    let wout = process.Process.spawn_capture(exe, ["--worker", rdir, f"{wid}"])
+                    wout.exit_code
+            })
+            threads.push(th)
+            w += 1
+        }
+        var wi = 0
+        while wi < len(threads) {
+            discard threads[wi].join()
+            wi += 1
+        }
+        var ri = 0
+        while ri < n {
+            let (pkg, src_tag) = pkgs[ri]
+            results.push(read_pkg_result(res_dir, ri, pkg, src_tag))
+            ri += 1
+        }
+        discard fs.remove_dir_all(run_dir)
+    } else {
+        var pi = 0
+        while pi < n {
+            let (pkg, src_tag) = pkgs[pi]
+            results.push(run_one_pkg(plumb_bin, suite_dir, pkg, src_tag, timeout_bin, timeout_s))
+            pi += 1
+        }
+    }
+
+    let wall_s = ((time.monotonic_ns() - t_wall0) as Float) / 1000000000.0
+    io.println(f"=== Plumb 13-Core Go Stdlib Compatibility Scoreboard (dir={suite_dir}, jobs={eff_jobs}) ===")
     io.println("| Package | Source | Status | Tests | Time (ms) | Notes |")
     io.println("|---|---|---|---:|---:|---|")
 
@@ -195,9 +464,8 @@ pub fn main() Int {
     var n_to = 0
     var n_skip = 0
     var pi = 0
-    while pi < len(pkgs) {
-        let (pkg, src_tag) = pkgs[pi]
-        let r = run_one_pkg(plumb_bin, suite_dir, pkg, src_tag, timeout_bin, timeout_s)
+    while pi < len(results) {
+        let r = results[pi]
         io.println(f"| `{r.pkg}` | {r.source_tag} | **{r.status}** | {r.tests_info} | {r.elapsed_ms:.0f} | {r.note} |")
         match r.status {
             "PASS" => { n_pass += 1 }
@@ -208,10 +476,10 @@ pub fn main() Int {
         }
         pi += 1
     }
-    let active = len(pkgs) - n_skip
+    let active = len(results) - n_skip
     io.println("")
     io.println(
-        f"SUMMARY: PASS={n_pass}/{active}  FAIL={n_fail}  COMPILE_ERR={n_cerr}  TIMEOUT={n_to}  SKIP={n_skip}"
+        f"SUMMARY: PASS={n_pass}/{active}  FAIL={n_fail}  COMPILE_ERR={n_cerr}  TIMEOUT={n_to}  SKIP={n_skip}  ({wall_s:.1f}s)"
     )
     if min_pass > 0 && n_pass < min_pass {
         io.eprintln(f"GATE FAILED: expected at least {min_pass} passing packages, got {n_pass}")
