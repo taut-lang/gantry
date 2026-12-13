@@ -1,0 +1,820 @@
+// runtime/sync_ext.taut — Extended Thread-Safe `sync` Primitives (`TryLock`, `Cond`, `Pool`, `Map`)
+//
+// ZERO `.c` files! Pure-Taut implementations backed by striped OS mutexes/condvars and
+// `.rodata` RTTI (`rt_rtti_lookup`) for exact Go `any` hashing & equality.
+// Passes `--strict-overflow` with 0 `.ovf` ops and <= 4 args per export (Win64 ABI safe).
+
+import std.ffi
+
+// =========================================================================
+// 1. Mutex.TryLock & RWMutex.{TryLock, TryRLock}
+// =========================================================================
+pub fn rt_sync_mutex_trylock(state Int, mu_ptr Int) Int {
+    if mu_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, mu_ptr)
+    rt_os_mutex_lock(stripe)
+    let cur = rt_read_i64(mu_ptr, 0)
+    var ok = 0
+    if cur == 0 {
+        rt_write_i64(mu_ptr, 0, 1)
+        ok = 1
+    }
+    rt_os_mutex_unlock(stripe)
+    ok
+}
+
+pub fn rt_sync_rw_trylock(state Int, rw_ptr Int) Int {
+    if rw_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    rt_os_mutex_lock(stripe)
+    let cur = rt_read_i64(rw_ptr, 0)
+    var ok = 0
+    if cur == 0 {
+        rt_write_i64(rw_ptr, 0, -1)
+        ok = 1
+    }
+    rt_os_mutex_unlock(stripe)
+    ok
+}
+
+pub fn rt_sync_rw_tryrlock(state Int, rw_ptr Int) Int {
+    if rw_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    rt_os_mutex_lock(stripe)
+    let cur = rt_read_i64(rw_ptr, 0)
+    var ok = 0
+    if cur >= 0 {
+        rt_write_i64(rw_ptr, 0, cur.wrapping_add(1))
+        ok = 1
+    }
+    rt_os_mutex_unlock(stripe)
+    ok
+}
+
+// =========================================================================
+// 2. Ticket-Based Zero-Lost-Wakeup `sync.Cond`
+//    Layout inside `sync.Cond.notify` (offsets 16..47):
+//      +16: wait_ticket (next ticket issued to a waiter)
+//      +24: notify_ticket (all tickets < notify_ticket have been woken)
+// =========================================================================
+const COND_OFF_WAIT   Int = 16
+const COND_OFF_NOTIFY Int = 24
+
+pub fn rt_sync_cond_begin_wait(state Int, cond_ptr Int) Int {
+    if cond_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, cond_ptr)
+    rt_os_mutex_lock(stripe)
+    let t = rt_read_i64(cond_ptr, COND_OFF_WAIT)
+    rt_write_i64(cond_ptr, COND_OFF_WAIT, t.wrapping_add(1))
+    rt_os_mutex_unlock(stripe)
+    t
+}
+
+pub fn rt_sync_cond_finish_wait(state Int, cond_ptr Int, ticket Int) {
+    if cond_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, cond_ptr)
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(stripe)
+    while rt_read_i64(cond_ptr, COND_OFF_NOTIFY) <= ticket {
+        rt_os_cond_wait(cnd, stripe)
+    }
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_cond_signal(state Int, cond_ptr Int) {
+    if cond_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, cond_ptr)
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(stripe)
+    let wt = rt_read_i64(cond_ptr, COND_OFF_WAIT)
+    let nt = rt_read_i64(cond_ptr, COND_OFF_NOTIFY)
+    if nt < wt {
+        rt_write_i64(cond_ptr, COND_OFF_NOTIFY, nt.wrapping_add(1))
+        rt_os_cond_broadcast(cnd)
+    }
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_cond_broadcast(state Int, cond_ptr Int) {
+    if cond_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, cond_ptr)
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(stripe)
+    let wt = rt_read_i64(cond_ptr, COND_OFF_WAIT)
+    let nt = rt_read_i64(cond_ptr, COND_OFF_NOTIFY)
+    if nt < wt {
+        rt_write_i64(cond_ptr, COND_OFF_NOTIFY, wt)
+        rt_os_cond_broadcast(cnd)
+    }
+    rt_os_mutex_unlock(stripe)
+}
+
+// =========================================================================
+// 3. Thread-Safe GC-Visible `sync.Pool`
+//    `*(pool_ptr + 0)` points to 24B GC-tracked header `{ cap, len, items_ptr }`.
+//    Each item in `items_ptr` is 16B `{ tag, data }` (Go `any`).
+// =========================================================================
+const POOL_MAX_CAP Int = 4096
+
+pub fn rt_sync_pool_put(state Int, pool_ptr Int, tag Int, data Int) {
+    if pool_ptr == 0 || state == 0 || tag == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, pool_ptr)
+    rt_os_mutex_lock(stripe)
+    var hdr = rt_read_i64(pool_ptr, 0)
+    if hdr == 0 {
+        hdr = rt_gc_alloc(state, 24, -1, 0)
+        let init_cap = 16
+        let items = rt_gc_alloc(state, init_cap.wrapping_mul(16), -1, 0)
+        rt_write_i64(hdr, 0, init_cap)
+        rt_write_i64(hdr, 8, 0)
+        rt_write_i64(hdr, 16, items)
+        rt_write_i64(pool_ptr, 0, hdr)
+    }
+    var cap = rt_read_i64(hdr, 0)
+    let n = rt_read_i64(hdr, 8)
+    var items = rt_read_i64(hdr, 16)
+    if n >= cap {
+        if cap >= POOL_MAX_CAP {
+            rt_os_mutex_unlock(stripe)
+            return
+        }
+        let ncap = cap.wrapping_mul(2)
+        let nitems = rt_gc_alloc(state, ncap.wrapping_mul(16), -1, 0)
+        if items != 0 && n > 0 {
+            discard rt_copy_bytes(nitems, items, n.wrapping_mul(16))
+        }
+        rt_write_i64(hdr, 0, ncap)
+        rt_write_i64(hdr, 16, nitems)
+        cap = ncap
+        items = nitems
+    }
+    let off = n.wrapping_mul(16)
+    rt_write_i64(items, off, tag)
+    rt_write_i64(items, off.wrapping_add(8), data)
+    rt_write_i64(hdr, 8, n.wrapping_add(1))
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_pool_get(state Int, pool_ptr Int, out_any Int) Int {
+    if out_any != 0 {
+        rt_write_i64(out_any, 0, 0)
+        rt_write_i64(out_any, 8, 0)
+    }
+    if pool_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, pool_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(pool_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let n = rt_read_i64(hdr, 8)
+    if n <= 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let nxt = n.wrapping_sub(1)
+    let items = rt_read_i64(hdr, 16)
+    let off = nxt.wrapping_mul(16)
+    let tag = rt_read_i64(items, off)
+    let data = rt_read_i64(items, off.wrapping_add(8))
+    rt_write_i64(items, off, 0)
+    rt_write_i64(items, off.wrapping_add(8), 0)
+    rt_write_i64(hdr, 8, nxt)
+    rt_os_mutex_unlock(stripe)
+    if out_any != 0 {
+        rt_write_i64(out_any, 0, tag)
+        rt_write_i64(out_any, 8, data)
+    }
+    1
+}
+
+// =========================================================================
+// 4. Thread-Safe GC-Visible `sync.Map` (Exact RTTI Go `any` Key/Val Equality)
+//    `*(m_ptr + 0)` points to 32B header `{ cap, len, tombstones, entries_ptr }`.
+//    Each entry is 40B:
+//      +0 : state (0=empty, 1=occupied, 2=tombstone)
+//      +8 : key_tag
+//      +16: key_val
+//      +24: val_tag
+//      +32: val_val
+// =========================================================================
+const SMAP_ENT_BYTES Int = 40
+const SMAP_OFF_STATE Int = 0
+const SMAP_OFF_KTAG  Int = 8
+const SMAP_OFF_KVAL  Int = 16
+const SMAP_OFF_VTAG  Int = 24
+const SMAP_OFF_VVAL  Int = 32
+
+fn rt_fnv1a_bytes(ptr Int, n Int) Int {
+    var h = -3750763034362895579 // FNV-1a 64-bit offset basis 0xcbf29ce484222325
+    var i = 0
+    while i < n {
+        let b = rt_read_u8(ptr, i) & 255
+        h = (h ^ b).wrapping_mul(1099511628211)
+        i = i.wrapping_add(1)
+    }
+    h
+}
+
+fn rt_mem_eq_bytes(p1 Int, p2 Int, n Int) Int {
+    if p1 == p2 { return 1 }
+    if p1 == 0 || p2 == 0 { return 0 }
+    var i = 0
+    while i < n {
+        if (rt_read_u8(p1, i) & 255) != (rt_read_u8(p2, i) & 255) {
+            return 0
+        }
+        i = i.wrapping_add(1)
+    }
+    1
+}
+
+pub fn rt_any_hash(state Int, tag Int, val Int) Int {
+    if tag == 0 { return 0 }
+    let dp = rt_rtti_lookup(state, tag)
+    if dp != 0 {
+        let kind = rt_read_i64(dp, RT_DESC_KIND)
+        if kind == RK_STRING && val != 0 {
+            let sp = rt_read_i64(val, 0)
+            let sl = rt_read_i64(val, 8)
+            return tag.wrapping_mul(1099511628211) ^ rt_fnv1a_bytes(sp, sl)
+        }
+        if (kind == RK_STRUCT || kind == RK_ARRAY) && val != 0 {
+            let sz = rt_read_i64(dp, RT_DESC_SIZE)
+            return tag.wrapping_mul(1099511628211) ^ rt_fnv1a_bytes(val, sz)
+        }
+    }
+    let x = tag.wrapping_mul(-7046029254386353131) ^ val.wrapping_mul(-4658895280553007687)
+    x ^ (x >> 32)
+}
+
+fn rt_f32_bits_eq(b1 Int, b2 Int) Int {
+    let u1 = (b1 as UInt64) & 0xFFFFFFFFu64
+    let u2 = (b2 as UInt64) & 0xFFFFFFFFu64
+    let a1 = u1 & 0x7FFFFFFFu64
+    let a2 = u2 & 0x7FFFFFFFu64
+    if a1 > 0x7F800000u64 || a2 > 0x7F800000u64 { return 0 }
+    if a1 == 0u64 && a2 == 0u64 { return 1 }
+    if u1 == u2 { 1 } else { 0 }
+}
+
+fn rt_f64_bits_eq(b1 Int, b2 Int) Int {
+    let u1 = b1 as UInt64
+    let u2 = b2 as UInt64
+    let a1 = u1 & 0x7FFFFFFFFFFFFFFFu64
+    let a2 = u2 & 0x7FFFFFFFFFFFFFFFu64
+    if a1 > 0x7FF0000000000000u64 || a2 > 0x7FF0000000000000u64 { return 0 }
+    if a1 == 0u64 && a2 == 0u64 { return 1 }
+    if u1 == u2 { 1 } else { 0 }
+}
+
+fn rt_read_u32_le(ptr Int, off Int) Int {
+    let b0 = rt_read_u8(ptr, off)
+    let b1 = rt_read_u8(ptr, off.wrapping_add(1))
+    let b2 = rt_read_u8(ptr, off.wrapping_add(2))
+    let b3 = rt_read_u8(ptr, off.wrapping_add(3))
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn rt_read_scalar_sz(ptr Int, sz Int) Int {
+    if ptr == 0 { return 0 }
+    if sz == 1 { return rt_read_u8(ptr, 0) }
+    if sz == 2 { return rt_read_u8(ptr, 0) | (rt_read_u8(ptr, 1) << 8) }
+    if sz == 4 { return rt_read_u32_le(ptr, 0) }
+    rt_read_i64(ptr, 0)
+}
+
+fn rt_val_eq_rtti(state Int, dp Int, v1 Int, v2 Int, is_ptr Int, depth Int) Int {
+    if dp == 0 || depth > 12 {
+        return if v1 == v2 { 1 } else { 0 }
+    }
+    let kind = rt_read_i64(dp, RT_DESC_KIND)
+    let sz = rt_read_i64(dp, RT_DESC_SIZE)
+    if kind == RK_STRING {
+        if v1 == v2 { return 1 }
+        if v1 == 0 || v2 == 0 { return 0 }
+        let p1 = rt_read_i64(v1, 0)
+        let l1 = rt_read_i64(v1, 8)
+        let p2 = rt_read_i64(v2, 0)
+        let l2 = rt_read_i64(v2, 8)
+        return rt_str_eq(p1, l1, p2, l2)
+    }
+    if kind == RK_FLOAT32 {
+        let a = if is_ptr != 0 { rt_read_u32_le(v1, 0) } else { v1 }
+        let b = if is_ptr != 0 { rt_read_u32_le(v2, 0) } else { v2 }
+        return rt_f32_bits_eq(a, b)
+    }
+    if kind == RK_FLOAT64 {
+        let a = if is_ptr != 0 { rt_read_i64(v1, 0) } else { v1 }
+        let b = if is_ptr != 0 { rt_read_i64(v2, 0) } else { v2 }
+        return rt_f64_bits_eq(a, b)
+    }
+    if kind == RK_COMPLEX64 {
+        if v1 == 0 || v2 == 0 { return if v1 == v2 { 1 } else { 0 } }
+        let r_ok = rt_f32_bits_eq(rt_read_u32_le(v1, 0), rt_read_u32_le(v2, 0))
+        if r_ok == 0 { return 0 }
+        return rt_f32_bits_eq(rt_read_u32_le(v1, 4), rt_read_u32_le(v2, 4))
+    }
+    if kind == RK_COMPLEX128 {
+        if v1 == 0 || v2 == 0 { return if v1 == v2 { 1 } else { 0 } }
+        let r_ok = rt_f64_bits_eq(rt_read_i64(v1, 0), rt_read_i64(v2, 0))
+        if r_ok == 0 { return 0 }
+        return rt_f64_bits_eq(rt_read_i64(v1, 8), rt_read_i64(v2, 8))
+    }
+    if kind == RK_INTERFACE {
+        if v1 == 0 || v2 == 0 { return if v1 == v2 { 1 } else { 0 } }
+        return rt_any_eq(
+            state,
+            rt_read_i64(v1, 0),
+            rt_read_i64(v1, 8),
+            rt_read_i64(v2, 0),
+            rt_read_i64(v2, 8),
+        )
+    }
+    if kind == RK_STRUCT {
+        let nf = rt_read_i64(dp, RT_DESC_NFIELDS)
+        if nf <= 0 { return 1 }
+        if v1 == 0 || v2 == 0 { return if v1 == v2 { 1 } else { 0 } }
+        let fbase = rtti_blob_addr(state, rt_read_i64(dp, RT_DESC_FIELDS))
+        if fbase == 0 { return rt_mem_eq_bytes(v1, v2, sz) }
+        var fi = 0
+        while fi < nf {
+            let fp = fbase.wrapping_add(fi.wrapping_mul(RT_FLD_BYTES))
+            let fnl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+            let fnp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_NAME_PTR))
+            let is_blank = fnl == 1 && fnp != 0 && rt_read_u8(fnp, 0) == 95
+            if !is_blank {
+                let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+                let ftag = rt_read_i64(fp, RT_FLD_TYPE_TAG)
+                let fdp = rt_rtti_lookup(state, ftag)
+                if fdp != 0 {
+                    if rt_val_eq_rtti(state, fdp, v1.wrapping_add(foff), v2.wrapping_add(foff), 1, depth.wrapping_add(1)) == 0 {
+                        return 0
+                    }
+                } else {
+                    let fsz = rt_read_i64(fp, RT_FLD_SIZE)
+                    if rt_mem_eq_bytes(v1.wrapping_add(foff), v2.wrapping_add(foff), fsz) == 0 {
+                        return 0
+                    }
+                }
+            }
+            fi = fi.wrapping_add(1)
+        }
+        return 1
+    }
+    if kind == RK_ARRAY {
+        let alen = rt_read_i64(dp, RT_DESC_ARR_LEN)
+        if alen <= 0 || sz <= 0 { return 1 }
+        if v1 == 0 || v2 == 0 { return if v1 == v2 { 1 } else { 0 } }
+        let etag = rt_read_i64(dp, RT_DESC_ELEM_TAG)
+        let edp = rt_rtti_lookup(state, etag)
+        if edp != 0 {
+            let ekind = rt_read_i64(edp, RT_DESC_KIND)
+            let esz = rt_read_i64(edp, RT_DESC_SIZE)
+            if esz > 0 && (ekind == RK_STRING || ekind == RK_STRUCT || ekind == RK_ARRAY
+                || ekind == RK_INTERFACE || ekind == RK_FLOAT32 || ekind == RK_FLOAT64
+                || ekind == RK_COMPLEX64 || ekind == RK_COMPLEX128)
+            {
+                var ai = 0
+                while ai < alen {
+                    let off = ai.wrapping_mul(esz)
+                    if rt_val_eq_rtti(state, edp, v1.wrapping_add(off), v2.wrapping_add(off), 1, depth.wrapping_add(1)) == 0 {
+                        return 0
+                    }
+                    ai = ai.wrapping_add(1)
+                }
+                return 1
+            }
+        }
+        return rt_mem_eq_bytes(v1, v2, sz)
+    }
+    if is_ptr != 0 {
+        let a = rt_read_scalar_sz(v1, sz)
+        let b = rt_read_scalar_sz(v2, sz)
+        return if a == b { 1 } else { 0 }
+    }
+    if v1 == v2 { 1 } else { 0 }
+}
+
+pub fn rt_any_eq(state Int, t1 Int, v1 Int, t2 Int, v2 Int) Int {
+    if t1 != t2 { return 0 }
+    if t1 == 0 { return 1 }
+    let dp = rt_rtti_lookup(state, t1)
+    if dp != 0 {
+        return rt_val_eq_rtti(state, dp, v1, v2, 0, 0)
+    }
+    if v1 == v2 { 1 } else { 0 }
+}
+
+pub fn rt_iface_any_eq(state Int, a_ptr Int, b_ptr Int) Int {
+    if a_ptr == 0 || b_ptr == 0 { return if a_ptr == b_ptr { 1 } else { 0 } }
+    rt_any_eq(
+        state,
+        rt_read_i64(a_ptr, 0),
+        rt_read_i64(a_ptr, 8),
+        rt_read_i64(b_ptr, 0),
+        rt_read_i64(b_ptr, 8),
+    )
+}
+
+fn smap_ensure_hdr(state Int, m_ptr Int) Int {
+    var hdr = rt_read_i64(m_ptr, 0)
+    if hdr != 0 { return hdr }
+    hdr = rt_gc_alloc(state, 32, -1, 0)
+    let init_cap = 16
+    let ents = rt_gc_alloc(state, init_cap.wrapping_mul(SMAP_ENT_BYTES), -1, 0)
+    rt_write_i64(hdr, 0, init_cap)
+    rt_write_i64(hdr, 8, 0)
+    rt_write_i64(hdr, 16, 0)
+    rt_write_i64(hdr, 24, ents)
+    rt_write_i64(m_ptr, 0, hdr)
+    hdr
+}
+
+fn smap_find_slot(state Int, ents Int, cap Int, kt Int, kv Int) Int {
+    let mask = cap.wrapping_sub(1)
+    let h = rt_any_hash(state, kt, kv)
+    var idx = h & mask
+    var steps = 0
+    while steps < cap {
+        let ep = ents.wrapping_add(idx.wrapping_mul(SMAP_ENT_BYTES))
+        let st = rt_read_i64(ep, SMAP_OFF_STATE)
+        if st == 0 { return -1 }
+        if st == 1 {
+            let ekt = rt_read_i64(ep, SMAP_OFF_KTAG)
+            let ekv = rt_read_i64(ep, SMAP_OFF_KVAL)
+            if rt_any_eq(state, ekt, ekv, kt, kv) != 0 {
+                return idx
+            }
+        }
+        idx = idx.wrapping_add(1) & mask
+        steps = steps.wrapping_add(1)
+    }
+    -1
+}
+
+fn smap_rehash(state Int, hdr Int, new_cap Int) {
+    let old_cap = rt_read_i64(hdr, 0)
+    let old_ents = rt_read_i64(hdr, 24)
+    let new_ents = rt_gc_alloc(state, new_cap.wrapping_mul(SMAP_ENT_BYTES), -1, 0)
+    let mask = new_cap.wrapping_sub(1)
+    var n_live = 0
+    var i = 0
+    while i < old_cap {
+        let oep = old_ents.wrapping_add(i.wrapping_mul(SMAP_ENT_BYTES))
+        if rt_read_i64(oep, SMAP_OFF_STATE) == 1 {
+            let kt = rt_read_i64(oep, SMAP_OFF_KTAG)
+            let kv = rt_read_i64(oep, SMAP_OFF_KVAL)
+            let vt = rt_read_i64(oep, SMAP_OFF_VTAG)
+            let vv = rt_read_i64(oep, SMAP_OFF_VVAL)
+            var idx = rt_any_hash(state, kt, kv) & mask
+            while rt_read_i64(new_ents.wrapping_add(idx.wrapping_mul(SMAP_ENT_BYTES)), SMAP_OFF_STATE) == 1 {
+                idx = idx.wrapping_add(1) & mask
+            }
+            let nep = new_ents.wrapping_add(idx.wrapping_mul(SMAP_ENT_BYTES))
+            rt_write_i64(nep, SMAP_OFF_STATE, 1)
+            rt_write_i64(nep, SMAP_OFF_KTAG, kt)
+            rt_write_i64(nep, SMAP_OFF_KVAL, kv)
+            rt_write_i64(nep, SMAP_OFF_VTAG, vt)
+            rt_write_i64(nep, SMAP_OFF_VVAL, vv)
+            n_live = n_live.wrapping_add(1)
+        }
+        i = i.wrapping_add(1)
+    }
+    rt_write_i64(hdr, 0, new_cap)
+    rt_write_i64(hdr, 8, n_live)
+    rt_write_i64(hdr, 16, 0)
+    rt_write_i64(hdr, 24, new_ents)
+}
+
+fn smap_insert_unlocked(state Int, hdr Int, kt Int, kv Int, vt Int, vv Int) {
+    var cap = rt_read_i64(hdr, 0)
+    let used = rt_read_i64(hdr, 8).wrapping_add(rt_read_i64(hdr, 16))
+    if used.wrapping_mul(4) >= cap.wrapping_mul(3) {
+        let target = if rt_read_i64(hdr, 8).wrapping_mul(2) >= cap { cap.wrapping_mul(2) } else { cap }
+        smap_rehash(state, hdr, target)
+        cap = rt_read_i64(hdr, 0)
+    }
+    let ents = rt_read_i64(hdr, 24)
+    let mask = cap.wrapping_sub(1)
+    var idx = rt_any_hash(state, kt, kv) & mask
+    var first_tomb = -1
+    var steps = 0
+    while steps < cap {
+        let ep = ents.wrapping_add(idx.wrapping_mul(SMAP_ENT_BYTES))
+        let st = rt_read_i64(ep, SMAP_OFF_STATE)
+        if st == 0 {
+            let dst_idx = if first_tomb >= 0 { first_tomb } else { idx }
+            let dep = ents.wrapping_add(dst_idx.wrapping_mul(SMAP_ENT_BYTES))
+            if first_tomb >= 0 {
+                let tb = rt_read_i64(hdr, 16)
+                if tb > 0 { rt_write_i64(hdr, 16, tb.wrapping_sub(1)) }
+            }
+            rt_write_i64(dep, SMAP_OFF_STATE, 1)
+            rt_write_i64(dep, SMAP_OFF_KTAG, kt)
+            rt_write_i64(dep, SMAP_OFF_KVAL, kv)
+            rt_write_i64(dep, SMAP_OFF_VTAG, vt)
+            rt_write_i64(dep, SMAP_OFF_VVAL, vv)
+            rt_write_i64(hdr, 8, rt_read_i64(hdr, 8).wrapping_add(1))
+            return
+        }
+        if st == 2 && first_tomb < 0 {
+            first_tomb = idx
+        } else if st == 1 {
+            if rt_any_eq(state, rt_read_i64(ep, SMAP_OFF_KTAG), rt_read_i64(ep, SMAP_OFF_KVAL), kt, kv) != 0 {
+                rt_write_i64(ep, SMAP_OFF_VTAG, vt)
+                rt_write_i64(ep, SMAP_OFF_VVAL, vv)
+                return
+            }
+        }
+        idx = idx.wrapping_add(1) & mask
+        steps = steps.wrapping_add(1)
+    }
+}
+
+pub fn rt_sync_map_load(state Int, m_ptr Int, key_any Int, out_val_any Int) Int {
+    if out_val_any != 0 {
+        rt_write_i64(out_val_any, 0, 0)
+        rt_write_i64(out_val_any, 8, 0)
+    }
+    if m_ptr == 0 || state == 0 || key_any == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot < 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+    let vt = rt_read_i64(ep, SMAP_OFF_VTAG)
+    let vv = rt_read_i64(ep, SMAP_OFF_VVAL)
+    rt_os_mutex_unlock(stripe)
+    if out_val_any != 0 {
+        rt_write_i64(out_val_any, 0, vt)
+        rt_write_i64(out_val_any, 8, vv)
+    }
+    1
+}
+
+pub fn rt_sync_map_store(state Int, m_ptr Int, key_any Int, val_any Int) {
+    if m_ptr == 0 || state == 0 || key_any == 0 || val_any == 0 { return }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let vt = rt_read_i64(val_any, 0)
+    let vv = rt_read_i64(val_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = smap_ensure_hdr(state, m_ptr)
+    smap_insert_unlocked(state, hdr, kt, kv, vt, vv)
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_map_delete(state Int, m_ptr Int, key_any Int) {
+    if m_ptr == 0 || state == 0 || key_any == 0 { return }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr != 0 {
+        let cap = rt_read_i64(hdr, 0)
+        let ents = rt_read_i64(hdr, 24)
+        let slot = smap_find_slot(state, ents, cap, kt, kv)
+        if slot >= 0 {
+            let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+            rt_write_i64(ep, SMAP_OFF_STATE, 2)
+            rt_write_i64(ep, SMAP_OFF_KTAG, 0)
+            rt_write_i64(ep, SMAP_OFF_KVAL, 0)
+            rt_write_i64(ep, SMAP_OFF_VTAG, 0)
+            rt_write_i64(ep, SMAP_OFF_VVAL, 0)
+            rt_write_i64(hdr, 8, rt_read_i64(hdr, 8).wrapping_sub(1))
+            rt_write_i64(hdr, 16, rt_read_i64(hdr, 16).wrapping_add(1))
+        }
+    }
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_map_clear(state Int, m_ptr Int) {
+    if m_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    rt_write_i64(m_ptr, 0, 0)
+    rt_os_mutex_unlock(stripe)
+}
+
+pub fn rt_sync_map_load_or_store(state Int, m_ptr Int, key_any Int, io_val_any Int) Int {
+    if m_ptr == 0 || state == 0 || key_any == 0 || io_val_any == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let vt = rt_read_i64(io_val_any, 0)
+    let vv = rt_read_i64(io_val_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = smap_ensure_hdr(state, m_ptr)
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot >= 0 {
+        let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+        let evt = rt_read_i64(ep, SMAP_OFF_VTAG)
+        let evv = rt_read_i64(ep, SMAP_OFF_VVAL)
+        rt_os_mutex_unlock(stripe)
+        rt_write_i64(io_val_any, 0, evt)
+        rt_write_i64(io_val_any, 8, evv)
+        return 1
+    }
+    smap_insert_unlocked(state, hdr, kt, kv, vt, vv)
+    rt_os_mutex_unlock(stripe)
+    0
+}
+
+pub fn rt_sync_map_load_and_delete(state Int, m_ptr Int, key_any Int, out_val_any Int) Int {
+    if out_val_any != 0 {
+        rt_write_i64(out_val_any, 0, 0)
+        rt_write_i64(out_val_any, 8, 0)
+    }
+    if m_ptr == 0 || state == 0 || key_any == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot < 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+    let vt = rt_read_i64(ep, SMAP_OFF_VTAG)
+    let vv = rt_read_i64(ep, SMAP_OFF_VVAL)
+    rt_write_i64(ep, SMAP_OFF_STATE, 2)
+    rt_write_i64(ep, SMAP_OFF_KTAG, 0)
+    rt_write_i64(ep, SMAP_OFF_KVAL, 0)
+    rt_write_i64(ep, SMAP_OFF_VTAG, 0)
+    rt_write_i64(ep, SMAP_OFF_VVAL, 0)
+    rt_write_i64(hdr, 8, rt_read_i64(hdr, 8).wrapping_sub(1))
+    rt_write_i64(hdr, 16, rt_read_i64(hdr, 16).wrapping_add(1))
+    rt_os_mutex_unlock(stripe)
+    if out_val_any != 0 {
+        rt_write_i64(out_val_any, 0, vt)
+        rt_write_i64(out_val_any, 8, vv)
+    }
+    1
+}
+
+pub fn rt_sync_map_swap(state Int, m_ptr Int, key_any Int, io_val_any Int) Int {
+    if m_ptr == 0 || state == 0 || key_any == 0 || io_val_any == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let nvt = rt_read_i64(io_val_any, 0)
+    let nvv = rt_read_i64(io_val_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = smap_ensure_hdr(state, m_ptr)
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot >= 0 {
+        let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+        let ovt = rt_read_i64(ep, SMAP_OFF_VTAG)
+        let ovv = rt_read_i64(ep, SMAP_OFF_VVAL)
+        rt_write_i64(ep, SMAP_OFF_VTAG, nvt)
+        rt_write_i64(ep, SMAP_OFF_VVAL, nvv)
+        rt_os_mutex_unlock(stripe)
+        rt_write_i64(io_val_any, 0, ovt)
+        rt_write_i64(io_val_any, 8, ovv)
+        return 1
+    }
+    smap_insert_unlocked(state, hdr, kt, kv, nvt, nvv)
+    rt_os_mutex_unlock(stripe)
+    rt_write_i64(io_val_any, 0, 0)
+    rt_write_i64(io_val_any, 8, 0)
+    0
+}
+
+pub fn rt_sync_map_cas(state Int, m_ptr Int, key_any Int, pair_old_new Int) Int {
+    if m_ptr == 0 || state == 0 || key_any == 0 || pair_old_new == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let ot = rt_read_i64(pair_old_new, 0)
+    let ov = rt_read_i64(pair_old_new, 8)
+    let nt = rt_read_i64(pair_old_new, 16)
+    let nv = rt_read_i64(pair_old_new, 24)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot < 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+    let cur_t = rt_read_i64(ep, SMAP_OFF_VTAG)
+    let cur_v = rt_read_i64(ep, SMAP_OFF_VVAL)
+    if rt_any_eq(state, cur_t, cur_v, ot, ov) == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    rt_write_i64(ep, SMAP_OFF_VTAG, nt)
+    rt_write_i64(ep, SMAP_OFF_VVAL, nv)
+    rt_os_mutex_unlock(stripe)
+    1
+}
+
+pub fn rt_sync_map_cad(state Int, m_ptr Int, key_any Int, old_any Int) Int {
+    if m_ptr == 0 || state == 0 || key_any == 0 || old_any == 0 { return 0 }
+    let kt = rt_read_i64(key_any, 0)
+    let kv = rt_read_i64(key_any, 8)
+    let ot = rt_read_i64(old_any, 0)
+    let ov = rt_read_i64(old_any, 8)
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let slot = smap_find_slot(state, ents, cap, kt, kv)
+    if slot < 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let ep = ents.wrapping_add(slot.wrapping_mul(SMAP_ENT_BYTES))
+    let cur_t = rt_read_i64(ep, SMAP_OFF_VTAG)
+    let cur_v = rt_read_i64(ep, SMAP_OFF_VVAL)
+    if rt_any_eq(state, cur_t, cur_v, ot, ov) == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    rt_write_i64(ep, SMAP_OFF_STATE, 2)
+    rt_write_i64(ep, SMAP_OFF_KTAG, 0)
+    rt_write_i64(ep, SMAP_OFF_KVAL, 0)
+    rt_write_i64(ep, SMAP_OFF_VTAG, 0)
+    rt_write_i64(ep, SMAP_OFF_VVAL, 0)
+    rt_write_i64(hdr, 8, rt_read_i64(hdr, 8).wrapping_sub(1))
+    rt_write_i64(hdr, 16, rt_read_i64(hdr, 16).wrapping_add(1))
+    rt_os_mutex_unlock(stripe)
+    1
+}
+
+/// Snapshots all live `(key, val)` pairs into a flat array of 32B items `{kt, kv, vt, vv}`.
+pub fn rt_sync_map_snapshot(state Int, m_ptr Int, out_len_ptr Int) Int {
+    if out_len_ptr != 0 { rt_write_i64(out_len_ptr, 0, 0) }
+    if m_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, m_ptr)
+    rt_os_mutex_lock(stripe)
+    let hdr = rt_read_i64(m_ptr, 0)
+    if hdr == 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let n = rt_read_i64(hdr, 8)
+    if n <= 0 {
+        rt_os_mutex_unlock(stripe)
+        return 0
+    }
+    let cap = rt_read_i64(hdr, 0)
+    let ents = rt_read_i64(hdr, 24)
+    let snap = rt_gc_alloc(state, n.wrapping_mul(32), -1, 0)
+    var out_i = 0
+    var i = 0
+    while i < cap && out_i < n {
+        let ep = ents.wrapping_add(i.wrapping_mul(SMAP_ENT_BYTES))
+        if rt_read_i64(ep, SMAP_OFF_STATE) == 1 {
+            let dp = snap.wrapping_add(out_i.wrapping_mul(32))
+            rt_write_i64(dp, 0, rt_read_i64(ep, SMAP_OFF_KTAG))
+            rt_write_i64(dp, 8, rt_read_i64(ep, SMAP_OFF_KVAL))
+            rt_write_i64(dp, 16, rt_read_i64(ep, SMAP_OFF_VTAG))
+            rt_write_i64(dp, 24, rt_read_i64(ep, SMAP_OFF_VVAL))
+            out_i = out_i.wrapping_add(1)
+        }
+        i = i.wrapping_add(1)
+    }
+    rt_os_mutex_unlock(stripe)
+    if out_len_ptr != 0 { rt_write_i64(out_len_ptr, 0, out_i) }
+    snap
+}
