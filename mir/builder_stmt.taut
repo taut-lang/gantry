@@ -25,6 +25,10 @@ impl MirBuilder {
             StmtKind.Block => {
                 let is_decl_group = s.text == "__decl_group"
                 let saved_locals = self.locals
+                let saved_depth = self.cur_scope_depth
+                if !is_decl_group {
+                    self.cur_scope_depth += 1
+                }
                 var i = 0
                 while i < len(s.stmts) {
                     self.lower_stmt(s.stmts[i])?
@@ -32,6 +36,7 @@ impl MirBuilder {
                 }
                 if !is_decl_group {
                     self.locals = saved_locals
+                    self.cur_scope_depth = saved_depth
                 }
             }
             StmtKind.ExprStmt => {
@@ -49,7 +54,8 @@ impl MirBuilder {
                     if ni < len(vd.values) {
                         // For local `const` (e.g. `const m = 1<<64 - 1` in `math/bits`), fold constant ints first!
                         var folded_const = false
-                        if s.kind == StmtKind.ConstDecl {
+                        if s.kind == StmtKind.ConstDecl
+                            && !(decl_ty >= 0 && (is_float_type(self.prog, decl_ty) || is_complex_type(self.prog, decl_ty))) {
                             match eval_const_int_expr(self.prog, vd.values[ni]) {
                                 Some(cv) => {
                                     let eff_ty = if decl_ty >= 0 { decl_ty } else { front.TY_INT }
@@ -85,18 +91,22 @@ impl MirBuilder {
             }
             StmtKind.IncDec => {
                 let (addr, ty) = self.lower_lvalue(s.expr)?
-                let w = scalar_mem_width(self.prog, ty)
-                let cur = self.emit_load_w(addr, w, scalar_is_signed(self.prog, ty))
-                let one = self.emit_const(1)
-                let nxt = self.emit(make_inst(
-                        if s.op == TokKind.Inc { MirOp.Add } else { MirOp.Sub },
-                        cur,
-                        one,
-                        0,
-                        0,
-                        "",
-                ))
-                self.emit_store_w(addr, nxt, w)
+                if is_float_type(self.prog, ty) {
+                    self.lower_float_incdec(addr, ty, s.op == TokKind.Inc)
+                } else {
+                    let w = scalar_mem_width(self.prog, ty)
+                    let cur = self.emit_load_w(addr, w, scalar_is_signed(self.prog, ty))
+                    let one = self.emit_const(1)
+                    let nxt = self.emit(make_inst(
+                            if s.op == TokKind.Inc { MirOp.Add } else { MirOp.Sub },
+                            cur,
+                            one,
+                            0,
+                            0,
+                            "",
+                    ))
+                    self.emit_store_w(addr, nxt, w)
+                }
             }
             StmtKind.Return => {
                 // Fast path: direct scalar return without redundant ret_slot store+load roundtrip
@@ -144,6 +154,8 @@ impl MirBuilder {
             }
             StmtKind.If => {
                 let outer_locals = self.locals
+                let saved_depth = self.cur_scope_depth
+                self.cur_scope_depth += 1
                 if s.init_stmt >= 0 {
                     self.lower_stmt(s.init_stmt)?
                 }
@@ -171,6 +183,7 @@ impl MirBuilder {
                     }
                 }
                 self.locals = outer_locals
+                self.cur_scope_depth = saved_depth
                 self.cur_bb = end_bb
             }
             StmtKind.For => {
@@ -353,10 +366,19 @@ impl MirBuilder {
                 self.emit_copy_agg(addr, out_s, 16)
                 return Ok(true)
             }
+            if is_float_type(self.prog, lty) || is_complex_type(self.prog, lty) {
+                self.lower_float_compound_assign(addr, lty, s.op, rvals[0], rtys[0])
+                return Ok(true)
+            }
             let w = scalar_mem_width(self.prog, lty)
             let cur = self.emit_load_w(addr, w, scalar_is_signed(self.prog, lty))
-            let mop = compound_assign_op(s.op, scalar_is_signed(self.prog, lty) != 0)
-            let nv = self.emit(make_inst(mop, cur, rvals[0], 0, 0, ""))
+            let nv = if s.op == TokKind.AmpCaretAssign {
+                let nb = self.emit(make_inst(MirOp.BitNot, rvals[0], -1, 0, 0, ""))
+                self.emit(make_inst(MirOp.BitAnd, cur, nb, 0, 0, ""))
+            } else {
+                let mop = compound_assign_op(s.op, scalar_is_signed(self.prog, lty) != 0)
+                self.emit(make_inst(mop, cur, rvals[0], 0, 0, ""))
+            }
             self.emit_store_w(addr, nv, w)
             return Ok(true)
         }
@@ -442,24 +464,24 @@ impl MirBuilder {
     }
 
     pure fn define_or_assign_var(inout self, name Text, sem_ty Int, val Int, val_ty Int, force_new Bool) {
-        if !force_new {
-            match self.locals.get(name) {
-                Some(lv) => {
-                    self.store_value_coerced(lv.slot_val, lv.sem_ty, val, val_ty)
-                    return
-                }
-                None => {}
+        // Go Spec §Short variable declarations: `:=` redeclares (reuses!) an existing variable
+        // declared in the SAME block (including named return values & parameters at depth 1!).
+        match self.locals.get(name) {
+            Some(lv) if !force_new || lv.scope_depth == self.cur_scope_depth => {
+                self.store_value_coerced(lv.slot_val, lv.sem_ty, val, val_ty)
+                return
             }
+            _ => {}
         }
-        let is_box = self.prog.captured_vars.contains(name)
+        let is_box = self.prog.captured_vars.contains(name) || self.fn_escaping_locals.contains(name)
         let sz = type_byte_size(self.prog, sem_ty)
         let slot = if is_box { self.emit_heap_alloc(sz) } else { self.emit_alloca(sz, 8) }
         self.store_value_coerced(slot, sem_ty, val, val_ty)
-        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box })
+        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box, scope_depth = self.cur_scope_depth })
     }
 
     pure fn alloc_zero_local(inout self, name Text, sem_ty Int) {
-        let is_box = self.prog.captured_vars.contains(name)
+        let is_box = self.prog.captured_vars.contains(name) || self.fn_escaping_locals.contains(name)
         let sz = type_byte_size(self.prog, sem_ty)
         let slot = if is_box {
             self.emit_heap_alloc(sz)
@@ -468,7 +490,7 @@ impl MirBuilder {
             self.emit_zero_slot(s, sz)
             s
         }
-        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box })
+        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box, scope_depth = self.cur_scope_depth })
     }
 
     pure fn peek_lhs_type(self, lhs_id Int) Int {
@@ -514,6 +536,8 @@ impl MirBuilder {
         let my_label = self.pending_label
         self.pending_label = ""
         let saved_locals = self.locals
+        let saved_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
         // Identify loop init variable name for Go 1.22+ per-iteration capture boxing!
         var loop_var_name = ""
         if s.init_stmt >= 0 {
@@ -552,14 +576,21 @@ impl MirBuilder {
             match self.locals.get(loop_var_name) {
                 Some(lv) => {
                     outer_iter_lv = Some(lv)
-                    let cur_v = self.emit_load_w(lv.slot_val, 8, 1)
-                    fresh_cell = self.emit_heap_alloc(8)
-                    self.emit_store_w(fresh_cell, cur_v, 8)
+                    let lsz = type_byte_size(self.prog, lv.sem_ty)
+                    fresh_cell = self.emit_heap_alloc(lsz)
+                    if is_agg_type(self.prog, lv.sem_ty) {
+                        self.emit_copy_agg(fresh_cell, lv.slot_val, lsz)
+                    } else {
+                        let w = scalar_mem_width(self.prog, lv.sem_ty)
+                        let cur_v = self.emit_load_w(lv.slot_val, w, scalar_is_signed(self.prog, lv.sem_ty))
+                        self.emit_store_w(fresh_cell, cur_v, w)
+                    }
                     self.locals.set(loop_var_name, LocalVar {
                             name = loop_var_name,
                             slot_val = fresh_cell,
                             sem_ty = lv.sem_ty,
                             is_boxed = true,
+                            scope_depth = self.cur_scope_depth,
                     })
                 }
                 None => {}
@@ -585,8 +616,14 @@ impl MirBuilder {
         match outer_iter_lv {
             Some(lv) => {
                 if fresh_cell >= 0 {
-                    let updated = self.emit_load_w(fresh_cell, 8, 1)
-                    self.emit_store_w(lv.slot_val, updated, 8)
+                    let lsz = type_byte_size(self.prog, lv.sem_ty)
+                    if is_agg_type(self.prog, lv.sem_ty) {
+                        self.emit_copy_agg(lv.slot_val, fresh_cell, lsz)
+                    } else {
+                        let w = scalar_mem_width(self.prog, lv.sem_ty)
+                        let updated = self.emit_load_w(fresh_cell, w, scalar_is_signed(self.prog, lv.sem_ty))
+                        self.emit_store_w(lv.slot_val, updated, w)
+                    }
                 }
                 self.locals.set(loop_var_name, lv)
             }
@@ -601,6 +638,7 @@ impl MirBuilder {
 
         self.cur_bb = end_bb
         self.locals = saved_locals
+        self.cur_scope_depth = saved_depth
         Ok(true)
     }
 
@@ -608,6 +646,8 @@ impl MirBuilder {
         let my_label = self.pending_label
         self.pending_label = ""
         let saved_locals = self.locals
+        let saved_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
         let (rx_val, rx_ty) = self.lower_expr(s.cond_expr)?
         let r_sem = self.prog.sem_types[rx_ty]
 
@@ -615,6 +655,7 @@ impl MirBuilder {
         if r_sem.kind == layout.GoKind.Func {
             self.lower_for_range_func(s, rx_val, rx_ty, my_label)?
             self.locals = saved_locals
+            self.cur_scope_depth = saved_depth
             return Ok(true)
         }
 
@@ -671,6 +712,7 @@ impl MirBuilder {
             discard self.emit(make_inst(MirOp.Jump, cond_bb, -1, 0, 0, ""))
             self.cur_bb = end_bb
             self.locals = saved_locals
+            self.cur_scope_depth = saved_depth
             return Ok(true)
         }
 
@@ -749,6 +791,7 @@ impl MirBuilder {
 
         self.cur_bb = end_bb
         self.locals = saved_locals
+        self.cur_scope_depth = saved_depth
         Ok(true)
     }
 
@@ -756,6 +799,8 @@ impl MirBuilder {
         let my_label = self.pending_label
         self.pending_label = ""
         let saved_locals = self.locals
+        let saved_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
         if s.init_stmt >= 0 {
             self.lower_stmt(s.init_stmt)?
         }
@@ -789,18 +834,13 @@ impl MirBuilder {
             let next_test_bb = self.cur_fn.add_block(f"sw_next_{ci}")
             var ei = 0
             while ei < len(cc.exprs) {
-                let (ev, _) = self.lower_expr(cc.exprs[ei])?
+                let (ev, ev_ty) = self.lower_expr_with_hint(cc.exprs[ei], if has_tag { tag_ty } else { front.TY_BOOL })?
                 let matched = if has_tag {
-                    if tag_ty == front.TY_STRING {
-                        let p1 = self.emit_load_w(tag_val, 8, 0)
-                        let l1 = self.emit_load_w(self.emit_ptr_add_imm(tag_val, 8), 8, 0)
-                        let p2 = self.emit_load_w(ev, 8, 0)
-                        let l2 = self.emit_load_w(self.emit_ptr_add_imm(ev, 8), 8, 0)
-                        let eq = self.emit_rt_call("plumb_rt_str_eq", [p1, l1, p2, l2], 8)
-                        let z = self.emit_const(0)
-                        self.emit(make_inst(MirOp.CmpNe, eq, z, 0, 0, ""))
-                    } else {
-                        self.emit(make_inst(MirOp.CmpEq, tag_val, ev, 0, 0, ""))
+                    let ev_is_nil = self.prog.file.exprs[cc.exprs[ei]].kind == front.ExprKind.Ident
+                        && self.prog.file.exprs[cc.exprs[ei]].text == "nil"
+                    match self.lower_eq_pair(true, tag_val, tag_ty, ev, ev_ty, false, ev_is_nil) {
+                        Some((m_v, _)) => m_v
+                        None => self.emit(make_inst(MirOp.CmpEq, tag_val, ev, 0, 0, ""))
                     }
                 } else {
                     let z = self.emit_const(0)
@@ -848,6 +888,7 @@ impl MirBuilder {
         }
         self.cur_bb = end_bb
         self.locals = saved_locals
+        self.cur_scope_depth = saved_depth
         Ok(true)
     }
 
@@ -855,6 +896,8 @@ impl MirBuilder {
         let my_label = self.pending_label
         self.pending_label = ""
         let saved_locals = self.locals
+        let saved_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
         if s.init_stmt >= 0 {
             self.lower_stmt(s.init_stmt)?
         }
@@ -879,18 +922,16 @@ impl MirBuilder {
             let body_bb = self.cur_fn.add_block(f"tsw_case_{ci}")
             let next_bb = self.cur_fn.add_block(f"tsw_next_{ci}")
             let single_ty = if len(cc.type_ids) == 1 { self.resolve_ast_type(cc.type_ids[0]) } else { front.TY_ANY }
-            // Support multi-type cases (`case int, int64:`) AND `case nil:` (`dyn_tag == 0`)!
+            // Support multi-type cases (`case int, int64:`), `case nil:`, AND interface type cases (`case Type:`)!
             var ti = 0
             while ti < len(cc.type_ids) {
                 let tn = self.prog.file.types[cc.type_ids[ti]]
-                let want_tag_v = if tn.kind == front.TypeNodeKind.Ident && tn.name == "nil" {
-                    0
+                let is_match = if tn.kind == front.TypeNodeKind.Ident && tn.name == "nil" {
+                    self.emit(make_inst(MirOp.CmpEq, dyn_tag, self.emit_const(0), 0, 0, ""))
                 } else {
                     let ttid = self.resolve_ast_type(cc.type_ids[ti])
-                    self.prog.sem_types[ttid].type_id_tag
+                    self.emit_iface_satisfies(dyn_tag, ttid)
                 }
-                let want_tag = self.emit_const(want_tag_v)
-                let is_match = self.emit(make_inst(MirOp.CmpEq, dyn_tag, want_tag, 0, 0, ""))
                 let sub_next = if ti + 1 < len(cc.type_ids) { self.cur_fn.add_block(f"tsw_or_{ci}_{ti}") } else { next_bb }
                 discard self.emit(make_inst(MirOp.Branch, is_match, body_bb, sub_next, 0, ""))
                 self.cur_bb = sub_next
@@ -899,9 +940,16 @@ impl MirBuilder {
 
             self.cur_bb = body_bb
             let case_saved = self.locals
+            let case_depth = self.cur_scope_depth
+            self.cur_scope_depth += 1
             if !s.text.is_empty() && s.text != "_" {
                 if len(cc.type_ids) == 1 && single_ty != front.TY_ANY {
-                    self.define_or_assign_var(s.text, single_ty, dyn_data, single_ty, true)
+                    let st_s = self.prog.sem_types[single_ty]
+                    if st_s.kind == layout.GoKind.Interface {
+                        self.define_or_assign_var(s.text, single_ty, iface_val, single_ty, true)
+                    } else {
+                        self.define_or_assign_var(s.text, single_ty, dyn_data, single_ty, true)
+                    }
                 } else {
                     self.define_or_assign_var(s.text, front.TY_ANY, iface_val, front.TY_ANY, true)
                 }
@@ -920,6 +968,7 @@ impl MirBuilder {
             }
             discard self.loop_stack.pop()
             self.locals = case_saved
+            self.cur_scope_depth = case_depth
             if !self.cur_fn.block_has_terminator(self.cur_bb) {
                 discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
             }
@@ -951,6 +1000,7 @@ impl MirBuilder {
         }
         self.cur_bb = end_bb
         self.locals = saved_locals
+        self.cur_scope_depth = saved_depth
         Ok(true)
     }
 
@@ -1022,14 +1072,34 @@ impl MirBuilder {
             callee_ty = ct
         } else if cn.kind == ExprKind.Selector {
             let (rv, rt) = self.lower_expr(cn.lhs)?
-            let rsz = type_byte_size(self.prog, rt)
-            callee_slot = self.emit_alloca(rsz, 8)
-            if is_agg_type(self.prog, rt) {
-                self.emit_copy_agg(callee_slot, rv, rsz)
-            } else {
-                self.emit_store_w(callee_slot, rv, scalar_mem_width(self.prog, rt))
+            let rst = self.prog.sem_types[rt]
+            let s_ty = if rst.kind == layout.GoKind.Pointer && rst.elem_ty >= 0 { rst.elem_ty } else { rt }
+            let want_ptr_recv = match self.prog.find_method_on_tid(s_ty, cn.text) {
+                Some(m) => m.ptr_recv && rst.kind != layout.GoKind.Pointer
+                None => false
             }
-            callee_ty = rt
+            if want_ptr_recv {
+                // Pointer-receiver method on addressable value (e.g. `defer t.mu.Unlock()`):
+                // save the ADDRESS of the receiver, NOT a value copy!
+                let addr = if is_agg_type(self.prog, rt) {
+                    rv
+                } else {
+                    let (a, _) = self.lower_lvalue(cn.lhs)?
+                    a
+                }
+                callee_slot = self.emit_alloca(8, 8)
+                self.emit_store_w(callee_slot, addr, 8)
+                callee_ty = self.make_ptr_sem_ty(rt)
+            } else {
+                let rsz = type_byte_size(self.prog, rt)
+                callee_slot = self.emit_alloca(rsz, 8)
+                if is_agg_type(self.prog, rt) {
+                    self.emit_copy_agg(callee_slot, rv, rsz)
+                } else {
+                    self.emit_store_w(callee_slot, rv, scalar_mem_width(self.prog, rt))
+                }
+                callee_ty = rt
+            }
         }
         self.open_defers.push(OpenDeferEntry {
                 slot_idx,
@@ -1081,14 +1151,113 @@ impl MirBuilder {
             ci.arg_w = fw
             discard tf.emit(bb, ci)
         } else if cn.kind == ExprKind.Ident {
-            var ci = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol(cn.text))
-            ci.args = unpacked
-            ci.arg_w = unw
-            discard tf.emit(bb, ci)
+            if cn.text == "delete" && len(unpacked) >= 2 && len(ce.args) >= 2 {
+                let mval = unpacked[0]
+                let mty = self.infer_expr_sem_type_no_emit(ce.args[0])
+                let kty = if mty >= 0 && mty < len(self.prog.sem_types) && self.prog.sem_types[mty].key_ty >= 0 {
+                    self.prog.sem_types[mty].key_ty
+                } else {
+                    self.infer_expr_sem_type_no_emit(ce.args[1])
+                }
+                if kty == front.TY_STRING {
+                    self.mod.ensure_extern(MirExternFn { name = "plumb_rt_map_delete", cc = layout.CallConv.C, param_w = [8, 8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    let kp = tf.emit(bb, make_inst(MirOp.Load, unpacked[1], -1, 8, 0, ""))
+                    let klp = tf.emit(bb, make_inst(MirOp.PtrAddImm, unpacked[1], -1, 0, 8, ""))
+                    let kl = tf.emit(bb, make_inst(MirOp.Load, klp, -1, 8, 0, ""))
+                    var ci = make_inst(MirOp.Call, -1, -1, 0, 0, "plumb_rt_map_delete")
+                    ci.args = [mval, kp, kl]
+                    ci.arg_w = [8, 8, 8]
+                    discard tf.emit(bb, ci)
+                } else if is_agg_type(self.prog, kty) {
+                    self.mod.ensure_extern(MirExternFn { name = "plumb_rt_map_delete", cc = layout.CallConv.C, param_w = [8, 8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    let ksz = tf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, type_byte_size(self.prog, kty), ""))
+                    var ci = make_inst(MirOp.Call, -1, -1, 0, 0, "plumb_rt_map_delete")
+                    ci.args = [mval, unpacked[1], ksz]
+                    ci.arg_w = [8, 8, 8]
+                    discard tf.emit(bb, ci)
+                } else {
+                    self.mod.ensure_extern(MirExternFn { name = "plumb_rt_map_delete_i64", cc = layout.CallConv.C, param_w = [8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    var ci = make_inst(MirOp.Call, -1, -1, 0, 0, "plumb_rt_map_delete_i64")
+                    ci.args = [mval, unpacked[1]]
+                    ci.arg_w = [8, 8]
+                    discard tf.emit(bb, ci)
+                }
+            } else if cn.text != "close" && cn.text != "recover" {
+                var ci = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol(cn.text))
+                ci.args = unpacked
+                ci.arg_w = unw
+                discard tf.emit(bb, ci)
+            }
         }
         discard tf.emit(bb, make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
         self.pending_funcs.push(tf)
         Ok(sym)
+    }
+
+    // =========================================================================
+    // Type Assertion (`x.(T)`)
+    // =========================================================================
+    pure fn emit_iface_satisfies(inout self, dyn_tag Int, dst_ty Int) Int {
+        let st = self.prog.sem_types[dst_ty]
+        let z = self.emit_const(0)
+        if st.kind != layout.GoKind.Interface {
+            let want_tag = self.emit_const(st.type_id_tag)
+            return self.emit(make_inst(MirOp.CmpEq, dyn_tag, want_tag, 0, 0, ""))
+        }
+        var ok_v = self.emit(make_inst(MirOp.CmpNe, dyn_tag, z, 0, 0, ""))
+        if len(st.iface_meths) == 0 {
+            return ok_v
+        }
+        let st_ptr = self.emit_rt_state_ptr()
+        var mi = 0
+        while mi < len(st.iface_meths) {
+            let mh = method_name_hash(st.iface_meths[mi])
+            self.used_iface_mhashes.insert(mh)
+            let c_mh = self.emit_const(mh)
+            let fptr = self.emit_rt_call("plumb_rt_itab_lookup", [st_ptr, dyn_tag, c_mh], 8)
+            let has_m = self.emit(make_inst(MirOp.CmpNe, fptr, z, 0, 0, ""))
+            ok_v = self.emit(make_inst(MirOp.BitAnd, ok_v, has_m, 0, 0, ""))
+            mi += 1
+        }
+        ok_v
+    }
+
+    pure fn lower_type_assert_comma_ok(inout self, e front.ExprNode) Result[(Int, Int, Int), Text] {
+        let (iface_val, _) = self.lower_expr(e.lhs)?
+        let dst_ty = self.resolve_ast_type(e.type_id)
+        let dyn_tag = self.emit_load_w(iface_val, 8, 0)
+        let dyn_data = self.emit_load_w(self.emit_ptr_add_imm(iface_val, 8), 8, 0)
+        let ok_v = self.emit_iface_satisfies(dyn_tag, dst_ty)
+        let dst_st = self.prog.sem_types[dst_ty]
+        if is_agg_type(self.prog, dst_ty) {
+            let sz = type_byte_size(self.prog, dst_ty)
+            let out_s = self.emit_alloca(sz, 8)
+            self.emit_zero_slot(out_s, sz)
+            let copy_bb = self.cur_fn.add_block("ta_ok")
+            let end_bb = self.cur_fn.add_block("ta_end")
+            discard self.emit(make_inst(MirOp.Branch, ok_v, copy_bb, end_bb, 0, ""))
+            self.cur_bb = copy_bb
+            if dst_st.kind == layout.GoKind.Interface {
+                self.emit_copy_agg(out_s, iface_val, sz)
+            } else {
+                self.emit_copy_agg(out_s, dyn_data, sz)
+            }
+            discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
+            self.cur_bb = end_bb
+            Ok((out_s, ok_v, dst_ty))
+        } else {
+            let res_slot = self.emit_alloca(8, 8)
+            let z = self.emit_const(0)
+            self.emit_store_w(res_slot, z, 8)
+            let ok_bb = self.cur_fn.add_block("ta_ok")
+            let end_bb = self.cur_fn.add_block("ta_end")
+            discard self.emit(make_inst(MirOp.Branch, ok_v, ok_bb, end_bb, 0, ""))
+            self.cur_bb = ok_bb
+            self.emit_store_w(res_slot, dyn_data, 8)
+            discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
+            self.cur_bb = end_bb
+            Ok((self.emit_load_w(res_slot, 8, 1), ok_v, dst_ty))
+        }
     }
 }
 

@@ -10,13 +10,14 @@ import front
 import front.{ExprKind, StmtKind, TokKind}
 
 pub const RT_STATE_SYM Text = "plumb_rt_state"
-pub const RT_STATE_SIZE Int = 65536
+pub const RT_STATE_SIZE Int = 262144
 
 pub record LocalVar {
-    name       Text
-    slot_val   Int  // SSA pointer to local storage (stack Alloca or heap cell)
-    sem_ty     Int  // SemType index
-    is_boxed   Bool // true if allocated on heap (captured by closure or Go 1.22+ loop var)
+    name        Text
+    slot_val    Int  // SSA pointer to local storage (stack Alloca or heap cell)
+    sem_ty      Int  // SemType index
+    is_boxed    Bool // true if allocated on heap (captured by closure or Go 1.22+ loop var)
+    scope_depth Int  // lexical block depth (1 = fn body / params / named returns)
 }
 
 pub record OpenDeferEntry {
@@ -90,6 +91,8 @@ pub record MirBuilder {
     goto_bbs              collections.Map[Text, Int]
     yield_ret_flag_ptr    Int
     local_untyped_consts  collections.Set[Text]
+    fn_escaping_locals    collections.Set[Text]
+    cur_scope_depth       Int
 }
 
 pub pure fn is_agg_type(prog front.CheckedProgram, tid Int) Bool {
@@ -100,7 +103,9 @@ pub pure fn is_agg_type(prog front.CheckedProgram, tid Int) Bool {
             | layout.GoKind.Slice
             | layout.GoKind.Struct
             | layout.GoKind.Array
-            | layout.GoKind.Interface => true
+            | layout.GoKind.Interface
+            | layout.GoKind.Complex64
+            | layout.GoKind.Complex128 => true
         layout.GoKind.Func => st.cc == layout.CallConv.Go
         _ => false
     }
@@ -242,6 +247,8 @@ impl MirBuilder {
             goto_bbs = collections.Map[Text, Int].new(),
             yield_ret_flag_ptr = -1,
             local_untyped_consts = collections.Set[Text].new(),
+            fn_escaping_locals = collections.Set[Text].new(),
+            cur_scope_depth = 0,
         }
     }
 
@@ -1010,6 +1017,8 @@ impl MirBuilder {
         self.cur_bb = entry_bb
         self.locals = collections.Map[Text, LocalVar].new()
         self.local_untyped_consts = collections.Set[Text].new()
+        self.fn_escaping_locals = self.collect_escaping_locals(fd.body_stmt)
+        self.cur_scope_depth = 0
         self.loop_stack = []
         self.loop_depth = 0
         self.ret_slots = []
@@ -1056,7 +1065,8 @@ impl MirBuilder {
             let r = fd.results[ri]
             let rt = self.resolve_ast_type(r.type_id)
             let rsz = type_byte_size(self.prog, rt)
-            let rslot = if !r.name.is_empty() && self.prog.captured_vars.contains(r.name) {
+            let rslot = if !r.name.is_empty()
+                && (self.prog.captured_vars.contains(r.name) || self.fn_escaping_locals.contains(r.name)) {
                 self.emit_heap_alloc(rsz)
             } else {
                 let s = self.emit_alloca(rsz, 8)
@@ -1070,7 +1080,8 @@ impl MirBuilder {
                         name = r.name,
                         slot_val = rslot,
                         sem_ty = rt,
-                        is_boxed = self.prog.captured_vars.contains(r.name),
+                        is_boxed = self.prog.captured_vars.contains(r.name) || self.fn_escaping_locals.contains(r.name),
+                        scope_depth = 1,
                 })
             }
             ri += 1
@@ -1078,33 +1089,7 @@ impl MirBuilder {
 
         // If function uses `defer`, set up OpenDefer mask, loop-defer mark, and SJLJ panic catch frame!
         if body_has_defer {
-            let ep_bb = self.cur_fn.add_block("epilogue")
-            let body_bb = self.cur_fn.add_block("body_start")
-            self.epilogue_bb = ep_bb
-            self.defer_mask_slot = self.emit_alloca(8, 8)
-            let z = self.emit_const(0)
-            self.emit_store_w(self.defer_mask_slot, z, 8)
-            self.is_unwind_slot = self.emit_alloca(8, 8)
-            self.emit_store_w(self.is_unwind_slot, z, 8)
-            let st_ptr = self.emit_rt_state_ptr()
-            self.defer_mark_val = self.emit_rt_call("plumb_rt_defer_mark", [st_ptr], 8)
-
-            // Push SJLJ `jmp_buf` so any panic in callees or body unwinds into our `epilogue`!
-            self.mod.ensure_extern(MirExternFn {
-                    name = "_setjmp",
-                    cc = layout.CallConv.C,
-                    param_w = [9],
-                    ret_w = 4,
-                    ret_twice = true,
-                    fixed_param_count = -1,
-            })
-            self.jmp_buf_slot = self.emit_alloca(512, 16)
-            discard self.emit_rt_call("plumb_rt_panic_push_jmp", [st_ptr, self.jmp_buf_slot], 8)
-            let jres = self.emit(make_inst(MirOp.SetJmp, self.jmp_buf_slot, -1, 4, 0, "_setjmp"))
-            let is_unw = self.emit(make_inst(MirOp.CmpNe, jres, z, 0, 0, ""))
-            self.emit_store_w(self.is_unwind_slot, is_unw, 8)
-            discard self.emit(make_inst(MirOp.Branch, is_unw, ep_bb, body_bb, 0, ""))
-            self.cur_bb = body_bb
+            self.setup_defer_prologue()
         }
 
         // Lower function body
@@ -1128,8 +1113,36 @@ impl MirBuilder {
         Ok(self.cur_fn)
     }
 
+    pure fn setup_defer_prologue(inout self) {
+        let ep_bb = self.cur_fn.add_block("epilogue")
+        let body_bb = self.cur_fn.add_block("body_start")
+        self.epilogue_bb = ep_bb
+        self.defer_mask_slot = self.emit_alloca(8, 8)
+        let z = self.emit_const(0)
+        self.emit_store_w(self.defer_mask_slot, z, 8)
+        self.is_unwind_slot = self.emit_alloca(8, 8)
+        self.emit_store_w(self.is_unwind_slot, z, 8)
+        let st_ptr = self.emit_rt_state_ptr()
+        self.defer_mark_val = self.emit_rt_call("plumb_rt_defer_mark", [st_ptr], 8)
+        self.mod.ensure_extern(MirExternFn {
+                name = "_setjmp",
+                cc = layout.CallConv.C,
+                param_w = [9],
+                ret_w = 4,
+                ret_twice = true,
+                fixed_param_count = -1,
+        })
+        self.jmp_buf_slot = self.emit_alloca(512, 16)
+        discard self.emit_rt_call("plumb_rt_panic_push_jmp", [st_ptr, self.jmp_buf_slot], 8)
+        let jres = self.emit(make_inst(MirOp.SetJmp, self.jmp_buf_slot, -1, 4, 0, "_setjmp"))
+        let is_unw = self.emit(make_inst(MirOp.CmpNe, jres, z, 0, 0, ""))
+        self.emit_store_w(self.is_unwind_slot, is_unw, 8)
+        discard self.emit(make_inst(MirOp.Branch, is_unw, ep_bb, body_bb, 0, ""))
+        self.cur_bb = body_bb
+    }
+
     pure fn bind_param_var(inout self, name Text, sem_ty Int, pval Int) {
-        let is_box = self.prog.captured_vars.contains(name)
+        let is_box = self.prog.captured_vars.contains(name) || self.fn_escaping_locals.contains(name)
         let sz = type_byte_size(self.prog, sem_ty)
         let slot = if is_box { self.emit_heap_alloc(sz) } else { self.emit_alloca(sz, 8) }
         if is_agg_type(self.prog, sem_ty) {
@@ -1137,7 +1150,7 @@ impl MirBuilder {
         } else {
             self.emit_store_w(slot, pval, scalar_mem_width(self.prog, sem_ty))
         }
-        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box })
+        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box, scope_depth = 1 })
     }
 
     pure fn emit_raw_return(inout self) {
@@ -1313,8 +1326,14 @@ impl MirBuilder {
                 discard self.emit(ci)
                 return Ok(true)
             }
-            match self.prog.find_method(sname, cn.text) {
+            match self.prog.find_method_on_tid(s_ty, cn.text) {
                 Some(m) => {
+                    let eff_recv = if m.recv_name != sname {
+                        self.resolve_embedded_recv_ptr(rval, s_ty, m.recv_name, 0)
+                    } else {
+                        rval
+                    }
+                    full_args[0] = eff_recv
                     let fd = self.prog.file.func_decls[m.fn_idx]
                     let rw = if len(fd.results) > 0 { 8 } else { 0 }
                     var ci = make_inst(MirOp.Call, -1, -1, rw, 0, go_method_symbol(m.recv_name, m.name))
@@ -1339,7 +1358,13 @@ impl MirBuilder {
                 full_w.push(8)
                 i += 1
             }
-            var ci = make_inst(MirOp.CallIndirect, cptr, -1, 0, 0, "")
+            let clos_rw = if od.callee_ty >= 0 && od.callee_ty < len(self.prog.sem_types)
+                && len(self.prog.sem_types[od.callee_ty].result_tys) > 0 {
+                8
+            } else {
+                0
+            }
+            var ci = make_inst(MirOp.CallIndirect, cptr, -1, clos_rw, 0, "")
             ci.args = full_args
             ci.arg_w = full_w
             discard self.emit(ci)
@@ -1351,13 +1376,47 @@ impl MirBuilder {
                 self.emit_builtin_print(eval_args, od.arg_tys, cn.text == "println")
                 return Ok(true)
             }
+            if cn.text == "delete" && len(eval_args) >= 2 {
+                let mval = eval_args[0]
+                let kty = if len(od.arg_tys) >= 1 && self.prog.sem_types[od.arg_tys[0]].key_ty >= 0 {
+                    self.prog.sem_types[od.arg_tys[0]].key_ty
+                } else if len(od.arg_tys) >= 2 {
+                    od.arg_tys[1]
+                } else {
+                    front.TY_INT
+                }
+                if kty == front.TY_STRING {
+                    let kp = self.emit_load_w(eval_args[1], 8, 0)
+                    let kl = self.emit_load_w(self.emit_ptr_add_imm(eval_args[1], 8), 8, 0)
+                    discard self.emit_rt_call("plumb_rt_map_delete", [mval, kp, kl], 0)
+                } else if is_agg_type(self.prog, kty) {
+                    let kbox = self.coerce_arg_value(eval_args[1], od.arg_tys[1], kty)
+                    let ksz = self.emit_const(type_byte_size(self.prog, kty))
+                    discard self.emit_rt_call("plumb_rt_map_delete", [mval, kbox, ksz], 0)
+                } else {
+                    discard self.emit_rt_call("plumb_rt_map_delete_i64", [mval, eval_args[1]], 0)
+                }
+                return Ok(true)
+            }
+            if cn.text == "clear" && len(eval_args) >= 1 {
+                discard self.emit_rt_call("plumb_rt_map_clear", [eval_args[0]], 0)
+                return Ok(true)
+            }
+            if cn.text == "close" || cn.text == "recover" {
+                return Ok(true)
+            }
             var full_w List[Int] = []
             i = 0
             while i < len(eval_args) {
                 full_w.push(8)
                 i += 1
             }
-            var ci = make_inst(MirOp.Call, -1, -1, 0, 0, go_fn_symbol(cn.text))
+            let fn_rw = match self.prog.fn_sigs.get(cn.text) {
+                Some(sig_tid) if sig_tid >= 0 && sig_tid < len(self.prog.sem_types)
+                    && len(self.prog.sem_types[sig_tid].result_tys) > 0 => 8
+                _ => 0
+            }
+            var ci = make_inst(MirOp.Call, -1, -1, fn_rw, 0, go_fn_symbol(cn.text))
             ci.args = eval_args
             ci.arg_w = full_w
             discard self.emit(ci)
