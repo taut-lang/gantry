@@ -42,7 +42,7 @@ func main() {
 		Secret:  "top-secret",
 		Addr:    Address{City: "Zurich", Zip: 8001},
 		Tags:    []string{"go", "taut", "kova"},
-		Metrics: map[string]int{"zeta": 3, "alpha": 1, "mid": 2},
+		Metrics: map[string]int{"zeta": 3, "mid": 2, "beta": 4, "alpha": 1},
 		unexp:   999,
 	}
 
@@ -98,7 +98,7 @@ func main() {
 		panic("Tags.Index(1) mismatch")
 	}
 	rvMetrics := rv.FieldByName("Metrics")
-	if rvMetrics.Kind() != reflect.Map || rvMetrics.Len() != 3 {
+	if rvMetrics.Kind() != reflect.Map || rvMetrics.Len() != 4 {
 		panic("Metrics map reflect mismatch")
 	}
 	if rvMetrics.MapIndex(reflect.ValueOf("alpha")).Int() != 1 {
@@ -127,7 +127,7 @@ func main() {
 		panic("json.Marshal failed")
 	}
 	gotJSON := string(raw)
-	expectedJSON := `{"ver":4,"id":42,"user_name":"Alice \"Plumb\"","active":true,"score":98.5,"addr":{"city":"Zurich","zip":8001},"tags":["go","taut","kova"],"metrics":{"alpha":1,"mid":2,"zeta":3}}`
+	expectedJSON := `{"ver":4,"id":42,"user_name":"Alice \"Plumb\"","active":true,"score":98.5,"addr":{"city":"Zurich","zip":8001},"tags":["go","taut","kova"],"metrics":{"alpha":1,"beta":4,"mid":2,"zeta":3}}`
 	if gotJSON != expectedJSON {
 		println("GOT :", gotJSON)
 		println("WANT:", expectedJSON)
@@ -153,7 +153,7 @@ func main() {
 	if len(out.Tags) != 3 || out.Tags[0] != "go" || out.Tags[2] != "kova" {
 		panic("json.Unmarshal slice mismatch")
 	}
-	if len(out.Metrics) != 3 || out.Metrics["alpha"] != 1 || out.Metrics["mid"] != 2 || out.Metrics["zeta"] != 3 {
+	if len(out.Metrics) != 4 || out.Metrics["alpha"] != 1 || out.Metrics["beta"] != 4 || out.Metrics["mid"] != 2 || out.Metrics["zeta"] != 3 {
 		panic("json.Unmarshal map mismatch")
 	}
 
