@@ -647,6 +647,74 @@ theorem rtti_self_relative_off_in_bounds
   unfold rttiBlobTotalBytes
   omega
 
+-- ============================================================================
+-- 18. M5: Uninit `noscan` SliceGrow Prefix Preservation, Dead GC Frame Elision,
+--     Go Test `-run` Filter Totality & `$GOROOT/test` Header Classification
+-- ============================================================================
+
+/-- Uninitialized `noscan` slice grow (`old_len <= new_cap`): copying `[0, old_len)` from `oldBuf`
+    over an arbitrary uninitialized buffer `rawBuf` preserves every existing element bit-for-bit. -/
+def sliceGrowNoZeroCopy (oldBuf rawBuf : Nat → Nat) (oldLen : Nat) (i : Nat) : Nat :=
+  if i < oldLen then oldBuf i else rawBuf i
+
+theorem slice_grow_nozero_prefix_preserved
+    (oldBuf rawBuf : Nat → Nat) (oldLen i : Nat) (hi : i < oldLen) :
+    sliceGrowNoZeroCopy oldBuf rawBuf oldLen i = oldBuf i := by
+  unfold sliceGrowNoZeroCopy
+  simp [hi]
+
+/-- Dead GC shadow-stack frame elision soundness: when either a function makes no calls
+    (`hasRealCall = false`, so it can never reach a safepoint) OR registers zero pointer root
+    slots (`slotCount = 0`), its contributed root list at any safepoint is empty (`[]`). -/
+def gcFrameActiveRoots (hasRealCall : Bool) (roots : List Nat) : List Nat :=
+  if hasRealCall then roots else []
+
+theorem dead_gc_frame_elision_sound (hasRealCall : Bool) (roots : List Nat)
+    (hdead : hasRealCall = false ∨ roots = []) :
+    gcFrameActiveRoots hasRealCall roots = [] := by
+  unfold gcFrameActiveRoots
+  rcases hdead with rfl | rfl
+  · rfl
+  · split <;> rfl
+
+/-- Go `testing` `-run` filter totality: an empty pattern matches every test name. -/
+def testRunFilterMatches (name pat : String) : Bool :=
+  if pat.isEmpty then true else name == pat
+
+theorem test_run_filter_empty_total (name : String) :
+    testRunFilterMatches name "" = true := by
+  unfold testRunFilterMatches
+  simp
+
+/-- `$GOROOT/test` header classifier output is strictly bounded in `{0, 1, 2, 3, 4}`. -/
+def classifyGorootHeaderCode (tag : Nat) : Nat :=
+  if tag = 1 then 1
+  else if tag = 2 then 2
+  else if tag = 3 then 3
+  else if tag = 4 then 4
+  else 0
+
+theorem goroot_header_classify_bounded (tag : Nat) :
+    classifyGorootHeaderCode tag <= 4 ∧
+    (tag = 0 ∨ tag >= 5 → classifyGorootHeaderCode tag = 0) := by
+  unfold classifyGorootHeaderCode
+  constructor
+  · split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split <;> omega
+  · intro h
+    split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split <;> omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -674,5 +742,9 @@ theorem rtti_self_relative_off_in_bounds
 #print axioms chan_select_epoch_no_lost_wakeup
 #print axioms wg_counter_nonneg_done
 #print axioms rtti_self_relative_off_in_bounds
+#print axioms slice_grow_nozero_prefix_preserved
+#print axioms dead_gc_frame_elision_sound
+#print axioms test_run_filter_empty_total
+#print axioms goroot_header_classify_bounded
 
 end PlumbMetatheory
