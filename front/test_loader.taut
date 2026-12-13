@@ -1,0 +1,795 @@
+// front/test_loader.taut — Pure-Taut Go `testing` Package & `plumb test` Discovery / Harness Synthesizer
+//
+// Implements real Go `testing` semantics natively with ZERO `go` subprocess calls and ZERO C code:
+//   1. Embeds a self-contained pure-Go `testing` package (`embedded_testing_go_source()`) compiled
+//      directly by Plumb whenever any package imports `"testing"` (works even offline with zero GOROOT!).
+//      Supports `*testing.T`, `*testing.B`, `*testing.M`, `testing.TB`, `t.Run` subtests,
+//      `t.Fatal`/`Fatalf`/`FailNow` (via `panic` + `defer recover()`), `t.Error`/`Errorf`/`Fail`,
+//      `t.Skip`/`Skipf`/`SkipNow`, `t.Log`/`Logf`, `t.Helper`, `t.Cleanup` (strict LIFO),
+//      `t.TempDir` (`os.MkdirTemp` + automatic `t.Cleanup(os.RemoveAll)`), `testing.Short`,
+//      `testing.Verbose`, `testing.Testing`, `-v` (`PLUMB_TEST_VERBOSE`), and `-run` (`PLUMB_TEST_RUN`).
+//   2. Discovers internal (`package foo`) and external (`package foo_test`) `*_test.go` suites
+//      respecting `_GOOS`/`_GOARCH` suffixes and `//go:build` constraints.
+//   3. Synthesizes Go `func main()` registering every `func TestXxx(t *testing.T)` (and delegating
+//      to `TestMain(m *testing.M)` when present) into `testing.MainStart(...)`.
+
+import std.collections
+import std.os.fs
+import std.text
+import std.verify
+import toolchain
+import layout
+
+/// Formal `@verify.checkfree` predicate: Go spec rule for exported test function names.
+/// A function is a test iff its name starts with `"Test"`, is not `"TestMain"`, and either
+/// equals `"Test"` or its 5th byte is NOT a lowercase ASCII letter (`'a'..'z'`).
+@verify.checkfree
+pub pure fn is_go_test_func_name(name Text) Bool {
+    if name == "TestMain" {
+        return false
+    }
+    let n = name.len()
+    if n < 4 {
+        return false
+    }
+    if (name.byte_at(0) as Int) != 84
+        || (name.byte_at(1) as Int) != 101
+        || (name.byte_at(2) as Int) != 115
+        || (name.byte_at(3) as Int) != 116
+    {
+        return false
+    }
+    if n == 4 {
+        return true
+    }
+    let b4 = name.byte_at(4) as Int
+    !(b4 >= 97 && b4 <= 122)
+}
+
+/// Formal `@verify.checkfree` Go `-run` substring match helper (`empty pat` always matches).
+@verify.checkfree
+pub pure fn test_run_filter_matches(name Text, pat Text) Bool {
+    if pat.is_empty() {
+        return true
+    }
+    name.contains(pat)
+}
+
+/// Detects the Go minor version (e.g. `24`, `25`, `26`, `27`) from `<stdlib_src_dir>/../VERSION`.
+/// Defaults to `27` when no `VERSION` file is present.
+pub fn detect_goroot_go_minor(stdlib_src_dir Text) Int {
+    if stdlib_src_dir.is_empty() {
+        return 27
+    }
+    let root = parent_dir_of(stdlib_src_dir)
+    let vpath = f"{root}/VERSION"
+    if !fs.is_file(vpath) {
+        return 27
+    }
+    let txt = fs.read(vpath).unwrap_or("")
+    if !txt.starts_with("go1.") {
+        return 27
+    }
+    var i = 4
+    var val = 0
+    var digits = 0
+    while i < txt.len() && digits < 3 {
+        let b = txt.byte_at(i) as Int
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48)
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits > 0 && val >= 20 && val <= 99 { val } else { 27 }
+}
+
+/// Shared helper collecting exported symbols from dot-imported packages into rewrite maps.
+pub pure fn collect_dot_imports(
+    dot_prefixes List[Text],
+    combined GoFile
+) (collections.Map[Text, Text], collections.Map[Text, Text]) {
+    var dot_type_map = collections.Map[Text, Text].new()
+    var dot_val_map = collections.Map[Text, Text].new()
+    var dpi = 0
+    while dpi < len(dot_prefixes) {
+        let dpfx = dot_prefixes[dpi]
+        let plen = dpfx.len()
+        var ti = 0
+        while ti < len(combined.type_decls) {
+            let nm = combined.type_decls[ti].name
+            if nm.starts_with(dpfx) && nm.len() > plen {
+                let short = nm[plen..]
+                let b0 = short.byte_at(0) as Int
+                if b0 >= 65 && b0 <= 90 {
+                    dot_type_map.set(short, nm)
+                }
+            }
+            ti += 1
+        }
+        var vi = 0
+        while vi < len(combined.val_decls) {
+            let vd = combined.val_decls[vi]
+            if vd.is_top_level {
+                var ni = 0
+                while ni < len(vd.names) {
+                    let nm = vd.names[ni]
+                    if nm.starts_with(dpfx) && nm.len() > plen {
+                        let short = nm[plen..]
+                        let b0 = short.byte_at(0) as Int
+                        if b0 >= 65 && b0 <= 90 {
+                            dot_val_map.set(short, nm)
+                        }
+                    }
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+        var fi2 = 0
+        while fi2 < len(combined.func_decls) {
+            let fd2 = combined.func_decls[fi2]
+            if fd2.recv.is_none() && fd2.name.starts_with(dpfx) && fd2.name.len() > plen {
+                let short = fd2.name[plen..]
+                let b0 = short.byte_at(0) as Int
+                if b0 >= 65 && b0 <= 90 {
+                    dot_val_map.set(short, fd2.name)
+                }
+            }
+            fi2 += 1
+        }
+        dpi += 1
+    }
+    (dot_type_map, dot_val_map)
+}
+
+pub record TestSuitePlan {
+    label       Text
+    dir         Text
+    pkg_name    Text
+    is_external Bool
+    go_files    List[Text]
+    asm_files   List[Text]
+}
+
+/// Embedded pure-Go `testing` package compiled directly by Plumb.
+/// Depends ONLY on Plumb's built-in `fmt` and `os` packages (works offline with zero GOROOT!).
+pub pure fn embedded_testing_go_source() Text {
+    let tb = text.TextBuilder.new()
+    tb.push("package testing\n\n")
+    tb.push("import \"fmt\"\n")
+    tb.push("import \"os\"\n\n")
+    tb.push("type TB interface {\n")
+    tb.push("\tCleanup(f func())\n")
+    tb.push("\tError(args ...any)\n")
+    tb.push("\tErrorf(format string, args ...any)\n")
+    tb.push("\tFail()\n")
+    tb.push("\tFailNow()\n")
+    tb.push("\tFailed() bool\n")
+    tb.push("\tFatal(args ...any)\n")
+    tb.push("\tFatalf(format string, args ...any)\n")
+    tb.push("\tHelper()\n")
+    tb.push("\tLog(args ...any)\n")
+    tb.push("\tLogf(format string, args ...any)\n")
+    tb.push("\tName() string\n")
+    tb.push("\tSetenv(key, value string)\n")
+    tb.push("\tSkip(args ...any)\n")
+    tb.push("\tSkipNow()\n")
+    tb.push("\tSkipf(format string, args ...any)\n")
+    tb.push("\tSkipped() bool\n")
+    tb.push("\tTempDir() string\n")
+    tb.push("}\n\n")
+
+    tb.push("type InternalTest struct {\n")
+    tb.push("\tName string\n")
+    tb.push("\tF    func(*T)\n")
+    tb.push("}\n\n")
+
+    tb.push("type T struct {\n")
+    tb.push("\tname     string\n")
+    tb.push("\tfailed   bool\n")
+    tb.push("\tskipped  bool\n")
+    tb.push("\taborted  bool\n")
+    tb.push("\tverbose  bool\n")
+    tb.push("\trunPat   string\n")
+    tb.push("\tcleanups []func()\n")
+    tb.push("\tlogs     []string\n")
+    tb.push("}\n\n")
+
+    tb.push("type B struct {\n")
+    tb.push("\tT\n")
+    tb.push("\tN       int\n")
+    tb.push("\tloopIdx int\n")
+    tb.push("}\n\n")
+
+    tb.push("type PB struct {\n")
+    tb.push("\tdone bool\n")
+    tb.push("}\n\n")
+    tb.push("func (pb *PB) Next() bool { if pb.done { return false }; pb.done = true; return true }\n")
+    tb.push("func (b *B) ResetTimer() {}\n")
+    tb.push("func (b *B) StartTimer() {}\n")
+    tb.push("func (b *B) StopTimer() {}\n")
+    tb.push("func (b *B) ReportAllocs() {}\n")
+    tb.push("func (b *B) SetBytes(n int64) {}\n")
+    tb.push("func (b *B) ReportMetric(n float64, unit string) {}\n")
+    tb.push("func (b *B) Loop() bool { if b.loopIdx >= b.N { return false }; b.loopIdx++; return true }\n")
+    tb.push("func (b *B) Run(name string, f func(*B)) bool { sub := &B{N: 1}; sub.name = b.name + \"/\" + name; f(sub); return !sub.failed }\n")
+    tb.push("func (b *B) RunParallel(body func(*PB)) { pb := &PB{}; body(pb) }\n\n")
+
+    tb.push("type M struct {\n")
+    tb.push("\ttests   []InternalTest\n")
+    tb.push("\tverbose bool\n")
+    tb.push("\trunPat  string\n")
+    tb.push("}\n\n")
+
+    tb.push("func Short() bool { return false }\n")
+    tb.push("func Verbose() bool { return os.Getenv(\"PLUMB_TEST_VERBOSE\") == \"1\" }\n")
+    tb.push("func Testing() bool { return true }\n")
+    tb.push("func AllocsPerRun(runs int, f func()) float64 { if runs > 0 { f() }; return 0 }\n\n")
+
+    tb.push("func (t *T) Helper() {}\n")
+    tb.push("func (t *T) Parallel() {}\n")
+    tb.push("func (t *T) Setenv(key, value string) {}\n")
+    tb.push("func (t *T) Name() string { return t.name }\n")
+    tb.push("func (t *T) Failed() bool { return t.failed }\n")
+    tb.push("func (t *T) Skipped() bool { return t.skipped }\n")
+    tb.push("func (t *T) Fail() { t.failed = true }\n")
+    tb.push("func (t *T) FailNow() { t.failed = true; t.aborted = true; panic(\"plumb:failnow\") }\n")
+    tb.push("func (t *T) SkipNow() { t.skipped = true; t.aborted = true; panic(\"plumb:skipnow\") }\n")
+    tb.push("func (t *T) Cleanup(f func()) { t.cleanups = append(t.cleanups, f) }\n")
+    tb.push("func (t *T) Log(args ...any) { t.logs = append(t.logs, fmt.Sprint(args...)) }\n")
+    tb.push("func (t *T) Logf(format string, args ...any) { t.logs = append(t.logs, fmt.Sprintf(format, args...)) }\n")
+    tb.push("func (t *T) Error(args ...any) { t.logs = append(t.logs, fmt.Sprint(args...)); t.Fail() }\n")
+    tb.push("func (t *T) Errorf(format string, args ...any) { t.logs = append(t.logs, fmt.Sprintf(format, args...)); t.Fail() }\n")
+    tb.push("func (t *T) Fatal(args ...any) { t.logs = append(t.logs, fmt.Sprint(args...)); t.FailNow() }\n")
+    tb.push("func (t *T) Fatalf(format string, args ...any) { t.logs = append(t.logs, fmt.Sprintf(format, args...)); t.FailNow() }\n")
+    tb.push("func (t *T) Skip(args ...any) { t.logs = append(t.logs, fmt.Sprint(args...)); t.SkipNow() }\n")
+    tb.push("func (t *T) Skipf(format string, args ...any) { t.logs = append(t.logs, fmt.Sprintf(format, args...)); t.SkipNow() }\n\n")
+
+    tb.push("func (t *T) TempDir() string {\n")
+    tb.push("\tdir, err := os.MkdirTemp(\"\", \"plumb-test\")\n")
+    tb.push("\tif err != nil {\n")
+    tb.push("\t\tt.Fatalf(\"TempDir: %v\", err)\n")
+    tb.push("\t}\n")
+    tb.push("\tt.Cleanup(func() {\n")
+    tb.push("\t\tos.RemoveAll(dir)\n")
+    tb.push("\t})\n")
+    tb.push("\treturn dir\n")
+    tb.push("}\n\n")
+
+    tb.push("func (t *T) runCleanups() {\n")
+    tb.push("\tfor i := len(t.cleanups) - 1; i >= 0; i-- {\n")
+    tb.push("\t\tcb := t.cleanups[i]\n")
+    tb.push("\t\tcb()\n")
+    tb.push("\t}\n")
+    tb.push("}\n\n")
+
+    tb.push("func (t *T) flushLogs() {\n")
+    tb.push("\tfor i := 0; i < len(t.logs); i++ {\n")
+    tb.push("\t\tfmt.Printf(\"    %s: %s\\n\", t.name, t.logs[i])\n")
+    tb.push("\t}\n")
+    tb.push("}\n\n")
+
+    tb.push("func runOneTest(t *T, fn func(*T)) {\n")
+    tb.push("\tdefer func() {\n")
+    tb.push("\t\tif r := recover(); r != nil {\n")
+    tb.push("\t\t\tif !t.aborted {\n")
+    tb.push("\t\t\t\tt.failed = true\n")
+    tb.push("\t\t\t\tt.logs = append(t.logs, fmt.Sprintf(\"PANIC: %v\", r))\n")
+    tb.push("\t\t\t}\n")
+    tb.push("\t\t}\n")
+    tb.push("\t\tt.runCleanups()\n")
+    tb.push("\t}()\n")
+    tb.push("\tfn(t)\n")
+    tb.push("}\n\n")
+
+    tb.push("func strContains(hay, needle string) bool {\n")
+    tb.push("\tif len(needle) == 0 { return true }\n")
+    tb.push("\tif len(needle) > len(hay) { return false }\n")
+    tb.push("\tfor i := 0; i <= len(hay)-len(needle); i++ {\n")
+    tb.push("\t\tok := true\n")
+    tb.push("\t\tfor j := 0; j < len(needle); j++ {\n")
+    tb.push("\t\t\tif hay[i+j] != needle[j] { ok = false; break }\n")
+    tb.push("\t\t}\n")
+    tb.push("\t\tif ok { return true }\n")
+    tb.push("\t}\n")
+    tb.push("\treturn false\n")
+    tb.push("}\n\n")
+
+    tb.push("func matchSinglePat(name, pat string) bool {\n")
+    tb.push("\tif len(pat) == 0 { return true }\n")
+    tb.push("\tstartAnchor := false\n")
+    tb.push("\tendAnchor := false\n")
+    tb.push("\tp := pat\n")
+    tb.push("\tif len(p) > 0 && p[0] == '^' { startAnchor = true; p = p[1:] }\n")
+    tb.push("\tif len(p) > 0 && p[len(p)-1] == '$' { endAnchor = true; p = p[:len(p)-1] }\n")
+    tb.push("\tif startAnchor && endAnchor { return name == p }\n")
+    tb.push("\tif startAnchor { return len(name) >= len(p) && name[:len(p)] == p }\n")
+    tb.push("\tif endAnchor { return len(name) >= len(p) && name[len(name)-len(p):] == p }\n")
+    tb.push("\treturn strContains(name, p)\n")
+    tb.push("}\n\n")
+
+    tb.push("func matchRunPat(name, pat string) bool {\n")
+    tb.push("\tif len(pat) == 0 { return true }\n")
+    tb.push("\tstart := 0\n")
+    tb.push("\tfor i := 0; i <= len(pat); i++ {\n")
+    tb.push("\t\tif i == len(pat) || pat[i] == '|' {\n")
+    tb.push("\t\t\tif matchSinglePat(name, pat[start:i]) { return true }\n")
+    tb.push("\t\t\tstart = i + 1\n")
+    tb.push("\t\t}\n")
+    tb.push("\t}\n")
+    tb.push("\treturn false\n")
+    tb.push("}\n\n")
+
+    tb.push("func (t *T) Run(name string, f func(*T)) bool {\n")
+    tb.push("\tfull := t.name + \"/\" + name\n")
+    tb.push("\tsub := &T{name: full, verbose: t.verbose, runPat: t.runPat}\n")
+    tb.push("\tif t.verbose {\n")
+    tb.push("\t\tfmt.Printf(\"=== RUN   %s\\n\", full)\n")
+    tb.push("\t}\n")
+    tb.push("\trunOneTest(sub, f)\n")
+    tb.push("\tif sub.failed {\n")
+    tb.push("\t\tt.failed = true\n")
+    tb.push("\t\tsub.flushLogs()\n")
+    tb.push("\t\tfmt.Printf(\"    --- FAIL: %s\\n\", full)\n")
+    tb.push("\t} else if sub.skipped {\n")
+    tb.push("\t\tif t.verbose {\n")
+    tb.push("\t\t\tsub.flushLogs()\n")
+    tb.push("\t\t\tfmt.Printf(\"    --- SKIP: %s\\n\", full)\n")
+    tb.push("\t\t}\n")
+    tb.push("\t} else if t.verbose {\n")
+    tb.push("\t\tsub.flushLogs()\n")
+    tb.push("\t\tfmt.Printf(\"    --- PASS: %s\\n\", full)\n")
+    tb.push("\t}\n")
+    tb.push("\treturn !sub.failed\n")
+    tb.push("}\n\n")
+
+    tb.push("func MainStart(tests []InternalTest) *M {\n")
+    tb.push("\treturn &M{\n")
+    tb.push("\t\ttests:   tests,\n")
+    tb.push("\t\tverbose: os.Getenv(\"PLUMB_TEST_VERBOSE\") == \"1\",\n")
+    tb.push("\t\trunPat:  os.Getenv(\"PLUMB_TEST_RUN\"),\n")
+    tb.push("\t}\n")
+    tb.push("}\n\n")
+
+    tb.push("func (m *M) Run() int {\n")
+    tb.push("\tfailedCount := 0\n")
+    tb.push("\tfor i := 0; i < len(m.tests); i++ {\n")
+    tb.push("\t\ttc := m.tests[i]\n")
+    tb.push("\t\tif !matchRunPat(tc.Name, m.runPat) { continue }\n")
+    tb.push("\t\tt := &T{name: tc.Name, verbose: m.verbose, runPat: m.runPat}\n")
+    tb.push("\t\tif m.verbose {\n")
+    tb.push("\t\t\tfmt.Printf(\"=== RUN   %s\\n\", tc.Name)\n")
+    tb.push("\t\t}\n")
+    tb.push("\t\trunOneTest(t, tc.F)\n")
+    tb.push("\t\tif t.failed {\n")
+    tb.push("\t\t\tfailedCount++\n")
+    tb.push("\t\t\tt.flushLogs()\n")
+    tb.push("\t\t\tfmt.Printf(\"--- FAIL: %s\\n\", tc.Name)\n")
+    tb.push("\t\t} else if t.skipped {\n")
+    tb.push("\t\t\tif m.verbose {\n")
+    tb.push("\t\t\t\tt.flushLogs()\n")
+    tb.push("\t\t\t\tfmt.Printf(\"--- SKIP: %s\\n\", tc.Name)\n")
+    tb.push("\t\t\t}\n")
+    tb.push("\t\t} else if m.verbose {\n")
+    tb.push("\t\t\tt.flushLogs()\n")
+    tb.push("\t\t\tfmt.Printf(\"--- PASS: %s\\n\", tc.Name)\n")
+    tb.push("\t\t}\n")
+    tb.push("\t}\n")
+    tb.push("\tif failedCount > 0 {\n")
+    tb.push("\t\tfmt.Println(\"FAIL\")\n")
+    tb.push("\t\treturn 1\n")
+    tb.push("\t}\n")
+    tb.push("\tfmt.Println(\"PASS\")\n")
+    tb.push("\treturn 0\n")
+    tb.push("}\n")
+    tb.finish()
+}
+
+/// Loads Plumb's embedded pure-Go `testing` package into `combined` (once per compilation).
+pub fn load_virtual_testing_package(
+    inout init_seq Int,
+    inout combined GoFile,
+    inout total_files Int,
+    inout total_pkgs Int
+) Result[Bool, Text] {
+    let src = embedded_testing_go_source()
+    var gf = parse_go_source("<plumb>/testing/testing.go", src)?
+    let pfx = canonical_pkg_prefix("testing")
+    let (own_types, own_vals_fns) = collect_own_pkg_decls(gf)
+    let imported_prefixes = collections.Map[Text, Text].new()
+    let dot_type_map = collections.Map[Text, Text].new()
+    let dot_val_map = collections.Map[Text, Text].new()
+    rewrite_file_symbols(
+        gf,
+        pfx,
+        own_types,
+        own_vals_fns,
+        imported_prefixes,
+        dot_type_map,
+        dot_val_map,
+        init_seq
+    )
+    sort_pkg_val_decls_by_dep(gf)
+    merge_go_file_into(combined, gf)
+    total_files += 1
+    total_pkgs += 1
+    Ok(true)
+}
+
+/// Discovers internal (`package foo`) and/or external (`package foo_test`) test suites in `raw_path`.
+/// Returns an empty list if `raw_path` has no buildable `*_test.go` files.
+pub fn discover_test_suites(
+    raw_path Text,
+    target layout.TargetSpec,
+    explicit_stdlib Text
+) Result[List[TestSuitePlan], Text] {
+    var clean = raw_path
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[..clean.len() - 1]
+    }
+    let is_dir = fs.is_dir(clean)
+    let dir = if is_dir { clean } else { parent_dir_of(clean) }
+    let stdlib_src_dir = match toolchain.ToolchainManager.new().resolve_stdlib_for_dir(dir, explicit_stdlib) {
+        Ok(s) => s.src_dir
+        Err(_) => ""
+    }
+    let go_minor = detect_goroot_go_minor(stdlib_src_dir)
+    let bctx = toolchain.BuildContext.new(target.goos, target.goarch, go_minor, false)
+
+    if !is_dir {
+        if !clean.ends_with("_test.go") {
+            return Ok([])
+        }
+        let src = match fs.read(clean) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot read `{clean}`: {e.message()}") }
+        }
+        let gf = parse_go_source(clean, src)?
+        let keep = file_matches_build(gf, bctx)?
+        if !keep {
+            return Ok([])
+        }
+        let is_ext = gf.pkg_name.ends_with("_test")
+        var files List[Text] = []
+        var asms List[Text] = []
+        if !is_ext {
+            let entries = sort_texts(fs.read_dir(dir))
+            var ei = 0
+            while ei < len(entries) {
+                let name = entries[ei]
+                let full = f"{dir}/{name}"
+                if bctx.matches_go_filename(name) && fs.is_file(full) {
+                    let s2 = fs.read(full).unwrap_or("")
+                    let gf2 = parse_go_source(full, s2)?
+                    if file_matches_build(gf2, bctx)? {
+                        files.push(full)
+                    }
+                } else if bctx.matches_asm_filename(name) && fs.is_file(full) {
+                    let s2 = fs.read(full).unwrap_or("")
+                    if asm_source_matches_build(s2, bctx)? {
+                        asms.push(full)
+                    }
+                }
+                ei += 1
+            }
+        }
+        files.push(clean)
+        return Ok([
+                TestSuitePlan {
+                    label = clean,
+                    dir,
+                    pkg_name = gf.pkg_name,
+                    is_external = is_ext,
+                    go_files = files,
+                    asm_files = asms,
+                }
+        ])
+    }
+
+    let entries = sort_texts(fs.read_dir(dir))
+    var prod_files List[Text] = []
+    var prod_asms List[Text] = []
+    var prod_pkg = ""
+    var internal_tests List[Text] = []
+    var internal_pkg = ""
+    var external_tests List[Text] = []
+    var external_pkg = ""
+
+    var i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        let full = f"{dir}/{name}"
+        if bctx.matches_go_filename(name) && fs.is_file(full) {
+            let src = match fs.read(full) {
+                Ok(s) => s
+                Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
+            }
+            let gf = parse_go_source(full, src)?
+            if file_matches_build(gf, bctx)? {
+                if prod_pkg.is_empty() { prod_pkg = gf.pkg_name }
+                prod_files.push(full)
+            }
+        } else if bctx.matches_test_go_filename(name) && fs.is_file(full) {
+            let src = match fs.read(full) {
+                Ok(s) => s
+                Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
+            }
+            let gf = parse_go_source(full, src)?
+            if file_matches_build(gf, bctx)? {
+                if gf.pkg_name.ends_with("_test") {
+                    if external_pkg.is_empty() { external_pkg = gf.pkg_name }
+                    external_tests.push(full)
+                } else {
+                    if internal_pkg.is_empty() { internal_pkg = gf.pkg_name }
+                    internal_tests.push(full)
+                }
+            }
+        } else if bctx.matches_asm_filename(name) && fs.is_file(full) {
+            let src = match fs.read(full) {
+                Ok(s) => s
+                Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
+            }
+            if asm_source_matches_build(src, bctx)? {
+                prod_asms.push(full)
+            }
+        }
+        i += 1
+    }
+
+    var plans List[TestSuitePlan] = []
+    if len(internal_tests) > 0 {
+        var all_files List[Text] = []
+        var pi = 0
+        while pi < len(prod_files) {
+            all_files.push(prod_files[pi])
+            pi += 1
+        }
+        var ti = 0
+        while ti < len(internal_tests) {
+            all_files.push(internal_tests[ti])
+            ti += 1
+        }
+        let pname = if !internal_pkg.is_empty() { internal_pkg } else { prod_pkg }
+        plans.push(TestSuitePlan {
+                label = f"{clean} [{pname}]",
+                dir,
+                pkg_name = pname,
+                is_external = false,
+                go_files = all_files,
+                asm_files = prod_asms,
+        })
+    }
+    if len(external_tests) > 0 {
+        plans.push(TestSuitePlan {
+                label = f"{clean} [{external_pkg}]",
+                dir,
+                pkg_name = external_pkg,
+                is_external = true,
+                go_files = external_tests,
+                asm_files = [],
+        })
+    }
+    Ok(plans)
+}
+
+/// Loads, merges, synthesizes the Go test runner `main()`, and type-checks a discovered `TestSuitePlan`.
+/// Returns `(checked_program, total_files, total_pkgs, test_fn_count)`.
+pub fn load_and_check_test_suite(
+    plan TestSuitePlan,
+    target layout.TargetSpec,
+    explicit_stdlib Text
+) Result[(CheckedProgram, Int, Int, Int), Text] {
+    var mod_root = ""
+    var mod_path = ""
+    match toolchain.ToolchainManager.find_gomod_upwards(plan.dir) {
+        Some((mr, gm)) => {
+            mod_root = mr
+            mod_path = gm.module_path
+        }
+        None => {}
+    }
+    let stdlib_src_dir = match toolchain.ToolchainManager.new().resolve_stdlib_for_dir(plan.dir, explicit_stdlib) {
+        Ok(s) => s.src_dir
+        Err(_) => ""
+    }
+    let go_minor = detect_goroot_go_minor(stdlib_src_dir)
+    let bctx = toolchain.BuildContext.new(target.goos, target.goarch, go_minor, false)
+
+    // 1. Parse and merge all root Go files in this test suite
+    var cur_pkg = GoFile.new(plan.label)
+    var fi = 0
+    while fi < len(plan.go_files) {
+        let fpath = plan.go_files[fi]
+        let src = match fs.read(fpath) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot read `{fpath}`: {e.message()}") }
+        }
+        let gf = parse_go_source(fpath, src)?
+        if fi == 0 {
+            cur_pkg = gf
+        } else {
+            merge_go_file_into(cur_pkg, gf)
+        }
+        fi += 1
+    }
+    var ai = 0
+    while ai < len(plan.asm_files) {
+        let apath = plan.asm_files[ai]
+        let asrc = fs.read(apath).unwrap_or("")
+        cur_pkg.asm_files.push(AsmSourceFile {
+                filename = apath,
+                go_prefix = "",
+                p9_prefix = "p9_main",
+                source = asrc,
+        })
+        ai += 1
+    }
+
+    // 2. Discover `TestXxx(t *testing.T)` and optional `TestMain(m *testing.M)`;
+    //    rename any pre-existing `func main()` so synthesized test runner owns `main`.
+    var test_names List[Text] = []
+    var has_test_main = false
+    var fdi = 0
+    while fdi < len(cur_pkg.func_decls) {
+        var fd = cur_pkg.func_decls[fdi]
+        if fd.recv.is_none() {
+            if fd.name == "main" {
+                fd.name = "__plumb_orig_main"
+                cur_pkg.func_decls[fdi] = fd
+            } else if fd.name == "TestMain" && len(fd.params) == 1 {
+                has_test_main = true
+            } else if is_go_test_func_name(fd.name) && len(fd.params) == 1 && len(fd.results) == 0 {
+                test_names.push(fd.name)
+            }
+        }
+        fdi += 1
+    }
+
+    // 3. Synthesize Go test runner `main()` using our pure-Go `testing` package
+    let mtb = text.TextBuilder.new()
+    mtb.push("package ")
+    mtb.push(plan.pkg_name)
+    mtb.push("\n\nimport __plumb_t \"testing\"\nimport __plumb_os \"os\"\n\nfunc main() {\n")
+    mtb.push("\t__plumb_tests := []__plumb_t.InternalTest{\n")
+    var ti = 0
+    while ti < len(test_names) {
+        let tn = test_names[ti]
+        mtb.push("\t\t{Name: \"")
+        mtb.push(tn)
+        mtb.push("\", F: ")
+        mtb.push(tn)
+        mtb.push("},\n")
+        ti += 1
+    }
+    mtb.push("\t}\n\t__plumb_m := __plumb_t.MainStart(__plumb_tests)\n")
+    if has_test_main {
+        mtb.push("\tTestMain(__plumb_m)\n")
+    } else {
+        mtb.push("\t__plumb_os.Exit(__plumb_m.Run())\n")
+    }
+    mtb.push("}\n")
+    let main_gf = parse_go_source(f"{plan.dir}/__plumb_testmain.go", mtb.finish())?
+    merge_go_file_into(cur_pkg, main_gf)
+
+    // 4. Resolve all imports (including virtual `"testing"`, local module packages, and GOROOT stdlib!)
+    var visiting = collections.Set[Text].new()
+    var visited = collections.Set[Text].new()
+    let root_key = f"__test_root__:{plan.label}"
+    visiting.insert(root_key)
+    var dag_nodes List[Text] = []
+    var dag_idx = collections.Map[Text, Int].new()
+    var dag_from List[Int] = []
+    var dag_to List[Int] = []
+    let my_dag_id = register_dag_node(root_key, dag_nodes, dag_idx)
+    var init_seq = 0
+    var combined = GoFile.new(plan.label)
+    var total_files = 0
+    var total_pkgs = 0
+
+    var imported_prefixes = collections.Map[Text, Text].new()
+    var dot_prefixes List[Text] = []
+    var ii = 0
+    while ii < len(cur_pkg.imports) {
+        let imp = cur_pkg.imports[ii]
+        if imp.path == "testing" {
+            let vkey = "__plumb_virtual_testing__"
+            let dep_dag_id = register_dag_node(vkey, dag_nodes, dag_idx)
+            dag_from.push(my_dag_id)
+            dag_to.push(dep_dag_id)
+            let sub_pfx = canonical_pkg_prefix("testing")
+            if imp.alias == "." {
+                dot_prefixes.push(sub_pfx)
+            } else if imp.alias != "_" {
+                imported_prefixes.set(imp.alias, sub_pfx)
+            }
+            if !visited.contains(vkey) {
+                visited.insert(vkey)
+                load_virtual_testing_package(init_seq, combined, total_files, total_pkgs)?
+            }
+            ii += 1
+            continue
+        }
+        var sub_dir = ""
+        var sub_is_stdlib = false
+        if !is_plumb_builtin_pkg(imp.path) {
+            if !mod_path.is_empty() && imp.path.starts_with(f"{mod_path}/") {
+                let mod_pfx = f"{mod_path}/"
+                let rel = imp.path[mod_pfx.len()..]
+                let cand = f"{mod_root}/{rel}"
+                if fs.is_dir(cand) {
+                    sub_dir = cand
+                }
+            } else if !stdlib_src_dir.is_empty() && is_stdlib_import_path(imp.path) {
+                let cand = f"{stdlib_src_dir}/{imp.path}"
+                if fs.is_dir(cand) {
+                    sub_dir = cand
+                    sub_is_stdlib = true
+                }
+            }
+        }
+        if !sub_dir.is_empty() {
+            let dep_dag_id = register_dag_node(sub_dir, dag_nodes, dag_idx)
+            dag_from.push(my_dag_id)
+            dag_to.push(dep_dag_id)
+            if visiting.contains(sub_dir) {
+                return Err(f"E_IMPORT_CYCLE: circular package import involving `{imp.path}` (`{sub_dir}`)")
+            }
+            let sub_pfx = canonical_pkg_prefix(imp.path)
+            if imp.alias == "." {
+                dot_prefixes.push(sub_pfx)
+            } else if imp.alias != "_" {
+                imported_prefixes.set(imp.alias, sub_pfx)
+            }
+            if !visited.contains(sub_dir) {
+                visiting.insert(sub_dir)
+                load_package_recursive(
+                    sub_dir,
+                    false,
+                    sub_is_stdlib,
+                    sub_pfx,
+                    mod_root,
+                    mod_path,
+                    stdlib_src_dir,
+                    bctx,
+                    visiting,
+                    visited,
+                    dag_nodes,
+                    dag_idx,
+                    dag_from,
+                    dag_to,
+                    init_seq,
+                    combined,
+                    total_files,
+                    total_pkgs,
+                )?
+                visiting.remove(sub_dir)
+                visited.insert(sub_dir)
+            }
+        }
+        ii += 1
+    }
+
+    let (dot_type_map, dot_val_map) = collect_dot_imports(dot_prefixes, combined)
+    let (own_types, own_vals_fns) = collect_own_pkg_decls(cur_pkg)
+    rewrite_file_symbols(
+        cur_pkg,
+        "",
+        own_types,
+        own_vals_fns,
+        imported_prefixes,
+        dot_type_map,
+        dot_val_map,
+        init_seq
+    )
+    sort_pkg_val_decls_by_dep(cur_pkg)
+    merge_go_file_into(combined, cur_pkg)
+    total_files += len(plan.go_files)
+    total_pkgs += 1
+
+    discard toposort_pkg_dag(dag_nodes, dag_from, dag_to)?
+    let checked = check_go_file(combined, target)?
+    Ok((checked, total_files, total_pkgs, len(test_names)))
+}

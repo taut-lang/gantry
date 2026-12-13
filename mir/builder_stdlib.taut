@@ -47,7 +47,37 @@ impl MirBuilder {
             layout.GoKind.Uint | layout.GoKind.Uint8 | layout.GoKind.Uint16
                 | layout.GoKind.Uint32 | layout.GoKind.Uint64 | layout.GoKind.Uintptr => (1, val)
             layout.GoKind.Pointer | layout.GoKind.UnsafePointer => (6, val)
-            layout.GoKind.Interface => (5, val)
+            layout.GoKind.Interface => {
+                if st.name == "error" {
+                    let out_slot = self.emit_alloca(16, 8)
+                    let nil_s = self.emit_go_string_lit("<nil>")
+                    self.emit_copy_agg(out_slot, nil_s, 16)
+                    let tag = self.emit_load_w(val, 8, 0)
+                    let data = self.emit_load_w(self.emit_ptr_add_imm(val, 8), 8, 0)
+                    let is_nn = self.emit(make_inst(MirOp.CmpNe, tag, self.emit_const(0), 0, 0, ""))
+                    let chk_bb = self.cur_fn.add_block("fmterr_chk")
+                    let call_bb = self.cur_fn.add_block("fmterr_call")
+                    let done_bb = self.cur_fn.add_block("fmterr_done")
+                    discard self.emit(make_inst(MirOp.Branch, is_nn, chk_bb, done_bb, 0, ""))
+                    self.cur_bb = chk_bb
+                    let mh = method_name_hash("Error")
+                    self.used_iface_mhashes.insert(mh)
+                    let st_ptr = self.emit_rt_state_ptr()
+                    let fn_ptr = self.emit_rt_call("plumb_rt_itab_lookup", [st_ptr, tag, self.emit_const(mh)], 8)
+                    let has_fn = self.emit(make_inst(MirOp.CmpNe, fn_ptr, self.emit_const(0), 0, 0, ""))
+                    discard self.emit(make_inst(MirOp.Branch, has_fn, call_bb, done_bb, 0, ""))
+                    self.cur_bb = call_bb
+                    var ci = make_inst(MirOp.CallIndirect, fn_ptr, -1, 8, 0, "")
+                    ci.args = [data]
+                    ci.arg_w = [8]
+                    let sv = self.emit(ci)
+                    self.emit_copy_agg(out_slot, sv, 16)
+                    discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+                    self.cur_bb = done_bb
+                    return (2, out_slot)
+                }
+                (5, val)
+            }
             layout.GoKind.Slice => (7, val)
             _ => (0, val)
         }
@@ -111,6 +141,7 @@ impl MirBuilder {
             return Ok((out_str, front.TY_STRING))
         }
         if fn_name == "Errorf" && len(args) >= 1 {
+            self.ensure_fmt_wrap_error_methods()
             var rest List[Int] = []
             var i = 1
             while i < len(args) {
@@ -119,9 +150,41 @@ impl MirBuilder {
             }
             let out_str = self.emit_fmt_format_to_str(args[0], rest, has_dots)?
             let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+            let werr_tid = self.prog.named_types.get("fmt.wrapError").unwrap_or(front.TY_STRING)
+            let werr_tag = self.prog.sem_types[werr_tid].type_id_tag
+            // Allocate 32B `fmt.wrapError { msg (0..16), err (16..32) }`
+            let wobj = self.emit_heap_alloc(32)
+            self.emit_copy_agg(wobj, out_str, 16)
+            // Capture wrapped `%w` error arg (interface `error` OR any concrete type implementing `error` / `%w`)
+            let fmt_node = self.prog.file.exprs[args[0]]
+            let fmt_has_w = fmt_node.kind == front.ExprKind.StringLit && fmt_node.text.contains("%w")
+            var wrapped_done = false
+            var ri = 0
+            while ri < len(rest) && !wrapped_done {
+                let (rv, rt) = self.lower_expr(rest[ri])?
+                if rt >= 0 && rt < len(self.prog.sem_types) {
+                    let rst = self.prog.sem_types[rt]
+                    var is_err_arg = rst.kind == layout.GoKind.Interface
+                    if !is_err_arg {
+                        let base_ty = if rst.kind == layout.GoKind.Pointer
+                            && rst.elem_ty >= 0 { rst.elem_ty } else { rt }
+                        let bname = self.prog.sem_types[base_ty].name
+                        if !bname.is_empty() && self.prog.find_method(bname, "Error").is_some() {
+                            is_err_arg = true
+                        } else if fmt_has_w && (rst.kind == layout.GoKind.Pointer || rst.kind == layout.GoKind.Struct) {
+                            is_err_arg = true
+                        }
+                    }
+                    if is_err_arg {
+                        self.store_value_coerced(self.emit_ptr_add_imm(wobj, 16), err_tid, rv, rt)
+                        wrapped_done = true
+                    }
+                }
+                ri += 1
+            }
             let boxed = self.emit_heap_alloc(16)
-            self.emit_store_w(boxed, self.emit_const(self.prog.sem_types[front.TY_STRING].type_id_tag), 8)
-            self.emit_store_w(self.emit_ptr_add_imm(boxed, 8), out_str, 8)
+            self.emit_store_w(boxed, self.emit_const(werr_tag), 8)
+            self.emit_store_w(self.emit_ptr_add_imm(boxed, 8), wobj, 8)
             self.last_call_res_tys = [err_tid]
             return Ok((boxed, err_tid))
         }
@@ -145,6 +208,18 @@ impl MirBuilder {
             return Ok((tup, front.TY_INT))
         }
         if (fn_name == "Sprint" || fn_name == "Sprintln") && len(args) >= 0 {
+            if has_dots && len(args) == 1 {
+                let (sl_val, sl_ty) = self.lower_expr(args[0])?
+                if sl_ty >= 0 && sl_ty < len(self.prog.sem_types)
+                    && self.prog.sem_types[sl_ty].kind == layout.GoKind.Slice
+                {
+                    let out_hdr = self.emit_heap_alloc(16)
+                    let nl_i = self.emit_const(if fn_name == "Sprintln" { 1 } else { 0 })
+                    discard self.emit_rt_call("plumb_rt_fmt_sprint_any", [sl_val, nl_i, out_hdr], 0)
+                    self.last_call_res_tys = [front.TY_STRING]
+                    return Ok((out_hdr, front.TY_STRING))
+                }
+            }
             var fmt_s = ""
             var i = 0
             while i < len(args) {
@@ -279,6 +354,44 @@ impl MirBuilder {
         self.emit_store_w(self.emit_ptr_add_imm(tup, 8), nil_err, 8)
         self.last_call_res_tys = [front.TY_INT, err_tid]
         Ok((tup, front.TY_INT))
+    }
+
+    // =========================================================================
+    // 1b. Synthesized `fmt.wrapError` Methods (`Error() string`, `Unwrap() error`)
+    // =========================================================================
+    pure fn ensure_fmt_wrap_error_methods(inout self) {
+        if self.tramp_seen.contains("__plumb_fmt_wrap_error_methods") {
+            return
+        }
+        self.tramp_seen.insert("__plumb_fmt_wrap_error_methods")
+        let werr_tid = self.prog.named_types.get("fmt.wrapError").unwrap_or(-1)
+        let werr_tag = if werr_tid >= 0 && werr_tid < len(self.prog.sem_types) {
+            self.prog.sem_types[werr_tid].type_id_tag
+        } else {
+            42
+        }
+
+        // `gom_fmt_wrapError__Error(e *fmt.wrapError) string`: returns `&e.msg` (offset 0)
+        var ef = MirFunc.new("gom_fmt_wrapError__Error", layout.CallConv.Go, 1, 8)
+        let e_entry = ef.add_block("entry")
+        let e_ptr = ef.emit(e_entry, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        discard ef.emit(e_entry, make_inst(MirOp.Ret, e_ptr, -1, 8, 0, ""))
+        self.pending_funcs.push(ef)
+
+        // `gom_fmt_wrapError__Unwrap(e *fmt.wrapError) error`: returns `&e.err` (offset 16)
+        var uf = MirFunc.new("gom_fmt_wrapError__Unwrap", layout.CallConv.Go, 1, 8)
+        let u_entry = uf.add_block("entry")
+        let u_ptr = uf.emit(u_entry, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        let u_err = uf.emit(u_entry, make_inst(MirOp.PtrAddImm, u_ptr, -1, 0, 16, ""))
+        discard uf.emit(u_entry, make_inst(MirOp.Ret, u_err, -1, 8, 0, ""))
+        self.pending_funcs.push(uf)
+
+        let mh_err = method_name_hash("Error")
+        let mh_unwrap = method_name_hash("Unwrap")
+        self.itab_regs.push(ItabRegItem { type_tag = werr_tag, method_hash = mh_err, wrapper_sym = "gom_fmt_wrapError__Error" })
+        self.itab_regs.push(ItabRegItem { type_tag = 100000 + werr_tag, method_hash = mh_err, wrapper_sym = "gom_fmt_wrapError__Error" })
+        self.itab_regs.push(ItabRegItem { type_tag = werr_tag, method_hash = mh_unwrap, wrapper_sym = "gom_fmt_wrapError__Unwrap" })
+        self.itab_regs.push(ItabRegItem { type_tag = 100000 + werr_tag, method_hash = mh_unwrap, wrapper_sym = "gom_fmt_wrapError__Unwrap" })
     }
 
     // =========================================================================
@@ -463,6 +576,31 @@ impl MirBuilder {
                 if e.text == "Stdout" { return Some(self.lower_os_std_file(-1)) }
                 if e.text == "Stderr" { return Some(self.lower_os_std_file(-2)) }
                 if e.text == "Stdin" { return Some(self.lower_os_std_file(-3)) }
+                if e.text == "ErrNotExist" || e.text == "ErrExist" || e.text == "ErrPermission"
+                    || e.text == "ErrClosed" || e.text == "ErrInvalid"
+                {
+                    let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+                    let msg = self.emit_go_string_lit(e.text)
+                    let hmsg = self.emit_heap_alloc(16)
+                    self.emit_copy_agg(hmsg, msg, 16)
+                    let boxed = self.emit_heap_alloc(16)
+                    self.emit_store_w(boxed, self.emit_const(self.prog.sem_types[front.TY_STRING].type_id_tag), 8)
+                    self.emit_store_w(self.emit_ptr_add_imm(boxed, 8), hmsg, 8)
+                    return Some((boxed, err_tid))
+                }
+            }
+            if base_e.text == "runtime" {
+                if e.text == "GOOS" {
+                    let s = self.prog.target.goos
+                    return Some((self.emit_go_string_lit(s), front.TY_STRING))
+                }
+                if e.text == "GOARCH" {
+                    let s = self.prog.target.goarch
+                    return Some((self.emit_go_string_lit(s), front.TY_STRING))
+                }
+                if e.text == "Compiler" {
+                    return Some((self.emit_go_string_lit("plumb"), front.TY_STRING))
+                }
             }
             if base_e.text == "buildcfg" && e.text == "Experiment" {
                 return Some((self.emit_const(0), front.TY_INT))
@@ -545,6 +683,156 @@ impl MirBuilder {
             self.emit_store_w(self.emit_ptr_add_imm(tup, 8), found, 8)
             self.last_call_res_tys = [front.TY_STRING, front.TY_BOOL]
             return Ok((tup, front.TY_STRING))
+        }
+        if fn_name == "Exit" && len(args) == 1 {
+            let (cv, _) = self.lower_expr_with_hint(args[0], front.TY_INT)?
+            discard self.emit_rt_call("plumb_rt_os_exit", [cv], 0)
+            self.last_call_res_tys = [front.TY_VOID]
+            return Ok((self.emit_const(0), front.TY_VOID))
+        }
+        if fn_name == "Create" && len(args) == 1 {
+            self.ensure_os_file_methods()
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            let fp = self.emit_rt_call("plumb_rt_os_create", [sp, sl], 8)
+            let os_tid = self.prog.named_types.get("os.File").unwrap_or(front.TY_INT)
+            let ptr_os_tid = self.make_ptr_sem_ty(os_tid)
+            let fobj = self.emit_heap_alloc(8)
+            self.emit_store_w(fobj, fp, 8)
+            let nil_err = self.emit_heap_alloc(16)
+            let tup = self.emit_heap_alloc(16)
+            self.emit_store_w(tup, fobj, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), nil_err, 8)
+            self.last_call_res_tys = [ptr_os_tid, err_tid]
+            return Ok((tup, ptr_os_tid))
+        }
+        if (fn_name == "Mkdir" || fn_name == "MkdirAll") && len(args) >= 1 {
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            discard self.emit_rt_call("plumb_rt_os_mkdir", [sp, sl], 8)
+            let nil_err = self.emit_heap_alloc(16)
+            self.last_call_res_tys = [err_tid]
+            return Ok((nil_err, err_tid))
+        }
+        if (fn_name == "Remove" || fn_name == "RemoveAll") && len(args) == 1 {
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            discard self.emit_rt_call("plumb_rt_os_remove", [sp, sl], 8)
+            let nil_err = self.emit_heap_alloc(16)
+            self.last_call_res_tys = [err_tid]
+            return Ok((nil_err, err_tid))
+        }
+        if fn_name == "MkdirTemp" && len(args) >= 1 {
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            let out_hdr = self.emit_heap_alloc(16)
+            let ok = self.emit_rt_call("plumb_rt_os_mkdir_temp", [sp, sl, out_hdr], 8)
+            let tup = self.emit_heap_alloc(16)
+            let ok_bb = self.cur_fn.add_block("os_mkdtmp_ok")
+            let err_bb = self.cur_fn.add_block("os_mkdtmp_err")
+            let done_bb = self.cur_fn.add_block("os_mkdtmp_done")
+            let z = self.emit_const(0)
+            let is_ok = self.emit(make_inst(MirOp.CmpNe, ok, z, 0, 0, ""))
+            discard self.emit(make_inst(MirOp.Branch, is_ok, ok_bb, err_bb, 0, ""))
+
+            self.cur_bb = ok_bb
+            let nil_err = self.emit_heap_alloc(16)
+            self.emit_store_w(tup, out_hdr, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), nil_err, 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = err_bb
+            let err_msg = self.emit_go_string_lit("mkdir temp failed")
+            let err_iface = self.emit_heap_alloc(16)
+            self.emit_store_w(err_iface, self.emit_const(front.TY_STRING), 8)
+            self.emit_store_w(self.emit_ptr_add_imm(err_iface, 8), err_msg, 8)
+            self.emit_store_w(tup, out_hdr, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), err_iface, 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = done_bb
+            self.last_call_res_tys = [front.TY_STRING, err_tid]
+            return Ok((tup, front.TY_STRING))
+        }
+        if fn_name == "TempDir" {
+            let out_hdr = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("plumb_rt_os_temp_dir", [out_hdr], 0)
+            self.last_call_res_tys = [front.TY_STRING]
+            return Ok((out_hdr, front.TY_STRING))
+        }
+        if fn_name == "WriteFile" && len(args) >= 2 {
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let (dval, _) = self.lower_expr(args[1])?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            let fp = self.emit_rt_call("plumb_rt_os_create", [sp, sl], 8)
+            let out_err = self.emit_heap_alloc(16)
+            let ok_bb = self.cur_fn.add_block("os_wfile_ok")
+            let err_bb = self.cur_fn.add_block("os_wfile_err")
+            let done_bb = self.cur_fn.add_block("os_wfile_done")
+            let z = self.emit_const(0)
+            let is_ok = self.emit(make_inst(MirOp.CmpNe, fp, z, 0, 0, ""))
+            discard self.emit(make_inst(MirOp.Branch, is_ok, ok_bb, err_bb, 0, ""))
+
+            self.cur_bb = ok_bb
+            let dp = self.emit_load_w(dval, 8, 0)
+            let dl = self.emit_load_w(self.emit_ptr_add_imm(dval, 8), 8, 0)
+            discard self.emit_rt_call("plumb_rt_os_write", [fp, dp, dl], 8)
+            discard self.emit_rt_call("plumb_rt_os_close", [fp], 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = err_bb
+            self.emit_store_w(out_err, self.emit_const(front.TY_STRING), 8)
+            self.emit_store_w(self.emit_ptr_add_imm(out_err, 8), sval, 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = done_bb
+            self.last_call_res_tys = [err_tid]
+            return Ok((out_err, err_tid))
+        }
+        if fn_name == "ReadFile" && len(args) == 1 {
+            let (sval, _) = self.lower_expr_with_hint(args[0], front.TY_STRING)?
+            let sp = self.emit_load_w(sval, 8, 0)
+            let sl = self.emit_load_w(self.emit_ptr_add_imm(sval, 8), 8, 0)
+            let fp = self.emit_rt_call("plumb_rt_os_open", [sp, sl], 8)
+            let tup = self.emit_heap_alloc(16)
+            let bsl = self.emit_heap_alloc(24)
+            let ok_bb = self.cur_fn.add_block("os_rfile_ok")
+            let err_bb = self.cur_fn.add_block("os_rfile_err")
+            let done_bb = self.cur_fn.add_block("os_rfile_done")
+            let z = self.emit_const(0)
+            let is_ok = self.emit(make_inst(MirOp.CmpNe, fp, z, 0, 0, ""))
+            discard self.emit(make_inst(MirOp.Branch, is_ok, ok_bb, err_bb, 0, ""))
+
+            self.cur_bb = ok_bb
+            let cap_c = self.emit_const(65536)
+            let buf = self.emit_gc_alloc_raw(cap_c, 0, 1)
+            let nread = self.emit_rt_call("plumb_rt_os_read", [fp, buf, cap_c], 8)
+            discard self.emit_rt_call("plumb_rt_os_close", [fp], 8)
+            self.emit_store_w(bsl, buf, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(bsl, 8), nread, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(bsl, 16), cap_c, 8)
+            let nil_err = self.emit_heap_alloc(16)
+            self.emit_store_w(tup, bsl, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), nil_err, 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = err_bb
+            let err_iface = self.emit_heap_alloc(16)
+            self.emit_store_w(err_iface, self.emit_const(front.TY_STRING), 8)
+            self.emit_store_w(self.emit_ptr_add_imm(err_iface, 8), sval, 8)
+            self.emit_store_w(tup, bsl, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), err_iface, 8)
+            discard self.emit(make_inst(MirOp.Jump, done_bb, -1, 0, 0, ""))
+
+            self.cur_bb = done_bb
+            let bsl_tid = self.make_slice_sem_ty(front.TY_UINT8)
+            self.last_call_res_tys = [bsl_tid, err_tid]
+            return Ok((tup, bsl_tid))
         }
         Ok((self.emit_const(0), front.TY_INT))
     }
@@ -632,6 +920,70 @@ impl MirBuilder {
     // =========================================================================
     // 4. Minimal Type-Safe Stubs for Unreachable `reflect`/`regexp`/`constant`
     // =========================================================================
+    /// Computes `idx * esz` using single-cycle `Shl` when `esz` is a small power of two.
+    pub pure fn emit_scale_index(inout self, idx Int, esz Int) Int {
+        match esz {
+            1 => idx
+            2 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(1), 0, 0, ""))
+            4 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(2), 0, 0, ""))
+            8 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(3), 0, 0, ""))
+            16 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(4), 0, 0, ""))
+            _ => self.emit(make_inst(MirOp.Mul, idx, self.emit_const(esz), 0, 0, ""))
+        }
+    }
+
+    // 4. Generic type-arg resolution helpers (`AsType[*os.PathError]`, nested pointer inference)
+    pub pure fn resolve_expr_as_type(inout self, eid Int) Int {
+        if eid < 0 || eid >= len(self.prog.file.exprs) {
+            return front.TY_INT
+        }
+        let te = self.prog.file.exprs[eid]
+        if te.kind == front.ExprKind.Ident {
+            match self.tparam_env.get(te.text) {
+                Some(t) => { return t }
+                None => {}
+            }
+            return self.prog.named_types.get(te.text).unwrap_or(front.TY_INT)
+        }
+        if te.kind == front.ExprKind.Selector {
+            let lhs_e = self.prog.file.exprs[te.lhs]
+            if lhs_e.kind == front.ExprKind.Ident {
+                let qn = f"{lhs_e.text}.{te.text}"
+                match self.prog.named_types.get(qn) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+            }
+            return self.prog.named_types.get(te.text).unwrap_or(front.TY_INT)
+        }
+        if te.kind == front.ExprKind.TypeExpr && te.type_id >= 0 {
+            return self.resolve_ast_type(te.type_id)
+        }
+        if te.kind == front.ExprKind.Star || (te.kind == front.ExprKind.Unary && te.op == front.TokKind.Star) {
+            let inner = self.resolve_expr_as_type(te.lhs)
+            return self.make_ptr_sem_ty(inner)
+        }
+        front.TY_INT
+    }
+
+    pub pure fn unify_generic_param_type(self, p_tnid Int, arg_tid Int, tp_name Text) Option[Int] {
+        if p_tnid < 0 || p_tnid >= len(self.prog.file.types) || arg_tid < 0 || arg_tid >= len(self.prog.sem_types) {
+            return None
+        }
+        let ptn = self.prog.file.types[p_tnid]
+        let ast = self.prog.sem_types[arg_tid]
+        if ptn.kind == front.TypeNodeKind.Ident && ptn.name == tp_name {
+            return Some(arg_tid)
+        }
+        if ptn.kind == front.TypeNodeKind.Slice && ast.kind == layout.GoKind.Slice && ast.elem_ty >= 0 {
+            return self.unify_generic_param_type(ptn.elem_ty, ast.elem_ty, tp_name)
+        }
+        if ptn.kind == front.TypeNodeKind.Pointer && ast.kind == layout.GoKind.Pointer && ast.elem_ty >= 0 {
+            return self.unify_generic_param_type(ptn.elem_ty, ast.elem_ty, tp_name)
+        }
+        None
+    }
+
     pure fn lower_builtin_stub_pkg_call(
         inout self,
         _pkg Text,
