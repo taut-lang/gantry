@@ -1,7 +1,7 @@
 package main
 
 // Benchmark 4: SwissTable map[int]int insert + lookup + delete (50,000 keys).
-// Exercises Plumb's formally verified SWAR MapMatch SwissTable vs stock Go 1.27 SwissTable.
+// Exercises Gantry's formally verified SWAR MapMatch SwissTable vs stock Go 1.27 SwissTable.
 
 func runMapBench(n int) int {
 	m := make(map[int]int)

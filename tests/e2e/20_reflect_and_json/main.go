@@ -35,7 +35,7 @@ func main() {
 	u := User{
 		Meta:    Meta{Version: 4},
 		ID:      42,
-		Name:    "Alice \"Plumb\"",
+		Name:    "Alice \"Gantry\"",
 		Active:  true,
 		Score:   98.5,
 		Note:    "",
@@ -79,7 +79,7 @@ func main() {
 	if rv.FieldByName("ID").Int() != 42 {
 		panic("ValueOf ID mismatch")
 	}
-	if rv.FieldByName("Name").String() != "Alice \"Plumb\"" {
+	if rv.FieldByName("Name").String() != "Alice \"Gantry\"" {
 		panic("ValueOf Name mismatch")
 	}
 	if !rv.FieldByName("Active").Bool() {
@@ -127,7 +127,7 @@ func main() {
 		panic("json.Marshal failed")
 	}
 	gotJSON := string(raw)
-	expectedJSON := `{"ver":4,"id":42,"user_name":"Alice \"Plumb\"","active":true,"score":98.5,"addr":{"city":"Zurich","zip":8001},"tags":["go","taut","kova"],"metrics":{"alpha":1,"beta":4,"mid":2,"zeta":3}}`
+	expectedJSON := `{"ver":4,"id":42,"user_name":"Alice \"Gantry\"","active":true,"score":98.5,"addr":{"city":"Zurich","zip":8001},"tags":["go","taut","kova"],"metrics":{"alpha":1,"beta":4,"mid":2,"zeta":3}}`
 	if gotJSON != expectedJSON {
 		println("GOT :", gotJSON)
 		println("WANT:", expectedJSON)
@@ -141,7 +141,7 @@ func main() {
 	if err2 := json.Unmarshal(raw, &out); err2 != nil {
 		panic("json.Unmarshal round-trip failed")
 	}
-	if out.Version != 4 || out.ID != 42 || out.Name != "Alice \"Plumb\"" || !out.Active || out.Score != 98.5 {
+	if out.Version != 4 || out.ID != 42 || out.Name != "Alice \"Gantry\"" || !out.Active || out.Score != 98.5 {
 		panic("json.Unmarshal scalar fields mismatch")
 	}
 	if out.Secret != "" || out.Note != "" {

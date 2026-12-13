@@ -56,8 +56,8 @@ func main() {
 	check(len(dec) == 3 && dec[0] == 'A' && dec[1] == '中' && dec[2] == '🚀', "utf16.Decode roundtrip")
 
 	// 5. errors
-	e1 := errors.New("plumb-err-1")
-	check(e1 != nil && e1.Error() == "plumb-err-1", "errors.New")
+	e1 := errors.New("gantry-err-1")
+	check(e1 != nil && e1.Error() == "gantry-err-1", "errors.New")
 
 	// 6. strconv
 	check(strconv.FormatBool(true) == "true" && strconv.FormatBool(false) == "false", "strconv.FormatBool")
@@ -107,12 +107,12 @@ func main() {
 	check(ss[0] == "alpha" && ss[1] == "mu" && ss[2] == "zeta", "sort.Strings")
 
 	// 10. strings
-	check(strings.Contains("hello plumb", "plumb"), "strings.Contains")
-	check(strings.Index("hello plumb", "plumb") == 6, "strings.Index")
-	check(strings.HasPrefix("plumb.go", "plumb") && strings.HasSuffix("plumb.go", ".go"), "strings.Prefix/Suffix")
+	check(strings.Contains("hello gantry", "gantry"), "strings.Contains")
+	check(strings.Index("hello gantry", "gantry") == 6, "strings.Index")
+	check(strings.HasPrefix("gantry.go", "gantry") && strings.HasSuffix("gantry.go", ".go"), "strings.Prefix/Suffix")
 	check(strings.Count("ababa", "ab") == 2, "strings.Count")
 	check(strings.Repeat("ab", 3) == "ababab", "strings.Repeat")
-	check(strings.ToUpper("plumb") == "PLUMB" && strings.ToLower("TAUT") == "taut", "strings.ToUpper/Lower")
+	check(strings.ToUpper("gantry") == "GANTRY" && strings.ToLower("TAUT") == "taut", "strings.ToUpper/Lower")
 	check(strings.TrimSpace("  \t ok \n ") == "ok", "strings.TrimSpace")
 	parts := strings.Split("a,b,c", ",")
 	check(len(parts) == 3 && strings.Join(parts, "-") == "a-b-c", "strings.Split/Join")
@@ -120,12 +120,12 @@ func main() {
 	var sb strings.Builder
 	sb.WriteString("hi")
 	sb.WriteByte('-')
-	sb.WriteString("plumb")
-	check(sb.String() == "hi-plumb", "strings.Builder")
+	sb.WriteString("gantry")
+	check(sb.String() == "hi-gantry", "strings.Builder")
 
 	// 11. bytes
-	ba := []byte("hello plumb")
-	check(bytes.Contains(ba, []byte("plumb")) && bytes.Index(ba, []byte("plumb")) == 6, "bytes.Contains/Index")
+	ba := []byte("hello gantry")
+	check(bytes.Contains(ba, []byte("gantry")) && bytes.Index(ba, []byte("gantry")) == 6, "bytes.Contains/Index")
 	check(bytes.Equal([]byte("abc"), []byte("abc")) && !bytes.Equal([]byte("abc"), []byte("abd")), "bytes.Equal")
 	check(string(bytes.Repeat([]byte("xy"), 3)) == "xyxyxy", "bytes.Repeat")
 	var bbuf bytes.Buffer

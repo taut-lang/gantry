@@ -5,12 +5,12 @@ import (
 	"structs"
 	"unsafe"
 
-	"github.com/taut-lang/plumb"
+	"github.com/taut-lang/gantry"
 )
 
 // 1-word native C-ABI function pointers (`*[0]F`, PtrBytes=0, 100% gopls/go vet clean!)
-type CmpFn = plumb.CFunc[func(a, b unsafe.Pointer) int32]
-type BinOpC = plumb.CFunc[func(a, b int32) int32]
+type CmpFn = gantry.CFunc[func(a, b unsafe.Pointer) int32]
+type BinOpC = gantry.CFunc[func(a, b int32) int32]
 
 //go:linkname cQsort C.qsort
 func cQsort(base unsafe.Pointer, nmemb uintptr, size uintptr, cmp CmpFn)
@@ -22,7 +22,7 @@ func cSnprintf(buf unsafe.Pointer, size uintptr, format unsafe.Pointer, args ...
 func cAbs(x int32) int32
 
 // Exported Go function with native C-ABI entry (`//go:linkname ... C.sym` WITH body!)
-//go:linkname goMulAdd C.plumb_e2e_mul_add
+//go:linkname goMulAdd C.gantry_e2e_mul_add
 func goMulAdd(a, b int32) int32 {
 	return a*b + 1
 }
@@ -52,7 +52,7 @@ func main() {
 	if nilCB != nil {
 		panic("nil CFunc must equal nil")
 	}
-	nativeCB := plumb.Func(myCmp)
+	nativeCB := gantry.Func(myCmp)
 	if nativeCB == nil {
 		panic("non-nil CFunc must not equal nil")
 	}
@@ -65,31 +65,31 @@ func main() {
 		panic("HostCallbackTable CFunc field layout mismatch")
 	}
 
-	// 2. Pass Go comparator function via `plumb.Func(myCmp)` (auto-synthesized C-ABI trampoline) to libc `qsort`!
+	// 2. Pass Go comparator function via `gantry.Func(myCmp)` (auto-synthesized C-ABI trampoline) to libc `qsort`!
 	arr := []int32{42, 7, 99, 13, 1, 25}
 	cQsort(unsafe.Pointer(&arr[0]), uintptr(len(arr)), unsafe.Sizeof(arr[0]), nativeCB)
 	if arr[0] != 1 || arr[1] != 7 || arr[2] != 13 || arr[3] != 25 || arr[4] != 42 || arr[5] != 99 {
 		panic("libc qsort with CFunc callback failed")
 	}
 
-	// 3. Direct indirect call `plumb.Fn(cb)(p1, p2)` from Go on Go-backed CFunc!
-	cmpDirect := plumb.Fn(nativeCB)(unsafe.Pointer(&arr[0]), unsafe.Pointer(&arr[5]))
+	// 3. Direct indirect call `gantry.Fn(cb)(p1, p2)` from Go on Go-backed CFunc!
+	cmpDirect := gantry.Fn(nativeCB)(unsafe.Pointer(&arr[0]), unsafe.Pointer(&arr[5]))
 	if cmpDirect >= 0 {
 		panic("direct CFunc call failed")
 	}
 
-	// 4. Direct indirect call on C-extern CFunc (`plumb.Func(cAbs)`, zero Go trampoline!)
-	absPtr := plumb.Func(cAbs)
-	if plumb.Fn(absPtr)(-123) != 123 {
+	// 4. Direct indirect call on C-extern CFunc (`gantry.Func(cAbs)`, zero Go trampoline!)
+	absPtr := gantry.Func(cAbs)
+	if gantry.Fn(absPtr)(-123) != 123 {
 		panic("C-extern CFunc call failed")
 	}
 
 	// 5. CFunc field inside `structs.HostLayout` struct + C-exported Go function (`//go:linkname ... C.*` with body)!
-	tbl = HostCallbackTable{Tag: 9, Cmp: plumb.Func(myCmp), Op: plumb.Func(goMulAdd)}
+	tbl = HostCallbackTable{Tag: 9, Cmp: gantry.Func(myCmp), Op: gantry.Func(goMulAdd)}
 	if tbl.Cmp == nil || tbl.Op == nil {
 		panic("CFunc nil check failed")
 	}
-	if plumb.Fn(tbl.Op)(6, 7) != 43 {
+	if gantry.Fn(tbl.Op)(6, 7) != 43 {
 		panic("HostLayout CFunc struct field call failed")
 	}
 
@@ -100,5 +100,5 @@ func main() {
 		panic("C.snprintf variadic call failed")
 	}
 
-	fmt.Println("06_C_INTEROP_QSORT_PASS", arr[0], arr[5], cmpDirect, plumb.Fn(absPtr)(-123), plumb.Fn(tbl.Op)(6, 7), string(outBuf[:int(n)]))
+	fmt.Println("06_C_INTEROP_QSORT_PASS", arr[0], arr[5], cmpDirect, gantry.Fn(absPtr)(-123), gantry.Fn(tbl.Op)(6, 7), string(outBuf[:int(n)]))
 }

@@ -3,7 +3,7 @@ package mathutil_test
 import (
 	"testing"
 
-	mathutil "github.com/taut-lang/plumb/tests/e2e/21_plumb_test_pkg"
+	mathutil "github.com/taut-lang/gantry/tests/e2e/21_gantry_test_pkg"
 )
 
 func TestExternalPackageImport(t *testing.T) {

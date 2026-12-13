@@ -16,7 +16,7 @@ const sampleValid = `package demo
 const (
 	Pi2 = 3.14 * 2
 	Big = 1 << 100
-	Msg = "hello" + " plumb"
+	Msg = "hello" + " gantry"
 )
 
 type Adder interface {
@@ -139,7 +139,7 @@ func main() {
 
 	msgObj := pkg.Scope().Lookup("Msg").(*types2.Const)
 	msgStr := constant.StringVal(msgObj.Val())
-	if msgStr != "hello plumb" {
+	if msgStr != "hello gantry" {
 		panic("unexpected Msg constant: " + msgStr)
 	}
 

@@ -1,7 +1,7 @@
 package main
 
 // Benchmark 3: Slice growth & linear scan (20 rounds x 100,000 appends = 2,000,000 appends).
-// Exercises Plumb's formally verified SliceGrow vs stock Go runtime.growslice.
+// Exercises Gantry's formally verified SliceGrow vs stock Go runtime.growslice.
 
 func runSliceBench(rounds int, n int) int {
 	total := 0

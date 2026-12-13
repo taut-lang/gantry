@@ -34,7 +34,7 @@ func TestMarshalUnmarshalTagsAndBase64(t *testing.T) {
 		Count int    `json:"count,string"`
 		Raw   []byte `json:"raw"`
 	}
-	in := Item{ID: 7, Name: "plumb", Skip: "secret", Count: 42, Raw: []byte{13}}
+	in := Item{ID: 7, Name: "gantry", Skip: "secret", Count: 42, Raw: []byte{13}}
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatalf("Marshal failed: %v", err)
@@ -51,7 +51,7 @@ func TestMarshalUnmarshalTagsAndBase64(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatalf("Unmarshal failed: %v", err)
 	}
-	if out.ID != 7 || out.Name != "plumb" || !reflect.DeepEqual(out.Raw, []byte{13}) {
+	if out.ID != 7 || out.Name != "gantry" || !reflect.DeepEqual(out.Raw, []byte{13}) {
 		t.Fatalf("mismatch: %+v", out)
 	}
 }

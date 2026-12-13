@@ -6,7 +6,7 @@ import (
 )
 
 func TestStringsCore(t *testing.T) {
-	if !strings.HasPrefix("plumb-go", "plumb") || !strings.HasSuffix("plumb-go", "-go") {
+	if !strings.HasPrefix("gantry-go", "gantry") || !strings.HasSuffix("gantry-go", "-go") {
 		t.Fatal("Prefix/Suffix failed")
 	}
 	if strings.Count("bananas", "an") != 2 {

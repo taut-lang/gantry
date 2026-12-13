@@ -6,10 +6,10 @@ import (
 )
 
 func TestBytesCore(t *testing.T) {
-	if !bytes.Equal([]byte("plumb"), []byte("plumb")) {
+	if !bytes.Equal([]byte("gantry"), []byte("gantry")) {
 		t.Fatal("Equal failed")
 	}
-	if bytes.Index([]byte("hello plumb world"), []byte("plumb")) != 6 {
+	if bytes.Index([]byte("hello gantry world"), []byte("gantry")) != 6 {
 		t.Fatal("Index failed")
 	}
 	parts := bytes.Split([]byte("a,bb,ccc"), []byte(","))

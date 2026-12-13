@@ -36,7 +36,7 @@ func main() {
 	}
 
 	// 3. Crypto/SIMD-style in-place byte-slice XOR (`xorBlocks`)
-	a := []byte("plumb-p9ir-crypto-block-01234567")
+	a := []byte("gantry-p9ir-crypto-block-0123456")
 	b := []byte("kova-kir-formal-verify-89abcdef!")
 	dst := make([]byte, len(a))
 	n := xorBlocks(dst, a, b)

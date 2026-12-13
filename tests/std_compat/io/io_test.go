@@ -8,10 +8,10 @@ import (
 )
 
 func TestCopyAndReadAll(t *testing.T) {
-	src := strings.NewReader("hello plumb io world")
+	src := strings.NewReader("hello gantry io world")
 	var dst bytes.Buffer
 	n, err := io.Copy(&dst, src)
-	if err != nil || n != 20 || dst.String() != "hello plumb io world" {
+	if err != nil || n != 21 || dst.String() != "hello gantry io world" {
 		t.Fatalf("Copy got (%d, %v, %q)", n, err, dst.String())
 	}
 	got, err := io.ReadAll(strings.NewReader("stream-data-123"))

@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"example.com/plumb_multipkg/calc"
+	"example.com/gantry_multipkg/calc"
 )
 
 func main() {
