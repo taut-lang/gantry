@@ -132,5 +132,32 @@ func main() {
 		panic("no reclamation delta")
 	}
 
-	println("PASS 19_gc_reclamation_and_ksm0:", gotLocal, gotGlobal, gotMap, "numgc=", after.NumGC, "base=", baseStats.HeapObjects, "peak=", peakObjs, "after=", after.HeapObjects, "frees=", after.Frees, "sink=", totalSink)
+	// 5. Verify closure-local maps & escaping captured closure env survive GC + large map_rehash!
+	makeClosureChecker := func(seed int) func(int) int {
+		captured := buildTree(4, seed)
+		return func(n int) int {
+			m := map[int]int{}
+			for i := 0; i < n; i++ {
+				m[i] = i*5 + seed
+			}
+			runtime.GC()
+			runtime.GC()
+			sum := sumTree(captured)
+			for i := 0; i < n; i++ {
+				if m[i] != i*5+seed {
+					panic("closure map corrupted across GC!")
+				}
+				sum += m[i]
+			}
+			return sum
+		}
+	}
+	checker := makeClosureChecker(77)
+	runtime.GC()
+	closSum := checker(2000)
+	if closSum <= 0 {
+		panic("closure GC root check failed")
+	}
+
+	println("PASS 19_gc_reclamation_and_ksm0:", gotLocal, gotGlobal, gotMap, "numgc=", after.NumGC, "base=", baseStats.HeapObjects, "peak=", peakObjs, "after=", after.HeapObjects, "frees=", after.Frees, "sink=", totalSink, "clos=", closSum)
 }

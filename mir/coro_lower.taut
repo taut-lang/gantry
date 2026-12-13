@@ -35,6 +35,17 @@ pure fn is_elided_coro_rt_call(sym Text) Bool {
         || sym == "gantry_rt_panic_should_reraise"
 }
 
+pure fn is_coro_non_gc_helper_call(sym Text) Bool {
+    sym == "gantry_rt_chan_close"
+        || sym == "gantry_rt_chan_len"
+        || sym == "gantry_rt_chan_cap"
+        || sym == "gantry_rt_sync_wg_add"
+        || sym == "gantry_rt_sync_wg_done"
+        || sym == "gantry_rt_gc_push_frame"
+        || sym == "gantry_rt_gc_pop_frame"
+        || sym.starts_with("gantry_rt_atomic_")
+}
+
 pure fn is_unsupported_coro_rt_call(sym Text) Bool {
     sym == "gantry_rt_sync_mutex_lock"
         || sym == "gantry_rt_sync_rw_lock"
@@ -44,8 +55,6 @@ pure fn is_unsupported_coro_rt_call(sym Text) Bool {
         || sym == "gantry_rt_time_sleep_ns"
         || sym == "gantry_rt_panic_recover"
         || sym == "gantry_rt_defer_push"
-        || sym == "gantry_rt_gc_push_frame"
-        || sym == "gantry_rt_gc_pop_frame"
         || sym == "gantry_rt_go_spawn"
 }
 
@@ -121,15 +130,45 @@ pure fn is_coro_split_eligible(
         return false
     }
     var n_susp = 0
+    var has_gc_frame = false
+    var has_non_leaf_call = false
+    var gc_frame_id = -1
+    var panic_bb_insts = collections.Set[Int].new()
+    var bi_p = 0
+    while bi_p < len(src.blocks) {
+        let bids = src.blocks[bi_p].insts
+        var is_pan_bb = false
+        for _, bid in bids {
+            if src.insts[bid].op == MirOp.Call && src.insts[bid].sym_name == "gantry_rt_panic_raise" {
+                is_pan_bb = true
+                break
+            }
+        }
+        if is_pan_bb {
+            for _, bid in bids {
+                panic_bb_insts.insert(bid)
+            }
+        }
+        bi_p += 1
+    }
     var total_alloca_bytes = 0
     var ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
+            has_gc_frame = true
+            gc_frame_id = ins.args[1]
+        }
+        ii += 1
+    }
+    ii = 0
     while ii < len(src.insts) {
         let ins = src.insts[ii]
         if is_float_producing_op(ins.op) {
             return false
         }
         if ins.op == MirOp.Alloca {
-            if ins.int_val != 512 {
+            if ins.int_val != 512 && ii != gc_frame_id {
                 total_alloca_bytes += if ins.int_val > 8 { ins.int_val } else { 8 }
             }
         } else if ins.op == MirOp.Call {
@@ -139,6 +178,9 @@ pure fn is_coro_split_eligible(
             if is_coro_lowerable_suspend(ins.sym_name) {
                 n_susp += 1
             } else if !ins.sym_name.is_empty() && !is_elided_coro_rt_call(ins.sym_name) {
+                if !is_coro_non_gc_helper_call(ins.sym_name) && !panic_bb_insts.contains(ii) {
+                    has_non_leaf_call = true
+                }
                 match sym_idx.get(ins.sym_name) {
                     Some(ci) if may_susp_set.contains(ci) => { return false }
                     _ => {}
@@ -173,7 +215,55 @@ pure fn is_coro_split_eligible(
         }
         ii += 1
     }
+    // If the function carries a GC shadow-stack frame, lower to stackless coroutine ONLY when
+    // it makes no GC-allocating/user calls (so eliding the shadow frame is 100% GC-safe;
+    // GC-allocating goroutines run on an OS thread with their full `GcShadowFrame` intact).
+    if has_gc_frame && has_non_leaf_call {
+        return false
+    }
     n_susp >= 1 && total_alloca_bytes <= 2048
+}
+
+/// Identifies all instructions belonging purely to a GC shadow-stack frame in a non-GC-allocating
+/// coroutine (`gcf` Alloca, `PtrAddImm(gcf, ...)`, `Store`s into `gcf`, `push_frame`/`pop_frame`).
+pure fn find_elided_gcframe_insts(src MirFunc) collections.Set[Int] {
+    var out = collections.Set[Int].new()
+    var gcf = -1
+    var ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
+            gcf = ins.args[1]
+            break
+        }
+        ii += 1
+    }
+    if gcf < 0 {
+        return out
+    }
+    var gcf_ptrs = collections.Set[Int].new()
+    out.insert(gcf)
+    ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if ins.op == MirOp.PtrAddImm && ins.a0 == gcf {
+            gcf_ptrs.insert(ii)
+            out.insert(ii)
+        }
+        ii += 1
+    }
+    ii = 0
+    while ii < len(src.insts) {
+        let ins = src.insts[ii]
+        if ins.op == MirOp.Store && (ins.a0 == gcf || gcf_ptrs.contains(ins.a0)) {
+            out.insert(ii)
+        } else if ins.op == MirOp.Call
+            && (ins.sym_name == "gantry_rt_gc_push_frame" || ins.sym_name == "gantry_rt_gc_pop_frame") {
+            out.insert(ii)
+        }
+        ii += 1
+    }
+    out
 }
 
 /// Identifies `Alloca` slots used ONLY by `SetJmp` / `gantry_rt_panic_push_jmp` so 512B `jmp_buf` is omitted.
@@ -263,6 +353,7 @@ pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (M
     let n_inst = len(src.insts)
     let n_bb = len(src.blocks)
     let elided_jmp = find_elided_jmpbuf_allocas(src)
+    let elided_gc = find_elided_gcframe_insts(src)
 
     // 1. Tag each instruction with its `(orig_bb, seg_id)` so cross-segment SSA values get spill slots
     var def_seg List[Int] = []
@@ -346,7 +437,7 @@ pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (M
     i = 0
     while i < n_inst {
         let ins = src.insts[i]
-        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && ins.int_val >= 16 {
+        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && !elided_gc.contains(i) && ins.int_val >= 16 {
             let sz = ((ins.int_val + 7) / 8) * 8
             alloca_off[i] = off
             off += sz
@@ -357,7 +448,7 @@ pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (M
     i = 0
     while i < n_inst {
         let ins = src.insts[i]
-        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && ins.int_val < 16 {
+        if ins.op == MirOp.Alloca && !elided_jmp.contains(i) && !elided_gc.contains(i) && ins.int_val < 16 {
             alloca_off[i] = off
             off += 8
         }
@@ -367,7 +458,7 @@ pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (M
     i = 0
     while i < n_inst {
         let ins = src.insts[i]
-        if needs_spill[i] && ins.op != MirOp.Alloca && inst_produces_value(ins) {
+        if needs_spill[i] && ins.op != MirOp.Alloca && !elided_gc.contains(i) && inst_produces_value(ins) {
             spill_off[i] = off
             off += 8
         }
@@ -442,7 +533,7 @@ pure fn build_coro_resume_fn(src MirFunc, resume_name Text, env_word_off Int) (M
         while ki < len(ids) {
             let iid = ids[ki]
             let ins = src.insts[iid]
-            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop {
+            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop || elided_gc.contains(iid) {
                 ki += 1
                 continue
             }
