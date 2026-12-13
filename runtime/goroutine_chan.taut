@@ -9,6 +9,7 @@
 
 import std.ffi
 import std.verify
+import kernels
 
 // =========================================================================
 // 1. Cross-OS External Threading / Sync / Time Bindings (Zero `.c`!)
@@ -399,10 +400,35 @@ pub fn rt_go_spawn(state Int, thunk_fn_ptr Int, env_ptr Int) {
     if state != 0 && rt_read_i64(state, RT_OFF_CONC_INIT) == 0 {
         rt_conc_init(state)
     }
+    if state != 0 {
+        let sm = state.wrapping_add(RT_OFF_SEL_MTX)
+        rt_os_mutex_lock(sm)
+        rt_write_i64(state, RT_OFF_GO_ACTIVE, rt_read_i64(state, RT_OFF_GO_ACTIVE).wrapping_add(1))
+        rt_os_mutex_unlock(sm)
+    }
     let rc = rt_os_spawn_detached(thunk_fn_ptr, env_ptr)
     if rc != 0 {
+        if state != 0 {
+            let sm = state.wrapping_add(RT_OFF_SEL_MTX)
+            rt_os_mutex_lock(sm)
+            let cur = rt_read_i64(state, RT_OFF_GO_ACTIVE)
+            if cur > 0 { rt_write_i64(state, RT_OFF_GO_ACTIVE, cur.wrapping_sub(1)) }
+            rt_os_mutex_unlock(sm)
+        }
         rt_panic_raise(state, 0, 0)
     }
+}
+
+pub fn rt_go_done(state Int) {
+    if state == 0 { return }
+    if rt_read_i64(state, RT_OFF_CONC_INIT) == 0 { return }
+    let sm = state.wrapping_add(RT_OFF_SEL_MTX)
+    rt_os_mutex_lock(sm)
+    let cur = rt_read_i64(state, RT_OFF_GO_ACTIVE)
+    if cur > 0 {
+        rt_write_i64(state, RT_OFF_GO_ACTIVE, cur.wrapping_sub(1))
+    }
+    rt_os_mutex_unlock(sm)
 }
 
 // =========================================================================
@@ -640,14 +666,23 @@ pub fn rt_chan_try_send(ch Int, val_ptr Int) Int {
         discard rt_copy_bytes(buf, val_ptr, esz)
         rt_write_i64(ch, CH_OFF_UNBUF_ST, 1)
         rt_os_cond_broadcast(cr)
+        rt_select_notify(st)
         while rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            if rt_read_i64(ch, CH_OFF_UNBUF_RCV) <= 0 {
+                // Waiting select-receiver exited via a different case; abort handoff cleanly
+                rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
+                rt_os_cond_broadcast(cs)
+                rt_os_mutex_unlock(mtx)
+                return 0
+            }
             rt_os_cond_wait(cs, mtx)
         }
+        let handoff_ok = rt_read_i64(ch, CH_OFF_UNBUF_ST) == 2
         rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
         rt_os_cond_broadcast(cs)
         rt_os_mutex_unlock(mtx)
         rt_select_notify(st)
-        return 1
+        return if handoff_ok { 1 } else { 0 }
     }
     rt_os_mutex_unlock(mtx)
     0
@@ -709,6 +744,29 @@ pub fn rt_chan_try_recv(ch Int, out_ptr Int, ok_ptr Int) Int {
     0
 }
 
+fn rt_select_unbuf_reg(state Int, cases_ptr Int, n_cases Int, delta Int) {
+    var i = 0
+    while i < n_cases {
+        let cp = cases_ptr.wrapping_add(i.wrapping_mul(SC_STRIDE))
+        let dir = rt_read_i64(cp, SC_OFF_DIR)
+        let ch = rt_read_i64(cp, SC_OFF_CH)
+        if dir == 0 && ch != 0 && rt_read_i64(ch, CH_OFF_CAP) == 0 {
+            let mtx = ch.wrapping_add(CH_OFF_MTX)
+            let cs = ch.wrapping_add(CH_OFF_COND_SND)
+            rt_os_mutex_lock(mtx)
+            let cur = rt_read_i64(ch, CH_OFF_UNBUF_RCV)
+            let nxt = cur.wrapping_add(delta)
+            rt_write_i64(ch, CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
+            rt_os_cond_broadcast(cs)
+            rt_os_mutex_unlock(mtx)
+            if delta > 0 {
+                rt_select_notify(state)
+            }
+        }
+        i = i.wrapping_add(1)
+    }
+}
+
 // =========================================================================
 // 7. Multi-Case Fair `select` Dispatcher (Zero Lost Wakeups!)
 // =========================================================================
@@ -719,6 +777,9 @@ pub fn rt_select_run(state Int, cases_ptr Int, n_cases Int, has_default Int) Int
     if n_cases <= 0 {
         if has_default != 0 { return -1 }
         while true { rt_time_sleep_ns(10000000) }
+    }
+    if has_default == 0 {
+        rt_select_unbuf_reg(state, cases_ptr, n_cases, 1)
     }
     let sm = state.wrapping_add(RT_OFF_SEL_MTX)
     let sc = state.wrapping_add(RT_OFF_SEL_COND)
@@ -746,6 +807,9 @@ pub fn rt_select_run(state Int, cases_ptr Int, n_cases Int, has_default Int) Int
                 rt_chan_try_recv(ch, vp, okp)
             }
             if hit != 0 {
+                if has_default == 0 {
+                    rt_select_unbuf_reg(state, cases_ptr, n_cases, -1)
+                }
                 return idx
             }
             k = k.wrapping_add(1)
@@ -759,6 +823,9 @@ pub fn rt_select_run(state Int, cases_ptr Int, n_cases Int, has_default Int) Int
         }
         rt_os_mutex_unlock(sm)
     }
+    if has_default == 0 {
+        rt_select_unbuf_reg(state, cases_ptr, n_cases, -1)
+    }
     -1
 }
 
@@ -771,7 +838,7 @@ fn rt_sync_stripe_addr(state Int, obj_ptr Int) Int {
         rt_conc_init(state)
     }
     let stripes = rt_read_i64(state, RT_OFF_SYNC_STRIPES_PTR)
-    let idx = ((obj_ptr >> 4) ^ (obj_ptr >> 12)) & 63
+    let idx = kernels.sync_stripe_index((obj_ptr >> 4) ^ (obj_ptr >> 12))
     stripes.wrapping_add(idx.wrapping_mul(SYNC_STRIPE_STRIDE))
 }
 
