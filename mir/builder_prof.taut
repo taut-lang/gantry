@@ -1,0 +1,284 @@
+// mir/builder_prof.taut — Pure-Taut MIR Support for `runtime.FuncForPC`, `Callers`, `CallersFrames`,
+//                         and Poisson `runtime.MemProfile` (`inline_literal.go`,
+//                         `devirtualization_nil_panics.go`, `finprofiled.go`, `heapsampling.go`)
+//
+// Zero overhead on non-profiling programs (guarded by `ProfBuilderState.uses_func_table`).
+
+import std.collections
+import layout
+import front
+
+pub record FuncMetaEntry {
+    go_sym     Text
+    go_name    Text
+    file_name  Text
+    start_line Int
+}
+
+pub record ProfBuilderState {
+    uses_func_table  Bool
+    uses_call_stack  Bool
+    uses_mem_profile Bool
+    cur_func_id      Int
+    cur_go_fn_name   Text
+    cur_clos_idx     Int
+    cur_expr_line    Int
+    func_metas       List[FuncMetaEntry]
+}
+
+impl ProfBuilderState {
+    pub pure fn scan(prog front.CheckedProgram) ProfBuilderState {
+        var u_ft = false
+        var u_cs = false
+        var u_mp = false
+        var i = 0
+        while i < len(prog.file.exprs) {
+            let e = prog.file.exprs[i]
+            if e.kind == front.ExprKind.Selector {
+                if e.text == "FuncForPC" || e.text == "FileLine" {
+                    u_ft = true
+                } else if e.text == "Callers" || e.text == "CallersFrames" || e.text == "Caller" {
+                    u_ft = true
+                    u_cs = true
+                } else if e.text == "MemProfile" || e.text == "MemProfileRate" {
+                    u_ft = true
+                    u_cs = true
+                    u_mp = true
+                }
+            }
+            i += 1
+        }
+        ProfBuilderState {
+            uses_func_table = u_ft,
+            uses_call_stack = u_cs,
+            uses_mem_profile = u_mp,
+            cur_func_id = 0,
+            cur_go_fn_name = "",
+            cur_clos_idx = 0,
+            cur_expr_line = 0,
+            func_metas = [],
+        }
+    }
+}
+
+/// Formats canonical Go function name (e.g. `foo` -> `main.foo`, `p_fmt__Println` -> `fmt.Println`).
+pub pure fn format_canonical_go_fn_name(raw_name Text, recv_ty Text) Text {
+    if !recv_ty.is_empty() {
+        if recv_ty.starts_with("*") {
+            return f"main.({recv_ty}).{raw_name}"
+        }
+        return f"main.{recv_ty}.{raw_name}"
+    }
+    if raw_name.starts_with("p_") {
+        let rest = raw_name[2..]
+        let parts = rest.split("__")
+        if len(parts) >= 2 {
+            return f"{parts[0]}.{parts[1]}"
+        }
+    }
+    f"main.{raw_name}"
+}
+
+impl MirBuilder {
+    pub pure fn format_go_fn_name_for_decl(self, raw_name Text, recv_ty Int) Text {
+        if recv_ty >= 0 && recv_ty < len(self.prog.sem_types) {
+            let rt = self.prog.sem_types[recv_ty]
+            if rt.kind == layout.GoKind.Pointer && rt.elem_ty >= 0 && rt.elem_ty < len(self.prog.sem_types) {
+                return format_canonical_go_fn_name(raw_name, f"*{self.prog.sem_types[rt.elem_ty].name}")
+            }
+            return format_canonical_go_fn_name(raw_name, rt.name)
+        }
+        format_canonical_go_fn_name(raw_name, "")
+    }
+    pub pure fn register_func_meta(
+        inout self,
+        go_sym Text,
+        go_name Text,
+        start_line Int
+    ) Int {
+        if !self.prof.uses_func_table {
+            return 0
+        }
+        let fid = len(self.prof.func_metas) + 1
+        self.prof.func_metas.push(FuncMetaEntry {
+                go_sym,
+                go_name,
+                file_name = self.prog.file.pkg_name,
+                start_line,
+        })
+        fid
+    }
+
+    pub pure fn register_closwrap_meta(inout self, wsym Text, name Text) {
+        if !self.prof.uses_func_table {
+            return
+        }
+        var ln = 1
+        var fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            if self.prog.file.func_decls[fi].name == name && self.prog.file.func_decls[fi].recv.is_none() {
+                ln = self.prog.file.func_decls[fi].line
+                break
+            }
+            fi += 1
+        }
+        discard self.register_func_meta(wsym, format_canonical_go_fn_name(name, ""), ln)
+    }
+
+    pub pure fn enter_go_func_prof(inout self, go_sym Text, go_name Text, start_line Int) {
+        self.prof.cur_go_fn_name = go_name
+        self.prof.cur_clos_idx = 0
+        if !self.prof.uses_func_table {
+            self.prof.cur_func_id = 0
+            return
+        }
+        let fid = self.register_func_meta(go_sym, go_name, start_line)
+        self.prof.cur_func_id = fid
+        if self.prof.uses_call_stack && fid > 0 {
+            let st_ptr = self.emit_rt_state_ptr()
+            discard self.emit_rt_call("plumb_rt_frame_push", [st_ptr, self.emit_const(fid)], 0)
+        }
+    }
+
+    pub pure fn leave_go_func_prof(inout self) {
+        if self.prof.uses_call_stack && self.prof.cur_func_id > 0 {
+            let st_ptr = self.emit_rt_state_ptr()
+            discard self.emit_rt_call("plumb_rt_frame_pop", [st_ptr], 0)
+        }
+    }
+
+    pub pure fn emit_prof_cur_line_if_needed(inout self) {
+        if self.prof.uses_mem_profile && self.prof.cur_expr_line > 0 {
+            let st_ptr = self.emit_rt_state_ptr()
+            self.emit_store_w(self.emit_ptr_add_imm(st_ptr, 202552), self.emit_const(self.prof.cur_expr_line), 8)
+        }
+    }
+
+    pub pure fn emit_prof_panic_pc_if_needed(inout self) {
+        if self.prof.uses_call_stack && self.prof.cur_func_id > 0 {
+            let st_ptr = self.emit_rt_state_ptr()
+            discard self.emit_rt_call(
+                "plumb_rt_record_panic_pc",
+                [st_ptr, self.emit_const(self.prof.cur_func_id), self.emit_const(self.prof.cur_expr_line)],
+                0,
+            )
+        }
+    }
+
+    pub pure fn next_closure_go_name(inout self) Text {
+        self.prof.cur_clos_idx += 1
+        let idx = self.prof.cur_clos_idx
+        let base = if self.prof.cur_go_fn_name.is_empty() { "main.main" } else { self.prof.cur_go_fn_name }
+        if base.contains(".func") {
+            f"{base}.{idx}"
+        } else {
+            f"{base}.func{idx}"
+        }
+    }
+
+    /// Emits `.rodata` `@__plumb_func_table` (`N * 48B`) and registers it at startup
+    /// (ONLY when `uses_func_table == true`; 0 bytes / 0 overhead otherwise!).
+    pub pure fn emit_func_table_startup_reg(inout self, st_ptr Int) {
+        if !self.prof.uses_func_table {
+            return
+        }
+        // Default `runtime.MemProfileRate = 512 * 1024` when program uses `MemProfile`
+        if self.prof.uses_mem_profile {
+            self.emit_store_w(self.emit_ptr_add_imm(st_ptr, 202568), self.emit_const(524288), 8)
+        }
+        // Only emit entries whose symbols actually exist in `self.mod.funcs`
+        var live_syms = collections.Set[Text].new()
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            live_syms.insert(self.mod.funcs[fi].name)
+            fi += 1
+        }
+        let n = len(self.prof.func_metas)
+        if n == 0 {
+            return
+        }
+        var blob = Bytes.new(n * 48)
+        var relocs List[MirDataReloc] = []
+        var i = 0
+        while i < n {
+            let ent = self.prof.func_metas[i]
+            let base_off = i * 48
+            if live_syms.contains(ent.go_sym) {
+                relocs.push(MirDataReloc { byte_off = base_off, target_sym = ent.go_sym })
+            }
+            let (_, name_sym) = self.mod.intern_string(ent.go_name)
+            relocs.push(MirDataReloc { byte_off = base_off + 8, target_sym = name_sym })
+            let file_s = if ent.file_name.is_empty() { "main.go" } else { ent.file_name }
+            let (_, file_sym) = self.mod.intern_string(file_s)
+            relocs.push(MirDataReloc { byte_off = base_off + 24, target_sym = file_sym })
+            push_u64_le(blob, 0)                  // 0: fn_addr (patched by reloc)
+            push_u64_le(blob, 0)                  // 8: name_ptr (patched by reloc)
+            push_u64_le(blob, len(ent.go_name))   // 16: name_len
+            push_u64_le(blob, 0)                  // 24: file_ptr (patched by reloc)
+            push_u64_le(blob, len(file_s))        // 32: file_len
+            push_u64_le(blob, ent.start_line)     // 40: start_line
+            i += 1
+        }
+        discard self.mod.add_rodata_blob("__plumb_func_table", blob, 8, true, relocs)
+        let tbl_ptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, "__plumb_func_table"))
+        discard self.emit_rt_call("plumb_rt_func_table_register", [st_ptr, tbl_ptr, self.emit_const(n)], 0)
+    }
+
+    // =========================================================================
+    // 2. Real `runtime.Func`, `runtime.Frames`, `Callers`, `MemProfile` Lowering
+    // =========================================================================
+    pub pure fn lower_runtime_func_method(
+        inout self,
+        recv_ptr Int,
+        mname Text,
+        arg_exprs List[Int]
+    ) Result[(Int, Int), Text] {
+        if mname == "Name" {
+            let out_hdr = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("plumb_rt_func_name", [recv_ptr, out_hdr], 0)
+            self.last_call_res_tys = [front.TY_STRING]
+            return Ok((out_hdr, front.TY_STRING))
+        }
+        if mname == "FileLine" && len(arg_exprs) >= 1 {
+            let (pc_v, _) = self.lower_expr_with_hint(arg_exprs[0], front.TY_UINTPTR)?
+            let pair = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("plumb_rt_func_file_line", [recv_ptr, pc_v, pair], 0)
+            self.last_call_res_tys = [front.TY_STRING, front.TY_INT]
+            return Ok((pair, front.TY_STRING))
+        }
+        if mname == "Entry" {
+            let a = self.emit_load_w(recv_ptr, 8, 0)
+            self.last_call_res_tys = [front.TY_UINTPTR]
+            return Ok((a, front.TY_UINTPTR))
+        }
+        Ok((self.emit_const(0), front.TY_UINTPTR))
+    }
+
+    pub pure fn lower_runtime_frames_next(inout self, recv_ptr Int) (Int, Int) {
+        let f_tid = self.prog.named_types.get("runtime.Frame").unwrap_or(front.TY_INT)
+        let frame = self.emit_heap_alloc(56)
+        let st_ptr = self.emit_rt_state_ptr()
+        let more = self.emit_rt_call("plumb_rt_callers_frames_next", [st_ptr, recv_ptr, frame], 8)
+        let tup = self.emit_heap_alloc(16)
+        self.emit_store_w(tup, frame, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(tup, 8), more, 8)
+        self.last_call_res_tys = [f_tid, front.TY_BOOL]
+        (tup, f_tid)
+    }
+
+    pub pure fn lower_runtime_mem_profile_call(inout self, args List[Int]) Result[(Int, Int), Text] {
+        if len(args) < 2 {
+            let tup = self.emit_heap_alloc(16)
+            self.emit_store_w(self.emit_ptr_add_imm(tup, 8), self.emit_const(1), 8)
+            self.last_call_res_tys = [front.TY_INT, front.TY_BOOL]
+            return Ok((tup, front.TY_INT))
+        }
+        let (sl_v, _) = self.lower_expr(args[0])?
+        let (iz_v, _) = self.lower_expr_with_hint(args[1], front.TY_BOOL)?
+        let st_ptr = self.emit_rt_state_ptr()
+        let pair = self.emit_heap_alloc(16)
+        discard self.emit_rt_call("plumb_rt_mem_profile", [st_ptr, sl_v, iz_v, pair], 0)
+        self.last_call_res_tys = [front.TY_INT, front.TY_BOOL]
+        Ok((pair, front.TY_INT))
+    }
+}

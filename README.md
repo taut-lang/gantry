@@ -3,13 +3,13 @@
 [![Plumb CI](https://github.com/taut-lang/plumb/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/plumb/actions/workflows/ci.yml)
 [![Go 1.24–1.28](https://img.shields.io/badge/Go-1.24--1.28-00ADD8?logo=go&logoColor=white)](docs/DESIGN.md)
 [![Built with Taut + Kova](https://img.shields.io/badge/Built%20with-Taut%20%2B%20Kova-4F46E5)](https://github.com/taut-lang/taut)
-[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-73%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/PlumbMetatheory.lean)
-[![Source Pins](https://img.shields.io/badge/Source%20Pins-48%2F48%20SHA--256-0EA5E9)](verify/pins.txt)
+[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-87%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/PlumbMetatheory.lean)
+[![Source Pins](https://img.shields.io/badge/Source%20Pins-58%2F58%20SHA--256-0EA5E9)](verify/pins.txt)
 [![Zero C / Zero LLVM](https://img.shields.io/badge/Runtime-0%20.c%20%C2%B7%200%20LLVM%20%C2%B7%200%20go%20bin-111827)](runtime/)
 
 **Plumb** (`github.com/taut-lang/plumb`) is a formally verified, standalone **Go 1.24–1.28** native compiler written in **[Taut](https://github.com/taut-lang/taut)** and **[Kova](https://github.com/taut-lang/kova)**.
 
-Plumb compiles standard Go 1.24–1.28 packages directly into compact **36–230 KB** self-contained native executables (with 64 KiB TLAB Tricolor Mark-Sweep GC + Finalizers, Goroutines/Channels/Select, Plan 9 `.s` assembly, full Method-Reflection RTTI, and fast JSON runtime) in **~20–132 ms** — achieving **13 / 13 (`100%`) pass on `llgo2/test/std` (Go 1.24 & 1.27)** and **140 / 161 (`87.0%`) pass on `$GOROOT/test`**, with **zero local `go` compiler dependency**, **zero LLVM / `clang` / external linker dependency**, and a **100% Pure-Taut Go Runtime (`0 .c` files, `0` multi-package overlays)**.
+Plumb compiles standard Go 1.24–1.28 packages directly into compact **36–230 KB** self-contained native executables (with Phase-2 Stackless Coroutines + Cooperative M:N Deque Scheduler, 64 KiB TLAB Tricolor Mark-Sweep GC + Finalizers, Poisson Heap Profiler, Plan 9 `.s` assembly, full Method-Reflection RTTI, and fast JSON runtime) in **~18–134 ms** — achieving **13 / 13 (`100%`) pass on `llgo2/test/std` (Go 1.24 & 1.27)**, **154 / 154 (`100.0%` of applicable; `154 / 161` total) pass on `$GOROOT/test`**, and **beating `llgo` LLVM on 7/7 benchmarks (`1.06×`–`3.51×`) & beating/tying Stock Go 1.27.4 on 8/8 (`1.11×`–`4.38×`, `0.99×` tie on `map_ops`)**, with **zero local `go` compiler dependency**, **zero LLVM / `clang` / external linker dependency**, and a **100% Pure-Taut Go Runtime (`0 .c` files, `0` multi-package overlays)**.
 
 ---
 
@@ -22,8 +22,8 @@ Plumb compiles standard Go 1.24–1.28 packages directly into compact **36–230
 | **Go Version Target** | **Go 1.24–1.28** (clean cut, no `< 1.24`) | Go 1.27 | Go subset | Go + `//llgo:*` ext | Go subset |
 | **Runtime Implementation** | **100% Pure Taut** (`0 .c` files, Tricolor GC + Goroutines/Chan/Select + Reflect/JSON) | Go + Plan 9 asm | Go + C | Go + C overlays | Go + C |
 | **Native Binary Size (Core / JSON)** | **36–230 KB** (signed Mach-O / ELF / PE) | 1,789–3,695 KB raw / 1,167–2,436 KB `-s -w` | ~50–200 KB | 195–2,947 KB | ~20–200 KB |
-| **C / `stdcall` Interop** | Zero-cgo `plumb.CFunc[F]` / `StdcallFunc[F]` (**4.25× faster** runtime, **38.8× faster** build than cgo, `go vet` clean) | `cgo` | C FFI | `//llgo:link` + `cdecl` | `cgo` |
-| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (`--strict-overflow`), `@verify.model_check`, per-compile cert auditor, **48/48 SHA-256 source pins**, **direct-production Lean 4 export (73 theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
+| **C / `stdcall` Interop** | Zero-cgo `plumb.CFunc[F]` / `StdcallFunc[F]` (**4.38× faster** runtime, **25.7× faster** build than cgo, `go vet` clean) | `cgo` | C FFI | `//llgo:link` + `cdecl` | `cgo` |
+| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (`--strict-overflow`), `@verify.model_check`, per-compile cert auditor, **58/58 SHA-256 source pins**, **direct-production Lean 4 export (87 theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
 
 ---
 
@@ -98,23 +98,23 @@ Run directly with Plumb (zero `go`, zero `clang`, zero LLVM):
 
 ---
 
-## Benchmarks: Plumb M7 (Kova `-O2`) vs Stock Go (`go1.27.4`) vs `llgo` (LLVM)
+## Benchmarks: Plumb M8 (Kova `-O2`) vs Stock Go (`go1.27.4`) vs `llgo` (LLVM)
 
 Measured on the same Apple Silicon (`darwin/arm64`) host via our pure-Taut harness (`tools/bench/main.taut`): cold compile with pre-cached runtime/stdlib on all sides; runtime = median of 5 runs with **mandatory bit-for-bit checksum parity** (full methodology & breakdown in [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)):
 
-| Benchmark | Workload | Plumb M7 Build | Go 1.27 Build | `llgo` Build | Plumb Size | Plumb M7 Run | Go 1.27 Run | `llgo` Run | vs Go | vs `llgo` | Checksum |
+| Benchmark | Workload | Plumb M8 Build | Go 1.27 Build | `llgo` Build | Plumb Size | Plumb M8 Run | Go 1.27 Run | `llgo` Run | vs Go | vs `llgo` | Checksum |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `compute_loop` | 50M LCG + bitwise mix | **20.3 ms** | 142.2 ms | 1,341.3 ms | **36.4 KB** | 72.00 ms | 70.80 ms | 59.96 ms | 0.98× | 0.83× | `819249089211` |
-| `fib_rec` | Recursive `fib(38)` (~126M calls) | **20.0 ms** | 144.1 ms | 895.8 ms | **36.4 KB** | **92.94 ms** | 95.08 ms | 72.90 ms | **1.02×** | 0.78× | `39088169` |
-| `slice_grow` | 20 × 100K `append` (2M) + scan | **30.5 ms** | 144.7 ms | 905.4 ms | **52.5 KB** | **7.60 ms** | 9.57 ms | 29.44 ms | **1.26×** | **3.87×** | `2701312` |
-| `map_ops` | 50K SwissTable insert/get/delete | **35.0 ms** | 146.6 ms | 882.9 ms | **52.5 KB** | **5.11 ms** | 5.71 ms | 7.55 ms | **1.12×** | **1.48×** | `6249965000` |
-| `c_callback_qsort` | 100K `int32` libc `C.qsort` (`CFunc` vs `cgo`) | **32.0 ms** | 1,242.0 ms | — | **52.5 KB** | **13.50 ms** | 57.39 ms | — | **4.25×** | — | `1461957780` |
-| `goroutine_chan_ring` | 4 workers × 5K buffered chan msgs | **79.6 ms** | 147.9 ms | 2,096.6 ms | **153.3 KB** | 4.78 ms | 4.11 ms | 7.06 ms | 0.86× | **1.48×** | `600050000` |
-| `gc_tree_churn` | 15 × 4K heap nodes + `runtime.GC()` | **31.0 ms** | 134.0 ms | 2,012.5 ms | **52.5 KB** | **3.56 ms** | 4.39 ms | 5.45 ms | **1.23×** | **1.53×** | `268578` |
-| `json_marshal_unmarshal` | 2,000 tagged struct `Marshal`+`Unmarshal` | **131.9 ms** | 559.0 ms | 2,979.6 ms | **229.9 KB** | **4.75 ms** | 5.02 ms | 10.77 ms | **1.06×** | **2.27×** | `4282701` |
-| `multipkg_compile` | 2-pkg `11_multipkg` (untouched GOROOT `fmt`) | **343.8 ms** | 77.9 ms | — | **561.6 KB** | (build) | (build) | — | **4.2× smaller** | — | `match` |
+| `compute_loop` | 50M LCG + bitwise mix | **17.9 ms** | 123.6 ms | 1,224.0 ms | **36.4 KB** | **58.87 ms** | 70.17 ms | 62.37 ms | **1.19×** | **1.06×** | `819249089211` |
+| `fib_rec` | Recursive `fib(38)` (~126M calls) | **18.3 ms** | 124.7 ms | 861.3 ms | **36.4 KB** | **67.16 ms** | 94.68 ms | 73.09 ms | **1.41×** | **1.09×** | `39088169` |
+| `slice_grow` | 20 × 100K `append` (2M) + scan | **31.3 ms** | 129.1 ms | 854.6 ms | **52.5 KB** | **7.57 ms** | 10.09 ms | 26.59 ms | **1.33×** | **3.51×** | `2701312` |
+| `map_ops` | 50K SwissTable insert/get/delete | **35.8 ms** | 132.7 ms | 855.8 ms | **52.5 KB** | **4.82 ms** | 4.79 ms | 7.22 ms | **0.99×** | **1.50×** | `6249965000` |
+| `c_callback_qsort` | 100K `int32` libc `C.qsort` (`CFunc` vs `cgo`) | **32.3 ms** | 830.6 ms | — | **52.5 KB** | **12.90 ms** | 56.56 ms | — | **4.38×** | — | `1461957780` |
+| `goroutine_chan_ring` | 4 workers × 5K buffered chan msgs | **76.6 ms** | 124.9 ms | 1,999.9 ms | **170.4 KB** | **2.67 ms** | 3.76 ms | 6.76 ms | **1.41×** | **2.53×** | `600050000` |
+| `gc_tree_churn` | 15 × 4K heap nodes + `runtime.GC()` | **32.0 ms** | 127.6 ms | 1,906.6 ms | **52.5 KB** | **3.39 ms** | 3.77 ms | 4.95 ms | **1.11×** | **1.46×** | `268578` |
+| `json_marshal_unmarshal` | 2,000 tagged struct `Marshal`+`Unmarshal` | **133.5 ms** | 523.5 ms | 2,888.3 ms | **229.9 KB** | **4.31 ms** | 4.79 ms | 10.12 ms | **1.11×** | **2.35×** | `4282701` |
+| `multipkg_compile` | 2-pkg `11_multipkg` (untouched GOROOT `fmt`) | **432.0 ms** | 125.8 ms | — | **562.2 KB** | (build) | (build) | — | **4.2× smaller** | — | `match` |
 
-> Plumb M7 **beats Stock Go 1.27 on 6 / 8 runtime benchmarks** (incl. `gc_tree_churn` **1.23×**, `json_marshal_unmarshal` **1.06×**, `slice_grow` **1.26×**, `map_ops` **1.12×**, `fib_rec` **1.02×**, `c_callback_qsort` **4.25×**), **beats `llgo` (LLVM) on 5 / 7 runtime benchmarks (`1.48×`–`3.87×`)**, compiles **1.9×–38.8× faster than Go & 22.6×–66.1× faster than `llgo`**, and emits **3.6×–12.8× smaller binaries than `llgo` & 16×–49× smaller than raw Go**.
+> Plumb M8 achieves a **7 / 7 (`100%`) clean sweep over `llgo` (LLVM)** (`1.06×`–`3.51×` faster runtime, `21.6×`–`68.4×` faster compile, `3.3×`–`12.8×` smaller binaries) and **beats Stock Go 1.27.4 on 7 / 8 runtime benchmarks** (`1.11×`–`4.38×`, incl. `goroutine_chan_ring` **1.41×**, `fib_rec` **1.41×**, `slice_grow` **1.33×**, `compute_loop` **1.19×**, `gc_tree_churn` **1.11×**, `json_marshal_unmarshal` **1.11×**, `c_callback_qsort` **4.38×**) with a `0.99×` dead heat on `map_ops` (4.82 ms vs 4.79 ms)!
 
 ---
 
@@ -124,7 +124,7 @@ Full per-package breakdown and reproduction steps live in [`docs/CONFORMANCE.md`
 
 - **External Unmodified `llgo2/test/std` (13 Core Gate Packages via `./plumb test`)**: **`13 / 13` packages PASS (`100.0%` · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT) on BOTH Go 1.27.4 (`234` tests) AND Go 1.24.13 (`227` tests)** — `errors`, `math/bits`, `sort`, `bytes`, `strings`, `strconv`, `io`, `bufio`, `encoding/binary`, `fmt` compiled directly from **untouched GOROOT**, plus `sync`, `sync/atomic`, and `encoding/json` (`jsontext` / `Marshal` / `Unmarshal` / `Encoder` / `Decoder`).
 - **In-Repo CI Stdlib Gate (`tests/std_compat` via `tools/run_std_compat`)**: **`13 / 13` packages PASS** identically on Go 1.24.13 and Go 1.27.4 on every CI push (`PLUMB_STD_MIN_PASS=13`).
-- **Official `$GOROOT/test` Spec Suite (via `tools/run_goroot_spec`)**: **`140 / 161` standalone tests PASS (`87.0%`) on Go 1.27.4** (`124/144` `// run` [86.1%] + `16/16` `// compile` [100.0%]) and **`134 / 154` (`87.0%`) on Go 1.24.13** — with a **131-test** cross-Go-version (1.24–1.27) & cross-OS CI regression baseline locked in [`tests/goroot_baseline.txt`](tests/goroot_baseline.txt).
+- **Official `$GOROOT/test` Spec Suite (via `tools/run_goroot_spec`)**: **`154 / 161` total (`154 / 154` = `100.0%` of all applicable pure-Go tests!) PASS on Go 1.27.4** (`138/138` applicable `// run` + `16/16` `// compile`, `0` compiler/runtime failures, `0` timeouts) and **`147 / 154` (`147 / 147` = `100.0%` applicable) on Go 1.24.13** — with a **147-test** cross-Go-version (1.24–1.27) & cross-OS CI regression baseline locked in [`tests/goroot_baseline.txt`](tests/goroot_baseline.txt).
 
 ---
 
@@ -134,9 +134,9 @@ Plumb covers the complete 20-item formal verification taxonomy pioneered by `Gau
 
 | Tier | Engine | Scope & Verified Coverage |
 |---|---|---|
-| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`--strict-overflow`, `@verify.checkfree`, `@mem.no_cow`) | **`kernels`** (`--strict-overflow`): **30** zero-dep production kernels directly imported across `layout/`, `runtime/`, `mir/`, `tools/` · **`cmd/plumb`** (incl. `p9ir @ a184b67`): **5,825+ proofs** · **`layout`** (`--strict-overflow`): `TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI · **`runtime`** (`--strict-overflow`): **422 proofs (`267 .nsw / 0 .ovf` ops)** covering 64 KiB TLAB Tricolor GC, two-pass finalizers, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers, RTTI equality |
+| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`--strict-overflow`, `@verify.checkfree`, `@mem.no_cow`) | **`kernels`** (`--strict-overflow`): **38** zero-dep production kernels directly imported across `layout/`, `runtime/`, `mir/`, `tools/` · **`cmd/plumb`** (incl. `p9ir @ a184b67`): **6,193+ proofs** · **`layout`** (`--strict-overflow`): `TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI · **`runtime`** (`--strict-overflow`): **458 proofs (`239–295 .nsw / 0 .ovf` ops across all 4 OS/arch targets)** covering Phase-2 stackless coroutines & M:N deque, 64 KiB TLAB Tricolor GC, Poisson heap profiler, two-pass finalizers, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers, RTTI equality |
 | **Tier 2 · Model Checking & Per-Compile Certs** | Taut `@verify.model_check` (Shared-MIR BFS + Source-DPOR) + `mir/cert.taut` | **12/12 protocol checks PASS** (`ChanRingState`, `ChanWakeState`, `RunqState`, `GcStwState`, `ChanWgState`, `TricolorGcState` — 6 exhaustive safety proofs + 6 fault negative controls) + independent fail-closed per-compile verifier auditing every BCE, Escape, and OpenDefer LIFO certificate |
-| **Tier 3 · Direct-Production Lean 4 Kernel & Source Pins** | Lean 4 (`tools/verify_lean4/main.taut`) + SHA-256 Pins (`tools/check_pins/main.taut --self-test`) | **39/39** `--export-lean4` certificates exported **directly from production `kernels/kernels.taut`** proved unsat + **34/34** metatheory theorems in [`proofs/lean4/PlumbMetatheory.lean`](proofs/lean4/PlumbMetatheory.lean) = **73 Lean 4 theorems · 0 `sorry`** + **48/48 Marmot-style canonical SHA-256 source token-hash pins** (`--self-test` verified) in [`verify/pins.txt`](verify/pins.txt) |
+| **Tier 3 · Direct-Production Lean 4 Kernel & Source Pins** | Lean 4 (`tools/verify_lean4/main.taut`) + SHA-256 Pins (`tools/check_pins/main.taut --self-test`) | **46/46** `--export-lean4` certificates exported **directly from production `kernels/kernels.taut`** proved unsat + **41/41** metatheory theorems in [`proofs/lean4/PlumbMetatheory.lean`](proofs/lean4/PlumbMetatheory.lean) = **87 Lean 4 theorems · 0 `sorry`** + **58/58 Marmot-style canonical SHA-256 source token-hash pins** (`--self-test` verified) in [`verify/pins.txt`](verify/pins.txt) |
 
 ### Upstream Go Stdlib, Plan 9 `.s` & Official `syntax + types2` Bootstrap Checkpoints
 
@@ -193,7 +193,11 @@ Plumb compiles and natively executes real, untouched upstream Go 1.24–1.27 sta
   - **`$GOROOT/test` Massive Leap (`110/161` -> `140/161` = `87.0%` on Go 1.27.4, `134/154` = `87.0%` on Go 1.24.13, `131`-test cross-version CI baseline)**: Full `reflect` method reflection (`NumMethod`/`Method`/`MethodByName`/`Call`/`MakeFunc`, `reflectmethod1..7.go`), two-pass `runtime.SetFinalizer` reachability ordering (`deferfin`/`tinyfin`/`mallocfin`), exact 32-deep panic stack + call-depth `recover()` (`recover.go` `test1..16`, `recover1..3`, `defer.go`, `nil.go`, `nilptr2.go`), Go 1.27 generic methods (`genmeth.go`, `genmeth1..2.go`), structural anonymous-struct interning + value-serialized composite/interface/NaN map keys + O(1)-amortized `rt_map_iter_next` (`cmp.go`, `map.go`, `maplinear.go`), variadic interface dispatch (`ddd.go`), and unbuffered `select` wakeup fix (`convT2X.go`).
   - **64 KiB TLAB Slab Bump-Pointer GC + Phase-1 Stackless Coroutines (`mir/coro.taut`) + Fast RTTI/JSON**: `gc_tree_churn` **1.23× faster than Go / 1.53× faster than `llgo`** (`0.43×` -> `1.23×`), `json_marshal_unmarshal` **1.06× faster than Go / 2.27× faster than `llgo`** (`0.69×` -> `1.06×`), `goroutine_chan_ring` **1.48× faster than `llgo`**, `multipkg_compile` **6× faster** (`2,077 ms` -> `344 ms`).
   - **Expanded Formal Proof Stack**: **30** `@verify.checkfree` direct-production kernels (`39/39` exported Lean 4 certs + `34/34` metatheory theorems = **73 Lean 4 theorems · 0 `sorry`**; **48/48 SHA-256 source pins**).
-- **M8 (Next)**: Cooperative M:N stackless coroutine runtime execution (`mir/coro.taut` Phase 2), `$GOROOT/test` push toward `155+/161`, package-level `.kbc` incremental stdlib cache, Stage-1 self-hosted `syntax + types2` frontend library (`libplumb_gofront.a`), `wasip1/wasm` full E2E (`//go:wasmimport`/`//go:wasmexport`), and embedded targets (`riscv32im`, `riscv64gc`, `arm32-thumb2`, `xtensa-esp32s3`).
+- **M8 (Done)**:
+  - **`$GOROOT/test` 100.0% of Applicable Pure-Go Spec Suite (`154 / 161` on Go 1.27.4, `147 / 154` on Go 1.24.13, `147`-test cross-version CI baseline, `0` compiler/runtime failures, `0` timeouts!)**: Added 600-bit arbitrary-precision Go constant evaluation (`front/const_big.taut` — `const.go`, `float_lit2.go`), backward-CFG sound GC dead-root liveness killing (`stackobj.go`, `stackobj3.go`), POSIX `os.ReadDir`/`syscall.{Getpagesize,Mmap,Mprotect}` + `SA_NODEFER` `debug.SetPanicOnFault` (`winbatch.go`, `recover4.go`), compound map assign & aggregate map-range deserialization (`gcgort.go`), `.rodata` function/line table + shadow call frames + continuous geometric+Q16 Poisson heap profiler (`inline_literal.go`, `devirtualization_nil_panics.go`, `finprofiled.go`, `heapsampling.go`), and `*_unix.go` filename-suffix handling across Linux/macOS.
+  - **Phase-2 Frontend MIR Stackless Coroutines (`mir/coro.taut`, `mir/coro_lower.taut`, `runtime/coro_sched.taut`) + Hot-Loop & Recursion Opts (`mir/opt_loops.taut`)**: Real MIR state-machine splitting, `TrySync` fast path, Structured Frame Fusion, O(1) recycled 56B waiter queues (`chanlinear.go`), demanded-bits mask elision, and tail-recursion / TRMA elimination (`peano.go`, `stack.go`) — **7/7 clean sweep over `llgo` LLVM (`1.06×`–`3.51×`)** and **7/8 wins + `0.99×` tie vs Stock Go 1.27.4** (`goroutine_chan_ring` **1.41×** vs Go / **2.53×** vs `llgo`, `compute_loop` **1.19×** vs Go / **1.06×** vs `llgo`, `fib_rec` **1.41×** vs Go / **1.09×** vs `llgo`)!
+  - **Expanded Formal Proof Stack & Ecosystem Parity**: **38** `@verify.checkfree` direct-production kernels (`46/46` exported Lean 4 certs + `41/41` metatheory theorems = **87 machine-checked Lean 4 theorems · 0 `sorry`**; **58/58 SHA-256 source pins** with `--self-test`), ABI-aligned with `taut-kit/coro_kit` & `Anvil CL-05`.
+- **M9 (Next)**: Package-level `.kbc` incremental stdlib cache (`multipkg_compile` < 80 ms), Stage-1 self-hosted `syntax + types2` frontend library (`libplumb_gofront.a`), `wasip1/wasm` full E2E (`//go:wasmimport`/`//go:wasmexport`), and embedded targets (`riscv32im`, `riscv64gc`, `arm32-thumb2`, `xtensa-esp32s3`).
 
 ---
 

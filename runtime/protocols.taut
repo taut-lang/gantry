@@ -733,3 +733,199 @@ impl StateMachine for TricolorGcState {
         }
     }
 }
+
+// =========================================================================
+// 7. Monotonic Multi-Threaded Mode (`RT_OFF_MT_EVER`) & Coroutine WaitQ Lock
+//    Discipline (`ch.mtx -> cs.mtx`, Zero Unlocked WaitNode / Double-Wake Race)
+// =========================================================================
+pub enum MtCoroEvent {
+    SpawnOsThread
+    FinishOsThread
+    T1AcquireCs
+    T1ReleaseCs
+    T2AcquireCs
+    T2ReleaseCs
+    CheckAutoGcProgress
+    FaultUnlockedWaitqOnToggle
+    FaultGateAutoGcOnMtEver
+}
+
+pub record MtCoroLockState {
+    mt_ever       Bool
+    go_active     Int
+    cs_holder     Int // 0 = unlocked, 1 = T1, 2 = T2
+    t1_in_waitq   Bool
+    t2_in_waitq   Bool
+    data_race     Bool
+    gc_starved    Bool
+    where 0 <= self.go_active && self.go_active <= 2
+    where 0 <= self.cs_holder && self.cs_holder <= 2
+}
+
+pub pure fn init_mt_coro_lock() MtCoroLockState {
+    MtCoroLockState {
+        mt_ever = false,
+        go_active = 0,
+        cs_holder = 0,
+        t1_in_waitq = false,
+        t2_in_waitq = false,
+        data_race = false,
+        gc_starved = false,
+    }
+}
+
+pub pure fn mt_coro_safe_events(s MtCoroLockState) List[MtCoroEvent] {
+    [
+        SpawnOsThread,
+        FinishOsThread,
+        T1AcquireCs,
+        T1ReleaseCs,
+        T2AcquireCs,
+        T2ReleaseCs,
+        CheckAutoGcProgress,
+    ]
+}
+
+pub pure fn mt_coro_fault_events(s MtCoroLockState) List[MtCoroEvent] {
+    [
+        SpawnOsThread,
+        FinishOsThread,
+        T1AcquireCs,
+        T1ReleaseCs,
+        T2AcquireCs,
+        T2ReleaseCs,
+        CheckAutoGcProgress,
+        FaultUnlockedWaitqOnToggle,
+    ]
+}
+
+pub pure fn mt_coro_gc_starve_events(s MtCoroLockState) List[MtCoroEvent] {
+    [
+        SpawnOsThread,
+        FinishOsThread,
+        T1AcquireCs,
+        T1ReleaseCs,
+        T2AcquireCs,
+        T2ReleaseCs,
+        CheckAutoGcProgress,
+        FaultGateAutoGcOnMtEver,
+    ]
+}
+
+pub pure fn inv_mt_coro_mutual_exclusion(s MtCoroLockState) Bool {
+    let mono_ok = s.go_active == 0 || s.mt_ever
+    let excl_ok = !(s.t1_in_waitq && s.t2_in_waitq)
+    let lock_ok = !s.mt_ever || ((!s.t1_in_waitq || s.cs_holder == 1) && (!s.t2_in_waitq || s.cs_holder == 2))
+    !s.data_race && !s.gc_starved && mono_ok && excl_ok && lock_ok
+}
+
+@verify.model_check(
+    name = "mt_coro_waitq_safe",
+    init = init_mt_coro_lock,
+    events = mt_coro_safe_events,
+    invariants = [inv_mt_coro_mutual_exclusion],
+    max_states = 512
+)
+@verify.model_check(
+    name = "mt_coro_fault_toggle_race",
+    baseline = mt_coro_waitq_safe,
+    fault_action = FaultUnlockedWaitqOnToggle,
+    init = init_mt_coro_lock,
+    events = mt_coro_fault_events,
+    invariants = [inv_mt_coro_mutual_exclusion],
+    expect_violation = "inv_mt_coro_mutual_exclusion",
+    max_states = 512
+)
+@verify.model_check(
+    name = "mt_coro_fault_auto_gc_starved",
+    baseline = mt_coro_waitq_safe,
+    fault_action = FaultGateAutoGcOnMtEver,
+    init = init_mt_coro_lock,
+    events = mt_coro_gc_starve_events,
+    invariants = [inv_mt_coro_mutual_exclusion],
+    expect_violation = "inv_mt_coro_mutual_exclusion",
+    max_states = 512
+)
+impl StateMachine for MtCoroLockState {
+    type Event = MtCoroEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev MtCoroEvent) Result[MtCoroLockState, ProtoReject] {
+        match ev {
+            SpawnOsThread => {
+                // `RT_OFF_MT_EVER` transitions 0 -> 1 monotonically BEFORE spawning a second thread!
+                if self.go_active < 2 && !self.t1_in_waitq && !self.t2_in_waitq {
+                    Ok(MtCoroLockState { ..self, mt_ever = true, go_active = self.go_active + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinishOsThread => {
+                // `go_active` may return to 0 while thread cleanup finishes, but `mt_ever` stays true!
+                if self.go_active > 0 {
+                    Ok(MtCoroLockState { ..self, go_active = self.go_active - 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            T1AcquireCs => {
+                if !self.t1_in_waitq && (!self.mt_ever || self.cs_holder == 0) {
+                    let holder = if self.mt_ever { 1 } else { 0 }
+                    Ok(MtCoroLockState { ..self, cs_holder = holder, t1_in_waitq = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            T1ReleaseCs => {
+                if self.t1_in_waitq {
+                    let holder = if self.cs_holder == 1 { 0 } else { self.cs_holder }
+                    Ok(MtCoroLockState { ..self, cs_holder = holder, t1_in_waitq = false })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            T2AcquireCs => {
+                if self.mt_ever && !self.t2_in_waitq && self.cs_holder == 0 {
+                    Ok(MtCoroLockState { ..self, cs_holder = 2, t2_in_waitq = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            T2ReleaseCs => {
+                if self.t2_in_waitq {
+                    let holder = if self.cs_holder == 2 { 0 } else { self.cs_holder }
+                    Ok(MtCoroLockState { ..self, cs_holder = holder, t2_in_waitq = false })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            CheckAutoGcProgress => {
+                // Safe design: auto-GC eligibility checks `go_active == 0` (NOT `!mt_ever`),
+                // so GC still reclaims after spawned goroutines exit (`init1.go`)!
+                if self.go_active == 0 && !self.t1_in_waitq && !self.t2_in_waitq {
+                    Ok(MtCoroLockState { ..self, gc_starved = false })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultUnlockedWaitqOnToggle => {
+                // Negative control 1: checking non-monotonic `go_active == 0` for locking allows T1
+                // to enter WaitQ unlocked while exiting T2 still holds `cs_holder == 2`!
+                if self.mt_ever && self.go_active == 0 && self.t2_in_waitq && !self.t1_in_waitq {
+                    Ok(MtCoroLockState { ..self, t1_in_waitq = true, data_race = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultGateAutoGcOnMtEver => {
+                // Negative control 2: gating auto-GC on `!mt_ever` starves GC forever after any
+                // earlier OS-thread goroutine exits (`mt_ever == true && go_active == 0`, `init1.go`)!
+                if self.mt_ever && self.go_active == 0 && !self.t1_in_waitq && !self.t2_in_waitq {
+                    Ok(MtCoroLockState { ..self, gc_starved = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

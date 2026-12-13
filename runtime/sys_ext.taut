@@ -1,0 +1,757 @@
+// runtime/sys_ext.taut — Pure-Taut OS Dir Walk, GOROOT, Syscall Mmap/Mprotect & PanicOnFault
+//
+// ZERO `.c` files! Passes `--strict-overflow` with 0 `.ovf` ops.
+// Windows targets bind ONLY `msvcrt.dll` symbols (no POSIX-only unresolved imports).
+
+import std.ffi
+
+// Shared runtime state offsets (inside `@plumb_rt_state`, after `RT_OFF_GC_MTX_INIT = 202512`)
+pub const RT_OFF_PANIC_FAULT      Int = 202520 // 8B -> 1 when `debug.SetPanicOnFault(true)`
+pub const RT_OFF_FUNC_TBL_PTR     Int = 202528 // 8B -> `.rodata` func metadata table
+pub const RT_OFF_FUNC_TBL_LEN     Int = 202536 // 8B -> func table entry count
+pub const RT_OFF_CALL_STACK_LEN   Int = 202544 // 8B -> shadow call stack depth (0..63)
+pub const RT_OFF_CUR_LINE         Int = 202552 // 8B -> current source line for alloc/panic
+pub const RT_OFF_PANIC_PC         Int = 202560 // 8B -> encoded PC of last nil-deref/runtime panic
+pub const RT_OFF_MEM_PROF_RATE    Int = 202568 // 8B -> `runtime.MemProfileRate` (0 = disabled until configured)
+pub const RT_OFF_MEM_PROF_PTR     Int = 202576 // 8B -> `MemProfState*`
+pub const RT_OFF_CALL_STACK_BASE  Int = 202592 // 64 * 8B = 512B shadow call stack (`func_id`s)
+
+// =========================================================================
+// 1. Cross-OS External POSIX Bindings (macOS + Linux ONLY)
+// =========================================================================
+@target(os = "macos")
+extern "C" fn opendir(path Ptr[UInt8]) MutPtr[UInt8]
+@target(os = "macos")
+extern "C" fn readdir(dir MutPtr[UInt8]) Ptr[UInt8]
+@target(os = "macos")
+extern "C" fn closedir(dir MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn getpagesize() Int32
+@target(os = "macos")
+extern "C" fn mmap(addr Int, length USize, prot Int32, flags Int32, fd Int32, off Int) Int
+@target(os = "macos")
+extern "C" fn mprotect(addr Int, length USize, prot Int32) Int32
+@target(os = "macos")
+extern "C" fn sigaction(signum Int32, act Ptr[UInt8], oldact MutPtr[UInt8]) Int32
+
+@target(os = "linux")
+extern "C" fn opendir(path Ptr[UInt8]) MutPtr[UInt8]
+@target(os = "linux")
+extern "C" fn readdir(dir MutPtr[UInt8]) Ptr[UInt8]
+@target(os = "linux")
+extern "C" fn closedir(dir MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn getpagesize() Int32
+@target(os = "linux")
+extern "C" fn mmap(addr Int, length USize, prot Int32, flags Int32, fd Int32, off Int) Int
+@target(os = "linux")
+extern "C" fn mprotect(addr Int, length USize, prot Int32) Int32
+@target(os = "linux")
+extern "C" fn sigaction(signum Int32, act Ptr[UInt8], oldact MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn syscall(num Int, a1 Int, a2 Int, a3 Int, a4 Int, a5 Int, a6 Int) Int
+@target(os = "linux")
+extern "C" fn __errno_location() Ptr[Int32]
+
+/// Linux `p9ir` Plan 9 `SYSCALL`/`SVC` raw kernel-convention bridge:
+/// delegates to glibc `syscall(num, a1..a6)` and returns raw `-errno` (`-4095..-1`) on error
+/// so Go's `syscall/asm_linux_{amd64,arm64}.s` error checks (`-4095 <= ret <= -1`) match bit-exact!
+@target(os = "linux")
+pub fn rt_p9_syscall6(num Int, a1 Int, a2 Int, a3 Int, a4 Int, a5 Int, a6 Int) Int {
+    let r = unsafe { syscall(num, a1, a2, a3, a4, a5, a6) }
+    if r == -1 {
+        let ep = unsafe { __errno_location() }
+        if (ep as Int) != 0 {
+            let e = unsafe { ep.read() as Int }
+            if e > 0 && e <= 4095 {
+                return 0.wrapping_sub(e)
+            }
+        }
+    }
+    r
+}
+
+/// Linux multi-return syscall6 tuple bridge for Go `internal/runtime/syscall.Syscall6`
+/// (and `syscall.rawVforkSyscall` / `syscall.runtime_doAllThreadsSyscall`):
+/// reads 7 `i64` words `{num, a1..a6}` from `args_ptr` and writes `{r1, r2=0, errno}` into 24B `out_tuple`.
+@target(os = "linux")
+pub fn rt_linux_syscall6_tuple(args_ptr Int, out_tuple Int) {
+    if args_ptr == 0 || out_tuple == 0 { return }
+    let num = rt_read_i64(args_ptr, 0)
+    let a1 = rt_read_i64(args_ptr, 8)
+    let a2 = rt_read_i64(args_ptr, 16)
+    let a3 = rt_read_i64(args_ptr, 24)
+    let a4 = rt_read_i64(args_ptr, 32)
+    let a5 = rt_read_i64(args_ptr, 40)
+    let a6 = rt_read_i64(args_ptr, 48)
+    let ret = rt_p9_syscall6(num, a1, a2, a3, a4, a5, a6)
+    if ret < 0 && ret >= -4095 {
+        rt_write_i64(out_tuple, 0, -1)
+        rt_write_i64(out_tuple, 8, 0)
+        rt_write_i64(out_tuple, 16, 0.wrapping_sub(ret))
+    } else {
+        rt_write_i64(out_tuple, 0, ret)
+        rt_write_i64(out_tuple, 8, 0)
+        rt_write_i64(out_tuple, 16, 0)
+    }
+}
+
+@target(os = "macos")
+pub fn rt_linux_syscall6_tuple(_args_ptr Int, out_tuple Int) {
+    if out_tuple != 0 {
+        rt_write_i64(out_tuple, 0, 0)
+        rt_write_i64(out_tuple, 8, 0)
+        rt_write_i64(out_tuple, 16, 0)
+    }
+}
+
+@target(os = "windows")
+pub fn rt_linux_syscall6_tuple(_args_ptr Int, out_tuple Int) {
+    if out_tuple != 0 {
+        rt_write_i64(out_tuple, 0, 0)
+        rt_write_i64(out_tuple, 8, 0)
+        rt_write_i64(out_tuple, 16, 0)
+    }
+}
+
+/// Linux `syscall.rawSyscallNoError(trap, a1, a2, a3) (r1, r2)` tuple bridge:
+/// reads 4 `i64` words from `args_ptr` and writes `{ret, 0}` into 16B `out_tuple`.
+@target(os = "linux")
+pub fn rt_linux_raw_syscall_noerr(args_ptr Int, out_tuple Int) {
+    if args_ptr == 0 || out_tuple == 0 { return }
+    let trap = rt_read_i64(args_ptr, 0)
+    let a1 = rt_read_i64(args_ptr, 8)
+    let a2 = rt_read_i64(args_ptr, 16)
+    let a3 = rt_read_i64(args_ptr, 24)
+    let ret = unsafe { syscall(trap, a1, a2, a3, 0, 0, 0) }
+    rt_write_i64(out_tuple, 0, ret)
+    rt_write_i64(out_tuple, 8, 0)
+}
+
+@target(os = "macos")
+pub fn rt_linux_raw_syscall_noerr(_args_ptr Int, out_tuple Int) {
+    if out_tuple != 0 {
+        rt_write_i64(out_tuple, 0, 0)
+        rt_write_i64(out_tuple, 8, 0)
+    }
+}
+
+@target(os = "windows")
+pub fn rt_linux_raw_syscall_noerr(_args_ptr Int, out_tuple Int) {
+    if out_tuple != 0 {
+        rt_write_i64(out_tuple, 0, 0)
+        rt_write_i64(out_tuple, 8, 0)
+    }
+}
+
+// =========================================================================
+// 2. `runtime.GOROOT()`, `filepath.Ext`, `filepath.Rel` & `os.ReadDir`
+// =========================================================================
+pub fn rt_goroot(out_hdr Int) {
+    if out_hdr == 0 { return }
+    let k1 = rt_alloc_uninit(8)
+    rt_write_u8(k1, 0, 71)  // G
+    rt_write_u8(k1, 1, 79)  // O
+    rt_write_u8(k1, 2, 82)  // R
+    rt_write_u8(k1, 3, 79)  // O
+    rt_write_u8(k1, 4, 79)  // O
+    rt_write_u8(k1, 5, 84)  // T
+    rt_write_u8(k1, 6, 0)
+    let ok1 = rt_os_getenv(k1, 6, out_hdr)
+    rt_free_raw(k1)
+    if ok1 != 0 && rt_read_i64(out_hdr, 8) > 0 {
+        return
+    }
+    // Fallback to `PLUMB_GOROOT`
+    let k2 = rt_alloc_uninit(16)
+    rt_write_u8(k2, 0, 80)  // P
+    rt_write_u8(k2, 1, 76)  // L
+    rt_write_u8(k2, 2, 85)  // U
+    rt_write_u8(k2, 3, 77)  // M
+    rt_write_u8(k2, 4, 66)  // B
+    rt_write_u8(k2, 5, 95)  // _
+    rt_write_u8(k2, 6, 71)  // G
+    rt_write_u8(k2, 7, 79)  // O
+    rt_write_u8(k2, 8, 82)  // R
+    rt_write_u8(k2, 9, 79)  // O
+    rt_write_u8(k2, 10, 79) // O
+    rt_write_u8(k2, 11, 84) // T
+    rt_write_u8(k2, 12, 0)
+    discard rt_os_getenv(k2, 12, out_hdr)
+    rt_free_raw(k2)
+}
+
+pub fn rt_filepath_ext(ptr Int, slen Int, out_hdr Int) {
+    if out_hdr == 0 { return }
+    if ptr == 0 || slen <= 0 {
+        rt_write_i64(out_hdr, 0, 0)
+        rt_write_i64(out_hdr, 8, 0)
+        return
+    }
+    var i = slen.wrapping_sub(1)
+    while i >= 0 {
+        let b = rt_read_u8(ptr, i)
+        if b == 47 || b == 92 { // '/' or '\\'
+            rt_write_i64(out_hdr, 0, 0)
+            rt_write_i64(out_hdr, 8, 0)
+            return
+        }
+        if b == 46 { // '.'
+            let elen = slen.wrapping_sub(i)
+            let dst = rt_alloc_uninit(elen.wrapping_add(1))
+            discard rt_copy_bytes(dst, ptr.wrapping_add(i), elen)
+            rt_write_u8(dst, elen, 0)
+            rt_write_i64(out_hdr, 0, dst)
+            rt_write_i64(out_hdr, 8, elen)
+            return
+        }
+        i = i.wrapping_sub(1)
+    }
+    rt_write_i64(out_hdr, 0, 0)
+    rt_write_i64(out_hdr, 8, 0)
+}
+
+pub fn rt_filepath_rel(base_hdr Int, targ_hdr Int, out_hdr Int) Int {
+    if out_hdr == 0 { return -1 }
+    let bp = if base_hdr != 0 { rt_read_i64(base_hdr, 0) } else { 0 }
+    let bl = if base_hdr != 0 { rt_read_i64(base_hdr, 8) } else { 0 }
+    let tp = if targ_hdr != 0 { rt_read_i64(targ_hdr, 0) } else { 0 }
+    let tl = if targ_hdr != 0 { rt_read_i64(targ_hdr, 8) } else { 0 }
+    if bp != 0 && tp != 0 && bl > 0 && tl >= bl {
+        var eq = true
+        var i = 0
+        while i < bl {
+            if rt_read_u8(bp, i) != rt_read_u8(tp, i) {
+                eq = false
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+        if eq {
+            if tl == bl {
+                let d = rt_alloc_uninit(2)
+                rt_write_u8(d, 0, 46) // '.'
+                rt_write_u8(d, 1, 0)
+                rt_write_i64(out_hdr, 0, d)
+                rt_write_i64(out_hdr, 8, 1)
+                return 0
+            }
+            var start = bl
+            if rt_read_u8(tp, start) == 47 || rt_read_u8(tp, start) == 92 {
+                start = start.wrapping_add(1)
+            }
+            let rlen = tl.wrapping_sub(start)
+            let d = rt_alloc_uninit(rlen.wrapping_add(1))
+            discard rt_copy_bytes(d, tp.wrapping_add(start), rlen)
+            rt_write_u8(d, rlen, 0)
+            rt_write_i64(out_hdr, 0, d)
+            rt_write_i64(out_hdr, 8, rlen)
+            return 0
+        }
+    }
+    if tp != 0 && tl > 0 {
+        let d = rt_alloc_uninit(tl.wrapping_add(1))
+        discard rt_copy_bytes(d, tp, tl)
+        rt_write_u8(d, tl, 0)
+        rt_write_i64(out_hdr, 0, d)
+        rt_write_i64(out_hdr, 8, tl)
+        return 0
+    }
+    rt_write_i64(out_hdr, 0, 0)
+    rt_write_i64(out_hdr, 8, 0)
+    -1
+}
+
+fn rt_sys_cstr_dup(ptr Int, slen Int) Int {
+    let n = if slen < 0 { 0 } else { slen }
+    let dst = rt_alloc_uninit(n.wrapping_add(1))
+    if ptr != 0 && n > 0 {
+        discard rt_copy_bytes(dst, ptr, n)
+    }
+    rt_write_u8(dst, n, 0)
+    dst
+}
+
+fn rt_sys_cstr_len(p Int) Int {
+    if p == 0 { return 0 }
+    var n = 0
+    while n < 4096 && rt_read_u8(p, n) != 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+@target(os = "macos")
+fn rt_dirent_offsets() Int {
+    // Packed: `(d_type_off << 8) | d_name_off` -> macOS arm64/x86_64: d_type=20, d_name=21
+    (20 << 8) | 21
+}
+
+@target(os = "linux")
+fn rt_dirent_offsets() Int {
+    // Linux glibc x86_64/aarch64: d_type=18, d_name=19
+    (18 << 8) | 19
+}
+
+@target(os = "macos")
+pub fn rt_os_readdir(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_posix(path_ptr, path_len, out_slice_hdr)
+}
+
+@target(os = "linux")
+pub fn rt_os_readdir(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_posix(path_ptr, path_len, out_slice_hdr)
+}
+
+@target(os = "windows")
+pub fn rt_os_readdir(_path_ptr Int, _path_len Int, out_slice_hdr Int) Int {
+    if out_slice_hdr != 0 {
+        rt_write_i64(out_slice_hdr, 0, 0)
+        rt_write_i64(out_slice_hdr, 8, 0)
+        rt_write_i64(out_slice_hdr, 16, 0)
+    }
+    0
+}
+
+@target(os = "macos")
+fn rt_os_readdir_posix(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_impl(path_ptr, path_len, out_slice_hdr)
+}
+
+@target(os = "linux")
+fn rt_os_readdir_posix(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_impl(path_ptr, path_len, out_slice_hdr)
+}
+
+@target(os = "macos")
+fn rt_os_readdir_impl(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_core(path_ptr, path_len, out_slice_hdr)
+}
+
+@target(os = "linux")
+fn rt_os_readdir_impl(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    rt_os_readdir_core(path_ptr, path_len, out_slice_hdr)
+}
+
+// Each entry in `out_slice_hdr` is 24 bytes: `{ name_ptr (8B), name_len (8B), is_dir (8B) }`.
+@target(os = "macos")
+fn rt_os_readdir_core(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    if out_slice_hdr == 0 { return -1 }
+    rt_write_i64(out_slice_hdr, 0, 0)
+    rt_write_i64(out_slice_hdr, 8, 0)
+    rt_write_i64(out_slice_hdr, 16, 0)
+    let cpath = rt_sys_cstr_dup(path_ptr, path_len)
+    let dir = unsafe { opendir(cpath as Ptr[UInt8]) }
+    rt_free_raw(cpath)
+    if (dir as Int) == 0 { return -1 }
+    let offs = rt_dirent_offsets()
+    let dt_off = (offs >> 8) & 255
+    let dn_off = offs & 255
+    var cap = 32
+    var cnt = 0
+    var buf = rt_alloc_zero(cap.wrapping_mul(24))
+    while true {
+        let ent = unsafe { readdir(dir) } as Int
+        if ent == 0 { break }
+        let nptr = ent.wrapping_add(dn_off)
+        let nlen = rt_sys_cstr_len(nptr)
+        let b0 = if nlen >= 1 { rt_read_u8(nptr, 0) } else { 0 }
+        let b1 = if nlen >= 2 { rt_read_u8(nptr, 1) } else { 0 }
+        if (nlen == 1 && b0 == 46) || (nlen == 2 && b0 == 46 && b1 == 46) {
+            continue
+        }
+        let dt = rt_read_u8(ent, dt_off)
+        let is_dir = if dt == 4 { 1 } else { 0 } // DT_DIR == 4 on macOS & Linux
+        if cnt >= cap {
+            let ncap = cap.wrapping_mul(2)
+            let nbuf = rt_alloc_zero(ncap.wrapping_mul(24))
+            discard rt_copy_bytes(nbuf, buf, cnt.wrapping_mul(24))
+            rt_free_raw(buf)
+            buf = nbuf
+            cap = ncap
+        }
+        let ndup = rt_alloc_uninit(nlen.wrapping_add(1))
+        discard rt_copy_bytes(ndup, nptr, nlen)
+        rt_write_u8(ndup, nlen, 0)
+        let eoff = cnt.wrapping_mul(24)
+        rt_write_i64(buf, eoff, ndup)
+        rt_write_i64(buf, eoff.wrapping_add(8), nlen)
+        rt_write_i64(buf, eoff.wrapping_add(16), is_dir)
+        cnt = cnt.wrapping_add(1)
+    }
+    unsafe { discard closedir(dir) }
+    rt_write_i64(out_slice_hdr, 0, buf)
+    rt_write_i64(out_slice_hdr, 8, cnt)
+    rt_write_i64(out_slice_hdr, 16, cap)
+    0
+}
+
+@target(os = "linux")
+fn rt_os_readdir_core(path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    if out_slice_hdr == 0 { return -1 }
+    rt_write_i64(out_slice_hdr, 0, 0)
+    rt_write_i64(out_slice_hdr, 8, 0)
+    rt_write_i64(out_slice_hdr, 16, 0)
+    let cpath = rt_sys_cstr_dup(path_ptr, path_len)
+    let dir = unsafe { opendir(cpath as Ptr[UInt8]) }
+    rt_free_raw(cpath)
+    if (dir as Int) == 0 { return -1 }
+    let offs = rt_dirent_offsets()
+    let dt_off = (offs >> 8) & 255
+    let dn_off = offs & 255
+    var cap = 32
+    var cnt = 0
+    var buf = rt_alloc_zero(cap.wrapping_mul(24))
+    while true {
+        let ent = unsafe { readdir(dir) } as Int
+        if ent == 0 { break }
+        let nptr = ent.wrapping_add(dn_off)
+        let nlen = rt_sys_cstr_len(nptr)
+        let b0 = if nlen >= 1 { rt_read_u8(nptr, 0) } else { 0 }
+        let b1 = if nlen >= 2 { rt_read_u8(nptr, 1) } else { 0 }
+        if (nlen == 1 && b0 == 46) || (nlen == 2 && b0 == 46 && b1 == 46) {
+            continue
+        }
+        let dt = rt_read_u8(ent, dt_off)
+        let is_dir = if dt == 4 { 1 } else { 0 }
+        if cnt >= cap {
+            let ncap = cap.wrapping_mul(2)
+            let nbuf = rt_alloc_zero(ncap.wrapping_mul(24))
+            discard rt_copy_bytes(nbuf, buf, cnt.wrapping_mul(24))
+            rt_free_raw(buf)
+            buf = nbuf
+            cap = ncap
+        }
+        let ndup = rt_alloc_uninit(nlen.wrapping_add(1))
+        discard rt_copy_bytes(ndup, nptr, nlen)
+        rt_write_u8(ndup, nlen, 0)
+        let eoff = cnt.wrapping_mul(24)
+        rt_write_i64(buf, eoff, ndup)
+        rt_write_i64(buf, eoff.wrapping_add(8), nlen)
+        rt_write_i64(buf, eoff.wrapping_add(16), is_dir)
+        cnt = cnt.wrapping_add(1)
+    }
+    unsafe { discard closedir(dir) }
+    rt_write_i64(out_slice_hdr, 0, buf)
+    rt_write_i64(out_slice_hdr, 8, cnt)
+    rt_write_i64(out_slice_hdr, 16, cap)
+    0
+}
+
+// =========================================================================
+// 3. `syscall.{Getpagesize, Mmap, Mprotect}` & `debug.SetPanicOnFault`
+// =========================================================================
+@target(os = "macos")
+pub fn rt_sys_getpagesize() Int {
+    unsafe { getpagesize() as Int }
+}
+
+@target(os = "linux")
+pub fn rt_sys_getpagesize() Int {
+    unsafe { getpagesize() as Int }
+}
+
+@target(os = "windows")
+pub fn rt_sys_getpagesize() Int {
+    4096
+}
+
+@target(os = "macos")
+pub fn rt_sys_mmap(args_ptr Int, out_slice_hdr Int) Int {
+    if args_ptr == 0 || out_slice_hdr == 0 { return -1 }
+    let fd = rt_read_i64(args_ptr, 0)
+    let off = rt_read_i64(args_ptr, 8)
+    let length = rt_read_i64(args_ptr, 16)
+    let prot = rt_read_i64(args_ptr, 24)
+    let flags = rt_read_i64(args_ptr, 32)
+    let p = unsafe { mmap(0, length as USize, prot as Int32, flags as Int32, fd as Int32, off) }
+    if p == -1 {
+        rt_write_i64(out_slice_hdr, 0, 0)
+        rt_write_i64(out_slice_hdr, 8, 0)
+        rt_write_i64(out_slice_hdr, 16, 0)
+        return -1
+    }
+    rt_write_i64(out_slice_hdr, 0, p)
+    rt_write_i64(out_slice_hdr, 8, length)
+    rt_write_i64(out_slice_hdr, 16, length)
+    0
+}
+
+@target(os = "linux")
+pub fn rt_sys_mmap(args_ptr Int, out_slice_hdr Int) Int {
+    if args_ptr == 0 || out_slice_hdr == 0 { return -1 }
+    let fd = rt_read_i64(args_ptr, 0)
+    let off = rt_read_i64(args_ptr, 8)
+    let length = rt_read_i64(args_ptr, 16)
+    let prot = rt_read_i64(args_ptr, 24)
+    let flags = rt_read_i64(args_ptr, 32)
+    let p = unsafe { mmap(0, length as USize, prot as Int32, flags as Int32, fd as Int32, off) }
+    if p == -1 {
+        rt_write_i64(out_slice_hdr, 0, 0)
+        rt_write_i64(out_slice_hdr, 8, 0)
+        rt_write_i64(out_slice_hdr, 16, 0)
+        return -1
+    }
+    rt_write_i64(out_slice_hdr, 0, p)
+    rt_write_i64(out_slice_hdr, 8, length)
+    rt_write_i64(out_slice_hdr, 16, length)
+    0
+}
+
+@target(os = "windows")
+pub fn rt_sys_mmap(_args_ptr Int, out_slice_hdr Int) Int {
+    if out_slice_hdr != 0 {
+        rt_write_i64(out_slice_hdr, 0, 0)
+        rt_write_i64(out_slice_hdr, 8, 0)
+        rt_write_i64(out_slice_hdr, 16, 0)
+    }
+    -1
+}
+
+@target(os = "macos")
+pub fn rt_sys_mprotect(addr Int, length Int, prot Int) Int {
+    unsafe { mprotect(addr, length as USize, prot as Int32) as Int }
+}
+
+@target(os = "linux")
+pub fn rt_sys_mprotect(addr Int, length Int, prot Int) Int {
+    unsafe { mprotect(addr, length as USize, prot as Int32) as Int }
+}
+
+@target(os = "windows")
+pub fn rt_sys_mprotect(_addr Int, _length Int, _prot Int) Int {
+    -1
+}
+
+@target(os = "macos")
+pub fn rt_set_panic_on_fault(state Int, enabled Int, handler_fn Int) Int {
+    if state == 0 { return 0 }
+    let prev = rt_read_i64(state, RT_OFF_PANIC_FAULT)
+    rt_write_i64(state, RT_OFF_PANIC_FAULT, if enabled != 0 { 1 } else { 0 })
+    // macOS `struct sigaction` (16B): off 0 = sa_handler (8B), off 8 = sa_mask (4B), off 12 = sa_flags (4B)
+    // SA_NODEFER = 0x0010, SIGBUS = 10, SIGSEGV = 11
+    let sa = rt_alloc_zero(32)
+    let h = if enabled != 0 { handler_fn } else { 0 }
+    rt_write_i64(sa, 0, h)
+    rt_write_u8(sa, 12, 16) // SA_NODEFER = 0x0010
+    unsafe {
+        discard sigaction(11i32, sa as Ptr[UInt8], 0 as MutPtr[UInt8])
+        discard sigaction(10i32, sa as Ptr[UInt8], 0 as MutPtr[UInt8])
+    }
+    rt_free_raw(sa)
+    prev
+}
+
+@target(os = "linux")
+pub fn rt_set_panic_on_fault(state Int, enabled Int, handler_fn Int) Int {
+    if state == 0 { return 0 }
+    let prev = rt_read_i64(state, RT_OFF_PANIC_FAULT)
+    rt_write_i64(state, RT_OFF_PANIC_FAULT, if enabled != 0 { 1 } else { 0 })
+    // Linux glibc `struct sigaction` (152B on x86_64 & aarch64):
+    //   off 0 = sa_handler (8B), off 8..135 = sa_mask (128B), off 136 = sa_flags (4B)
+    // SA_NODEFER = 0x40000000 (byte 139 = 0x40), SIGBUS = 7, SIGSEGV = 11
+    let sa = rt_alloc_zero(160)
+    let h = if enabled != 0 { handler_fn } else { 0 }
+    rt_write_i64(sa, 0, h)
+    rt_write_u8(sa, 139, 64)
+    unsafe {
+        discard sigaction(11i32, sa as Ptr[UInt8], 0 as MutPtr[UInt8])
+        discard sigaction(7i32, sa as Ptr[UInt8], 0 as MutPtr[UInt8])
+    }
+    rt_free_raw(sa)
+    prev
+}
+
+@target(os = "windows")
+pub fn rt_set_panic_on_fault(state Int, enabled Int, _handler_fn Int) Int {
+    if state == 0 { return 0 }
+    let prev = rt_read_i64(state, RT_OFF_PANIC_FAULT)
+    rt_write_i64(state, RT_OFF_PANIC_FAULT, if enabled != 0 { 1 } else { 0 })
+    prev
+}
+
+pub fn rt_panic_fault(state Int) {
+    if state == 0 { return }
+    let msg = rt_alloc_uninit(40)
+    // "runtime error: invalid memory address"
+    rt_write_u8(msg, 0, 114); rt_write_u8(msg, 1, 117); rt_write_u8(msg, 2, 110)
+    rt_write_u8(msg, 3, 116); rt_write_u8(msg, 4, 105); rt_write_u8(msg, 5, 109)
+    rt_write_u8(msg, 6, 101); rt_write_u8(msg, 7, 32);  rt_write_u8(msg, 8, 101)
+    rt_write_u8(msg, 9, 114); rt_write_u8(msg, 10, 114); rt_write_u8(msg, 11, 111)
+    rt_write_u8(msg, 12, 114); rt_write_u8(msg, 13, 58); rt_write_u8(msg, 14, 32)
+    rt_write_u8(msg, 15, 115); rt_write_u8(msg, 16, 101); rt_write_u8(msg, 17, 103)
+    rt_write_u8(msg, 18, 102); rt_write_u8(msg, 19, 97); rt_write_u8(msg, 20, 117)
+    rt_write_u8(msg, 21, 108); rt_write_u8(msg, 22, 116); rt_write_u8(msg, 23, 0)
+    let hdr = rt_alloc_uninit(16)
+    rt_write_i64(hdr, 0, msg)
+    rt_write_i64(hdr, 8, 23)
+    let tag = rt_read_i64(state, RT_OFF_RTERR_TAG)
+    let eff_tag = if tag != 0 { tag } else { 48 }
+    rt_panic_raise(state, eff_tag, hdr)
+}
+
+// =========================================================================
+// 4. Composite / Interface Map Key Deserializer (Exact Inverse of `rt_ser_val_key`)
+// =========================================================================
+fn rt_read_i64_le_buf(buf Int, pos Int, slen Int) Int {
+    if buf == 0 || pos < 0 || pos.wrapping_add(8) > slen { return 0 }
+    var v = 0
+    var i = 0
+    while i < 8 {
+        let b = rt_read_u8(buf, pos.wrapping_add(i)) & 255
+        let sh = i.wrapping_mul(8) & 63
+        v = v | (b << sh)
+        i = i.wrapping_add(1)
+    }
+    v
+}
+
+fn rt_write_scalar_sz(dst Int, sz Int, w Int) {
+    if dst == 0 { return }
+    if sz == 1 {
+        rt_write_u8(dst, 0, w & 255)
+    } else if sz == 2 {
+        rt_write_u8(dst, 0, w & 255)
+        rt_write_u8(dst, 1, (w >> 8) & 255)
+    } else if sz == 4 {
+        rt_write_u8(dst, 0, w & 255)
+        rt_write_u8(dst, 1, (w >> 8) & 255)
+        rt_write_u8(dst, 2, (w >> 16) & 255)
+        rt_write_u8(dst, 3, (w >> 24) & 255)
+    } else {
+        rt_write_i64(dst, 0, w)
+    }
+}
+
+fn rt_deser_val_key(state Int, dp Int, buf Int, pos Int, slen Int, dst Int, depth Int) Int {
+    if dp == 0 || dst == 0 || depth > 8 {
+        let w = rt_read_i64_le_buf(buf, pos, slen)
+        if dst != 0 { rt_write_i64(dst, 0, w) }
+        return pos.wrapping_add(8)
+    }
+    let kind = rt_read_i64(dp, RT_DESC_KIND)
+    let sz = rt_read_i64(dp, RT_DESC_SIZE)
+    if kind == RK_FLOAT64 {
+        let w = rt_read_i64_le_buf(buf, pos, slen)
+        rt_write_i64(dst, 0, w)
+        return pos.wrapping_add(8)
+    }
+    if kind == RK_FLOAT32 {
+        let w = rt_read_i64_le_buf(buf, pos, slen)
+        rt_write_scalar_sz(dst, 4, w)
+        return pos.wrapping_add(8)
+    }
+    if kind == RK_STRING {
+        let n = rt_read_i64_le_buf(buf, pos, slen)
+        let p1 = pos.wrapping_add(8)
+        if n > 0 && p1.wrapping_add(n) <= slen {
+            let sbuf = rt_gc_alloc(state, n.wrapping_add(1), 0, 1)
+            discard rt_copy_bytes(sbuf, buf.wrapping_add(p1), n)
+            rt_write_u8(sbuf, n, 0)
+            rt_write_i64(dst, 0, sbuf)
+            rt_write_i64(dst, 8, n)
+            return p1.wrapping_add(n)
+        }
+        rt_write_i64(dst, 0, 0)
+        rt_write_i64(dst, 8, 0)
+        return p1
+    }
+    if kind == RK_INTERFACE {
+        let itag = rt_read_i64_le_buf(buf, pos, slen)
+        let p1 = pos.wrapping_add(8)
+        rt_write_i64(dst, 0, itag)
+        if itag == 0 {
+            rt_write_i64(dst, 8, 0)
+            return p1
+        }
+        let idp = rt_rtti_lookup(state, itag)
+        let ik = if idp != 0 { rt_read_i64(idp, RT_DESC_KIND) } else { 0 }
+        let isz = if idp != 0 { rt_read_i64(idp, RT_DESC_SIZE) } else { 8 }
+        if ik == RK_STRING || ik == RK_STRUCT || ik == RK_ARRAY || ik == RK_COMPLEX64 || ik == RK_COMPLEX128
+            || ik == RK_INTERFACE {
+            let box_p = rt_gc_alloc(state, if isz > 8 { isz } else { 8 }, -1, 0)
+            let p2 = rt_deser_val_key(state, idp, buf, p1, slen, box_p, depth.wrapping_add(1))
+            rt_write_i64(dst, 8, box_p)
+            return p2
+        }
+        let w = rt_read_i64_le_buf(buf, p1, slen)
+        rt_write_i64(dst, 8, w)
+        return p1.wrapping_add(8)
+    }
+    if kind == RK_STRUCT {
+        let nf = rt_read_i64(dp, RT_DESC_NFIELDS)
+        let fbase = rtti_blob_addr(state, rt_read_i64(dp, RT_DESC_FIELDS))
+        if fbase == 0 || nf <= 0 {
+            if pos.wrapping_add(sz) <= slen {
+                discard rt_copy_bytes(dst, buf.wrapping_add(pos), sz)
+            }
+            return pos.wrapping_add(sz)
+        }
+        var p = pos
+        var fi = 0
+        while fi < nf {
+            let fp = fbase.wrapping_add(fi.wrapping_mul(RT_FLD_BYTES))
+            let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+            let fdp = rt_rtti_lookup(state, rt_read_i64(fp, RT_FLD_TYPE_TAG))
+            p = rt_deser_val_key(state, fdp, buf, p, slen, dst.wrapping_add(foff), depth.wrapping_add(1))
+            fi = fi.wrapping_add(1)
+        }
+        return p
+    }
+    if kind == RK_ARRAY {
+        let alen = rt_read_i64(dp, RT_DESC_ARR_LEN)
+        let edp = rt_rtti_lookup(state, rt_read_i64(dp, RT_DESC_ELEM_TAG))
+        if edp == 0 || alen <= 0 {
+            if pos.wrapping_add(sz) <= slen {
+                discard rt_copy_bytes(dst, buf.wrapping_add(pos), sz)
+            }
+            return pos.wrapping_add(sz)
+        }
+        let esz = rt_read_i64(edp, RT_DESC_SIZE)
+        let eff = if esz > 0 { esz } else { 1 }
+        var p = pos
+        var ai = 0
+        while ai < alen {
+            p = rt_deser_val_key(
+                state,
+                edp,
+                buf,
+                p,
+                slen,
+                dst.wrapping_add(ai.wrapping_mul(eff)),
+                depth.wrapping_add(1)
+            )
+            ai = ai.wrapping_add(1)
+        }
+        return p
+    }
+    if kind == RK_COMPLEX128 {
+        let re = rt_read_i64_le_buf(buf, pos, slen)
+        let im = rt_read_i64_le_buf(buf, pos.wrapping_add(8), slen)
+        rt_write_i64(dst, 0, re)
+        rt_write_i64(dst, 8, im)
+        return pos.wrapping_add(16)
+    }
+    if kind == RK_COMPLEX64 {
+        let re = rt_read_i64_le_buf(buf, pos, slen)
+        let im = rt_read_i64_le_buf(buf, pos.wrapping_add(8), slen)
+        rt_write_scalar_sz(dst, 4, re)
+        rt_write_scalar_sz(dst.wrapping_add(4), 4, im)
+        return pos.wrapping_add(16)
+    }
+    let w = rt_read_i64_le_buf(buf, pos, slen)
+    rt_write_scalar_sz(dst, sz, w)
+    pos.wrapping_add(8)
+}
+
+pub fn rt_rtti_key_deserialize(state Int, ktag Int, ser_hdr Int, out_raw Int) {
+    if out_raw == 0 || ser_hdr == 0 { return }
+    let buf = rt_read_i64(ser_hdr, 0)
+    let slen = rt_read_i64(ser_hdr, 8)
+    let dp = if state != 0 { rt_rtti_lookup(state, ktag) } else { 0 }
+    if dp != 0 {
+        let sz = rt_read_i64(dp, RT_DESC_SIZE)
+        if sz > 0 { rt_zero_bytes(out_raw, sz) }
+    }
+    discard rt_deser_val_key(state, dp, buf, 0, slen, out_raw, 0)
+}
