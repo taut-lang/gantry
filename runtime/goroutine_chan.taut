@@ -99,11 +99,16 @@ pub const RT_OFF_RTTI_TABLE_PTR   Int = 201008 // 8B
 pub const RT_OFF_RTTI_COUNT       Int = 201016 // 8B
 pub const RT_OFF_KSM0_PTR         Int = 201024 // 8B
 pub const RT_OFF_KSM0_LEN         Int = 201032 // 8B
+pub const RT_OFF_RTTI_CACHE_PTR   Int = 201040 // 8B -> 64 * 16B direct-mapped RTTI tag->desc cache
+pub const RT_OFF_JSON_SCRATCH     Int = 201056 // 256B single-threaded reusable json jb/jp scratch
+pub const RT_OFF_RTTI_METH_PTR    Int = 201312 // 8B -> dynamic array of 64B RttiMethod entries
+pub const RT_OFF_RTTI_METH_LEN    Int = 201320 // 8B
+pub const RT_OFF_RTTI_METH_CAP    Int = 201328 // 8B
 
 pub const SYNC_STRIPE_COUNT  Int = 64
 pub const SYNC_STRIPE_STRIDE Int = 192 // 96B mutex + 96B condvar
 
-// Channel object offsets (total 384 bytes)
+// Channel object offsets (total 408 bytes)
 const CH_OFF_MTX       Int = 0   // 96B
 const CH_OFF_COND_SND  Int = 96  // 96B
 const CH_OFF_COND_RCV  Int = 192 // 96B
@@ -117,7 +122,10 @@ const CH_OFF_BUF_PTR   Int = 336
 const CH_OFF_UNBUF_ST  Int = 344 // 0=idle, 1=sender waiting with item, 2=receiver took item
 const CH_OFF_UNBUF_RCV Int = 352 // count of receivers waiting in unbuffered recv
 const CH_OFF_RT_STATE  Int = 360 // back-pointer to `@plumb_rt_state`
-const CH_STRUCT_BYTES  Int = 384
+const CH_OFF_WAIT_SND  Int = 368 // count of senders currently blocked on CH_OFF_COND_SND
+const CH_OFF_WAIT_RCV  Int = 376 // count of receivers currently blocked on CH_OFF_COND_RCV
+const CH_OFF_SEL_WAIT  Int = 384 // count of blocking `select` statements watching this channel
+const CH_STRUCT_BYTES  Int = 408
 
 // SelectCase struct offsets (32 bytes each)
 const SC_OFF_DIR     Int = 0  // 0=recv, 1=send
@@ -488,10 +496,15 @@ pub fn rt_chan_close(ch Int) {
         rt_panic_raise(st, 3, 1)
     }
     rt_write_i64(ch, CH_OFF_CLOSED, 1)
-    rt_os_cond_broadcast(cs)
-    rt_os_cond_broadcast(cr)
+    let ws = rt_read_i64(ch, CH_OFF_WAIT_SND)
+    let wr = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+    let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+    if ws > 0 { rt_os_cond_broadcast(cs) }
+    if wr > 0 { rt_os_cond_broadcast(cr) }
     rt_os_mutex_unlock(mtx)
-    rt_select_notify(st)
+    if sw > 0 && kernels.chan_needs_wake(sw) {
+        rt_select_notify(st)
+    }
 }
 
 pub fn rt_chan_send(ch Int, val_ptr Int) {
@@ -510,7 +523,10 @@ pub fn rt_chan_send(ch Int, val_ptr Int) {
     rt_os_mutex_lock(mtx)
     if cap > 0 {
         while rt_read_i64(ch, CH_OFF_COUNT) >= cap && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            rt_write_i64(ch, CH_OFF_WAIT_SND, rt_read_i64(ch, CH_OFF_WAIT_SND).wrapping_add(1))
             rt_os_cond_wait(cs, mtx)
+            let ws0 = rt_read_i64(ch, CH_OFF_WAIT_SND)
+            if ws0 > 0 { rt_write_i64(ch, CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
         }
         if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
             rt_os_mutex_unlock(mtx)
@@ -518,37 +534,56 @@ pub fn rt_chan_send(ch Int, val_ptr Int) {
         }
         let tail = rt_read_i64(ch, CH_OFF_TAIL)
         let dst = buf.wrapping_add(tail.wrapping_mul(esz))
-        discard rt_copy_bytes(dst, val_ptr, esz)
+        if esz == 8 {
+            rt_write_i64(dst, 0, rt_read_i64(val_ptr, 0))
+        } else {
+            discard rt_copy_bytes(dst, val_ptr, esz)
+        }
         let nxt = tail.wrapping_add(1)
         let ntail = if nxt >= cap { 0 } else { nxt }
         rt_write_i64(ch, CH_OFF_TAIL, ntail)
         rt_write_i64(ch, CH_OFF_COUNT, rt_read_i64(ch, CH_OFF_COUNT).wrapping_add(1))
-        rt_os_cond_broadcast(cr)
+        let wr = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+        let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+        if wr > 0 && kernels.chan_needs_wake(wr) { rt_os_cond_signal(cr) }
         rt_os_mutex_unlock(mtx)
-        rt_select_notify(st)
+        if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
         return
     }
     // Unbuffered synchronous rendezvous (`cap == 0`)
     while rt_read_i64(ch, CH_OFF_UNBUF_ST) != 0 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_write_i64(ch, CH_OFF_WAIT_SND, rt_read_i64(ch, CH_OFF_WAIT_SND).wrapping_add(1))
         rt_os_cond_wait(cs, mtx)
+        let ws0 = rt_read_i64(ch, CH_OFF_WAIT_SND)
+        if ws0 > 0 { rt_write_i64(ch, CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
     }
     if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
         rt_os_mutex_unlock(mtx)
         rt_panic_raise(st, 3, 1)
     }
-    discard rt_copy_bytes(buf, val_ptr, esz)
+    if esz == 8 {
+        rt_write_i64(buf, 0, rt_read_i64(val_ptr, 0))
+    } else {
+        discard rt_copy_bytes(buf, val_ptr, esz)
+    }
     rt_write_i64(ch, CH_OFF_UNBUF_ST, 1)
-    rt_os_cond_broadcast(cr)
-    rt_os_mutex_unlock(mtx)
-    rt_select_notify(st)
-
-    rt_os_mutex_lock(mtx)
+    let wr1 = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+    let sw1 = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+    if wr1 > 0 { rt_os_cond_broadcast(cr) }
+    if sw1 > 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        rt_os_mutex_lock(mtx)
+    }
     while rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_write_i64(ch, CH_OFF_WAIT_SND, rt_read_i64(ch, CH_OFF_WAIT_SND).wrapping_add(1))
         rt_os_cond_wait(cs, mtx)
+        let ws1 = rt_read_i64(ch, CH_OFF_WAIT_SND)
+        if ws1 > 0 { rt_write_i64(ch, CH_OFF_WAIT_SND, ws1.wrapping_sub(1)) }
     }
     let fst = rt_read_i64(ch, CH_OFF_UNBUF_ST)
     rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
-    rt_os_cond_broadcast(cs)
+    if rt_read_i64(ch, CH_OFF_WAIT_SND) > 0 { rt_os_cond_broadcast(cs) }
     rt_os_mutex_unlock(mtx)
     if fst != 2 {
         rt_panic_raise(st, 3, 1)
@@ -570,22 +605,31 @@ pub fn rt_chan_recv(ch Int, out_ptr Int) Int {
     rt_os_mutex_lock(mtx)
     if cap > 0 {
         while rt_read_i64(ch, CH_OFF_COUNT) == 0 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            rt_write_i64(ch, CH_OFF_WAIT_RCV, rt_read_i64(ch, CH_OFF_WAIT_RCV).wrapping_add(1))
             rt_os_cond_wait(cr, mtx)
+            let wr0 = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+            if wr0 > 0 { rt_write_i64(ch, CH_OFF_WAIT_RCV, wr0.wrapping_sub(1)) }
         }
         let cnt = rt_read_i64(ch, CH_OFF_COUNT)
         if cnt > 0 {
             let head = rt_read_i64(ch, CH_OFF_HEAD)
             let src = buf.wrapping_add(head.wrapping_mul(esz))
             if out_ptr != 0 {
-                discard rt_copy_bytes(out_ptr, src, esz)
+                if esz == 8 {
+                    rt_write_i64(out_ptr, 0, rt_read_i64(src, 0))
+                } else {
+                    discard rt_copy_bytes(out_ptr, src, esz)
+                }
             }
             let nxt = head.wrapping_add(1)
             let nhead = if nxt >= cap { 0 } else { nxt }
             rt_write_i64(ch, CH_OFF_HEAD, nhead)
             rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
-            rt_os_cond_broadcast(cs)
+            let ws = rt_read_i64(ch, CH_OFF_WAIT_SND)
+            let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+            if ws > 0 && kernels.chan_needs_wake(ws) { rt_os_cond_signal(cs) }
             rt_os_mutex_unlock(mtx)
-            rt_select_notify(st)
+            if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
             return 1
         }
         // Channel closed & drained -> zero value, ok = 0
@@ -595,12 +639,17 @@ pub fn rt_chan_recv(ch Int, out_ptr Int) Int {
     }
     // Unbuffered synchronous rendezvous (`cap == 0`)
     rt_write_i64(ch, CH_OFF_UNBUF_RCV, rt_read_i64(ch, CH_OFF_UNBUF_RCV).wrapping_add(1))
-    rt_os_mutex_unlock(mtx)
-    rt_select_notify(st)
-
-    rt_os_mutex_lock(mtx)
+    let sw0 = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+    if sw0 > 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        rt_os_mutex_lock(mtx)
+    }
     while rt_read_i64(ch, CH_OFF_UNBUF_ST) != 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_write_i64(ch, CH_OFF_WAIT_RCV, rt_read_i64(ch, CH_OFF_WAIT_RCV).wrapping_add(1))
         rt_os_cond_wait(cr, mtx)
+        let wr1 = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+        if wr1 > 0 { rt_write_i64(ch, CH_OFF_WAIT_RCV, wr1.wrapping_sub(1)) }
     }
     let wr = rt_read_i64(ch, CH_OFF_UNBUF_RCV)
     if wr > 0 {
@@ -608,12 +657,17 @@ pub fn rt_chan_recv(ch Int, out_ptr Int) Int {
     }
     if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 {
         if out_ptr != 0 {
-            discard rt_copy_bytes(out_ptr, buf, esz)
+            if esz == 8 {
+                rt_write_i64(out_ptr, 0, rt_read_i64(buf, 0))
+            } else {
+                discard rt_copy_bytes(out_ptr, buf, esz)
+            }
         }
         rt_write_i64(ch, CH_OFF_UNBUF_ST, 2)
-        rt_os_cond_broadcast(cs)
+        if rt_read_i64(ch, CH_OFF_WAIT_SND) > 0 { rt_os_cond_broadcast(cs) }
+        let sw2 = rt_read_i64(ch, CH_OFF_SEL_WAIT)
         rt_os_mutex_unlock(mtx)
-        rt_select_notify(st)
+        if sw2 > 0 { rt_select_notify(st) }
         return 1
     }
     rt_zero_bytes(out_ptr, esz)
@@ -621,9 +675,98 @@ pub fn rt_chan_recv(ch Int, out_ptr Int) Int {
     0
 }
 
+pub fn rt_chan_send_i64(ch Int, val Int) {
+    if ch == 0 {
+        while true { rt_time_sleep_ns(10000000) }
+    }
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    if cap <= 0 {
+        let tmp = rt_alloc_uninit(8)
+        rt_write_i64(tmp, 0, val)
+        rt_chan_send(ch, tmp)
+        rt_free_raw(tmp)
+        return
+    }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(ch, CH_OFF_COUNT) >= cap && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_write_i64(ch, CH_OFF_WAIT_SND, rt_read_i64(ch, CH_OFF_WAIT_SND).wrapping_add(1))
+        rt_os_cond_wait(cs, mtx)
+        let ws0 = rt_read_i64(ch, CH_OFF_WAIT_SND)
+        if ws0 > 0 { rt_write_i64(ch, CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_panic_raise(st, 3, 1)
+    }
+    let tail = rt_read_i64(ch, CH_OFF_TAIL)
+    rt_write_i64(buf, tail.wrapping_mul(8), val)
+    let nxt = tail.wrapping_add(1)
+    rt_write_i64(ch, CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
+    rt_write_i64(ch, CH_OFF_COUNT, rt_read_i64(ch, CH_OFF_COUNT).wrapping_add(1))
+    let wr = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+    let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+    if wr > 0 && kernels.chan_needs_wake(wr) { rt_os_cond_signal(cr) }
+    rt_os_mutex_unlock(mtx)
+    if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
+}
+
+pub fn rt_chan_recv_i64(ch Int, ok_ptr Int) Int {
+    if ch == 0 {
+        while true { rt_time_sleep_ns(10000000) }
+    }
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    if cap <= 0 {
+        let tmp = rt_alloc_zero(8)
+        let ok = rt_chan_recv(ch, tmp)
+        let v = rt_read_i64(tmp, 0)
+        rt_free_raw(tmp)
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, ok) }
+        return v
+    }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(ch, CH_OFF_COUNT) == 0 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_write_i64(ch, CH_OFF_WAIT_RCV, rt_read_i64(ch, CH_OFF_WAIT_RCV).wrapping_add(1))
+        rt_os_cond_wait(cr, mtx)
+        let wr0 = rt_read_i64(ch, CH_OFF_WAIT_RCV)
+        if wr0 > 0 { rt_write_i64(ch, CH_OFF_WAIT_RCV, wr0.wrapping_sub(1)) }
+    }
+    let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+    if cnt > 0 {
+        let head = rt_read_i64(ch, CH_OFF_HEAD)
+        let v = rt_read_i64(buf, head.wrapping_mul(8))
+        let nxt = head.wrapping_add(1)
+        rt_write_i64(ch, CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
+        rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+        let ws = rt_read_i64(ch, CH_OFF_WAIT_SND)
+        let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+        if ws > 0 && kernels.chan_needs_wake(ws) { rt_os_cond_signal(cs) }
+        rt_os_mutex_unlock(mtx)
+        if sw > 0 && kernels.chan_needs_wake(sw) { rt_select_notify(st) }
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+        return v
+    }
+    rt_os_mutex_unlock(mtx)
+    if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+    0
+}
+
 fn rt_zero_bytes(dst Int, n Int) {
     if dst == 0 || n <= 0 { return }
     var i = 0
+    while i.wrapping_add(8) <= n {
+        rt_write_i64(dst, i, 0)
+        i = i.wrapping_add(8)
+    }
     while i < n {
         rt_write_u8(dst, i, 0)
         i = i.wrapping_add(1)
@@ -675,7 +818,10 @@ pub fn rt_chan_try_send(ch Int, val_ptr Int) Int {
                 rt_os_mutex_unlock(mtx)
                 return 0
             }
+            rt_write_i64(ch, CH_OFF_WAIT_SND, rt_read_i64(ch, CH_OFF_WAIT_SND).wrapping_add(1))
             rt_os_cond_wait(cs, mtx)
+            let ws_tr = rt_read_i64(ch, CH_OFF_WAIT_SND)
+            if ws_tr > 0 { rt_write_i64(ch, CH_OFF_WAIT_SND, ws_tr.wrapping_sub(1)) }
         }
         let handoff_ok = rt_read_i64(ch, CH_OFF_UNBUF_ST) == 2
         rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
@@ -750,16 +896,23 @@ fn rt_select_unbuf_reg(state Int, cases_ptr Int, n_cases Int, delta Int) {
         let cp = cases_ptr.wrapping_add(i.wrapping_mul(SC_STRIDE))
         let dir = rt_read_i64(cp, SC_OFF_DIR)
         let ch = rt_read_i64(cp, SC_OFF_CH)
-        if dir == 0 && ch != 0 && rt_read_i64(ch, CH_OFF_CAP) == 0 {
+        if ch != 0 {
             let mtx = ch.wrapping_add(CH_OFF_MTX)
             let cs = ch.wrapping_add(CH_OFF_COND_SND)
             rt_os_mutex_lock(mtx)
-            let cur = rt_read_i64(ch, CH_OFF_UNBUF_RCV)
-            let nxt = cur.wrapping_add(delta)
-            rt_write_i64(ch, CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
-            rt_os_cond_broadcast(cs)
+            let sw = rt_read_i64(ch, CH_OFF_SEL_WAIT)
+            let nsw = sw.wrapping_add(delta)
+            rt_write_i64(ch, CH_OFF_SEL_WAIT, if nsw < 0 { 0 } else { nsw })
+            var woke_unbuf = false
+            if dir == 0 && rt_read_i64(ch, CH_OFF_CAP) == 0 {
+                let cur = rt_read_i64(ch, CH_OFF_UNBUF_RCV)
+                let nxt = cur.wrapping_add(delta)
+                rt_write_i64(ch, CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
+                rt_os_cond_broadcast(cs)
+                woke_unbuf = true
+            }
             rt_os_mutex_unlock(mtx)
-            if delta > 0 {
+            if delta > 0 && woke_unbuf {
                 rt_select_notify(state)
             }
         }

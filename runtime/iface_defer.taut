@@ -49,6 +49,14 @@ pub const RT_OFF_CB_DEPTH      Int = 4152
 pub const RT_OFF_ITAB_ROWS     Int = 4160
 pub const RT_ITAB_MAX_ROWS     Int = 8192
 
+// Nested panic stack + Go call-depth matching (inside 256 KB `@plumb_rt_state`)
+pub const RT_OFF_PSTACK_DEPTH  Int = 201344 // 0..=32 active nested panics
+pub const RT_OFF_CALL_DEPTH    Int = 201352 // current Go call depth (0 if recover-tracking inactive)
+pub const RT_OFF_PSTACK_DATA   Int = 201360 // 32 * 32B = 1024B: { type_id, data, owner_depth, target_depth }
+pub const RT_OFF_RTERR_TAG     Int = 202384 // registered `runtime.errorString` type_id_tag
+pub const RT_OFF_NAN_NONCE     Int = 202392 // monotonic nonce for distinct `NaN` map keys
+pub const RT_PSTACK_MAX        Int = 32
+
 // =========================================================================
 // 4. Lightweight Foreign-Call & C-Callback Boundary Guards (Zero-Alloc)
 // =========================================================================
@@ -102,15 +110,46 @@ pub fn rt_panic_pop_jmp(state Int) {
     }
 }
 
-pub fn rt_panic_raise(state Int, type_id Int, data Int) {
-    if state != 0 {
+pub fn rt_set_rterr_tag(state Int, tag Int) {
+    if state == 0 { return }
+    rt_write_i64(state, RT_OFF_RTERR_TAG, tag)
+}
+
+pub fn rt_call_enter(state Int) Int {
+    if state == 0 { return 0 }
+    let nd = rt_read_i64(state, RT_OFF_CALL_DEPTH).wrapping_add(1)
+    rt_write_i64(state, RT_OFF_CALL_DEPTH, nd)
+    nd
+}
+
+pub fn rt_call_leave(state Int) {
+    if state == 0 { return }
+    let d = rt_read_i64(state, RT_OFF_CALL_DEPTH)
+    if d > 0 {
+        rt_write_i64(state, RT_OFF_CALL_DEPTH, d.wrapping_sub(1))
+    }
+}
+
+fn rt_panic_sync_legacy_top(state Int) {
+    let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+    if pd > 0 {
+        let off = RT_OFF_PSTACK_DATA.wrapping_add(pd.wrapping_sub(1).wrapping_mul(32))
         rt_write_i64(state, RT_OFF_PANIC_ACTIVE, 1)
-        rt_write_i64(state, RT_OFF_PANIC_TYPE, type_id)
-        rt_write_i64(state, RT_OFF_PANIC_DATA, data)
+        rt_write_i64(state, RT_OFF_PANIC_TYPE, rt_read_i64(state, off))
+        rt_write_i64(state, RT_OFF_PANIC_DATA, rt_read_i64(state, off.wrapping_add(8)))
+    } else {
+        rt_write_i64(state, RT_OFF_PANIC_ACTIVE, 0)
+        rt_write_i64(state, RT_OFF_PANIC_TYPE, 0)
+        rt_write_i64(state, RT_OFF_PANIC_DATA, 0)
+    }
+}
+
+fn rt_panic_unwind_or_die(state Int) {
+    if state != 0 {
         let d = rt_read_i64(state, RT_OFF_JMP_DEPTH)
         if d > 0 && d <= 64 {
-            let jb = rt_read_i64(state, RT_OFF_JMP_PTRS.wrapping_add((d - 1).wrapping_mul(8)))
-            rt_write_i64(state, RT_OFF_JMP_DEPTH, d - 1)
+            let jb = rt_read_i64(state, RT_OFF_JMP_PTRS.wrapping_add(d.wrapping_sub(1).wrapping_mul(8)))
+            rt_write_i64(state, RT_OFF_JMP_DEPTH, d.wrapping_sub(1))
             if jb != 0 {
                 rt_os_longjmp(jb as MutPtr[UInt8], 1i32)
             }
@@ -128,22 +167,97 @@ pub fn rt_panic_raise(state Int, type_id Int, data Int) {
     unsafe { exit(2i32) }
 }
 
-/// If a panic is active, clears panic state, writes `{type_id, data}` into `out_iface` (16B),
-/// and returns 1. Otherwise zeroes `out_iface` and returns 0.
+pub fn rt_panic_raise(state Int, type_id Int, data Int) {
+    if state != 0 {
+        let cdepth = rt_read_i64(state, RT_OFF_CALL_DEPTH)
+        let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+        let slot = if pd >= 0 && pd < RT_PSTACK_MAX { pd } else { RT_PSTACK_MAX - 1 }
+        let off = RT_OFF_PSTACK_DATA.wrapping_add(slot.wrapping_mul(32))
+        rt_write_i64(state, off, type_id)
+        rt_write_i64(state, off.wrapping_add(8), data)
+        rt_write_i64(state, off.wrapping_add(16), cdepth)
+        // If call-depth tracking is inactive (`cdepth == 0`), keep `target_depth == 0` for legacy compat
+        rt_write_i64(state, off.wrapping_add(24), if cdepth == 0 { 0 } else { -1 })
+        if pd < RT_PSTACK_MAX {
+            rt_write_i64(state, RT_OFF_PSTACK_DEPTH, pd.wrapping_add(1))
+        }
+        rt_panic_sync_legacy_top(state)
+    }
+    rt_panic_unwind_or_die(state)
+}
+
+pub fn rt_panic_epilogue_begin(state Int, frame_depth Int, is_unw Int) {
+    if state == 0 { return }
+    if frame_depth > 0 {
+        rt_write_i64(state, RT_OFF_CALL_DEPTH, frame_depth)
+        if is_unw != 0 {
+            let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+            if pd > 0 {
+                let off = RT_OFF_PSTACK_DATA.wrapping_add(pd.wrapping_sub(1).wrapping_mul(32))
+                rt_write_i64(state, off.wrapping_add(16), frame_depth)
+                rt_write_i64(state, off.wrapping_add(24), frame_depth.wrapping_add(1))
+            }
+        }
+    }
+}
+
+pub fn rt_panic_should_reraise(state Int, frame_depth Int, is_unw Int) Int {
+    if state == 0 || is_unw == 0 { return 0 }
+    let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+    if pd <= 0 { return 0 }
+    if frame_depth <= 0 {
+        return 1
+    }
+    let off = RT_OFF_PSTACK_DATA.wrapping_add(pd.wrapping_sub(1).wrapping_mul(32))
+    let owner = rt_read_i64(state, off.wrapping_add(16))
+    if owner == frame_depth { 1 } else { 0 }
+}
+
+pub fn rt_panic_reraise(state Int) {
+    if state != 0 {
+        let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+        if pd > 0 {
+            let off = RT_OFF_PSTACK_DATA.wrapping_add(pd.wrapping_sub(1).wrapping_mul(32))
+            rt_write_i64(state, off.wrapping_add(24), -1)
+        }
+    }
+    rt_panic_unwind_or_die(state)
+}
+
+pub fn rt_panic_raise_rterr(state Int, msg_ptr Int, msg_len Int) {
+    let hdr = rt_gc_alloc(state, 16, -1, 0)
+    rt_write_i64(hdr, 0, msg_ptr)
+    rt_write_i64(hdr, 8, msg_len)
+    let tag = if state != 0 {
+        let t = rt_read_i64(state, RT_OFF_RTERR_TAG)
+        if t != 0 { t } else { 16 }
+    } else {
+        16
+    }
+    rt_panic_raise(state, tag, hdr)
+}
+
+/// If a panic is active AND `call_depth == top.target_depth` (exact Go recover rule!),
+/// pops the top panic, writes `{type_id, data}` into `out_iface` (16B), and returns 1.
+/// Otherwise zeroes `out_iface` and returns 0.
 pub fn rt_panic_recover(state Int, out_iface Int) Int {
     if state == 0 { return 0 }
-    let act = rt_read_i64(state, RT_OFF_PANIC_ACTIVE)
-    if act != 0 {
-        let tid = rt_read_i64(state, RT_OFF_PANIC_TYPE)
-        let dat = rt_read_i64(state, RT_OFF_PANIC_DATA)
-        rt_write_i64(state, RT_OFF_PANIC_ACTIVE, 0)
-        rt_write_i64(state, RT_OFF_PANIC_TYPE, 0)
-        rt_write_i64(state, RT_OFF_PANIC_DATA, 0)
-        if out_iface != 0 {
-            rt_write_i64(out_iface, 0, tid)
-            rt_write_i64(out_iface, 8, dat)
+    let pd = rt_read_i64(state, RT_OFF_PSTACK_DEPTH)
+    if pd > 0 {
+        let off = RT_OFF_PSTACK_DATA.wrapping_add(pd.wrapping_sub(1).wrapping_mul(32))
+        let cdepth = rt_read_i64(state, RT_OFF_CALL_DEPTH)
+        let target = rt_read_i64(state, off.wrapping_add(24))
+        if cdepth == target {
+            let tid = rt_read_i64(state, off)
+            let dat = rt_read_i64(state, off.wrapping_add(8))
+            rt_write_i64(state, RT_OFF_PSTACK_DEPTH, pd.wrapping_sub(1))
+            rt_panic_sync_legacy_top(state)
+            if out_iface != 0 {
+                rt_write_i64(out_iface, 0, tid)
+                rt_write_i64(out_iface, 8, dat)
+            }
+            return 1
         }
-        return 1
     }
     if out_iface != 0 {
         rt_write_i64(out_iface, 0, 0)
@@ -154,7 +268,7 @@ pub fn rt_panic_recover(state Int, out_iface Int) Int {
 
 pub fn rt_panic_is_active(state Int) Int {
     if state == 0 { return 0 }
-    rt_read_i64(state, RT_OFF_PANIC_ACTIVE)
+    if rt_read_i64(state, RT_OFF_PSTACK_DEPTH) > 0 { 1 } else { 0 }
 }
 
 // =========================================================================

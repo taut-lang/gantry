@@ -1,0 +1,170 @@
+// mir/coro.taut — Phase-1 Frontend MIR Stackless Coroutine Analysis & Frame Planning
+//
+// Implements the `MaySuspend` + `TrySync` + `CoroFrame` (`ptrdata` prefix) pipeline on Go-MIR:
+//   1. Bottom-up call-graph fixpoint classifying every `MirFunc` into `Plain` vs `MaySuspend`
+//      (strictly maintaining `Scheduler -> Async* -> Plain*` so leaf/compute functions pay 0% overhead).
+//   2. `TrySync` fast-path recognition for non-blocking channel / mutex ops before frame materialization.
+//   3. Verified 16-byte aligned `CoroFramePlan` sizing via `@verify.checkfree` `kernels.coro_frame_align_size`,
+//      packing live pointer slots ahead of scalar slots (`ptrdata` prefix) for exact GC frame scanning.
+
+import std.collections
+import kernels
+
+pub record CoroFramePlan {
+    fn_name      Text
+    may_suspend  Bool
+    suspend_pts  Int
+    trysync_pts  Int
+    ptr_slots    Int
+    scalar_slots Int
+    frame_bytes  Int
+}
+
+pub record CoroAnalysisReport {
+    plain_fns       Int
+    may_suspend_fns Int
+    trysync_sites   Int
+    plans           List[CoroFramePlan]
+}
+
+pure fn is_suspending_rt_call(sym Text) Bool {
+    sym == "plumb_rt_chan_send"
+        || sym == "plumb_rt_chan_recv"
+        || sym == "plumb_rt_chan_send_i64"
+        || sym == "plumb_rt_chan_recv_i64"
+        || sym == "plumb_rt_select_run"
+        || sym == "plumb_rt_sync_mutex_lock"
+        || sym == "plumb_rt_sync_rw_lock"
+        || sym == "plumb_rt_sync_rw_rlock"
+        || sym == "plumb_rt_sync_wg_wait"
+        || sym == "plumb_rt_sync_cond_wait"
+        || sym == "plumb_rt_time_sleep_ns"
+}
+
+pure fn is_trysync_candidate(sym Text) Bool {
+    sym == "plumb_rt_chan_send"
+        || sym == "plumb_rt_chan_recv"
+        || sym == "plumb_rt_chan_send_i64"
+        || sym == "plumb_rt_chan_recv_i64"
+        || sym == "plumb_rt_sync_mutex_lock"
+}
+
+/// Runs bottom-up `MaySuspend` + `TrySync` + `CoroFrame` layout analysis across a `MirModule`.
+pub pure fn analyze_coro_module(m MirModule) CoroAnalysisReport {
+    let nf = len(m.funcs)
+    var sym_idx = collections.Map[Text, Int].new()
+    var may_susp List[Bool] = []
+    var direct_susp List[Int] = []
+    var direct_trysync List[Int] = []
+    var i = 0
+    while i < nf {
+        let f = m.funcs[i]
+        sym_idx.set(f.name, i)
+        var spts = 0
+        var tpts = 0
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Call {
+                if is_suspending_rt_call(ins.sym_name) {
+                    spts += 1
+                }
+                if is_trysync_candidate(ins.sym_name) {
+                    tpts += 1
+                }
+            }
+            ii += 1
+        }
+        may_susp.push(spts > 0)
+        direct_susp.push(spts)
+        direct_trysync.push(tpts)
+        i += 1
+    }
+
+    // Bottom-up call-graph fixpoint: propagate `MaySuspend` to callers of `MaySuspend` callees
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 16 {
+        changed = false
+        rounds += 1
+        i = 0
+        while i < nf {
+            if !may_susp[i] {
+                let f = m.funcs[i]
+                var ii = 0
+                while ii < len(f.insts) {
+                    let ins = f.insts[ii]
+                    if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                        match sym_idx.get(ins.sym_name) {
+                            Some(ci) if may_susp[ci] => {
+                                may_susp[i] = true
+                                changed = true
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                    ii += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Build 16-byte aligned `CoroFramePlan` (compact `ptrdata` prefix + scalar tail) for `MaySuspend` fns
+    var plain_cnt = 0
+    var susp_cnt = 0
+    var total_ts = 0
+    var plans List[CoroFramePlan] = []
+    i = 0
+    while i < nf {
+        if !may_susp[i] {
+            plain_cnt += 1
+        } else {
+            susp_cnt += 1
+            let f = m.funcs[i]
+            var ptr_slots = 0
+            var scalar_slots = 0
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Alloca {
+                    if ins.int_val >= 16 {
+                        ptr_slots += 1
+                    } else {
+                        scalar_slots += 1
+                    }
+                }
+                ii += 1
+            }
+            // Frame header (32B: {resume_fn, state_id, next_task, done_flag}) + compact ptr prefix + scalar slots
+            let raw_bytes = 32 + ptr_slots * 16 + scalar_slots * 8
+            let clamped = if raw_bytes < 0 {
+                0
+            } else if raw_bytes > 65536 {
+                65536
+            } else {
+                raw_bytes
+            }
+            let aligned = kernels.coro_frame_align_size(clamped)
+            total_ts += direct_trysync[i]
+            plans.push(CoroFramePlan {
+                    fn_name = f.name,
+                    may_suspend = true,
+                    suspend_pts = direct_susp[i],
+                    trysync_pts = direct_trysync[i],
+                    ptr_slots,
+                    scalar_slots,
+                    frame_bytes = aligned,
+            })
+        }
+        i += 1
+    }
+
+    CoroAnalysisReport {
+        plain_fns = plain_cnt,
+        may_suspend_fns = susp_cnt,
+        trysync_sites = total_ts,
+        plans,
+    }
+}

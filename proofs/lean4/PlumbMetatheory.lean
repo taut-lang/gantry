@@ -965,6 +965,91 @@ theorem go_sdiv_m1_guard_sound (lhs rhs : BitVec 64) :
   intro hne ⟨_, hneg⟩
   exact hne hneg
 
+-- ============================================================================
+-- 19. M7: TLAB Slab Bump-Pointer Bounds, Stackless Coro Frame Alignment,
+--     Waiter-Guarded Channel Wakeup & Two-Pass Finalizer Ordering
+-- ============================================================================
+
+def tlabSlotStride (payload : Nat) : Nat :=
+  let raw := 32 + payload
+  let rem := raw % 16
+  if rem = 0 then raw else raw + (16 - rem)
+
+def tlabCanBump (cur stride limit : Nat) : Prop :=
+  32 ≤ cur ∧ 48 ≤ stride ∧ stride ≤ 288 ∧ 32 ≤ limit ∧ cur ≤ limit ∧ stride ≤ limit - cur
+
+theorem tlab_bump_in_slab_bounds_and_aligned
+    (payload cur limit : Nat)
+    (hp : 16 ≤ payload ∧ payload ≤ 256)
+    (hcur : cur % 16 = 0)
+    (hbump : tlabCanBump cur (tlabSlotStride payload) limit) :
+    let stride := tlabSlotStride payload
+    48 ≤ stride ∧ stride ≤ 288 ∧ stride % 16 = 0 ∧
+    cur + 32 + payload ≤ cur + stride ∧
+    cur + stride ≤ limit ∧
+    (cur + stride) % 16 = 0 := by
+  dsimp only
+  have hstride_bounds :
+      48 ≤ tlabSlotStride payload ∧ tlabSlotStride payload ≤ 288 ∧
+      tlabSlotStride payload % 16 = 0 ∧ 32 + payload ≤ tlabSlotStride payload := by
+    unfold tlabSlotStride
+    dsimp only
+    split <;> omega
+  unfold tlabCanBump at hbump
+  refine ⟨hstride_bounds.1, hstride_bounds.2.1, hstride_bounds.2.2.1, ?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+
+def coroFrameAlign (rawBytes : Nat) : Nat :=
+  let base := if rawBytes < 32 then 32 else rawBytes
+  let rem := base % 16
+  if rem = 0 then base else base + (16 - rem)
+
+theorem coro_frame_align_sound (rawBytes : Nat) :
+    coroFrameAlign rawBytes ≥ 32 ∧
+    coroFrameAlign rawBytes ≥ rawBytes ∧
+    coroFrameAlign rawBytes % 16 = 0 ∧
+    coroFrameAlign rawBytes < (if rawBytes < 32 then 32 else rawBytes) + 16 := by
+  unfold coroFrameAlign
+  dsimp only
+  split
+  · split <;> omega
+  · split <;> omega
+
+def chanNeedsWake (waiters : Nat) : Bool :=
+  waiters > 0
+
+theorem chan_waiter_guarded_wake_sound (waiters : Nat) (parked : Bool)
+    (h_inv : parked = true → waiters > 0) :
+    parked = true → chanNeedsWake waiters = true := by
+  intro hp
+  have hw := h_inv hp
+  unfold chanNeedsWake
+  simp [hw]
+
+/-- Two-pass finalizer reachability ordering (`runtime/gc_collect.taut` Phase 3b):
+    Pass 1 marks transitive children of white finalized objects BLACK (`pass1Color`)
+    before Pass 2 enqueues still-WHITE finalized objects (`pass2Enqueue`).
+    When finalized object `a` points to finalized object `b` (`a ≠ b`), `a` is enqueued
+    in this cycle while `b` is shielded from premature finalization in the same cycle! -/
+def pass1Color (origWhite : Nat → Bool) (isChildOfWhiteFin : Nat → Bool) (x : Nat) : GcColor :=
+  if origWhite x then
+    if isChildOfWhiteFin x then .black else .white
+  else .black
+
+def pass2Enqueue (hasFin : Nat → Bool) (c : Nat → GcColor) (x : Nat) : Bool :=
+  hasFin x && c x == .white
+
+theorem finalizer_twopass_parent_before_child
+    (origWhite hasFin isChildOfWhiteFin : Nat → Bool) (a b : Nat)
+    (ha_w : origWhite a = true) (ha_f : hasFin a = true) (ha_root : isChildOfWhiteFin a = false)
+    (hb_w : origWhite b = true) (hb_child : isChildOfWhiteFin b = true) :
+    pass2Enqueue hasFin (pass1Color origWhite isChildOfWhiteFin) a = true ∧
+    pass2Enqueue hasFin (pass1Color origWhite isChildOfWhiteFin) b = false := by
+  unfold pass2Enqueue pass1Color
+  simp [ha_w, ha_f, ha_root, hb_w, hb_child]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -996,5 +1081,9 @@ theorem go_sdiv_m1_guard_sound (lhs rhs : BitVec 64) :
 #print axioms slice_grow_nozero_prefix_preserved
 #print axioms dead_gc_frame_elision_sound
 #print axioms go_sdiv_m1_guard_sound
+#print axioms tlab_bump_in_slab_bounds_and_aligned
+#print axioms coro_frame_align_sound
+#print axioms chan_waiter_guarded_wake_sound
+#print axioms finalizer_twopass_parent_before_child
 
 end PlumbMetatheory

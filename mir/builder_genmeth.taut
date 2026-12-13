@@ -1,0 +1,554 @@
+// mir/builder_genmeth.taut — Go 1.27 Generic Methods & Variadic Interface Method Dispatch
+//
+// Keeps `mir/builder_call.taut` well below 1,500 LOC while providing:
+//   1. Variadic-aware interface method dispatch (`lower_iface_method_call`, e.g. `I.Sum(1, 2, 3)`)
+//   2. Go 1.27 Generic Methods (`func (l List[E]) apply[P any](f func(E) P) List[P]`,
+//      `S[A, B]{}.n[C, D]()`, `(&T{}).m[int]()`, `(&G[int]{}).m[bool]()`)
+//   3. Generic Method Values (`S[T1, T2]{}.m`, `S[T1, T2]{}.n[T3, T4]`) and
+//      Generic Method Expressions (`S[T1, T2].m`, `S[T1, T2].n[T3, T4]`)
+
+import std.collections
+import layout
+import front
+
+impl MirBuilder {
+    // =========================================================================
+    // 1. Variadic-Aware Interface Method Dispatch (`I.Sum(1, 2, 3)`)
+    // =========================================================================
+    pub pure fn lower_iface_method_call(
+        inout self,
+        rval Int,
+        rty Int,
+        mname Text,
+        arg_exprs List[Int],
+        has_dots Bool
+    ) Result[(Int, Int), Text] {
+        let rst = self.prog.sem_types[rty]
+        let dyn_tag = self.emit_load_w(rval, 8, 0)
+        let dyn_data = self.emit_load_w(self.emit_ptr_add_imm(rval, 8), 8, 0)
+        let st_ptr = self.emit_rt_state_ptr()
+        var param_tys List[Int] = []
+        var res_tys List[Int] = []
+        var is_var = false
+        var imi = 0
+        var found_iface_ret = -1
+        while imi < len(rst.iface_meths) && imi < len(rst.iface_meth_rets) {
+            if rst.iface_meths[imi] == mname {
+                found_iface_ret = rst.iface_meth_rets[imi]
+                break
+            }
+            imi += 1
+        }
+        let mh = iface_method_hash(self.prog, mname, found_iface_ret)
+        self.used_iface_mhashes.insert(mh)
+        let c_mh = self.emit_const(mh)
+        let fn_ptr = self.emit_rt_call("plumb_rt_itab_lookup", [st_ptr, dyn_tag, c_mh], 8)
+        var mi_sig = 0
+        while mi_sig < len(self.prog.methods) {
+            let mm = self.prog.methods[mi_sig]
+            if mm.name == mname {
+                let mfd = self.prog.file.func_decls[mm.fn_idx]
+                var m_var = false
+                var ppi = 0
+                while ppi < len(mfd.params) {
+                    let ptid = mfd.params[ppi].type_id
+                    if ptid >= 0 && ptid < len(self.prog.file.types)
+                        && self.prog.file.types[ptid].kind == front.TypeNodeKind.Ellipsis {
+                        m_var = true
+                    }
+                    ppi += 1
+                }
+                let ok_arity = len(mfd.params) == len(arg_exprs)
+                    || (m_var && len(arg_exprs) + 1 >= len(mfd.params))
+                if ok_arity {
+                    is_var = m_var
+                    ppi = 0
+                    while ppi < len(mfd.params) {
+                        param_tys.push(self.resolve_ast_type(mfd.params[ppi].type_id))
+                        ppi += 1
+                    }
+                    var rri = 0
+                    while rri < len(mfd.results) {
+                        res_tys.push(self.resolve_ast_type(mfd.results[rri].type_id))
+                        rri += 1
+                    }
+                    break
+                }
+            }
+            mi_sig += 1
+        }
+        var cargs List[Int] = [dyn_data]
+        var cw List[Int] = [8]
+        if is_var && len(param_tys) > 0 {
+            let (margs, mw) = self.lower_go_call_args_variadic(param_tys, true, arg_exprs, has_dots)?
+            var i = 0
+            while i < len(margs) {
+                cargs.push(margs[i])
+                cw.push(mw[i])
+                i += 1
+            }
+        } else {
+            var i = 0
+            while i < len(arg_exprs) {
+                let pty = if i < len(param_tys) { param_tys[i] } else { -1 }
+                let (av, av_ty) = self.lower_expr_with_hint(arg_exprs[i], pty)?
+                cargs.push(if pty >= 0 { self.coerce_arg_value(av, av_ty, pty) } else { av })
+                cw.push(8)
+                i += 1
+            }
+        }
+        let ret_ty = if len(res_tys) > 0 {
+            if found_iface_ret >= 0 && len(res_tys) == 1 {
+                res_tys[0] = found_iface_ret
+            }
+            res_tys[0]
+        } else if found_iface_ret >= 0 {
+            res_tys.push(found_iface_ret)
+            if mname == "MethodByName"
+                && found_iface_ret == self.prog.named_types.get("reflect.Method").unwrap_or(-2) {
+                res_tys.push(front.TY_BOOL)
+            }
+            found_iface_ret
+        } else {
+            let it = self.infer_iface_method_ret(mname)
+            if it != front.TY_VOID {
+                res_tys.push(it)
+            }
+            it
+        }
+        self.last_call_res_tys = res_tys
+        let rw = if ret_ty == front.TY_VOID && len(res_tys) == 0 { 0 } else { 8 }
+        var ci = make_inst(MirOp.CallIndirect, fn_ptr, -1, rw, 0, "")
+        ci.args = cargs
+        ci.arg_w = cw
+        Ok((self.emit(ci), ret_ty))
+    }
+
+    // =========================================================================
+    // 2. Go 1.27 Generic Methods (`(l List[E]) apply[P any]`, `(s S[A,B]) n[C,D]()`)
+    // =========================================================================
+    pure fn unify_type_node_for_tparams(
+        self,
+        tn_id Int,
+        actual_tid Int,
+        tparam_names collections.Set[Text],
+        inout out collections.Map[Text, Int]
+    ) {
+        if tn_id < 0 || tn_id >= len(self.prog.file.types)
+            || actual_tid < 0 || actual_tid >= len(self.prog.sem_types) {
+            return
+        }
+        let tn = self.prog.file.types[tn_id]
+        let ast = self.prog.sem_types[actual_tid]
+        match tn.kind {
+            front.TypeNodeKind.Ident => {
+                if tn.pkg_name.is_empty() && tparam_names.contains(tn.name) && !out.has(tn.name) {
+                    out.set(tn.name, actual_tid)
+                }
+            }
+            front.TypeNodeKind.Pointer | front.TypeNodeKind.Slice | front.TypeNodeKind.Array | front.TypeNodeKind.Chan => {
+                if ast.elem_ty >= 0 {
+                    self.unify_type_node_for_tparams(tn.elem_ty, ast.elem_ty, tparam_names, out)
+                }
+            }
+            front.TypeNodeKind.Map => {
+                if ast.key_ty >= 0 {
+                    self.unify_type_node_for_tparams(tn.key_ty, ast.key_ty, tparam_names, out)
+                }
+                if ast.elem_ty >= 0 {
+                    self.unify_type_node_for_tparams(tn.elem_ty, ast.elem_ty, tparam_names, out)
+                }
+            }
+            front.TypeNodeKind.Func => {
+                var i = 0
+                while i < len(tn.params) && i < len(ast.param_tys) {
+                    self.unify_type_node_for_tparams(tn.params[i].type_id, ast.param_tys[i], tparam_names, out)
+                    i += 1
+                }
+                i = 0
+                while i < len(tn.results) && i < len(ast.result_tys) {
+                    self.unify_type_node_for_tparams(tn.results[i].type_id, ast.result_tys[i], tparam_names, out)
+                    i += 1
+                }
+            }
+            front.TypeNodeKind.GenericInst => {
+                var i = 0
+                while i < len(tn.type_args) && i < len(ast.type_arg_tids) {
+                    self.unify_type_node_for_tparams(tn.type_args[i], ast.type_arg_tids[i], tparam_names, out)
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pure fn find_generic_method_decl(self, sname Text, mname Text) Option[(Int, Text)] {
+        var fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
+            if fd.name == mname {
+                match fd.recv {
+                    Some(rv) => {
+                        let rbase = self.extract_type_name(rv.type_id)
+                        if !rbase.is_empty() && (rbase == sname || sname.starts_with(f"{rbase}__")) {
+                            return Some((fi, rbase))
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+        None
+    }
+
+    pure fn build_generic_method_spec(
+        inout self,
+        fidx Int,
+        base_generic Text,
+        struct_ty Int,
+        sname Text,
+        explicit_targs List[Int],
+        arg_exprs List[Int]
+    ) (Text, collections.Map[Text, Int], List[Int], List[Int]) {
+        let fd = self.prog.file.func_decls[fidx]
+        var tmap = self.extract_generic_struct_tmap(base_generic, struct_ty)
+        // Also populate receiver type param names from the method's own receiver `TypeNode`
+        // (e.g. `func (s S[X, Y]) m()` even if receiver renamed type params or `List[E]` is a slice!)
+        match fd.recv {
+            Some(rv) => {
+                var r_tn_id = rv.type_id
+                if r_tn_id >= 0 && r_tn_id < len(self.prog.file.types)
+                    && self.prog.file.types[r_tn_id].kind == front.TypeNodeKind.Pointer {
+                    r_tn_id = self.prog.file.types[r_tn_id].elem_ty
+                }
+                if r_tn_id >= 0 && r_tn_id < len(self.prog.file.types) {
+                    let rtn = self.prog.file.types[r_tn_id]
+                    let concrete = self.prog.sem_types[struct_ty]
+                    var ri = 0
+                    while ri < len(rtn.type_args) && ri < len(concrete.type_arg_tids) {
+                        let atn = self.prog.file.types[rtn.type_args[ri]]
+                        if atn.kind == front.TypeNodeKind.Ident && !atn.name.is_empty() {
+                            tmap.set(atn.name, concrete.type_arg_tids[ri])
+                        }
+                        ri += 1
+                    }
+                    if len(rtn.type_args) == 1 && len(concrete.type_arg_tids) == 0 && concrete.elem_ty >= 0 {
+                        let atn = self.prog.file.types[rtn.type_args[0]]
+                        if atn.kind == front.TypeNodeKind.Ident && !atn.name.is_empty() {
+                            tmap.set(atn.name, concrete.elem_ty)
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+
+        // Bind method-level type parameters (`func (s S[A, B]) n[C, D any]()`)
+        var meth_targs List[Int] = []
+        if len(fd.type_params) > 0 {
+            var tp_names = collections.Set[Text].new()
+            var ti = 0
+            while ti < len(fd.type_params) {
+                tp_names.insert(fd.type_params[ti].name)
+                ti += 1
+            }
+            if len(explicit_targs) > 0 {
+                ti = 0
+                while ti < len(fd.type_params) && ti < len(explicit_targs) {
+                    tmap.set(fd.type_params[ti].name, explicit_targs[ti])
+                    meth_targs.push(explicit_targs[ti])
+                    ti += 1
+                }
+            } else {
+                // Infer method type parameters from argument expressions (e.g. `l.apply(f)`!)
+                var inferred = collections.Map[Text, Int].new()
+                var ai = 0
+                while ai < len(arg_exprs) && ai < len(fd.params) {
+                    let aty = self.infer_expr_sem_type_no_emit(arg_exprs[ai])
+                    self.unify_type_node_for_tparams(fd.params[ai].type_id, aty, tp_names, inferred)
+                    ai += 1
+                }
+                ti = 0
+                while ti < len(fd.type_params) {
+                    let tpn = fd.type_params[ti].name
+                    let tid = inferred.get(tpn).unwrap_or(front.TY_INT)
+                    tmap.set(tpn, tid)
+                    meth_targs.push(tid)
+                    ti += 1
+                }
+            }
+        }
+
+        let mangled = if len(meth_targs) > 0 {
+            let msuf = front.mangle_generic_name(fd.name, meth_targs, self.prog.sem_types)
+            go_method_symbol(sname, msuf)
+        } else {
+            go_method_symbol(sname, fd.name)
+        }
+        if !self.generic_seen.contains(mangled) {
+            self.generic_seen.insert(mangled)
+            self.generic_queue.push(GenericSpecWork {
+                    fn_idx = fidx,
+                    mangled_name = mangled,
+                    recv_ty_name = sname,
+                    tparam_map = tmap,
+            })
+        }
+        let saved_tm = self.tparam_env
+        self.tparam_env = tmap
+        var ptys List[Int] = []
+        var pi = 0
+        while pi < len(fd.params) {
+            ptys.push(self.resolve_ast_type(fd.params[pi].type_id))
+            pi += 1
+        }
+        var rlist List[Int] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rlist.push(self.resolve_ast_type(fd.results[ri].type_id))
+            ri += 1
+        }
+        self.tparam_env = saved_tm
+        (mangled, tmap, ptys, rlist)
+    }
+
+    pub pure fn lower_generic_method_call(
+        inout self,
+        recv_eid Int,
+        mname Text,
+        explicit_targs List[Int],
+        arg_exprs List[Int],
+        has_dots Bool
+    ) Result[Option[(Int, Int)], Text] {
+        let (recv_ptr, rty) = self.lower_expr(recv_eid)?
+        let rst = self.prog.sem_types[rty]
+        let struct_ty = if rst.kind == layout.GoKind.Pointer && rst.elem_ty >= 0 { rst.elem_ty } else { rty }
+        let sname = self.prog.sem_types[struct_ty].name
+        match self.find_generic_method_decl(sname, mname) {
+            Some((fi, base_generic)) => {
+                let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
+                    fi,
+                    base_generic,
+                    struct_ty,
+                    sname,
+                    explicit_targs,
+                    arg_exprs,
+                )
+                let (margs, mw) = self.lower_go_call_args_variadic(ptys, false, arg_exprs, has_dots)?
+                var cargs List[Int] = [recv_ptr]
+                var cw List[Int] = [8]
+                var i = 0
+                while i < len(margs) {
+                    cargs.push(margs[i])
+                    cw.push(mw[i])
+                    i += 1
+                }
+                self.last_call_res_tys = rlist
+                let rw = if len(rlist) > 0 { 8 } else { 0 }
+                let ret_ty = if len(rlist) > 0 { rlist[0] } else { front.TY_VOID }
+                var ci = make_inst(MirOp.Call, -1, -1, rw, 0, mangled)
+                ci.args = cargs
+                ci.arg_w = cw
+                return Ok(Some((self.emit(ci), ret_ty)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    pub pure fn extract_index_type_args(inout self, idx_e front.ExprNode) List[Int] {
+        var out List[Int] = []
+        if len(idx_e.type_args) > 0 {
+            var i = 0
+            while i < len(idx_e.type_args) {
+                out.push(self.resolve_ast_type(idx_e.type_args[i]))
+                i += 1
+            }
+        } else if idx_e.rhs >= 0 && self.is_type_operand_expr(idx_e.rhs) {
+            let tid = self.resolve_expr_as_type(idx_e.rhs)
+            if tid >= 0 {
+                out.push(tid)
+            }
+        }
+        out
+    }
+
+    pub pure fn try_lower_generic_method_val_or_expr(
+        inout self,
+        sel_e front.ExprNode,
+        explicit_targs List[Int]
+    ) Result[Option[(Int, Int)], Text] {
+        // Case A: Generic Method Expression `S[T1, T2].m` or `S[T1, T2].n[T3, T4]`
+        if self.is_type_operand_expr(sel_e.lhs) {
+            let target_tid = self.resolve_expr_as_type(sel_e.lhs)
+            if target_tid < 0 || target_tid >= len(self.prog.sem_types) { return Ok(None) }
+            let tst = self.prog.sem_types[target_tid]
+            let base_tid = if tst.kind == layout.GoKind.Pointer && tst.elem_ty >= 0 { tst.elem_ty } else { target_tid }
+            let sname = self.prog.sem_types[base_tid].name
+            match self.find_generic_method_decl(sname, sel_e.text) {
+                Some((fi, base_generic)) => {
+                    let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
+                        fi,
+                        base_generic,
+                        base_tid,
+                        sname,
+                        explicit_targs,
+                        [],
+                    )
+                    var expr_ptys List[Int] = [target_tid]
+                    var pi = 0
+                    while pi < len(ptys) {
+                        expr_ptys.push(ptys[pi])
+                        pi += 1
+                    }
+                    let fty = self.prog.intern_func_type(expr_ptys, rlist, layout.CallConv.Go, false)
+                    let rw = if len(rlist) > 0 { 8 } else { 0 }
+                    let tsym = f"__plumb_gmexpr_{mangled}_{self.fresh_id()}"
+                    var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + len(expr_ptys), rw)
+                    let bb = tf.add_block("entry")
+                    var cargs List[Int] = []
+                    var cw List[Int] = []
+                    var ai = 0
+                    while ai < len(expr_ptys) {
+                        cargs.push(tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1 + ai, "")))
+                        cw.push(8)
+                        ai += 1
+                    }
+                    var ci = make_inst(MirOp.Call, -1, -1, rw, 0, mangled)
+                    ci.args = cargs
+                    ci.arg_w = cw
+                    let rv = tf.emit(bb, ci)
+                    discard tf.emit(bb, make_inst(MirOp.Ret, if rw > 0 { rv } else { -1 }, -1, rw, 0, ""))
+                    self.pending_funcs.push(tf)
+                    let clos = self.emit_static_zero_env_closure(tsym)
+                    return Ok(Some((clos, fty)))
+                }
+                None => { return Ok(None) }
+            }
+        }
+        // Case B: Generic Method Value `S[T1, T2]{}.m` or `S[T1, T2]{}.n[T3, T4]`
+        // Pre-check receiver type and generic method existence WITHOUT emitting MIR to prevent
+        // duplicate lowering on non-generic index/selector chains (e.g. `$GOROOT/test/torture.go`).
+        let pre_rty = self.infer_expr_sem_type_no_emit(sel_e.lhs)
+        if pre_rty < 0 || pre_rty >= len(self.prog.sem_types) { return Ok(None) }
+        let pre_rst = self.prog.sem_types[pre_rty]
+        let pre_base = if pre_rst.kind == layout.GoKind.Pointer
+            && pre_rst.elem_ty >= 0 { pre_rst.elem_ty } else { pre_rty }
+        let pre_sname = self.prog.sem_types[pre_base].name
+        match self.find_generic_method_decl(pre_sname, sel_e.text) {
+            None => { return Ok(None) }
+            Some(_) => {}
+        }
+        let (rval, rty) = self.lower_expr(sel_e.lhs)?
+        if rty < 0 || rty >= len(self.prog.sem_types) { return Ok(None) }
+        let rst = self.prog.sem_types[rty]
+        let base_tid = if rst.kind == layout.GoKind.Pointer && rst.elem_ty >= 0 { rst.elem_ty } else { rty }
+        let sname = self.prog.sem_types[base_tid].name
+        match self.find_generic_method_decl(sname, sel_e.text) {
+            Some((fi, base_generic)) => {
+                let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
+                    fi,
+                    base_generic,
+                    base_tid,
+                    sname,
+                    explicit_targs,
+                    [],
+                )
+                let fty = self.prog.intern_func_type(ptys, rlist, layout.CallConv.Go, false)
+                let rw = if len(rlist) > 0 { 8 } else { 0 }
+                let env_ptr = self.emit_heap_alloc(16)
+                let recv_copy = if is_agg_type(self.prog, rty) {
+                    let sz = type_byte_size(self.prog, rty)
+                    let h = self.emit_heap_alloc(sz)
+                    self.emit_copy_agg(h, rval, sz)
+                    h
+                } else {
+                    rval
+                }
+                self.emit_store_w(env_ptr, recv_copy, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(env_ptr, 8), self.emit_const(0), 8)
+                let tsym = f"__plumb_gmval_{mangled}_{self.fresh_id()}"
+                var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + len(ptys), rw)
+                let bb = tf.add_block("entry")
+                let ep = tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+                let rv_loaded = tf.emit(bb, make_inst(MirOp.Load, ep, -1, 8, 0, ""))
+                var cargs List[Int] = [rv_loaded]
+                var cw List[Int] = [8]
+                var ai = 0
+                while ai < len(ptys) {
+                    cargs.push(tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 1 + ai, "")))
+                    cw.push(8)
+                    ai += 1
+                }
+                var ci = make_inst(MirOp.Call, -1, -1, rw, 0, mangled)
+                ci.args = cargs
+                ci.arg_w = cw
+                let rv = tf.emit(bb, ci)
+                discard tf.emit(bb, make_inst(MirOp.Ret, if rw > 0 { rv } else { -1 }, -1, rw, 0, ""))
+                self.pending_funcs.push(tf)
+                let clos = self.emit_heap_alloc(16)
+                self.emit_store_w(clos, self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym)), 8)
+                self.emit_store_w(self.emit_ptr_add_imm(clos, 8), env_ptr, 8)
+                return Ok(Some((clos, fty)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    pub pure fn norm_scalar_map_key(inout self, kv Int, kty Int) Int {
+        if kty >= 0 && kty < len(self.prog.sem_types) {
+            let k = self.prog.sem_types[kty].kind
+            if k == layout.GoKind.Float64 {
+                let st_ptr = self.emit_rt_state_ptr()
+                return self.emit_rt_call("plumb_rt_map_norm_f64", [st_ptr, kv], 8)
+            }
+            if k == layout.GoKind.Float32 {
+                let st_ptr = self.emit_rt_state_ptr()
+                return self.emit_rt_call("plumb_rt_map_norm_f32", [st_ptr, kv], 8)
+            }
+        }
+        kv
+    }
+
+    pub pure fn lower_chunked_map_lit_entries(
+        inout self,
+        mhdr Int,
+        ty Int,
+        vty Int,
+        e front.ExprNode
+    ) Result[Unit, Text] {
+        var i = 0
+        while i < len(e.args) {
+            let end_i = if i + 20 < len(e.args) { i + 20 } else { len(e.args) }
+            let hsym = f"__plumb_map_fill_{self.fresh_id()}"
+            let saved_fn = self.cur_fn
+            let saved_bb = self.cur_bb
+            let saved_gcf = self.gc_frame_slot
+            self.gc_frame_slot = -1
+            var hf = MirFunc.new(hsym, layout.CallConv.Go, 1, 0)
+            let hbb = hf.add_block("entry")
+            self.cur_fn = hf
+            self.cur_bb = hbb
+            let hm = self.emit(make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+            var k = i
+            while k < end_i {
+                if k < len(e.kv_keys) && e.kv_keys[k] >= 0 {
+                    let (vv, v_actual) = self.lower_expr_with_hint(e.args[k], vty)?
+                    self.lower_map_set(hm, ty, e.kv_keys[k], vv, v_actual)?
+                }
+                k += 1
+            }
+            discard self.emit(make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
+            self.pending_funcs.push(self.cur_fn)
+            self.cur_fn = saved_fn
+            self.cur_bb = saved_bb
+            self.gc_frame_slot = saved_gcf
+            var hc = make_inst(MirOp.Call, -1, -1, 0, 0, hsym)
+            hc.args = [mhdr]
+            hc.arg_w = [8]
+            discard self.emit(hc)
+            i = end_i
+        }
+        Ok(())
+    }
+}
