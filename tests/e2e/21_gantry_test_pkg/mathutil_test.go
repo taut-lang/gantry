@@ -54,14 +54,14 @@ func TestTempDir(t *testing.T) {
 		t.Fatal("TempDir returned empty path")
 	}
 	p := dir + "/probe.txt"
-	if err := os.WriteFile(p, []byte("plumb-test-ok"), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte("gantry-test-ok"), 0o644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatalf("ReadFile failed: %v", err)
 	}
-	if string(data) != "plumb-test-ok" {
-		t.Fatalf("read back %q, want plumb-test-ok", string(data))
+	if string(data) != "gantry-test-ok" {
+		t.Fatalf("read back %q, want gantry-test-ok", string(data))
 	}
 }

@@ -1,3 +1,3 @@
-module example.com/plumb_multipkg
+module example.com/gantry_multipkg
 
 go 1.24

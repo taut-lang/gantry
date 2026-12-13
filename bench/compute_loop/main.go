@@ -1,7 +1,7 @@
 package main
 
 // Benchmark 1: Tight integer compute loop (50,000,000 iterations, LCG + bitwise mix).
-// Identical Go source compiled by both Plumb (Kova -O2) and stock Go.
+// Identical Go source compiled by both Gantry (Kova -O2) and stock Go.
 
 func runCompute(n int) int {
 	x := 0x123456789abcdef

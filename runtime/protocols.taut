@@ -929,3 +929,148 @@ impl StateMachine for MtCoroLockState {
         }
     }
 }
+
+// =========================================================================
+// 9. Runtime Multi-Alloc GC-Inhibit & Closure Root-Safety Protocol
+//    Proves: during multi-object runtime allocations (`map_rehash`, `json`),
+//    unrooted intermediate objects (`ctrl`/`keys`/`vals`) and active stackless
+//    coroutines are NEVER swept by auto-GC (`inhibit_depth > 0` or `coro_active > 0`),
+//    while a negative fault firing auto-GC mid-rehash is caught as UAF!
+// =========================================================================
+pub enum GcMultiAllocEvent {
+    BeginRehash
+    AllocChild
+    FinishRehash
+    SpawnCoro
+    FinishCoro
+    SafeAutoGc
+    FaultMidRehashGc
+    FaultGcDuringCoro
+}
+
+pub record GcMultiAllocState {
+    inhibit_depth Int
+    unrooted_objs Int
+    coro_active   Int
+    uaf_detected  Bool
+}
+
+pub pure fn init_gc_multi_alloc() GcMultiAllocState {
+    GcMultiAllocState { inhibit_depth = 0, unrooted_objs = 0, coro_active = 0, uaf_detected = false }
+}
+
+pub pure fn gc_multi_alloc_safe_events(s GcMultiAllocState) List[GcMultiAllocEvent] {
+    [BeginRehash, AllocChild, FinishRehash, SpawnCoro, FinishCoro, SafeAutoGc]
+}
+
+pub pure fn gc_multi_alloc_fault_rehash_events(s GcMultiAllocState) List[GcMultiAllocEvent] {
+    [BeginRehash, AllocChild, FinishRehash, SafeAutoGc, FaultMidRehashGc]
+}
+
+pub pure fn gc_multi_alloc_fault_coro_events(s GcMultiAllocState) List[GcMultiAllocEvent] {
+    [SpawnCoro, FinishCoro, SafeAutoGc, FaultGcDuringCoro]
+}
+
+pub pure fn inv_gc_multi_alloc_no_uaf(s GcMultiAllocState) Bool {
+    !s.uaf_detected && s.inhibit_depth >= 0 && s.inhibit_depth <= 2 && s.coro_active >= 0
+}
+
+@verify.model_check(
+    name = "gc_multi_alloc_safe",
+    init = init_gc_multi_alloc,
+    events = gc_multi_alloc_safe_events,
+    invariants = [inv_gc_multi_alloc_no_uaf],
+    max_states = 256
+)
+@verify.model_check(
+    name = "gc_multi_alloc_fault_mid_rehash",
+    baseline = gc_multi_alloc_safe,
+    fault_action = FaultMidRehashGc,
+    init = init_gc_multi_alloc,
+    events = gc_multi_alloc_fault_rehash_events,
+    invariants = [inv_gc_multi_alloc_no_uaf],
+    expect_violation = "inv_gc_multi_alloc_no_uaf",
+    max_states = 256
+)
+@verify.model_check(
+    name = "gc_multi_alloc_fault_coro_sweep",
+    baseline = gc_multi_alloc_safe,
+    fault_action = FaultGcDuringCoro,
+    init = init_gc_multi_alloc,
+    events = gc_multi_alloc_fault_coro_events,
+    invariants = [inv_gc_multi_alloc_no_uaf],
+    expect_violation = "inv_gc_multi_alloc_no_uaf",
+    max_states = 256
+)
+impl StateMachine for GcMultiAllocState {
+    type Event = GcMultiAllocEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev GcMultiAllocEvent) Result[GcMultiAllocState, ProtoReject] {
+        match ev {
+            BeginRehash => {
+                if self.inhibit_depth < 2 {
+                    Ok(GcMultiAllocState { ..self, inhibit_depth = self.inhibit_depth + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AllocChild => {
+                if self.inhibit_depth > 0 && self.unrooted_objs < 3 {
+                    Ok(GcMultiAllocState { ..self, unrooted_objs = self.unrooted_objs + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinishRehash => {
+                if self.inhibit_depth > 0 {
+                    let next_d = self.inhibit_depth - 1
+                    let next_u = if next_d == 0 { 0 } else { self.unrooted_objs }
+                    Ok(GcMultiAllocState { ..self, inhibit_depth = next_d, unrooted_objs = next_u })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            SpawnCoro => {
+                if self.coro_active < 2 {
+                    Ok(GcMultiAllocState { ..self, coro_active = self.coro_active + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinishCoro => {
+                if self.coro_active > 0 {
+                    Ok(GcMultiAllocState { ..self, coro_active = self.coro_active - 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            SafeAutoGc => {
+                // Safe auto-GC guard: fires ONLY when `inhibit_depth == 0 && coro_active == 0`!
+                if self.inhibit_depth == 0 && self.coro_active == 0 {
+                    let uaf = self.unrooted_objs > 0
+                    Ok(GcMultiAllocState { ..self, uaf_detected = self.uaf_detected || uaf })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultMidRehashGc => {
+                // Negative control 1: unguarded `rt_gc_alloc` firing inside `map_init_groups` sweeps
+                // unrooted `ctrl_ptr`/`keys_ptr` -> immediate UAF!
+                if self.inhibit_depth > 0 && self.unrooted_objs > 0 {
+                    Ok(GcMultiAllocState { ..self, uaf_detected = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultGcDuringCoro => {
+                // Negative control 2: auto-GC sweeping while a stackless coroutine is parked -> UAF!
+                if self.coro_active > 0 {
+                    Ok(GcMultiAllocState { ..self, uaf_detected = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

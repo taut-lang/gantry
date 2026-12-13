@@ -19,14 +19,14 @@ func main() {
 	}
 
 	// Strings: concat, comparison, byte conversion
-	greeting := "plumb" + "-" + "go1.24"
-	if len(greeting) != 12 || greeting != "plumb-go1.24" || greeting[0] != 'p' {
+	greeting := "gantry" + "-" + "go1.24"
+	if len(greeting) != 13 || greeting != "gantry-go1.24" || greeting[0] != 'g' {
 		panic("string ops failed")
 	}
 	bs := []byte(greeting)
-	bs[0] = 'P'
+	bs[0] = 'G'
 	capGreeting := string(bs)
-	if capGreeting != "Plumb-go1.24" {
+	if capGreeting != "Gantry-go1.24" {
 		panic("byte-string conversion failed")
 	}
 

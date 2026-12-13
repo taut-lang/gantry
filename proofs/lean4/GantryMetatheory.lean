@@ -1,5 +1,5 @@
 /-
-  proofs/lean4/PlumbMetatheory.lean — Zero-`sorry` Lean 4.36 Metatheory Proofs for Plumb
+  proofs/lean4/GantryMetatheory.lean — Zero-`sorry` Lean 4.36 Metatheory Proofs for Gantry
 
   Pure Lean 4.36 standard library (zero Mathlib, zero `sorry`, zero `admit`, zero custom `axiom`,
   zero `native_decide`), machine-checked live by `lean` on every CI run:
@@ -21,7 +21,7 @@
    12. Arithmetic  : `go_sdiv_m1_guard_sound` (BitVec 64 x86_64 IDIV overflow guard)
 -/
 
-namespace PlumbMetatheory
+namespace GantryMetatheory
 
 -- ============================================================================
 -- 1. Go 1.24 Slice Growth (`SliceGrow`: nextslicecap_ge & grow_fits)
@@ -641,14 +641,14 @@ theorem gc_size_class_monotone_fits (sz : Nat) (hhi : sz <= 4096) :
 -- 15. Kova `KSM0` StackMap Frame Alignment & Slot Bounds (`M4`)
 -- ============================================================================
 
-def plumbGcFrameBytes : Nat := 800
-def plumbGcMaxSlots   : Nat := 48
-def plumbGcSlotOff (idx : Nat) : Nat := 24 + idx * 16
+def gantryGcFrameBytes : Nat := 800
+def gantryGcMaxSlots   : Nat := 48
+def gantryGcSlotOff (idx : Nat) : Nat := 24 + idx * 16
 
-theorem ksm0_safepoint_frame_valid (idx : Nat) (hidx : idx < plumbGcMaxSlots) :
-    plumbGcFrameBytes % 16 = 0 ∧
-    plumbGcSlotOff idx + 8 <= plumbGcFrameBytes := by
-  unfold plumbGcFrameBytes plumbGcMaxSlots plumbGcSlotOff at *
+theorem ksm0_safepoint_frame_valid (idx : Nat) (hidx : idx < gantryGcMaxSlots) :
+    gantryGcFrameBytes % 16 = 0 ∧
+    gantryGcSlotOff idx + 8 <= gantryGcFrameBytes := by
+  unfold gantryGcFrameBytes gantryGcMaxSlots gantryGcSlotOff at *
   omega
 
 -- ============================================================================
@@ -943,7 +943,7 @@ theorem gc_mark_step_monotonic_and_terminates
   · rfl
   · simp
 
-/-- Plumb x86_64 Signed Division/Remainder `-1` Guard (`mir/builder_gc_rtti.taut:emit_safe_signed_div_rem`):
+/-- Gantry x86_64 Signed Division/Remainder `-1` Guard (`mir/builder_gc_rtti.taut:emit_safe_signed_div_rem`):
     For any 64-bit two's-complement signed dividend `lhs` and non-zero divisor `rhs`:
     - When `rhs = -1`, `0 - lhs` maps `INT64_MIN` -> `INT64_MIN` (Go spec wrapping!) and `srem` -> `0`,
       bypassing hardware `IDIV` completely so x86_64 NEVER traps `#DE` (`SIGFPE`).
@@ -1165,7 +1165,7 @@ theorem gc_dead_root_liveness_kill_sound (liveAfter liveTempRef : Nat → Bool) 
     (`kernels/kernels.taut:rwdata_pad_to_align` + `backend/kova/kir_emit.taut`):
     padding mutable `.data` to `rwPadded = rwBytes + rwdataPadToAlign rwBytes` ensures
     `alignUp rwPadded 8 - rwPadded = 0`, so every 8-byte-aligned POSIX mutex/condvar inside
-    `@plumb_rt_state` (`RT_OFF_SEL_MTX = 200776`, `RT_OFF_SEL_COND = 200872`) is strictly
+    `@gantry_rt_state` (`RT_OFF_SEL_MTX = 200776`, `RT_OFF_SEL_COND = 200872`) is strictly
     4-byte and 8-byte aligned (`% 4 = 0`, `% 8 = 0`) for Linux kernel `sys_futex`! -/
 def rwdataPadToAlign (rwBytes : Nat) : Nat :=
   let rem := rwBytes % 16
@@ -1229,4 +1229,4 @@ theorem bss_futex_aligned_after_rwdata_pad (rwBytes bssBase mtxOff : Nat)
 #print axioms gc_dead_root_liveness_kill_sound
 #print axioms bss_futex_aligned_after_rwdata_pad
 
-end PlumbMetatheory
+end GantryMetatheory

@@ -18,7 +18,7 @@ func runJSONBench(iters int) int {
 	for i := 0; i < iters; i++ {
 		src := Order{
 			ID:     1000 + i,
-			Symbol: "PLUMB-GO",
+			Symbol: "GANTRY-GO",
 			Qty:    (i % 97) + 1,
 			Active: (i & 1) == 0,
 			Tags:   []string{"verified", "kova", "native"},

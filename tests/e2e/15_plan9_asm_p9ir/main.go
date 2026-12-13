@@ -30,11 +30,11 @@ func main() {
 		panic("SumSlice empty failed")
 	}
 
-	r4 := CountByteStr("abracadabra-plumb-p9ir", 'a')
-	if r4 != 5 {
+	r4 := CountByteStr("abracadabra-gantry-p9ir", 'a')
+	if r4 != 6 {
 		panic("CountByteStr 'a' failed")
 	}
-	r5 := CountByteStr("abracadabra-plumb-p9ir", 'z')
+	r5 := CountByteStr("abracadabra-gantry-p9ir", 'z')
 	if r5 != 0 {
 		panic("CountByteStr 'z' failed")
 	}

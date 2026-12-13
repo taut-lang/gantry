@@ -1,15 +1,15 @@
 package main
 
-// Benchmark 5a (Plumb): Native C.qsort with zero-cgo `plumb.CFunc` callback
+// Benchmark 5a (Gantry): Native C.qsort with zero-cgo `gantry.CFunc` callback
 // sorting 100,000 deterministic int32 values (~1.6M C -> Go callbacks).
 
 import (
 	"unsafe"
 
-	"github.com/taut-lang/plumb"
+	"github.com/taut-lang/gantry"
 )
 
-type CmpFn = plumb.CFunc[func(a, b unsafe.Pointer) int32]
+type CmpFn = gantry.CFunc[func(a, b unsafe.Pointer) int32]
 
 //go:linkname cQsort C.qsort
 func cQsort(base unsafe.Pointer, nmemb uintptr, size uintptr, cmp CmpFn)
@@ -34,7 +34,7 @@ func main() {
 		x = (x*1103515245 + 12345) & 0x7fffffff
 		arr[i] = int32(x)
 	}
-	cb := plumb.Func(myCmp)
+	cb := gantry.Func(myCmp)
 	cQsort(unsafe.Pointer(&arr[0]), uintptr(n), unsafe.Sizeof(arr[0]), cb)
 	chk := 0
 	for i := 0; i < n; i++ {

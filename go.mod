@@ -1,3 +1,3 @@
-module github.com/taut-lang/plumb
+module github.com/taut-lang/gantry
 
 go 1.24
