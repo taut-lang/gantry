@@ -1,0 +1,753 @@
+// mir/builder_conc.taut — Go Concurrency, Channels, `select`, `sync`, Hardware `sync/atomic` & `time` Lowering
+//
+// Lowers:
+//   - `go fn(args...)`, `go func(){...}()`, `go obj.Method(args...)` -> `CallConv.C` OS-thread thunk + `plumb_rt_go_spawn`
+//   - `make(chan T[, cap])`, `ch <- v`, `<-ch`, `v, ok := <-ch`, `close(ch)`, `len(ch)`, `cap(ch)`, `for v := range ch`
+//   - Multi-case `select { case v := <-c1: ...; case c2 <- x: ...; default: ... }` -> `plumb_rt_select_run`
+//   - `sync.{Mutex,RWMutex,WaitGroup,Once}` -> zero-value striped OS mutex/condvar runtime
+//   - `sync/atomic` (`Int32`, `Int64`, `Uint32`, `Uint64`, `Bool`, free functions) -> native Kova KIR `atomic_*`
+//   - `time.{Now,Since,Sleep,Time,Duration}`
+
+import std.collections
+import layout
+import front
+import front.{ExprKind, StmtKind, TokKind}
+
+impl MirBuilder {
+    // =========================================================================
+    // 1. Goroutine Spawning (`go call(...)`)
+    // =========================================================================
+    pure fn lower_go_stmt(inout self, s front.StmtNode) Result[Bool, Text] {
+        if s.expr < 0 || s.expr >= len(self.prog.file.exprs) {
+            return Ok(true)
+        }
+        let call_e = self.prog.file.exprs[s.expr]
+        if call_e.kind != ExprKind.Call {
+            discard self.lower_expr(s.expr)?
+            return Ok(true)
+        }
+        let cn = self.prog.file.exprs[call_e.lhs]
+        let tid_id = self.next_id
+        self.next_id += 1
+        let tsym = f"__plumb_go_thunk_{tid_id}"
+
+        // Evaluate callee (closure or method receiver) & all call arguments eagerly on parent goroutine!
+        var is_closure = false
+        var is_method = false
+        var direct_sym = ""
+        var direct_ret_w = 0
+        var clos_val = -1
+        var clos_ret_w = 0
+        var recv_val = -1
+        var param_tys List[Int] = []
+        var is_variadic = false
+
+        if cn.kind == ExprKind.Selector {
+            let (bv, bty) = self.lower_expr(cn.lhs)?
+            let bst = self.prog.sem_types[bty]
+            let s_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty >= 0 { bst.elem_ty } else { bty }
+            let sname = self.prog.sem_types[s_ty].name
+            match self.prog.find_method_on_tid(s_ty, cn.text) {
+                Some(m) => {
+                    is_method = true
+                    direct_sym = go_method_symbol(m.recv_name, m.name)
+                    let eff_recv = if m.ptr_recv && bst.kind != layout.GoKind.Pointer {
+                        if is_agg_type(self.prog, bty) {
+                            bv
+                        } else {
+                            let bcell = self.emit_heap_alloc(8)
+                            self.emit_store_w(bcell, bv, scalar_mem_width(self.prog, bty))
+                            bcell
+                        }
+                    } else if m.recv_name != sname {
+                        self.resolve_embedded_recv_ptr(bv, s_ty, m.recv_name, 0)
+                    } else {
+                        bv
+                    }
+                    recv_val = eff_recv
+                    let fd = self.prog.file.func_decls[m.fn_idx]
+                    direct_ret_w = if len(fd.results) > 0 { 8 } else { 0 }
+                    var pi = 0
+                    while pi < len(fd.params) {
+                        param_tys.push(self.resolve_ast_type(fd.params[pi].type_id))
+                        pi += 1
+                    }
+                    is_variadic = len(fd.params) > 0
+                        && self.prog.file.types[fd.params[len(fd.params) - 1].type_id].kind == front.TypeNodeKind.Ellipsis
+                }
+                None => {
+                    // Field holding a closure (`obj.fn(args...)`)
+                    let (fv, fty) = self.lower_expr(call_e.lhs)?
+                    is_closure = true
+                    clos_val = fv
+                    let fst = self.prog.sem_types[fty]
+                    param_tys = fst.param_tys
+                    clos_ret_w = if len(fst.result_tys) > 0 { 8 } else { 0 }
+                }
+            }
+        } else if cn.kind == ExprKind.Ident && !self.locals.has(cn.text) && self.prog.fn_sigs.has(cn.text) {
+            direct_sym = go_fn_symbol(cn.text)
+            let sig_tid = self.prog.fn_sigs.get(cn.text).unwrap_or(-1)
+            if sig_tid >= 0 && sig_tid < len(self.prog.sem_types) {
+                let sst = self.prog.sem_types[sig_tid]
+                param_tys = sst.param_tys
+                direct_ret_w = if len(sst.result_tys) > 0 { 8 } else { 0 }
+            }
+            var fi = 0
+            while fi < len(self.prog.file.func_decls) {
+                if self.prog.file.func_decls[fi].name == cn.text {
+                    let fd0 = self.prog.file.func_decls[fi]
+                    is_variadic = len(fd0.params) > 0
+                        && self.prog.file.types[fd0.params[len(fd0.params) - 1].type_id].kind == front.TypeNodeKind.Ellipsis
+                    break
+                }
+                fi += 1
+            }
+        } else {
+            // Closure literal `go func(...){...}(args...)` or local closure variable `go fn(args...)`
+            let (fv, fty) = self.lower_expr(call_e.lhs)?
+            is_closure = true
+            clos_val = fv
+            let fst = self.prog.sem_types[fty]
+            param_tys = fst.param_tys
+            clos_ret_w = if len(fst.result_tys) > 0 { 8 } else { 0 }
+        }
+
+        let (eval_args, _) = self.lower_go_call_args_variadic(param_tys, is_variadic, call_e.args, call_e.has_dots)?
+        // Pack heap env: [code_ptr (if closure), env_ptr (if closure) / recv (if method), arg0, arg1, ...]
+        // Note: aggregate args (string/slice/struct/iface) are copied to heap so parent stack frame can return safely!
+        var packed_words List[Int] = []
+        if is_closure {
+            let cptr = self.emit_load_w(clos_val, 8, 0)
+            let eptr = self.emit_load_w(self.emit_ptr_add_imm(clos_val, 8), 8, 0)
+            packed_words.push(cptr)
+            packed_words.push(eptr)
+        } else if is_method {
+            packed_words.push(recv_val)
+        }
+        var ai = 0
+        while ai < len(eval_args) {
+            let av = eval_args[ai]
+            let pty = if ai < len(param_tys) { param_tys[ai] } else { front.TY_INT }
+            if is_agg_type(self.prog, pty) {
+                let sz = type_byte_size(self.prog, pty)
+                let hcopy = self.emit_heap_alloc(sz)
+                self.emit_copy_agg(hcopy, av, sz)
+                packed_words.push(hcopy)
+            } else {
+                packed_words.push(av)
+            }
+            ai += 1
+        }
+        let n_words = len(packed_words)
+        let env_sz = if n_words > 0 { n_words * 8 } else { 8 }
+        let env_ptr = self.emit_heap_alloc(env_sz)
+        var wi = 0
+        while wi < n_words {
+            self.emit_store_w(self.emit_ptr_add_imm(env_ptr, wi * 8), packed_words[wi], 8)
+            wi += 1
+        }
+
+        // Synthesize `CallConv.C` OS-thread entry thunk: `fn @__plumb_go_thunk_N(i64 %env) -> (i64) cc(c)`
+        var tf = MirFunc.new(tsym, layout.CallConv.C, 1, 8)
+        let bb = tf.add_block("entry")
+        let p_env = tf.emit(bb, make_inst(MirOp.Param, -1, -1, 8, 0, ""))
+        var unpacked List[Int] = []
+        var unw List[Int] = []
+        wi = 0
+        while wi < n_words {
+            let lp = tf.emit(bb, make_inst(MirOp.PtrAddImm, p_env, -1, 0, wi * 8, ""))
+            let lv = tf.emit(bb, make_inst(MirOp.Load, lp, -1, 8, 0, ""))
+            unpacked.push(lv)
+            unw.push(8)
+            wi += 1
+        }
+        if is_closure && len(unpacked) >= 2 {
+            var cargs List[Int] = []
+            var cw List[Int] = []
+            var ci = 1
+            while ci < len(unpacked) {
+                cargs.push(unpacked[ci])
+                cw.push(8)
+                ci += 1
+            }
+            var call_i = make_inst(MirOp.CallIndirect, unpacked[0], -1, clos_ret_w, 0, "")
+            call_i.args = cargs
+            call_i.arg_w = cw
+            discard tf.emit(bb, call_i)
+        } else if !direct_sym.is_empty() {
+            var call_i = make_inst(MirOp.Call, -1, -1, direct_ret_w, 0, direct_sym)
+            call_i.args = unpacked
+            call_i.arg_w = unw
+            discard tf.emit(bb, call_i)
+        }
+        let z0 = tf.emit(bb, make_inst(MirOp.ConstInt, -1, -1, 0, 0, ""))
+        discard tf.emit(bb, make_inst(MirOp.Ret, z0, -1, 8, 0, ""))
+        self.pending_funcs.push(tf)
+
+        let st_ptr = self.emit_rt_state_ptr()
+        let fn_addr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, tsym))
+        discard self.emit_rt_call("plumb_rt_go_spawn", [st_ptr, fn_addr, env_ptr], 0)
+        Ok(true)
+    }
+
+    // =========================================================================
+    // 2. Channels: `make(chan T)`, `ch <- v`, `<-ch`, `v, ok := <-ch`, `for v := range ch`
+    // =========================================================================
+    pure fn lower_builtin_len(inout self, args List[Int]) Result[(Int, Int), Text] {
+        if len(args) == 0 { return Ok((self.emit_const(0), front.TY_INT)) }
+        let (v, ty) = self.lower_expr(args[0])?
+        let st = self.prog.sem_types[ty]
+        match st.kind {
+            layout.GoKind.Slice | layout.GoKind.String => Ok((self.emit_load_w(self.emit_ptr_add_imm(v, 8), 8, 1), front.TY_INT))
+            layout.GoKind.Array => Ok((self.emit_const(st.array_len), front.TY_INT))
+            layout.GoKind.Map => Ok((self.emit_rt_call("plumb_rt_map_len", [v], 8), front.TY_INT))
+            layout.GoKind.Chan => Ok((self.emit_rt_call("plumb_rt_chan_len", [v], 8), front.TY_INT))
+            _ => Ok((self.emit_const(0), front.TY_INT))
+        }
+    }
+
+    pure fn lower_builtin_cap(inout self, args List[Int]) Result[(Int, Int), Text] {
+        if len(args) == 0 { return Ok((self.emit_const(0), front.TY_INT)) }
+        let (v, ty) = self.lower_expr(args[0])?
+        let st = self.prog.sem_types[ty]
+        match st.kind {
+            layout.GoKind.Slice => Ok((self.emit_load_w(self.emit_ptr_add_imm(v, 16), 8, 1), front.TY_INT))
+            layout.GoKind.Array => Ok((self.emit_const(st.array_len), front.TY_INT))
+            layout.GoKind.Chan => Ok((self.emit_rt_call("plumb_rt_chan_cap", [v], 8), front.TY_INT))
+            _ => Ok((self.emit_const(0), front.TY_INT))
+        }
+    }
+
+    pure fn lower_builtin_make_chan(inout self, ty Int, args List[Int]) Result[(Int, Int), Text] {
+        let st = self.prog.sem_types[ty]
+        let ety = if st.elem_ty >= 0 { st.elem_ty } else { front.TY_INT }
+        let esz = self.emit_const(type_byte_size(self.prog, ety))
+        let cap_v = if len(args) >= 2 { self.lower_expr(args[1])?.0 } else { self.emit_const(0) }
+        let st_ptr = self.emit_rt_state_ptr()
+        let ch = self.emit_rt_call("plumb_rt_chan_make", [st_ptr, esz, cap_v], 8)
+        Ok((ch, ty))
+    }
+
+    pure fn lower_send_stmt(inout self, s front.StmtNode) Result[Bool, Text] {
+        let (ch_val, ch_ty) = self.lower_expr(s.expr)?
+        let cst = self.prog.sem_types[ch_ty]
+        let ety = if cst.elem_ty >= 0 { cst.elem_ty } else { front.TY_INT }
+        let esz = type_byte_size(self.prog, ety)
+        let (val, vty) = self.lower_expr_with_hint(s.cond_expr, ety)?
+        let slot = self.emit_alloca(esz, 8)
+        self.store_value_coerced(slot, ety, val, vty)
+        discard self.emit_rt_call("plumb_rt_chan_send", [ch_val, slot], 0)
+        Ok(true)
+    }
+
+    pure fn lower_chan_recv_comma_ok(inout self, ch_expr Int) Result[(Int, Int, Int), Text] {
+        let (ch_val, ch_ty) = self.lower_expr(ch_expr)?
+        let cst = self.prog.sem_types[ch_ty]
+        let ety = if cst.elem_ty >= 0 { cst.elem_ty } else { front.TY_INT }
+        let esz = type_byte_size(self.prog, ety)
+        let out_slot = self.emit_alloca(esz, 8)
+        self.emit_zero_slot(out_slot, esz)
+        let ok_v = self.emit_rt_call("plumb_rt_chan_recv", [ch_val, out_slot], 8)
+        if is_agg_type(self.prog, ety) {
+            return Ok((out_slot, ok_v, ety))
+        }
+        let val = self.emit_load_w(out_slot, scalar_mem_width(self.prog, ety), scalar_is_signed(self.prog, ety))
+        Ok((val, ok_v, ety))
+    }
+
+    pure fn lower_for_range_chan(
+        inout self,
+        s front.StmtNode,
+        ch_val Int,
+        ch_ty Int,
+        my_label Text
+    ) Result[Bool, Text] {
+        let cst = self.prog.sem_types[ch_ty]
+        let ety = if cst.elem_ty >= 0 { cst.elem_ty } else { front.TY_INT }
+        let esz = type_byte_size(self.prog, ety)
+        let key_name = if len(s.lhs_list) >= 1 { self.prog.file.exprs[s.lhs_list[0]].text } else { "" }
+
+        let cond_bb = self.cur_fn.add_block("ch_range_cond")
+        let body_bb = self.cur_fn.add_block("ch_range_body")
+        let end_bb = self.cur_fn.add_block("ch_range_end")
+        let tmp_slot = self.emit_alloca(esz, 8)
+        discard self.emit(make_inst(MirOp.Jump, cond_bb, -1, 0, 0, ""))
+
+        self.cur_bb = cond_bb
+        let ok_v = self.emit_rt_call("plumb_rt_chan_recv", [ch_val, tmp_slot], 8)
+        let has_val = self.emit(make_inst(MirOp.CmpNe, ok_v, self.emit_const(0), 0, 0, ""))
+        discard self.emit(make_inst(MirOp.Branch, has_val, body_bb, end_bb, 0, ""))
+
+        self.cur_bb = body_bb
+        let iter_saved = self.locals
+        let iter_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
+        if !key_name.is_empty() && key_name != "_" {
+            let rv = if is_agg_type(self.prog, ety) {
+                tmp_slot
+            } else {
+                self.emit_load_w(tmp_slot, scalar_mem_width(self.prog, ety), scalar_is_signed(self.prog, ety))
+            }
+            self.define_or_assign_var(key_name, ety, rv, ety, s.is_define)
+        }
+        self.loop_stack.push(LoopTargets {
+                continue_bb = cond_bb,
+                break_bb = end_bb,
+                fallthrough_bb = -1,
+                label = my_label,
+                is_switch = false,
+        })
+        self.loop_depth += 1
+        self.lower_stmt(s.body_stmt)?
+        self.loop_depth -= 1
+        discard self.loop_stack.pop()
+        self.locals = iter_saved
+        self.cur_scope_depth = iter_depth
+        if !self.cur_fn.block_has_terminator(self.cur_bb) {
+            discard self.emit(make_inst(MirOp.Jump, cond_bb, -1, 0, 0, ""))
+        }
+        self.cur_bb = end_bb
+        Ok(true)
+    }
+
+    // =========================================================================
+    // 3. Multi-Case `select` Statement
+    // =========================================================================
+    pure fn lower_select_stmt(inout self, s front.StmtNode) Result[Bool, Text] {
+        let my_label = self.pending_label
+        self.pending_label = ""
+        let saved_locals = self.locals
+        let saved_depth = self.cur_scope_depth
+        self.cur_scope_depth += 1
+
+        var def_idx = -1
+        var comm_case_idxs List[Int] = []
+        var ci = 0
+        while ci < len(s.cases) {
+            if s.cases[ci].is_default {
+                def_idx = ci
+            } else {
+                comm_case_idxs.push(ci)
+            }
+            ci += 1
+        }
+        let n_comm = len(comm_case_idxs)
+        let end_bb = self.cur_fn.add_block("sel_end")
+
+        // Pre-allocate `SelectCase[n_comm]` array (32B each) and evaluate all channel & send-value exprs eagerly!
+        let cases_buf = self.emit_alloca(if n_comm > 0 { n_comm * 32 } else { 32 }, 8)
+        var recv_val_slots List[Int] = []
+        var recv_ok_slots List[Int] = []
+        var recv_etys List[Int] = []
+
+        var k = 0
+        while k < n_comm {
+            let cc = s.cases[comm_case_idxs[k]]
+            let cs = self.prog.file.stmts[cc.comm_stmt]
+            let entry_p = self.emit_ptr_add_imm(cases_buf, k * 32)
+            if cs.kind == StmtKind.Send {
+                let (ch_v, ch_ty) = self.lower_expr(cs.expr)?
+                let cst = self.prog.sem_types[ch_ty]
+                let ety = if cst.elem_ty >= 0 { cst.elem_ty } else { front.TY_INT }
+                let esz = type_byte_size(self.prog, ety)
+                let (sv, svty) = self.lower_expr_with_hint(cs.cond_expr, ety)?
+                let sslot = self.emit_alloca(esz, 8)
+                self.store_value_coerced(sslot, ety, sv, svty)
+                self.emit_store_w(entry_p, self.emit_const(1), 8) // dir = 1 (send)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 8), ch_v, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 16), sslot, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 24), self.emit_const(0), 8)
+                recv_val_slots.push(-1)
+                recv_ok_slots.push(-1)
+                recv_etys.push(ety)
+            } else {
+                // Receive case: `<-ch`, `v := <-ch`, `v, ok := <-ch`, `v = <-ch`
+                let r_expr_id = if cs.kind == StmtKind.Assign && len(cs.rhs_list) > 0 {
+                    cs.rhs_list[0]
+                } else {
+                    cs.expr
+                }
+                let re = self.prog.file.exprs[r_expr_id]
+                let ch_expr_id = if re.kind == ExprKind.Unary && re.op == TokKind.Arrow { re.lhs } else { r_expr_id }
+                let (ch_v, ch_ty) = self.lower_expr(ch_expr_id)?
+                let cst = self.prog.sem_types[ch_ty]
+                let ety = if cst.elem_ty >= 0 { cst.elem_ty } else { front.TY_INT }
+                let esz = type_byte_size(self.prog, ety)
+                let rslot = self.emit_alloca(esz, 8)
+                self.emit_zero_slot(rslot, esz)
+                let okslot = self.emit_alloca(8, 8)
+                self.emit_store_w(okslot, self.emit_const(0), 8)
+                self.emit_store_w(entry_p, self.emit_const(0), 8) // dir = 0 (recv)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 8), ch_v, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 16), rslot, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(entry_p, 24), okslot, 8)
+                recv_val_slots.push(rslot)
+                recv_ok_slots.push(okslot)
+                recv_etys.push(ety)
+            }
+            k += 1
+        }
+
+        let st_ptr = self.emit_rt_state_ptr()
+        let chosen = self.emit_rt_call(
+            "plumb_rt_select_run",
+            [st_ptr, cases_buf, self.emit_const(n_comm), self.emit_const(if def_idx >= 0 { 1 } else { 0 })],
+            8,
+        )
+
+        // Dispatch on `chosen` (`0 .. n_comm-1`, or `-1` for `default:`)
+        var case_bbs List[Int] = []
+        k = 0
+        while k < n_comm {
+            case_bbs.push(self.cur_fn.add_block(f"sel_case_{k}"))
+            k += 1
+        }
+        let def_bb = if def_idx >= 0 { self.cur_fn.add_block("sel_def") } else { end_bb }
+
+        k = 0
+        while k < n_comm {
+            let is_k = self.emit(make_inst(MirOp.CmpEq, chosen, self.emit_const(k), 0, 0, ""))
+            let next_chk = if k + 1 < n_comm { self.cur_fn.add_block(f"sel_chk_{k + 1}") } else { def_bb }
+            discard self.emit(make_inst(MirOp.Branch, is_k, case_bbs[k], next_chk, 0, ""))
+            self.cur_bb = next_chk
+            k += 1
+        }
+        if n_comm == 0 {
+            discard self.emit(make_inst(MirOp.Jump, def_bb, -1, 0, 0, ""))
+        }
+
+        // Emit each communication case body
+        k = 0
+        while k < n_comm {
+            self.cur_bb = case_bbs[k]
+            let c_saved = self.locals
+            let c_depth = self.cur_scope_depth
+            self.cur_scope_depth += 1
+            let cc = s.cases[comm_case_idxs[k]]
+            let cs = self.prog.file.stmts[cc.comm_stmt]
+            if cs.kind == StmtKind.Assign && recv_val_slots[k] >= 0 {
+                let ety = recv_etys[k]
+                let rv = if is_agg_type(self.prog, ety) {
+                    recv_val_slots[k]
+                } else {
+                    self.emit_load_w(
+                        recv_val_slots[k],
+                        scalar_mem_width(self.prog, ety),
+                        scalar_is_signed(self.prog, ety)
+                    )
+                }
+                if len(cs.lhs_list) >= 1 {
+                    self.assign_lhs_expr(cs.lhs_list[0], rv, ety, cs.op == TokKind.Define)?
+                }
+                if len(cs.lhs_list) >= 2 && recv_ok_slots[k] >= 0 {
+                    let okv = self.emit_load_w(recv_ok_slots[k], 8, 0)
+                    self.assign_lhs_expr(cs.lhs_list[1], okv, front.TY_BOOL, cs.op == TokKind.Define)?
+                }
+            }
+            self.loop_stack.push(LoopTargets {
+                    continue_bb = end_bb,
+                    break_bb = end_bb,
+                    fallthrough_bb = -1,
+                    label = my_label,
+                    is_switch = true,
+            })
+            var si = 0
+            while si < len(cc.stmts) {
+                self.lower_stmt(cc.stmts[si])?
+                if self.cur_fn.block_has_terminator(self.cur_bb) { break }
+                si += 1
+            }
+            discard self.loop_stack.pop()
+            if !self.cur_fn.block_has_terminator(self.cur_bb) {
+                discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
+            }
+            self.locals = c_saved
+            self.cur_scope_depth = c_depth
+            k += 1
+        }
+
+        // Emit `default:` case body
+        if def_idx >= 0 {
+            self.cur_bb = def_bb
+            let d_saved = self.locals
+            let d_depth = self.cur_scope_depth
+            self.cur_scope_depth += 1
+            self.loop_stack.push(LoopTargets {
+                    continue_bb = end_bb,
+                    break_bb = end_bb,
+                    fallthrough_bb = -1,
+                    label = my_label,
+                    is_switch = true,
+            })
+            let dcc = s.cases[def_idx]
+            var si = 0
+            while si < len(dcc.stmts) {
+                self.lower_stmt(dcc.stmts[si])?
+                if self.cur_fn.block_has_terminator(self.cur_bb) { break }
+                si += 1
+            }
+            discard self.loop_stack.pop()
+            if !self.cur_fn.block_has_terminator(self.cur_bb) {
+                discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
+            }
+            self.locals = d_saved
+            self.cur_scope_depth = d_depth
+        }
+
+        self.cur_bb = end_bb
+        self.locals = saved_locals
+        self.cur_scope_depth = saved_depth
+        Ok(true)
+    }
+
+    // =========================================================================
+    // 4. Thread-Safe `sync.*`, Hardware `sync/atomic.*` & `time.*` Intrinsics
+    // =========================================================================
+    pure fn try_lower_conc_selector(inout self, pkg Text, name Text) Option[(Int, Int)] {
+        if pkg == "time" {
+            let dur_ty = self.prog.named_types.get("time.Duration").unwrap_or(front.TY_INT64)
+            let v = match name {
+                "Nanosecond" => 1
+                "Microsecond" => 1000
+                "Millisecond" => 1000000
+                "Second" => 1000000000
+                "Minute" => 60000000000
+                "Hour" => 3600000000000
+                _ => -1
+            }
+            if v > 0 {
+                return Some((self.emit_const(v), dur_ty))
+            }
+        }
+        None
+    }
+
+    pure fn try_lower_conc_pkg_call(
+        inout self,
+        pkg Text,
+        fn_name Text,
+        args List[Int]
+    ) Result[Option[(Int, Int)], Text] {
+        if pkg == "time" {
+            if fn_name == "Now" {
+                let ns = self.emit_rt_call("plumb_rt_time_now_ns", [], 8)
+                let t_ty = self.prog.named_types.get("time.Time").unwrap_or(front.TY_INT64)
+                let slot = self.emit_alloca(8, 8)
+                self.emit_store_w(slot, ns, 8)
+                return Ok(Some((slot, t_ty)))
+            }
+            if fn_name == "Sleep" && len(args) >= 1 {
+                let (dur, _) = self.lower_expr(args[0])?
+                discard self.emit_rt_call("plumb_rt_time_sleep_ns", [dur], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if fn_name == "Since" && len(args) >= 1 {
+                let (tval, _) = self.lower_expr(args[0])?
+                let t0 = self.emit_load_w(tval, 8, 1)
+                let now = self.emit_rt_call("plumb_rt_time_now_ns", [], 8)
+                let diff = self.emit(make_inst(MirOp.Sub, now, t0, 0, 0, ""))
+                let dur_ty = self.prog.named_types.get("time.Duration").unwrap_or(front.TY_INT64)
+                return Ok(Some((diff, dur_ty)))
+            }
+        }
+        if pkg == "atomic" {
+            let is32 = fn_name.ends_with("32")
+            let w = if is32 { 4 } else { 8 }
+            let rty = if fn_name.contains("Int32") {
+                front.TY_INT32
+            } else if fn_name.contains("Uint32") {
+                front.TY_UINT32
+            } else if fn_name.contains("Uint64") {
+                front.TY_UINT64
+            } else {
+                front.TY_INT64
+            }
+            let sgn = if fn_name.contains("Int") { 1 } else { 0 }
+            if fn_name.starts_with("Load") && len(args) >= 1 {
+                let (addr, _) = self.lower_expr(args[0])?
+                let v = self.emit(make_inst(MirOp.AtomicLoad, addr, -1, w, sgn, ""))
+                return Ok(Some((v, rty)))
+            }
+            if fn_name.starts_with("Store") && len(args) >= 2 {
+                let (addr, _) = self.lower_expr(args[0])?
+                let (val, _) = self.lower_expr(args[1])?
+                discard self.emit(make_inst(MirOp.AtomicStore, addr, val, w, 0, ""))
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if fn_name.starts_with("Add") && len(args) >= 2 {
+                let (addr, _) = self.lower_expr(args[0])?
+                let (delta, _) = self.lower_expr(args[1])?
+                let old_v = self.emit(make_inst(MirOp.AtomicAdd, addr, delta, w, sgn, ""))
+                let new_v = self.emit(make_inst(MirOp.Add, old_v, delta, 0, 0, ""))
+                return Ok(Some((new_v, rty)))
+            }
+            if fn_name.starts_with("Swap") && len(args) >= 2 {
+                let (addr, _) = self.lower_expr(args[0])?
+                let (nv, _) = self.lower_expr(args[1])?
+                let old_v = self.emit(make_inst(MirOp.AtomicXchg, addr, nv, w, sgn, ""))
+                return Ok(Some((old_v, rty)))
+            }
+            if fn_name.starts_with("CompareAndSwap") && len(args) >= 3 {
+                let (addr, _) = self.lower_expr(args[0])?
+                let (exp_v, _) = self.lower_expr(args[1])?
+                let (des_v, _) = self.lower_expr(args[2])?
+                var cas = make_inst(MirOp.AtomicCas, addr, exp_v, w, sgn, "")
+                cas.args = [exp_v, des_v]
+                let old_v = self.emit(cas)
+                let eq = self.emit(make_inst(MirOp.CmpEq, old_v, exp_v, 0, 0, ""))
+                return Ok(Some((eq, front.TY_BOOL)))
+            }
+        }
+        Ok(None)
+    }
+
+    pure fn try_lower_conc_method_call(
+        inout self,
+        base_val Int,
+        base_ty Int,
+        meth_name Text,
+        args List[Int]
+    ) Result[Option[(Int, Int)], Text] {
+        let bst = self.prog.sem_types[base_ty]
+        let s_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty >= 0 { bst.elem_ty } else { base_ty }
+        let sname = self.prog.sem_types[s_ty].name
+        let st_ptr = self.emit_rt_state_ptr()
+
+        // `sync.Mutex` / `p_sync__Mutex`
+        if sname == "sync.Mutex" || sname == "p_sync__Mutex" {
+            if meth_name == "Lock" {
+                discard self.emit_rt_call("plumb_rt_sync_mutex_lock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Unlock" {
+                discard self.emit_rt_call("plumb_rt_sync_mutex_unlock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+        }
+        // `sync.RWMutex` / `p_sync__RWMutex`
+        if sname == "sync.RWMutex" || sname == "p_sync__RWMutex" {
+            if meth_name == "RLock" {
+                discard self.emit_rt_call("plumb_rt_sync_rw_rlock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "RUnlock" {
+                discard self.emit_rt_call("plumb_rt_sync_rw_runlock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Lock" {
+                discard self.emit_rt_call("plumb_rt_sync_rw_lock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Unlock" {
+                discard self.emit_rt_call("plumb_rt_sync_rw_unlock", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+        }
+        // `sync.WaitGroup` / `p_sync__WaitGroup`
+        if sname == "sync.WaitGroup" || sname == "p_sync__WaitGroup" {
+            if meth_name == "Add" && len(args) >= 1 {
+                let (d, _) = self.lower_expr(args[0])?
+                discard self.emit_rt_call("plumb_rt_sync_wg_add", [st_ptr, base_val, d], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Done" {
+                discard self.emit_rt_call("plumb_rt_sync_wg_add", [st_ptr, base_val, self.emit_const(-1)], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Wait" {
+                discard self.emit_rt_call("plumb_rt_sync_wg_wait", [st_ptr, base_val], 0)
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+        }
+        // `sync.Once` / `p_sync__Once`
+        if sname == "sync.Once" || sname == "p_sync__Once" {
+            if meth_name == "Do" && len(args) >= 1 {
+                let (fn_v, _) = self.lower_expr(args[0])?
+                let won = self.emit_rt_call("plumb_rt_sync_once_begin", [st_ptr, base_val], 8)
+                let do_run = self.emit(make_inst(MirOp.CmpNe, won, self.emit_const(0), 0, 0, ""))
+                let run_bb = self.cur_fn.add_block("once_run")
+                let end_bb = self.cur_fn.add_block("once_end")
+                discard self.emit(make_inst(MirOp.Branch, do_run, run_bb, end_bb, 0, ""))
+                self.cur_bb = run_bb
+                let cptr = self.emit_load_w(fn_v, 8, 0)
+                let eptr = self.emit_load_w(self.emit_ptr_add_imm(fn_v, 8), 8, 0)
+                var ci = make_inst(MirOp.CallIndirect, cptr, -1, 0, 0, "")
+                ci.args = [eptr]
+                ci.arg_w = [8]
+                discard self.emit(ci)
+                discard self.emit_rt_call("plumb_rt_sync_once_end", [st_ptr, base_val], 0)
+                discard self.emit(make_inst(MirOp.Jump, end_bb, -1, 0, 0, ""))
+                self.cur_bb = end_bb
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+        }
+        // `atomic.Int32` / `Int64` / `Uint32` / `Uint64` / `Bool` (standalone mode without GOROOT)
+        if sname == "atomic.Int32" || sname == "atomic.Int64"
+            || sname == "atomic.Uint32" || sname == "atomic.Uint64" || sname == "atomic.Bool"
+        {
+            let is32 = sname == "atomic.Int32" || sname == "atomic.Uint32" || sname == "atomic.Bool"
+            let w = if is32 { 4 } else { 8 }
+            let sgn = if sname == "atomic.Int32" || sname == "atomic.Int64" { 1 } else { 0 }
+            let rty = if sname == "atomic.Int32" {
+                front.TY_INT32
+            } else if sname == "atomic.Uint32" {
+                front.TY_UINT32
+            } else if sname == "atomic.Uint64" {
+                front.TY_UINT64
+            } else if sname == "atomic.Bool" {
+                front.TY_BOOL
+            } else {
+                front.TY_INT64
+            }
+            if meth_name == "Load" {
+                let v = self.emit(make_inst(MirOp.AtomicLoad, base_val, -1, w, sgn, ""))
+                return Ok(Some((v, rty)))
+            }
+            if meth_name == "Store" && len(args) >= 1 {
+                let (v, _) = self.lower_expr(args[0])?
+                discard self.emit(make_inst(MirOp.AtomicStore, base_val, v, w, 0, ""))
+                return Ok(Some((self.emit_const(0), front.TY_VOID)))
+            }
+            if meth_name == "Add" && len(args) >= 1 {
+                let (d, _) = self.lower_expr(args[0])?
+                let old_v = self.emit(make_inst(MirOp.AtomicAdd, base_val, d, w, sgn, ""))
+                let nv = self.emit(make_inst(MirOp.Add, old_v, d, 0, 0, ""))
+                return Ok(Some((nv, rty)))
+            }
+            if meth_name == "Swap" && len(args) >= 1 {
+                let (nv, _) = self.lower_expr(args[0])?
+                let old_v = self.emit(make_inst(MirOp.AtomicXchg, base_val, nv, w, sgn, ""))
+                return Ok(Some((old_v, rty)))
+            }
+            if meth_name == "CompareAndSwap" && len(args) >= 2 {
+                let (exp_v, _) = self.lower_expr(args[0])?
+                let (des_v, _) = self.lower_expr(args[1])?
+                var cas = make_inst(MirOp.AtomicCas, base_val, exp_v, w, sgn, "")
+                cas.args = [exp_v, des_v]
+                let old_v = self.emit(cas)
+                let eq = self.emit(make_inst(MirOp.CmpEq, old_v, exp_v, 0, 0, ""))
+                return Ok(Some((eq, front.TY_BOOL)))
+            }
+        }
+        // `time.Time` & `time.Duration`
+        if sname == "time.Time" && meth_name == "Sub" && len(args) >= 1 {
+            let (uval, _) = self.lower_expr(args[0])?
+            let t1 = self.emit_load_w(base_val, 8, 1)
+            let t2 = self.emit_load_w(uval, 8, 1)
+            let diff = self.emit(make_inst(MirOp.Sub, t1, t2, 0, 0, ""))
+            let dur_ty = self.prog.named_types.get("time.Duration").unwrap_or(front.TY_INT64)
+            return Ok(Some((diff, dur_ty)))
+        }
+        if sname == "time.Duration" {
+            if meth_name == "Nanoseconds" {
+                return Ok(Some((base_val, front.TY_INT64)))
+            }
+            if meth_name == "Milliseconds" {
+                let ms = self.emit(make_inst(MirOp.SDiv, base_val, self.emit_const(1000000), 0, 0, ""))
+                return Ok(Some((ms, front.TY_INT64)))
+            }
+        }
+        Ok(None)
+    }
+}

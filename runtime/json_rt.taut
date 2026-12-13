@@ -1,0 +1,1160 @@
+// runtime/json_rt.taut — Pure-Taut RTTI-Driven `encoding/json` (`Marshal` & `Unmarshal`)
+//
+// ZERO `.c` files! Passes `--strict-overflow` with 0 `.ovf` ops and <= 4 args per export.
+// Supports: structs (with `json:"name,omitempty"` & `json:"-"` tags, unexported skip,
+// embedded structs, case-insensitive field unmarshal), slices, arrays, sorted-key `map[string]T`,
+// pointers, interfaces, strings (full JSON escape/unescape + `\uXXXX` -> UTF-8), ints, uints,
+// float32/float64, bools, `null`, skipping unknown JSON fields, and Go `error` returns!
+
+import std.ffi
+
+// =========================================================================
+// 1. Growable Output Byte Buffer (`jbuf`: 24B `{ ptr, len, cap }`)
+// =========================================================================
+fn jb_ensure(state Int, jb Int, extra Int) {
+    let cur_len = rt_read_i64(jb, 8)
+    let cur_cap = rt_read_i64(jb, 16)
+    let need = cur_len.wrapping_add(extra)
+    if need <= cur_cap && rt_read_i64(jb, 0) != 0 {
+        return
+    }
+    var ncap = if cur_cap <= 0 { 128 } else { cur_cap.wrapping_mul(2) }
+    while ncap < need {
+        ncap = ncap.wrapping_mul(2)
+    }
+    let nptr = rt_gc_alloc(state, ncap, 0, 1)
+    let optr = rt_read_i64(jb, 0)
+    if optr != 0 && cur_len > 0 {
+        discard rt_copy_bytes(nptr, optr, cur_len)
+    }
+    rt_write_i64(jb, 0, nptr)
+    rt_write_i64(jb, 16, ncap)
+}
+
+fn jb_push_byte(state Int, jb Int, b Int) {
+    jb_ensure(state, jb, 1)
+    let ptr = rt_read_i64(jb, 0)
+    let n = rt_read_i64(jb, 8)
+    rt_write_u8(ptr, n, b & 255)
+    rt_write_i64(jb, 8, n.wrapping_add(1))
+}
+
+fn jb_push_raw(state Int, jb Int, src Int, n Int) {
+    if src == 0 || n <= 0 { return }
+    jb_ensure(state, jb, n)
+    let ptr = rt_read_i64(jb, 0)
+    let cur = rt_read_i64(jb, 8)
+    discard rt_copy_bytes(ptr.wrapping_add(cur), src, n)
+    rt_write_i64(jb, 8, cur.wrapping_add(n))
+}
+
+fn jb_push_null(state Int, jb Int) {
+    jb_push_byte(state, jb, 110) // n
+    jb_push_byte(state, jb, 117) // u
+    jb_push_byte(state, jb, 108) // l
+    jb_push_byte(state, jb, 108) // l
+}
+
+fn jb_push_bool(state Int, jb Int, b Int) {
+    if b != 0 {
+        jb_push_byte(state, jb, 116) // t
+        jb_push_byte(state, jb, 114) // r
+        jb_push_byte(state, jb, 117) // u
+        jb_push_byte(state, jb, 101) // e
+    } else {
+        jb_push_byte(state, jb, 102) // f
+        jb_push_byte(state, jb, 97)  // a
+        jb_push_byte(state, jb, 108) // l
+        jb_push_byte(state, jb, 115) // s
+        jb_push_byte(state, jb, 101) // e
+    }
+}
+
+fn jb_push_u64(state Int, jb Int, uv UInt64) {
+    if uv == 0u64 {
+        jb_push_byte(state, jb, 48)
+        return
+    }
+    let tmp = rt_alloc_uninit(32)
+    var x = uv
+    var n = 0
+    while x > 0u64 && n < 24 {
+        let d = (x % 10u64) as Int
+        rt_write_u8(tmp, n, 48.wrapping_add(d))
+        x = x / 10u64
+        n = n.wrapping_add(1)
+    }
+    var k = n.wrapping_sub(1)
+    while k >= 0 {
+        jb_push_byte(state, jb, rt_read_u8(tmp, k))
+        k = k.wrapping_sub(1)
+    }
+    rt_free_raw(tmp)
+}
+
+fn jb_push_i64(state Int, jb Int, v Int) {
+    if v < 0 {
+        jb_push_byte(state, jb, 45) // '-'
+        let mag = 0u64.wrapping_sub(v as UInt64)
+        jb_push_u64(state, jb, mag)
+    } else {
+        jb_push_u64(state, jb, v as UInt64)
+    }
+}
+
+fn jb_push_f64_bits(state Int, jb Int, bits Int) {
+    var b = rt_alloc_uninit(64)
+    var bl = 0
+    var bc = 64
+    fmt_push_f64(b, bl, bc, bits)
+    jb_push_raw(state, jb, b, bl)
+    rt_free_raw(b)
+}
+
+fn jb_hex_char(v Int) Int {
+    let n = v & 15
+    if n < 10 { 48.wrapping_add(n) } else { 87.wrapping_add(n) }
+}
+
+fn jb_push_quoted_str(state Int, jb Int, sp Int, sl Int) {
+    jb_push_byte(state, jb, 34)
+    var i = 0
+    while sp != 0 && i < sl {
+        let c = rt_read_u8(sp, i) & 255
+        if c == 34 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 34)
+        } else if c == 92 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 92)
+        } else if c == 10 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 110)
+        } else if c == 13 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 114)
+        } else if c == 9 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 116)
+        } else if c == 8 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 98)
+        } else if c == 12 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 102)
+        } else if c < 32 {
+            jb_push_byte(state, jb, 92)
+            jb_push_byte(state, jb, 117)
+            jb_push_byte(state, jb, 48)
+            jb_push_byte(state, jb, 48)
+            jb_push_byte(state, jb, jb_hex_char(c >> 4))
+            jb_push_byte(state, jb, jb_hex_char(c))
+        } else {
+            jb_push_byte(state, jb, c)
+        }
+        i = i.wrapping_add(1)
+    }
+    jb_push_byte(state, jb, 34)
+}
+
+// =========================================================================
+// 2. JSON Struct Tag Parsing (`name`, `skip`, `omitempty`)
+// =========================================================================
+// Writes into `out_info` (32B): { name_ptr: 0, name_len: 8, skip: 16, omitempty: 24 }
+fn json_parse_field_tag(state Int, fp Int, out_info Int) {
+    let fnp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_NAME_PTR))
+    let fnl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+    let tp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_TAG_PTR))
+    let tl = rt_read_i64(fp, RT_FLD_TAG_LEN)
+    rt_write_i64(out_info, 0, fnp)
+    rt_write_i64(out_info, 8, fnl)
+    rt_write_i64(out_info, 16, 0)
+    rt_write_i64(out_info, 24, 0)
+    if tp == 0 || tl <= 0 { return }
+
+    // Build stack/temp headers for `rt_struct_tag_lookup(tag_hdr, "json", out_val)`
+    let tmp = rt_alloc_uninit(64)
+    rt_write_i64(tmp, 0, tp)
+    rt_write_i64(tmp, 8, tl)
+    // "json" bytes at tmp+48
+    rt_write_u8(tmp, 48, 106)
+    rt_write_u8(tmp, 49, 115)
+    rt_write_u8(tmp, 50, 111)
+    rt_write_u8(tmp, 51, 110)
+    rt_write_i64(tmp, 16, tmp.wrapping_add(48))
+    rt_write_i64(tmp, 24, 4)
+    let found = rt_struct_tag_lookup(tmp, tmp.wrapping_add(16), tmp.wrapping_add(32))
+    if found != 0 {
+        let vp = rt_read_i64(tmp, 32)
+        let vl = rt_read_i64(tmp, 40)
+        // Special `json:"-"` (exact 1 byte '-') => skip field!
+        if vl == 1 && rt_read_u8(vp, 0) == 45 {
+            rt_write_i64(out_info, 16, 1)
+            rt_free_raw(tmp)
+            return
+        }
+        // Find first comma `,` (44)
+        var comma = -1
+        var i = 0
+        while i < vl {
+            if rt_read_u8(vp, i) == 44 {
+                comma = i
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+        let name_end = if comma >= 0 { comma } else { vl }
+        if name_end > 0 {
+            rt_write_i64(out_info, 0, vp)
+            rt_write_i64(out_info, 8, name_end)
+        }
+        // Check `,omitempty` option
+        if comma >= 0 {
+            var pos = comma.wrapping_add(1)
+            while pos < vl {
+                var end = pos
+                while end < vl && rt_read_u8(vp, end) != 44 {
+                    end = end.wrapping_add(1)
+                }
+                let olen = end.wrapping_sub(pos)
+                if olen == 9
+                    && rt_read_u8(vp, pos) == 111       // o
+                    && rt_read_u8(vp, pos.wrapping_add(1)) == 109 // m
+                    && rt_read_u8(vp, pos.wrapping_add(2)) == 105 // i
+                    && rt_read_u8(vp, pos.wrapping_add(3)) == 116 // t
+                    && rt_read_u8(vp, pos.wrapping_add(4)) == 101 // e
+                    && rt_read_u8(vp, pos.wrapping_add(5)) == 109 // m
+                    && rt_read_u8(vp, pos.wrapping_add(6)) == 112 // p
+                    && rt_read_u8(vp, pos.wrapping_add(7)) == 116 // t
+                    && rt_read_u8(vp, pos.wrapping_add(8)) == 121 // y
+                {
+                    rt_write_i64(out_info, 24, 1)
+                }
+                pos = end.wrapping_add(1)
+            }
+        }
+    }
+    rt_free_raw(tmp)
+}
+
+fn json_is_empty_val(desc Int, data Int, flag Int) Bool {
+    if desc == 0 { return true }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    if kind == RK_BOOL || rtti_kind_is_signed_int(kind) || rtti_kind_is_unsigned_int(kind)
+        || kind == RK_PTR || kind == RK_UNSAFEPTR || kind == RK_CHAN {
+        return rtti_read_val_word(desc, data, flag) == 0
+    }
+    if kind == RK_FLOAT32 || kind == RK_FLOAT64 {
+        let w = rtti_read_val_word(desc, data, flag)
+        return (w & 0x7FFFFFFFFFFFFFFF) == 0
+    }
+    if kind == RK_STRING || kind == RK_SLICE {
+        return data == 0 || rt_read_i64(data, 8) == 0
+    }
+    if kind == RK_MAP {
+        let mh = rtti_read_val_word(desc, data, flag)
+        return rt_map_len(mh) == 0
+    }
+    if kind == RK_INTERFACE {
+        return data == 0 || rt_read_i64(data, 0) == 0
+    }
+    false
+}
+
+// =========================================================================
+// 3. Recursive `json.Marshal` Engine
+// =========================================================================
+fn json_marshal_struct_fields(jb Int, desc Int, data Int, depth Int) {
+    let state = rt_read_i64(jb, 24)
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 || nf <= 0 { return }
+    let info = rt_alloc_uninit(32)
+    var i = 0
+    while i < nf {
+        let fp = fbase.wrapping_add(i.wrapping_mul(RT_FLD_BYTES))
+        let fflags = rt_read_i64(fp, RT_FLD_FLAGS)
+        let is_exported = (fflags & 1) != 0
+        let is_embedded = (fflags & 2) != 0
+        let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+        let fdesc = rt_rtti_lookup(state, rt_read_i64(fp, RT_FLD_TYPE_TAG))
+        if fdesc != 0 {
+            json_parse_field_tag(state, fp, info)
+            let skip = rt_read_i64(info, 16)
+            if skip == 0 {
+                let fk = rt_read_i64(fdesc, RT_DESC_KIND)
+                let faddr = data.wrapping_add(foff)
+                // Embedded struct without explicit renamed tag: promote fields inline!
+                if is_embedded && fk == RK_STRUCT && rt_read_i64(fp, RT_FLD_TAG_LEN) == 0 {
+                    json_marshal_struct_fields(jb, fdesc, faddr, depth.wrapping_add(1))
+                } else if is_exported {
+                    let fflag = if rtti_kind_is_agg(fk) { 0 } else { 1 }
+                    let omit = rt_read_i64(info, 24)
+                    if omit == 0 || !json_is_empty_val(fdesc, faddr, fflag) {
+                        if rt_read_i64(jb, 32) != 0 { jb_push_byte(state, jb, 44) }
+                        jb_push_quoted_str(state, jb, rt_read_i64(info, 0), rt_read_i64(info, 8))
+                        jb_push_byte(state, jb, 58)
+                        json_marshal_val(jb, fdesc, faddr, (depth.wrapping_add(1) << 1) | fflag)
+                        rt_write_i64(jb, 32, 1)
+                    }
+                }
+            }
+        }
+        i = i.wrapping_add(1)
+    }
+    rt_free_raw(info)
+}
+
+fn json_marshal_val(jb Int, desc Int, data Int, flag_depth Int) {
+    let state = rt_read_i64(jb, 24)
+    let flag = flag_depth & 1
+    let depth = (flag_depth as UInt64 >> 1u64) as Int
+    if desc == 0 || depth > 64 {
+        jb_push_null(state, jb)
+        return
+    }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    if kind == RK_BOOL {
+        jb_push_bool(state, jb, rtti_read_val_word(desc, data, flag))
+        return
+    }
+    if rtti_kind_is_signed_int(kind) {
+        jb_push_i64(state, jb, rtti_read_val_word(desc, data, flag))
+        return
+    }
+    if rtti_kind_is_unsigned_int(kind) {
+        let w = rtti_read_val_word(desc, data, flag)
+        jb_push_u64(state, jb, w as UInt64)
+        return
+    }
+    if kind == RK_FLOAT32 {
+        let w = rtti_read_val_word(desc, data, flag)
+        jb_push_f64_bits(state, jb, rtti_f32_bits_to_f64_bits(w))
+        return
+    }
+    if kind == RK_FLOAT64 {
+        let w = rtti_read_val_word(desc, data, flag)
+        jb_push_f64_bits(state, jb, w)
+        return
+    }
+    if kind == RK_STRING {
+        if data == 0 {
+            jb_push_quoted_str(state, jb, 0, 0)
+        } else {
+            jb_push_quoted_str(state, jb, rt_read_i64(data, 0), rt_read_i64(data, 8))
+        }
+        return
+    }
+    if kind == RK_PTR {
+        let ptr = rtti_read_val_word(desc, data, flag)
+        if ptr == 0 {
+            jb_push_null(state, jb)
+            return
+        }
+        let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if ed == 0 {
+            jb_push_null(state, jb)
+            return
+        }
+        let ek = rt_read_i64(ed, RT_DESC_KIND)
+        let ef = if rtti_kind_is_agg(ek) { 0 } else { 1 }
+        json_marshal_val(jb, ed, ptr, (depth.wrapping_add(1) << 1) | ef)
+        return
+    }
+    if kind == RK_INTERFACE {
+        if data == 0 {
+            jb_push_null(state, jb)
+            return
+        }
+        let itag = rt_read_i64(data, 0)
+        let idat = rt_read_i64(data, 8)
+        let idesc = rt_rtti_lookup(state, itag)
+        json_marshal_val(jb, idesc, idat, depth.wrapping_add(1) << 1)
+        return
+    }
+    if kind == RK_SLICE || kind == RK_ARRAY {
+        let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if kind == RK_SLICE {
+            if data == 0 || rt_read_i64(data, 0) == 0 {
+                jb_push_null(state, jb)
+                return
+            }
+        }
+        let base = if kind == RK_SLICE { rt_read_i64(data, 0) } else { data }
+        let n = if kind == RK_SLICE { rt_read_i64(data, 8) } else { rt_read_i64(desc, RT_DESC_ARR_LEN) }
+        let esz = if ed != 0 { rt_read_i64(ed, RT_DESC_SIZE) } else { 8 }
+        let ek = if ed != 0 { rt_read_i64(ed, RT_DESC_KIND) } else { 0 }
+        let eflag = if rtti_kind_is_agg(ek) { 0 } else { 1 }
+        jb_push_byte(state, jb, 91) // '['
+        var i = 0
+        while i < n {
+            if i > 0 { jb_push_byte(state, jb, 44) }
+            let eaddr = base.wrapping_add(i.wrapping_mul(esz))
+            json_marshal_val(jb, ed, eaddr, (depth.wrapping_add(1) << 1) | eflag)
+            i = i.wrapping_add(1)
+        }
+        jb_push_byte(state, jb, 93) // ']'
+        return
+    }
+    if kind == RK_MAP {
+        let mh = rtti_read_val_word(desc, data, flag)
+        if mh == 0 {
+            jb_push_null(state, jb)
+            return
+        }
+        let vdesc = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        let vsz = if vdesc != 0 { rt_read_i64(vdesc, RT_DESC_SIZE) } else { 8 }
+        let eff_vsz = if vsz > 0 { vsz } else { 8 }
+        let vk = if vdesc != 0 { rt_read_i64(vdesc, RT_DESC_KIND) } else { 0 }
+        let vflag = if rtti_kind_is_agg(vk) { 0 } else { 1 }
+        let mlen = rt_map_len(mh)
+        jb_push_byte(state, jb, 123) // '{'
+        if mlen > 0 {
+            let ents = rt_alloc_zero(mlen.wrapping_mul(24))
+            let ktmp = rt_alloc_zero(16)
+            var cur = 0
+            var cnt = 0
+            while cnt < mlen {
+                let vbuf = rt_alloc_zero(eff_vsz)
+                let nxt = rt_map_iter_next(mh, cur, ktmp, vbuf)
+                if nxt < 0 {
+                    rt_free_raw(vbuf)
+                    break
+                }
+                cur = nxt
+                let eoff = cnt.wrapping_mul(24)
+                rt_write_i64(ents, eoff, rt_read_i64(ktmp, 0))
+                rt_write_i64(ents, eoff.wrapping_add(8), rt_read_i64(ktmp, 8))
+                rt_write_i64(ents, eoff.wrapping_add(16), vbuf)
+                cnt = cnt.wrapping_add(1)
+            }
+            rt_free_raw(ktmp)
+            var si = 1
+            while si < cnt {
+                var sj = si
+                while sj > 0 {
+                    let o1 = sj.wrapping_sub(1).wrapping_mul(24)
+                    let o2 = sj.wrapping_mul(24)
+                    let c = rt_str_cmp(
+                        rt_read_i64(ents, o1),
+                        rt_read_i64(ents, o1.wrapping_add(8)),
+                        rt_read_i64(ents, o2),
+                        rt_read_i64(ents, o2.wrapping_add(8)),
+                    )
+                    if c <= 0 { break }
+                    let tkp = rt_read_i64(ents, o1)
+                    let tkl = rt_read_i64(ents, o1.wrapping_add(8))
+                    let tvb = rt_read_i64(ents, o1.wrapping_add(16))
+                    rt_write_i64(ents, o1, rt_read_i64(ents, o2))
+                    rt_write_i64(ents, o1.wrapping_add(8), rt_read_i64(ents, o2.wrapping_add(8)))
+                    rt_write_i64(ents, o1.wrapping_add(16), rt_read_i64(ents, o2.wrapping_add(16)))
+                    rt_write_i64(ents, o2, tkp)
+                    rt_write_i64(ents, o2.wrapping_add(8), tkl)
+                    rt_write_i64(ents, o2.wrapping_add(16), tvb)
+                    sj = sj.wrapping_sub(1)
+                }
+                si = si.wrapping_add(1)
+            }
+            var ei = 0
+            while ei < cnt {
+                if ei > 0 { jb_push_byte(state, jb, 44) }
+                let eoff = ei.wrapping_mul(24)
+                jb_push_quoted_str(state, jb, rt_read_i64(ents, eoff), rt_read_i64(ents, eoff.wrapping_add(8)))
+                jb_push_byte(state, jb, 58)
+                let vbuf = rt_read_i64(ents, eoff.wrapping_add(16))
+                json_marshal_val(jb, vdesc, vbuf, (depth.wrapping_add(1) << 1) | vflag)
+                rt_free_raw(vbuf)
+                ei = ei.wrapping_add(1)
+            }
+            rt_free_raw(ents)
+        }
+        jb_push_byte(state, jb, 125) // '}'
+        return
+    }
+    if kind == RK_STRUCT {
+        jb_push_byte(state, jb, 123) // '{'
+        let prev_wrote = rt_read_i64(jb, 32)
+        rt_write_i64(jb, 32, 0)
+        if data != 0 {
+            json_marshal_struct_fields(jb, desc, data, depth)
+        }
+        rt_write_i64(jb, 32, prev_wrote)
+        jb_push_byte(state, jb, 125) // '}'
+        return
+    }
+    jb_push_null(state, jb)
+}
+
+pub fn rt_json_marshal(state Int, iface_ptr Int, out_slice Int, out_err Int) {
+    if out_slice != 0 { rt_zero_bytes(out_slice, 24) }
+    if out_err != 0 { rt_zero_bytes(out_err, 16) }
+    // jb (40B): { ptr: 0, len: 8, cap: 16, state: 24, wrote_any: 32 }
+    let jb = rt_alloc_zero(40)
+    rt_write_i64(jb, 24, state)
+    if iface_ptr == 0 {
+        jb_push_null(state, jb)
+    } else {
+        let tag = rt_read_i64(iface_ptr, 0)
+        let data = rt_read_i64(iface_ptr, 8)
+        let desc = rt_rtti_lookup(state, tag)
+        json_marshal_val(jb, desc, data, 0)
+    }
+    if out_slice != 0 {
+        rt_write_i64(out_slice, 0, rt_read_i64(jb, 0))
+        rt_write_i64(out_slice, 8, rt_read_i64(jb, 8))
+        rt_write_i64(out_slice, 16, rt_read_i64(jb, 16))
+    }
+    rt_free_raw(jb)
+}
+
+// =========================================================================
+// 4. Recursive-Descent `json.Unmarshal` Engine
+// =========================================================================
+// Parser cursor `jp` (24B): { src_ptr: 0, src_len: 8, pos: 16 }
+fn jp_skip_ws(jp Int) {
+    let sp = rt_read_i64(jp, 0)
+    let sl = rt_read_i64(jp, 8)
+    var p = rt_read_i64(jp, 16)
+    while p < sl {
+        let c = rt_read_u8(sp, p) & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p = p.wrapping_add(1)
+        } else {
+            break
+        }
+    }
+    rt_write_i64(jp, 16, p)
+}
+
+fn jp_peek(jp Int) Int {
+    let sp = rt_read_i64(jp, 0)
+    let sl = rt_read_i64(jp, 8)
+    let p = rt_read_i64(jp, 16)
+    if p >= sl { -1 } else { rt_read_u8(sp, p) & 255 }
+}
+
+fn jp_hex_val(c Int) Int {
+    if c >= 48 && c <= 57 { return c.wrapping_sub(48) }
+    if c >= 65 && c <= 70 { return c.wrapping_sub(55) }
+    if c >= 97 && c <= 102 { return c.wrapping_sub(87) }
+    -1
+}
+
+fn jp_parse_string(state Int, jp Int, out_str Int) Int {
+    jp_skip_ws(jp)
+    if jp_peek(jp) != 34 { return 0 }
+    let sp = rt_read_i64(jp, 0)
+    let sl = rt_read_i64(jp, 8)
+    var p = rt_read_i64(jp, 16).wrapping_add(1)
+    let jb = rt_alloc_zero(24)
+    var ok = 0
+    while p < sl {
+        let c = rt_read_u8(sp, p) & 255
+        if c == 34 {
+            p = p.wrapping_add(1)
+            ok = 1
+            break
+        }
+        if c == 92 {
+            p = p.wrapping_add(1)
+            if p >= sl { break }
+            let ec = rt_read_u8(sp, p) & 255
+            p = p.wrapping_add(1)
+            if ec == 34 || ec == 92 || ec == 47 {
+                jb_push_byte(state, jb, ec)
+            } else if ec == 110 {
+                jb_push_byte(state, jb, 10)
+            } else if ec == 114 {
+                jb_push_byte(state, jb, 13)
+            } else if ec == 116 {
+                jb_push_byte(state, jb, 9)
+            } else if ec == 98 {
+                jb_push_byte(state, jb, 8)
+            } else if ec == 102 {
+                jb_push_byte(state, jb, 12)
+            } else if ec == 117 && p.wrapping_add(4) <= sl {
+                let d0 = jp_hex_val(rt_read_u8(sp, p) & 255)
+                let d1 = jp_hex_val(rt_read_u8(sp, p.wrapping_add(1)) & 255)
+                let d2 = jp_hex_val(rt_read_u8(sp, p.wrapping_add(2)) & 255)
+                let d3 = jp_hex_val(rt_read_u8(sp, p.wrapping_add(3)) & 255)
+                if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { break }
+                let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+                p = p.wrapping_add(4)
+                if cp < 128 {
+                    jb_push_byte(state, jb, cp)
+                } else if cp < 2048 {
+                    jb_push_byte(state, jb, 192 | (cp >> 6))
+                    jb_push_byte(state, jb, 128 | (cp & 63))
+                } else {
+                    jb_push_byte(state, jb, 224 | (cp >> 12))
+                    jb_push_byte(state, jb, 128 | ((cp >> 6) & 63))
+                    jb_push_byte(state, jb, 128 | (cp & 63))
+                }
+            } else {
+                break
+            }
+        } else if c < 32 {
+            break
+        } else {
+            jb_push_byte(state, jb, c)
+            p = p.wrapping_add(1)
+        }
+    }
+    rt_write_i64(jp, 16, p)
+    if ok != 0 && out_str != 0 {
+        let len_s = rt_read_i64(jb, 8)
+        if len_s == 0 {
+            let empty_p = rt_gc_alloc(state, 1, 0, 1)
+            rt_write_i64(out_str, 0, empty_p)
+            rt_write_i64(out_str, 8, 0)
+        } else {
+            jb_push_byte(state, jb, 0)
+            rt_write_i64(out_str, 0, rt_read_i64(jb, 0))
+            rt_write_i64(out_str, 8, len_s)
+        }
+    }
+    rt_free_raw(jb)
+    ok
+}
+
+fn jp_match_lit4(jp Int, packed Int) Int {
+    let sp = rt_read_i64(jp, 0)
+    let sl = rt_read_i64(jp, 8)
+    let p = rt_read_i64(jp, 16)
+    if p.wrapping_add(4) > sl { return 0 }
+    if (rt_read_u8(sp, p) & 255) == (packed & 255)
+        && (rt_read_u8(sp, p.wrapping_add(1)) & 255) == ((packed >> 8) & 255)
+        && (rt_read_u8(sp, p.wrapping_add(2)) & 255) == ((packed >> 16) & 255)
+        && (rt_read_u8(sp, p.wrapping_add(3)) & 255) == ((packed >> 24) & 255)
+    {
+        rt_write_i64(jp, 16, p.wrapping_add(4))
+        return 1
+    }
+    0
+}
+
+fn jp_parse_number(jp Int, out_i64 Int, out_f64_bits Int) Int {
+    jp_skip_ws(jp)
+    let sp = rt_read_i64(jp, 0)
+    let sl = rt_read_i64(jp, 8)
+    var p = rt_read_i64(jp, 16)
+    if p >= sl { return 0 }
+    var neg = false
+    if (rt_read_u8(sp, p) & 255) == 45 {
+        neg = true
+        p = p.wrapping_add(1)
+    }
+    if p >= sl { return 0 }
+    let first = rt_read_u8(sp, p) & 255
+    if first < 48 || first > 57 { return 0 }
+    var int_u = 0u64
+    var fval = 0.0
+    while p < sl {
+        let c = rt_read_u8(sp, p) & 255
+        if c < 48 || c > 57 { break }
+        let d = c.wrapping_sub(48)
+        int_u = int_u.wrapping_mul(10u64).wrapping_add(d as UInt64)
+        fval = fval * 10.0 + (d as Float)
+        p = p.wrapping_add(1)
+    }
+    if p < sl && (rt_read_u8(sp, p) & 255) == 46 {
+        p = p.wrapping_add(1)
+        var scale = 0.1
+        var has_frac = false
+        while p < sl {
+            let c = rt_read_u8(sp, p) & 255
+            if c < 48 || c > 57 { break }
+            has_frac = true
+            fval = fval + ((c.wrapping_sub(48)) as Float) * scale
+            scale = scale * 0.1
+            p = p.wrapping_add(1)
+        }
+        if !has_frac { return 0 }
+    }
+    if p < sl && ((rt_read_u8(sp, p) & 255) == 101 || (rt_read_u8(sp, p) & 255) == 69) {
+        p = p.wrapping_add(1)
+        var eneg = false
+        if p < sl && ((rt_read_u8(sp, p) & 255) == 45 || (rt_read_u8(sp, p) & 255) == 43) {
+            eneg = (rt_read_u8(sp, p) & 255) == 45
+            p = p.wrapping_add(1)
+        }
+        var exp = 0
+        var has_exp = false
+        while p < sl {
+            let c = rt_read_u8(sp, p) & 255
+            if c < 48 || c > 57 { break }
+            has_exp = true
+            if exp < 400 { exp = exp.wrapping_mul(10).wrapping_add(c.wrapping_sub(48)) }
+            p = p.wrapping_add(1)
+        }
+        if !has_exp { return 0 }
+        var ei = 0
+        while ei < exp {
+            if eneg { fval = fval * 0.1 } else { fval = fval * 10.0 }
+            ei = ei.wrapping_add(1)
+        }
+    }
+    rt_write_i64(jp, 16, p)
+    let iv = if neg { (0u64.wrapping_sub(int_u)) as Int } else { int_u as Int }
+    let fv = if neg { 0.0 - fval } else { fval }
+    if out_i64 != 0 { rt_write_i64(out_i64, 0, iv) }
+    if out_f64_bits != 0 { rt_write_i64(out_f64_bits, 0, fv.to_bits()) }
+    1
+}
+
+fn jp_skip_value(state Int, jp Int, depth Int) Int {
+    if depth > 64 { return 0 }
+    jp_skip_ws(jp)
+    let c = jp_peek(jp)
+    if c < 0 { return 0 }
+    if c == 34 {
+        return jp_parse_string(state, jp, 0)
+    }
+    if c == 110 { return jp_match_lit4(jp, 1819047278) } // "null" LE
+    if c == 116 { return jp_match_lit4(jp, 1702195828) } // "true" LE
+    if c == 102 {
+        let sp = rt_read_i64(jp, 0)
+        let sl = rt_read_i64(jp, 8)
+        let p = rt_read_i64(jp, 16)
+        if p.wrapping_add(5) <= sl
+            && (rt_read_u8(sp, p.wrapping_add(1)) & 255) == 97
+            && (rt_read_u8(sp, p.wrapping_add(2)) & 255) == 108
+            && (rt_read_u8(sp, p.wrapping_add(3)) & 255) == 115
+            && (rt_read_u8(sp, p.wrapping_add(4)) & 255) == 101
+        {
+            rt_write_i64(jp, 16, p.wrapping_add(5))
+            return 1
+        }
+        return 0
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        return jp_parse_number(jp, 0, 0)
+    }
+    if c == 91 { // '['
+        rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+        jp_skip_ws(jp)
+        if jp_peek(jp) == 93 {
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            return 1
+        }
+        while true {
+            if jp_skip_value(state, jp, depth.wrapping_add(1)) == 0 { return 0 }
+            jp_skip_ws(jp)
+            let nc = jp_peek(jp)
+            if nc == 44 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            } else if nc == 93 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                return 1
+            } else {
+                return 0
+            }
+        }
+    }
+    if c == 123 { // '{'
+        rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+        jp_skip_ws(jp)
+        if jp_peek(jp) == 125 {
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            return 1
+        }
+        while true {
+            if jp_parse_string(state, jp, 0) == 0 { return 0 }
+            jp_skip_ws(jp)
+            if jp_peek(jp) != 58 { return 0 }
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            if jp_skip_value(state, jp, depth.wrapping_add(1)) == 0 { return 0 }
+            jp_skip_ws(jp)
+            let nc = jp_peek(jp)
+            if nc == 44 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            } else if nc == 125 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                return 1
+            } else {
+                return 0
+            }
+        }
+    }
+    0
+}
+
+fn ascii_eq_fold(p1 Int, l1 Int, p2 Int, l2 Int) Bool {
+    if l1 != l2 { return false }
+    var i = 0
+    while i < l1 {
+        var c1 = rt_read_u8(p1, i) & 255
+        var c2 = rt_read_u8(p2, i) & 255
+        if c1 >= 65 && c1 <= 90 { c1 = c1.wrapping_add(32) }
+        if c2 >= 65 && c2 <= 90 { c2 = c2.wrapping_add(32) }
+        if c1 != c2 { return false }
+        i = i.wrapping_add(1)
+    }
+    true
+}
+
+/// Finds a struct field matching JSON key in `khdr` (`{ kp, kl }`, 16B) and writes `{ field_desc, abs_addr }` into `out_match` (16B).
+fn json_find_struct_field(jp Int, desc Int, base_addr Int, khdr_and_out Int) Int {
+    let state = rt_read_i64(jp, 24)
+    let kp = rt_read_i64(khdr_and_out, 0)
+    let kl = rt_read_i64(khdr_and_out, 8)
+    let out_match = khdr_and_out.wrapping_add(16)
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 || nf <= 0 { return 0 }
+    let info = rt_alloc_uninit(32)
+    var best_desc = 0
+    var best_addr = 0
+    var i = 0
+    while i < nf {
+        let fp = fbase.wrapping_add(i.wrapping_mul(RT_FLD_BYTES))
+        let fflags = rt_read_i64(fp, RT_FLD_FLAGS)
+        let is_exp = (fflags & 1) != 0
+        let is_emb = (fflags & 2) != 0
+        let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+        let fdesc = rt_rtti_lookup(state, rt_read_i64(fp, RT_FLD_TYPE_TAG))
+        if fdesc != 0 {
+            json_parse_field_tag(state, fp, info)
+            if rt_read_i64(info, 16) == 0 {
+                if is_emb && rt_read_i64(fdesc, RT_DESC_KIND) == RK_STRUCT && rt_read_i64(fp, RT_FLD_TAG_LEN) == 0 {
+                    if json_find_struct_field(jp, fdesc, base_addr.wrapping_add(foff), khdr_and_out) != 0 {
+                        rt_free_raw(info)
+                        return 1
+                    }
+                } else if is_exp {
+                    let np = rt_read_i64(info, 0)
+                    let nl = rt_read_i64(info, 8)
+                    if rt_str_eq(np, nl, kp, kl) != 0 {
+                        rt_write_i64(out_match, 0, fdesc)
+                        rt_write_i64(out_match, 8, base_addr.wrapping_add(foff))
+                        rt_free_raw(info)
+                        return 1
+                    }
+                    if best_desc == 0 && ascii_eq_fold(np, nl, kp, kl) {
+                        best_desc = fdesc
+                        best_addr = base_addr.wrapping_add(foff)
+                    }
+                }
+            }
+        }
+        i = i.wrapping_add(1)
+    }
+    rt_free_raw(info)
+    if best_desc != 0 {
+        rt_write_i64(out_match, 0, best_desc)
+        rt_write_i64(out_match, 8, best_addr)
+        return 1
+    }
+    0
+}
+
+fn json_unmarshal_into(jp Int, desc Int, addr Int, depth Int) Int {
+    let state = rt_read_i64(jp, 24)
+    if desc == 0 || addr == 0 || depth > 64 { return 0 }
+    jp_skip_ws(jp)
+    let c = jp_peek(jp)
+    if c < 0 { return 0 }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let sz = rt_read_i64(desc, RT_DESC_SIZE)
+
+    // `null` leaves/zeroes target
+    if c == 110 {
+        if jp_match_lit4(jp, 1819047278) == 0 { return 0 }
+        if sz > 0 { rt_zero_bytes(addr, sz) }
+        return 1
+    }
+
+    if kind == RK_PTR {
+        let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if ed == 0 { return 0 }
+        var p = rt_read_i64(addr, 0)
+        if p == 0 {
+            let esz = rt_read_i64(ed, RT_DESC_SIZE)
+            p = rt_gc_alloc(state, if esz > 0 { esz } else { 8 }, -1, 0)
+            rt_write_i64(addr, 0, p)
+        }
+        return json_unmarshal_into(jp, ed, p, depth.wrapping_add(1))
+    }
+
+    if kind == RK_BOOL {
+        if c == 116 && jp_match_lit4(jp, 1702195828) != 0 {
+            rtti_write_scalar_to_mem(addr, kind, sz, 1)
+            return 1
+        }
+        if c == 102 {
+            let sp = rt_read_i64(jp, 0)
+            let sl = rt_read_i64(jp, 8)
+            let p = rt_read_i64(jp, 16)
+            if p.wrapping_add(5) <= sl
+                && (rt_read_u8(sp, p.wrapping_add(1)) & 255) == 97
+                && (rt_read_u8(sp, p.wrapping_add(2)) & 255) == 108
+                && (rt_read_u8(sp, p.wrapping_add(3)) & 255) == 115
+                && (rt_read_u8(sp, p.wrapping_add(4)) & 255) == 101
+            {
+                rt_write_i64(jp, 16, p.wrapping_add(5))
+                rtti_write_scalar_to_mem(addr, kind, sz, 0)
+                return 1
+            }
+        }
+        return 0
+    }
+
+    if rtti_kind_is_signed_int(kind) || rtti_kind_is_unsigned_int(kind)
+        || kind == RK_FLOAT32 || kind == RK_FLOAT64 {
+        let ntmp = rt_alloc_zero(16)
+        let ok = jp_parse_number(jp, ntmp, ntmp.wrapping_add(8))
+        if ok != 0 {
+            if kind == RK_FLOAT64 {
+                rtti_write_scalar_to_mem(addr, kind, sz, rt_read_i64(ntmp, 8))
+            } else if kind == RK_FLOAT32 {
+                rtti_write_scalar_to_mem(addr, kind, sz, rtti_f64_bits_to_f32_bits(rt_read_i64(ntmp, 8)))
+            } else {
+                rtti_write_scalar_to_mem(addr, kind, sz, rt_read_i64(ntmp, 0))
+            }
+        }
+        rt_free_raw(ntmp)
+        return ok
+    }
+
+    if kind == RK_STRING {
+        return jp_parse_string(state, jp, addr)
+    }
+
+    if kind == RK_SLICE || kind == RK_ARRAY {
+        if c != 91 { return 0 }
+        rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+        let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if ed == 0 { return 0 }
+        let esz = rt_read_i64(ed, RT_DESC_SIZE)
+        let eff_esz = if esz > 0 { esz } else { 8 }
+        jp_skip_ws(jp)
+        if kind == RK_ARRAY {
+            let max_n = rt_read_i64(desc, RT_DESC_ARR_LEN)
+            if jp_peek(jp) == 93 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                return 1
+            }
+            var idx = 0
+            while true {
+                if idx < max_n {
+                    if json_unmarshal_into(jp, ed, addr.wrapping_add(idx.wrapping_mul(eff_esz)), depth.wrapping_add(1)) == 0 {
+                        return 0
+                    }
+                } else {
+                    if jp_skip_value(state, jp, depth.wrapping_add(1)) == 0 { return 0 }
+                }
+                idx = idx.wrapping_add(1)
+                jp_skip_ws(jp)
+                let nc = jp_peek(jp)
+                if nc == 44 {
+                    rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                } else if nc == 93 {
+                    rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                    return 1
+                } else {
+                    return 0
+                }
+            }
+        }
+        var scap = 4
+        var slen = 0
+        var sptr = rt_gc_alloc(state, scap.wrapping_mul(eff_esz), -1, 0)
+        if jp_peek(jp) == 93 {
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            rt_write_i64(addr, 0, sptr)
+            rt_write_i64(addr, 8, 0)
+            rt_write_i64(addr, 16, scap)
+            return 1
+        }
+        while true {
+            if slen >= scap {
+                let ncap = scap.wrapping_mul(2)
+                let nptr = rt_gc_alloc(state, ncap.wrapping_mul(eff_esz), -1, 0)
+                discard rt_copy_bytes(nptr, sptr, slen.wrapping_mul(eff_esz))
+                sptr = nptr
+                scap = ncap
+            }
+            if json_unmarshal_into(jp, ed, sptr.wrapping_add(slen.wrapping_mul(eff_esz)), depth.wrapping_add(1)) == 0 {
+                return 0
+            }
+            slen = slen.wrapping_add(1)
+            jp_skip_ws(jp)
+            let nc = jp_peek(jp)
+            if nc == 44 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            } else if nc == 93 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                rt_write_i64(addr, 0, sptr)
+                rt_write_i64(addr, 8, slen)
+                rt_write_i64(addr, 16, scap)
+                return 1
+            } else {
+                return 0
+            }
+        }
+    }
+
+    if kind == RK_MAP {
+        if c != 123 { return 0 }
+        rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+        let vdesc = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if vdesc == 0 { return 0 }
+        let vsz = rt_read_i64(vdesc, RT_DESC_SIZE)
+        let eff_vsz = if vsz > 0 { vsz } else { 8 }
+        var mh = rt_read_i64(addr, 0)
+        if mh == 0 {
+            mh = rt_map_new_gc(state, eff_vsz, 1)
+            rt_write_i64(addr, 0, mh)
+        }
+        jp_skip_ws(jp)
+        if jp_peek(jp) == 125 {
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            return 1
+        }
+        let khdr = rt_alloc_zero(16)
+        let vtmp = rt_alloc_zero(eff_vsz)
+        while true {
+            if jp_parse_string(state, jp, khdr) == 0 {
+                rt_free_raw(khdr)
+                rt_free_raw(vtmp)
+                return 0
+            }
+            jp_skip_ws(jp)
+            if jp_peek(jp) != 58 {
+                rt_free_raw(khdr)
+                rt_free_raw(vtmp)
+                return 0
+            }
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            rt_zero_bytes(vtmp, eff_vsz)
+            if json_unmarshal_into(jp, vdesc, vtmp, depth.wrapping_add(1)) == 0 {
+                rt_free_raw(khdr)
+                rt_free_raw(vtmp)
+                return 0
+            }
+            rt_map_set(mh, rt_read_i64(khdr, 0), rt_read_i64(khdr, 8), vtmp)
+            jp_skip_ws(jp)
+            let nc = jp_peek(jp)
+            if nc == 44 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            } else if nc == 125 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                rt_free_raw(khdr)
+                rt_free_raw(vtmp)
+                return 1
+            } else {
+                rt_free_raw(khdr)
+                rt_free_raw(vtmp)
+                return 0
+            }
+        }
+    }
+
+    if kind == RK_STRUCT {
+        if c != 123 { return 0 }
+        rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+        jp_skip_ws(jp)
+        if jp_peek(jp) == 125 {
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            return 1
+        }
+        // Combined 32B scratch: 0..16 = khdr, 16..32 = fmatch
+        let scratch = rt_alloc_zero(32)
+        while true {
+            if jp_parse_string(state, jp, scratch) == 0 {
+                rt_free_raw(scratch)
+                return 0
+            }
+            jp_skip_ws(jp)
+            if jp_peek(jp) != 58 {
+                rt_free_raw(scratch)
+                return 0
+            }
+            rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            let matched = json_find_struct_field(jp, desc, addr, scratch)
+            if matched != 0 {
+                let fd = rt_read_i64(scratch, 16)
+                let fa = rt_read_i64(scratch, 24)
+                if json_unmarshal_into(jp, fd, fa, depth.wrapping_add(1)) == 0 {
+                    rt_free_raw(scratch)
+                    return 0
+                }
+            } else {
+                if jp_skip_value(state, jp, depth.wrapping_add(1)) == 0 {
+                    rt_free_raw(scratch)
+                    return 0
+                }
+            }
+            jp_skip_ws(jp)
+            let nc = jp_peek(jp)
+            if nc == 44 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+            } else if nc == 125 {
+                rt_write_i64(jp, 16, rt_read_i64(jp, 16).wrapping_add(1))
+                rt_free_raw(scratch)
+                return 1
+            } else {
+                rt_free_raw(scratch)
+                return 0
+            }
+        }
+    }
+
+    0
+}
+
+fn json_write_error(state Int, out_err Int) {
+    if out_err == 0 { return }
+    // Return a non-nil `error` interface `{tag = 16 (string), data = GoString("json: invalid input")}`
+    let msg = rt_gc_alloc(state, 20, 0, 1)
+    rt_write_u8(msg, 0, 106)  // j
+    rt_write_u8(msg, 1, 115)  // s
+    rt_write_u8(msg, 2, 111)  // o
+    rt_write_u8(msg, 3, 110)  // n
+    rt_write_u8(msg, 4, 58)   // :
+    rt_write_u8(msg, 5, 32)   // ' '
+    rt_write_u8(msg, 6, 105)  // i
+    rt_write_u8(msg, 7, 110)  // n
+    rt_write_u8(msg, 8, 118)  // v
+    rt_write_u8(msg, 9, 97)   // a
+    rt_write_u8(msg, 10, 108) // l
+    rt_write_u8(msg, 11, 105) // i
+    rt_write_u8(msg, 12, 100) // d
+    let shdr = rt_gc_alloc(state, 16, -1, 0)
+    rt_write_i64(shdr, 0, msg)
+    rt_write_i64(shdr, 8, 13)
+    rt_write_i64(out_err, 0, 16)
+    rt_write_i64(out_err, 8, shdr)
+}
+
+pub fn rt_json_unmarshal(state Int, data_slice_ptr Int, dst_iface_ptr Int, out_err Int) {
+    if out_err != 0 { rt_zero_bytes(out_err, 16) }
+    if data_slice_ptr == 0 || dst_iface_ptr == 0 {
+        json_write_error(state, out_err)
+        return
+    }
+    let tag = rt_read_i64(dst_iface_ptr, 0)
+    let ptr = rt_read_i64(dst_iface_ptr, 8)
+    let desc = rt_rtti_lookup(state, tag)
+    if desc == 0 || rt_read_i64(desc, RT_DESC_KIND) != RK_PTR || ptr == 0 {
+        json_write_error(state, out_err)
+        return
+    }
+    let target_desc = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+    if target_desc == 0 {
+        json_write_error(state, out_err)
+        return
+    }
+    let jp = rt_alloc_zero(32)
+    rt_write_i64(jp, 0, rt_read_i64(data_slice_ptr, 0))
+    rt_write_i64(jp, 8, rt_read_i64(data_slice_ptr, 8))
+    rt_write_i64(jp, 16, 0)
+    rt_write_i64(jp, 24, state)
+    let ok = json_unmarshal_into(jp, target_desc, ptr, 0)
+    jp_skip_ws(jp)
+    let at_end = rt_read_i64(jp, 16) == rt_read_i64(jp, 8)
+    rt_free_raw(jp)
+    if ok == 0 || !at_end {
+        json_write_error(state, out_err)
+    }
+}

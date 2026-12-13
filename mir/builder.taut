@@ -93,6 +93,11 @@ pub record MirBuilder {
     local_untyped_consts  collections.Set[Text]
     fn_escaping_locals    collections.Set[Text]
     cur_scope_depth       Int
+    // Tricolor GC shadow-stack root frame & Kova `KSM0` stackmap metadata
+    gc_frame_slot         Int
+    gc_frame_next_idx     Int
+    gc_scope_slots        List[(Int, Int)]
+    ksm0_entries          List[(Int, List[Int])]
 }
 
 pub pure fn is_agg_type(prog front.CheckedProgram, tid Int) Bool {
@@ -249,6 +254,10 @@ impl MirBuilder {
             local_untyped_consts = collections.Set[Text].new(),
             fn_escaping_locals = collections.Set[Text].new(),
             cur_scope_depth = 0,
+            gc_frame_slot = -1,
+            gc_frame_next_idx = 0,
+            gc_scope_slots = [],
+            ksm0_entries = [],
         }
     }
 
@@ -299,7 +308,7 @@ impl MirBuilder {
 
     pure fn emit_heap_alloc(inout self, sz Int) Int {
         let csz = self.emit_const(if sz <= 0 { 8 } else { sz })
-        self.emit_rt_call("plumb_rt_alloc", [csz], 8)
+        self.emit_gc_alloc_raw(csz, -1, 0)
     }
 
     pure fn emit_load_w(inout self, ptr Int, w Int, signed Int) Int {
@@ -787,6 +796,8 @@ impl MirBuilder {
         let rw = if len(fd.results) > 0 { 8 } else { 0 }
         let saved_fn = self.cur_fn
         let saved_bb = self.cur_bb
+        let saved_gcf = self.gc_frame_slot
+        self.gc_frame_slot = -1
         var wf = MirFunc.new(wsym, layout.CallConv.Go, pcnt, rw)
         let bb = wf.add_block("entry")
         self.cur_fn = wf
@@ -809,6 +820,7 @@ impl MirBuilder {
         self.pending_funcs.push(self.cur_fn)
         self.cur_fn = saved_fn
         self.cur_bb = saved_bb
+        self.gc_frame_slot = saved_gcf
         wsym
     }
 
@@ -913,8 +925,17 @@ impl MirBuilder {
         self.locals = collections.Map[Text, LocalVar].new()
         self.has_defers = false
 
-        // 1. Register all interface dispatch table rows FIRST (before package var initializers & `init()`!)
+        // 1. Initialize concurrency runtime, Tricolor GC, KSM0 stackmap table, global roots & itabs!
         let st_ptr = self.emit_rt_state_ptr()
+        discard self.emit_rt_call("plumb_rt_conc_init", [st_ptr], 0)
+        discard self.emit_rt_call("plumb_rt_gc_init", [st_ptr], 8)
+        let ksm0_len = self.emit_ksm0_rodata_blob()
+        let ksm0_ptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, "__plumb_ksm0_table"))
+        discard self.emit_rt_call("plumb_rt_ksm0_register", [st_ptr, ksm0_ptr, self.emit_const(ksm0_len)], 0)
+        let rtti_cnt = self.emit_rtti_rodata_blobs()
+        let rtti_ptr = self.emit(make_inst(MirOp.SymAddr, -1, -1, 0, 0, "__plumb_rtti_table"))
+        discard self.emit_rt_call("plumb_rt_rtti_register", [st_ptr, rtti_ptr, self.emit_const(rtti_cnt)], 0)
+        self.emit_gc_global_root_regs(st_ptr)
         var ii = 0
         while ii < len(self.itab_regs) {
             let row = self.itab_regs[ii]
@@ -1037,6 +1058,12 @@ impl MirBuilder {
         self.pending_label = ""
         self.goto_bbs = collections.Map[Text, Int].new()
         self.yield_ret_flag_ptr = -1
+        self.gc_frame_slot = -1
+        self.gc_frame_next_idx = 0
+        self.gc_scope_slots = []
+        if self.func_needs_gc_frame(fd, recv_ty) {
+            self.setup_gc_frame_prologue()
+        }
 
         // Bind receiver & parameters into local slots
         var p_idx = 0
@@ -1073,14 +1100,17 @@ impl MirBuilder {
                 self.emit_zero_slot(s, rsz)
                 s
             }
+            let r_is_box = !r.name.is_empty()
+                && (self.prog.captured_vars.contains(r.name) || self.fn_escaping_locals.contains(r.name))
             self.ret_slots.push(rslot)
             self.ret_tys.push(rt)
+            self.register_gc_root_slot(rslot, rt, r_is_box, 1)
             if !r.name.is_empty() && r.name != "_" {
                 self.locals.set(r.name, LocalVar {
                         name = r.name,
                         slot_val = rslot,
                         sem_ty = rt,
-                        is_boxed = self.prog.captured_vars.contains(r.name) || self.fn_escaping_locals.contains(r.name),
+                        is_boxed = r_is_box,
                         scope_depth = 1,
                 })
             }
@@ -1108,6 +1138,7 @@ impl MirBuilder {
         if self.has_defers {
             self.emit_defer_epilogue()?
         }
+        self.record_ksm0_func_safepoint()
 
         self.tparam_env = saved_tmap
         Ok(self.cur_fn)
@@ -1151,11 +1182,13 @@ impl MirBuilder {
             self.emit_store_w(slot, pval, scalar_mem_width(self.prog, sem_ty))
         }
         self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box, scope_depth = 1 })
+        self.register_gc_root_slot(slot, sem_ty, is_box, 1)
     }
 
     pure fn emit_raw_return(inout self) {
         let n_res = len(self.ret_slots)
         if n_res == 0 {
+            self.emit_gc_frame_pop()
             discard self.emit(make_inst(MirOp.Ret, -1, -1, 0, 0, ""))
         } else if n_res == 1 {
             let rt = self.ret_tys[0]
@@ -1164,9 +1197,11 @@ impl MirBuilder {
                 let sz = type_byte_size(self.prog, rt)
                 let h = self.emit_heap_alloc(sz)
                 self.emit_copy_agg(h, rslot, sz)
+                self.emit_gc_frame_pop()
                 discard self.emit(make_inst(MirOp.Ret, h, -1, 8, 0, ""))
             } else {
                 let v = self.emit_load_w(rslot, scalar_mem_width(self.prog, rt), scalar_is_signed(self.prog, rt))
+                self.emit_gc_frame_pop()
                 discard self.emit(make_inst(MirOp.Ret, v, -1, 8, 0, ""))
             }
         } else {
@@ -1188,6 +1223,7 @@ impl MirBuilder {
                 self.emit_store_w(dp, wval, 8)
                 i += 1
             }
+            self.emit_gc_frame_pop()
             discard self.emit(make_inst(MirOp.Ret, tup, -1, 8, 0, ""))
         }
     }
@@ -1275,6 +1311,7 @@ impl MirBuilder {
         discard self.emit(make_inst(MirOp.Branch, is_pan, reraise_bb, done_bb, 0, ""))
 
         self.cur_bb = reraise_bb
+        self.emit_gc_frame_pop()
         let p_tid = self.emit_load_w(self.emit_ptr_add_imm(st_ptr, 8), 8, 0)
         let p_dat = self.emit_load_w(self.emit_ptr_add_imm(st_ptr, 16), 8, 0)
         discard self.emit_rt_call("plumb_rt_panic_raise", [st_ptr, p_tid, p_dat], 0)
@@ -1324,6 +1361,23 @@ impl MirBuilder {
                 ci.args = [rval]
                 ci.arg_w = [8]
                 discard self.emit(ci)
+                return Ok(true)
+            }
+            if (sname == "sync.Mutex" || sname == "p_sync__Mutex") && cn.text == "Unlock" {
+                let stp = self.emit_rt_state_ptr()
+                discard self.emit_rt_call("plumb_rt_sync_mutex_unlock", [stp, rval], 0)
+                return Ok(true)
+            }
+            if (sname == "sync.RWMutex" || sname == "p_sync__RWMutex")
+                && (cn.text == "Unlock" || cn.text == "RUnlock") {
+                let stp = self.emit_rt_state_ptr()
+                let fn_s = if cn.text == "RUnlock" { "plumb_rt_sync_rw_runlock" } else { "plumb_rt_sync_rw_unlock" }
+                discard self.emit_rt_call(fn_s, [stp, rval], 0)
+                return Ok(true)
+            }
+            if (sname == "sync.WaitGroup" || sname == "p_sync__WaitGroup") && cn.text == "Done" {
+                let stp = self.emit_rt_state_ptr()
+                discard self.emit_rt_call("plumb_rt_sync_wg_add", [stp, rval, self.emit_const(-1)], 0)
                 return Ok(true)
             }
             match self.prog.find_method_on_tid(s_ty, cn.text) {
@@ -1402,7 +1456,11 @@ impl MirBuilder {
                 discard self.emit_rt_call("plumb_rt_map_clear", [eval_args[0]], 0)
                 return Ok(true)
             }
-            if cn.text == "close" || cn.text == "recover" {
+            if cn.text == "close" && len(eval_args) >= 1 {
+                discard self.emit_rt_call("plumb_rt_chan_close", [eval_args[0]], 0)
+                return Ok(true)
+            }
+            if cn.text == "recover" {
                 return Ok(true)
             }
             var full_w List[Int] = []
@@ -1422,39 +1480,5 @@ impl MirBuilder {
             discard self.emit(ci)
         }
         Ok(true)
-    }
-
-    pure fn stmt_has_defer(self, sid Int) Bool {
-        if sid < 0 || sid >= len(self.prog.file.stmts) { return false }
-        let s = self.prog.file.stmts[sid]
-        if s.kind == StmtKind.Defer { return true }
-        match s.kind {
-            StmtKind.Block => {
-                var i = 0
-                while i < len(s.stmts) {
-                    if self.stmt_has_defer(s.stmts[i]) { return true }
-                    i += 1
-                }
-            }
-            StmtKind.If => {
-                return self.stmt_has_defer(s.body_stmt) || self.stmt_has_defer(s.else_stmt)
-            }
-            StmtKind.For | StmtKind.ForRange | StmtKind.Labeled => {
-                return self.stmt_has_defer(s.body_stmt)
-            }
-            StmtKind.Switch | StmtKind.TypeSwitch => {
-                var ci = 0
-                while ci < len(s.cases) {
-                    var si = 0
-                    while si < len(s.cases[ci].stmts) {
-                        if self.stmt_has_defer(s.cases[ci].stmts[si]) { return true }
-                        si += 1
-                    }
-                    ci += 1
-                }
-            }
-            _ => {}
-        }
-        false
     }
 }

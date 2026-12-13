@@ -3,7 +3,7 @@
 [![Plumb CI](https://github.com/taut-lang/plumb/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/plumb/actions/workflows/ci.yml)
 [![Go 1.24–1.28](https://img.shields.io/badge/Go-1.24--1.28-00ADD8?logo=go&logoColor=white)](docs/DESIGN.md)
 [![Built with Taut + Kova](https://img.shields.io/badge/Built%20with-Taut%20%2B%20Kova-4F46E5)](https://github.com/taut-lang/taut)
-[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-48%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/PlumbMetatheory.lean)
+[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-60%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/PlumbMetatheory.lean)
 [![Zero C / Zero LLVM](https://img.shields.io/badge/Runtime-0%20.c%20%C2%B7%200%20LLVM%20%C2%B7%200%20go%20bin-111827)](runtime/)
 
 **Plumb** (`github.com/taut-lang/plumb`) is a formally verified, standalone **Go 1.24–1.28** native compiler written in **[Taut](https://github.com/taut-lang/taut)** and **[Kova](https://github.com/taut-lang/kova)**.
@@ -16,10 +16,10 @@ Plumb compiles standard Go 1.24–1.28 packages directly into **36 KB** standalo
 
 | Capability | **Plumb** | Stock `go` (1.27) | `marmot` | `llgo2` | `tinygo` |
 |---|---|---|---|---|---|
-| **Compiler Implementation** | Pure Taut + Kova + `p9ir` (~3.9 MB native, incl. 6-arch Plan 9 `.s` -> KIR) | Go (~200+ MB toolchain) | Go | Go + LLVM | Go + LLVM |
+| **Compiler Implementation** | Pure Taut + Kova + `p9ir` M2.3 (~5.1 MB native, incl. 6-arch Plan 9 `.s` + SVE/AVX-512/x87/Wasm-SIMD) | Go (~200+ MB toolchain) | Go | Go + LLVM | Go + LLVM |
 | **External Toolchain Required** | **None** (0 `go`, 0 LLVM, 0 `cc`/`ld`) | Go toolchain (+ `cc` for cgo) | Go + C/LLVM | Go + LLVM + `clang` | Go + LLVM + `lld` |
 | **Go Version Target** | **Go 1.24–1.28** (clean cut, no `< 1.24`) | Go 1.27 | Go subset | Go + `//llgo:*` ext | Go subset |
-| **Runtime Implementation** | **100% Pure Taut** (`0 .c` files, `79 KB` KBC) | Go + Plan 9 asm | Go + C | Go + C overlays | Go + C |
+| **Runtime Implementation** | **100% Pure Taut** (`0 .c` files, Tricolor GC + Goroutines/Chan/Select + Reflect/JSON) | Go + Plan 9 asm | Go + C | Go + C overlays | Go + C |
 | **Native Binary Size (Hello / Bench)** | **36.4 KB** (signed Mach-O / ELF / PE) | 1,789 KB raw / 1,167 KB `-s -w` | ~50–200 KB | ~1+ MB | ~20–200 KB |
 | **C / `stdcall` Interop** | Zero-cgo `plumb.CFunc[F]` / `StdcallFunc[F]` (**4.88× faster** than cgo, `go vet` clean) | `cgo` (~19× slower build, ~5× slower callbacks) | C FFI | `//llgo:link` + `cdecl` | `cgo` |
 | **Formal Verification Stack** | **3-Tier**: Taut L0/L1 (`--strict-overflow`), `@verify.model_check`, per-compile cert auditor, **Lean 4 (0 `sorry`)** | None | Lean 4 + model tests (20 targets) | None | None |
@@ -34,8 +34,12 @@ Plumb compiles standard Go 1.24–1.28 packages directly into **36 KB** standalo
   - `plumb.Func(fn)` / `plumb.Stdcall(fn)` infer `F` automatically, statically reject capturing closures (`E_CFUNC_CLOSURE`), synthesize C-ABI callback trampolines for top-level Go functions, and take direct native addresses for `//go:linkname ... C.*` / `stdcall.*` externs.
   - `plumb.Fn(cb)(args...)` / `plumb.StdcallFn(cb)(args...)` lower directly to zero-overhead native `OP_CALL_INDIRECT`.
   - C variadics (`//go:linkname cSnprintf C.snprintf`) apply ISO C11 default argument promotions with **zero Go `[]any` slice allocation**.
-- **Pure-Taut Go Runtime (`0 .c` files)**: Strings, verified `SliceGrow`, verified SwissTable SWAR `MapMatch` (specialized `int64` fast paths + arbitrary aggregate/interface value keys), IEEE-754 `float32`/`float64`/`complex64`/`complex128`, RFC 3629 UTF-8 codec, interface `itab` dispatch & interface-target type switches, OpenDefer + loop defer + SJLJ `panic`/`recover`, cross-OS `os.Open`/`Read`/`Write`/`Close`/`Stdout`/`Stderr`/`Getenv`, `path/filepath`, `fmt.Sprintf`/`Fprintf`/`Fprintln`/`Printf`, and fail-closed defensive 512 MiB allocation guards.
-- **In-Process Plan 9 `.s` -> Kova KIR (`taut-lang/p9ir`)**: Compiles Go packages containing real Plan 9 assembly files (`*_arm64.s`, `*_amd64.s`, `*_riscv64.s`, etc.) in-process via [`taut-lang/p9ir`](https://github.com/taut-lang/p9ir) (`100.0%` Go 1.24–1.27 stdlib `.s` coverage across 6 arches, supporting both Go `ABI0` and `<ABIInternal>`, `[]T`/`string` header unpacking, and untouched GOROOT `internal/bytealg/*.s`) — zero Go assembler, zero `cc`, zero LLVM!
+- **Pure-Taut Go Runtime (`0 .c` files)**:
+  - **Concurrent Goroutines, Channels, `select`, `sync` & Hardware `sync/atomic`**: Real multi-threaded `go` execution across macOS ARM64, Linux x86_64/AArch64, and Windows x86_64 (`pthread` / `_beginthreadex`), buffered & unbuffered synchronous rendezvous `chan T`, fair multi-case `select` with epoch wakeup (zero lost wakeups), `sync.{Mutex,RWMutex,WaitGroup,Once}`, `time.{Now,Since,Sleep}`, and hardware `atomic_*.seq_cst` `sync/atomic.{Int32,Int64,Uint32,Uint64,Bool}`.
+  - **Tricolor Mark-Sweep GC & Kova `KSM0` StackMaps**: Exact 32-byte GC headers (`pack_bits[UInt32]`), O(1) live-set membership, 9 power-of-2 size-class free lists, global & doubly-linked shadow-stack root frames (with lexical scope clearing and zero overhead on pure scalar/leaf functions), static `.rodata` Kova `KSM0` v1 stackmap emission (`@__plumb_ksm0_table`), `runtime.GC()`, and `runtime.ReadMemStats(&ms)`.
+  - **Self-Relative `.rodata` RTTI (`reflect`) & `encoding/json`**: Zero-relocation position-independent `.rodata` RTTI blob (`@__plumb_rtti_table`) powering `reflect.{TypeOf,ValueOf,Type,Value,StructField,StructTag,Kind}` and full RTTI-driven `encoding/json.{Marshal,Unmarshal}` (structs with `json:"name,omitempty"` & `json:"-"` tags, embedded struct promotion, sorted-key maps, slices, pointers, floats, escapes, case-insensitive matching, and error diagnostics).
+  - **Core Data Structures & OS Bridges**: Strings, verified `SliceGrow`, verified SwissTable SWAR `MapMatch`, IEEE-754 `float32`/`float64`/`complex64`/`complex128`, RFC 3629 UTF-8 codec, interface `itab` dispatch, OpenDefer + loop defer + SJLJ `panic`/`recover`, cross-OS `os.*`, `path/filepath.*`, `fmt.*`, and fail-closed defensive 512 MiB allocation guards.
+- **In-Process Plan 9 `.s` -> Kova KIR (`taut-lang/p9ir` M2.3)**: Compiles Go packages containing real Plan 9 assembly files (`*_arm64.s`, `*_amd64.s`, `*_riscv64.s`, etc.) in-process via [`taut-lang/p9ir`](https://github.com/taut-lang/p9ir) (`100.0%` Go 1.24–1.27 stdlib `.s` coverage across 6 arches, incl. SVE/AVX-512/x87/Wasm-SIMD128 + raw `WORD`/`BYTE` decoding, both `ABI0` and `<ABIInternal>`, and untouched GOROOT `internal/bytealg/*.s`) — zero Go assembler, zero `cc`, zero LLVM!
 - **Untouched GOROOT Stdlib & Official Go `syntax + types2` Native Execution (Go 1.24–1.27)**: Compiles and executes untouched upstream Go stdlib packages (`errors`, `math`, `math/bits`, `math/big`, `go/constant`, `go/token`, `go/version`, `container/heap`, `unicode`, `unicode/utf8`, `unicode/utf16`, `strconv`, `strings`, `bytes`, `sort`, `io`, `cmp`, `slices`, `maps`, `go/build/constraint`, `internal/types/errors`) and **100% of untouched GOROOT `cmd/compile/internal/syntax` + `cmd/compile/internal/types2`** natively via static `.rodata` constant-table lowering (`unicode/tables.go`) and verified topological `init()` ordering — zero overlays, zero local `go` binary!
 
 ### Example: Zero-cgo `C.qsort` Callback & Variadic `C.snprintf` (`go vet` Clean!)
@@ -115,9 +119,9 @@ Plumb covers the complete 20-item formal verification taxonomy pioneered by `Gau
 
 | Tier | Engine | Scope & Verified Coverage |
 |---|---|---|
-| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`--strict-overflow`, `@verify.checkfree`, `@mem.no_cow`) | **`cmd/plumb`** (incl. `p9ir`): **4,797+ proofs** · **`layout`** (`--strict-overflow`): 234 L0 + 98 L1 (`TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI) · **`runtime`** (`--strict-overflow`): 214 proofs (`0 .ovf`, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers) · **`mir`**: `@verify.checkfree` Plan 9 ABI0 slot alignment & return area |
-| **Tier 2 · Model Checking & Per-Compile Certs** | Taut `@verify.model_check` (Shared-MIR BFS + Source-DPOR) + `mir/cert.taut` | **8/8 protocol checks PASS** (`ChanRingState` 29/13, `ChanWakeState` 5/6, `RunqState` 20/10, `GcStwState` 13/7 — 4 exhaustive safety proofs + 4 fault negative controls) + independent fail-closed per-compile verifier auditing every BCE, Escape, and OpenDefer LIFO certificate |
-| **Tier 3 · Independent Proof Kernel** | Lean 4 (`tools/verify_lean4/main.taut`, pure Taut, zero Python) | **28/28** native `--export-lean4` `TautSpec.lean` certificates proved unsat + **20/20** metatheory theorems in [`proofs/lean4/PlumbMetatheory.lean`](proofs/lean4/PlumbMetatheory.lean) = **48 Lean 4 theorems · 0 `sorry`** (axioms strictly `[propext, Classical.choice, Quot.sound]`) |
+| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`--strict-overflow`, `@verify.checkfree`, `@mem.no_cow`) | **`cmd/plumb`** (incl. `p9ir` M2.3): **5,224+ proofs** · **`layout`** (`--strict-overflow`): 234 L0 + 98 L1 (`TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI) · **`runtime`** (`--strict-overflow`): 243 proofs (`0 .ovf`, Tricolor GC size-classes, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers, RTTI bounds) · **`mir`**: `@verify.checkfree` Plan 9 ABI0 slot alignment & return area |
+| **Tier 2 · Model Checking & Per-Compile Certs** | Taut `@verify.model_check` (Shared-MIR BFS + Source-DPOR) + `mir/cert.taut` | **12/12 protocol checks PASS** (`ChanRingState`, `ChanWakeState`, `RunqState`, `GcStwState`, `ChanWgState`, `TricolorGcState` — 6 exhaustive safety proofs + 6 fault negative controls) + independent fail-closed per-compile verifier auditing every BCE, Escape, and OpenDefer LIFO certificate |
+| **Tier 3 · Independent Proof Kernel** | Lean 4 (`tools/verify_lean4/main.taut`, pure Taut, zero Python) | **34/34** native `--export-lean4` `TautSpec.lean` certificates proved unsat + **26/26** metatheory theorems in [`proofs/lean4/PlumbMetatheory.lean`](proofs/lean4/PlumbMetatheory.lean) = **60 Lean 4 theorems · 0 `sorry`** (axioms strictly `[propext, Classical.choice, Quot.sound]`) |
 
 ### Upstream Go Stdlib, Plan 9 `.s` & Official `syntax + types2` Bootstrap Checkpoints
 
@@ -163,8 +167,8 @@ Plumb compiles and natively executes real, untouched upstream Go 1.24–1.27 sta
 - **M3.1 (Done)**: Static `.rodata` constant-table lowering (`unicode/tables.go`), verified topological package `init()` DAG + intra-package `var` dependency sort, full Go 1.23+ `range`-over-func, struct embedding promotion, generic type inference, RFC 3629 UTF-8 runtime, Go hex-float literals, and 13 untouched GOROOT stdlib packages executing natively across Go 1.24–1.27 (`12_goroot_stdlib_core`, `13_generics_embed_rangefunc`, `14_rodata_tables_unicode`).
 - **M3.2 (Done)**: In-process Plan 9 `.s` -> Kova KIR compilation via `taut-lang/p9ir` (`15_plan9_asm_p9ir` on all 4 platforms + untouched GOROOT `internal/bytealg/*.s`), typed `const` preservation + type-alias method dispatch + Go `goto`/labels + pure-Taut `os.Open`/`path/filepath`/`fmt.Sprintf`, and **100% untouched GOROOT `cmd/compile/internal/syntax` running natively across Go 1.24–1.27** (`16_goroot_syntax_native`), plus **42 Lean 4 theorems (0 `sorry`)**.
 - **M3.3 (Done)**: Complete IEEE-754 `float32`/`float64`/`complex64`/`complex128` MIR & KIR lowering, untouched GOROOT `math` + `math/big` + `go/constant` + `go/token` + `go/version` + `container/heap` + `internal/types/errors`, Go dot-imports, Go type-alias tag identity, interface-target type switches, aggregate-key SwissTable maps, per-function escape analysis, pure-Taut `os.Stdout`/`Stderr`/`Getenv` + `internal/buildcfg` bridge, **100% untouched GOROOT `cmd/compile/internal/types2` executing natively identically across Go 1.24–1.27** (`17_goroot_types2_native`), and **48 Lean 4 theorems (0 `sorry`)**.
-- **M3.4 (Next)**: Package native `syntax + types2` as Stage-1 frontend library (`libplumb_gofront.a`) and implement concurrent M:N goroutine scheduler + tricolor GC matching `runtime/protocols.taut`.
-- **M4 (Planned)**: `wasip1/wasm` full E2E (`//go:wasmimport`/`//go:wasmexport`) and embedded targets (`riscv32im`, `riscv64gc`, `arm32-thumb2`, `xtensa-esp32s3`).
+- **M4 (Done)**: Upgraded `p9ir` to M2.3 (SVE/AVX-512/x87/Wasm-SIMD128 + `WORD`/`BYTE`), real multi-threaded goroutines + buffered/unbuffered channels + multi-case `select` + `sync.{Mutex,RWMutex,WaitGroup,Once}` + hardware `sync/atomic` + `time` (`18_goroutines_channels_select`), real Tricolor Mark-Sweep GC + shadow-stack root tracking + `.rodata` Kova `KSM0` stackmap metadata (`19_gc_reclamation_and_ksm0`, 63,005 objects reclaimed at 4.0 MiB peak RSS), zero-reloc self-relative `.rodata` RTTI (`reflect`) + full RTTI-driven `encoding/json` (`20_reflect_and_json`), **12/12 `@verify.model_check` protocol proofs**, and **60 Lean 4 theorems (0 `sorry`)**.
+- **M5 (Next)**: Package native `syntax + types2` as Stage-1 frontend library (`libplumb_gofront.a`), `wasip1/wasm` full E2E (`//go:wasmimport`/`//go:wasmexport`), and embedded targets (`riscv32im`, `riscv64gc`, `arm32-thumb2`, `xtensa-esp32s3`).
 
 ---
 
@@ -200,14 +204,14 @@ taut fmt --check toolchain layout runtime front mir backend cmd proofs tests too
 taut check toolchain && taut check layout --strict-overflow && taut check runtime --strict-overflow
 taut check front && taut check mir && taut check backend/kova && taut check cmd/plumb
 
-# Tier 2: Exhaustive concurrency model checking (4 protocols + 4 fault controls)
+# Tier 2: Exhaustive concurrency & GC model checking (6 protocols + 6 fault controls)
 taut modelcheck runtime/protocols.taut
 
 # Unit tests (Kova + LLVM AOT Perceus live=0)
 taut test tests/unit_test.taut --backend kova && taut test runtime/runtime_test.taut --backend kova
 taut test tests/unit_test.taut --backend aot && taut test runtime/runtime_test.taut --backend aot
 
-# Tier 3: Pure-Taut Lean 4 auditor (28/28 export certs + 20/20 PlumbMetatheory, 0 sorry)
+# Tier 3: Pure-Taut Lean 4 auditor (34/34 export certs + 26/26 PlumbMetatheory, 0 sorry)
 taut run tools/verify_lean4/main.taut --backend kova
 
 # Head-to-head Benchmarks vs Stock Go

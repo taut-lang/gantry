@@ -1,0 +1,635 @@
+// runtime/reflect_rt.taut — Pure-Taut `.rodata` RTTI & `reflect` Package Runtime (ZERO `.c` files!)
+//
+// Reads static `.rodata` RTTI tables emitted by `mir/builder_gc_rtti.taut` (`@__plumb_rtti_table`
+// + `@__plumb_rtti_fields_*`) with zero runtime allocation for type introspection.
+// Passes `--strict-overflow` with 0 `.ovf` ops and <= 4 args per export (Win64 ABI safe).
+
+import std.ffi
+import std.verify
+
+// Exact Go `reflect.Kind` constants (`0..=26`)
+pub const RK_INVALID       Int = 0
+pub const RK_BOOL          Int = 1
+pub const RK_INT           Int = 2
+pub const RK_INT8          Int = 3
+pub const RK_INT16         Int = 4
+pub const RK_INT32         Int = 5
+pub const RK_INT64         Int = 6
+pub const RK_UINT          Int = 7
+pub const RK_UINT8         Int = 8
+pub const RK_UINT16        Int = 9
+pub const RK_UINT32        Int = 10
+pub const RK_UINT64        Int = 11
+pub const RK_UINTPTR       Int = 12
+pub const RK_FLOAT32       Int = 13
+pub const RK_FLOAT64       Int = 14
+pub const RK_COMPLEX64     Int = 15
+pub const RK_COMPLEX128    Int = 16
+pub const RK_ARRAY         Int = 17
+pub const RK_CHAN          Int = 18
+pub const RK_FUNC          Int = 19
+pub const RK_INTERFACE     Int = 20
+pub const RK_MAP           Int = 21
+pub const RK_PTR           Int = 22
+pub const RK_SLICE         Int = 23
+pub const RK_STRING        Int = 24
+pub const RK_STRUCT        Int = 25
+pub const RK_UNSAFEPTR     Int = 26
+
+// `RttiType` `.rodata` descriptor offsets (88 bytes = 11 x i64)
+pub const RT_DESC_BYTES     Int = 88
+pub const RT_DESC_TAG       Int = 0
+pub const RT_DESC_KIND      Int = 8
+pub const RT_DESC_SIZE      Int = 16
+pub const RT_DESC_ALIGN     Int = 24
+pub const RT_DESC_ELEM_TAG  Int = 32
+pub const RT_DESC_KEY_TAG   Int = 40
+pub const RT_DESC_ARR_LEN   Int = 48
+pub const RT_DESC_NAME_PTR  Int = 56
+pub const RT_DESC_NAME_LEN  Int = 64
+pub const RT_DESC_NFIELDS   Int = 72
+pub const RT_DESC_FIELDS    Int = 80
+
+// `RttiField` `.rodata` descriptor offsets (64 bytes = 8 x i64)
+pub const RT_FLD_BYTES      Int = 64
+pub const RT_FLD_NAME_PTR   Int = 0
+pub const RT_FLD_NAME_LEN   Int = 8
+pub const RT_FLD_TAG_PTR    Int = 16
+pub const RT_FLD_TAG_LEN    Int = 24
+pub const RT_FLD_TYPE_TAG   Int = 32
+pub const RT_FLD_OFFSET     Int = 40
+pub const RT_FLD_FLAGS      Int = 48 // bit 0 = exported, bit 1 = embedded
+pub const RT_FLD_SIZE       Int = 56
+
+// `reflect.Value` layout (24B): { desc: 0, data: 8, flag: 16 }
+// flag == 0: `data` is Go boxed value (scalar directly in `data`, aggregate is ptr to storage)
+// flag == 1: `data` is pointer to storage even for scalar kinds (addressable field/elem/deref)
+pub const RV_OFF_DESC Int = 0
+pub const RV_OFF_DATA Int = 8
+pub const RV_OFF_FLAG Int = 16
+
+@verify.checkfree
+pub pure fn rtti_kind_is_agg(kind Int) Bool {
+    kind == RK_STRING || kind == RK_SLICE || kind == RK_STRUCT
+        || kind == RK_ARRAY || kind == RK_INTERFACE
+        || kind == RK_COMPLEX64 || kind == RK_COMPLEX128
+}
+
+@verify.checkfree
+pub pure fn rtti_kind_is_signed_int(kind Int) Bool {
+    kind >= RK_INT && kind <= RK_INT64
+}
+
+@verify.checkfree
+pub pure fn rtti_kind_is_unsigned_int(kind Int) Bool {
+    kind >= RK_UINT && kind <= RK_UINTPTR
+}
+
+@verify.checkfree
+pub pure fn rtti_field_offset_in_bounds(field_off Int, field_sz Int, struct_sz Int) Bool
+    ensures result == (field_off >= 0 && field_sz >= 0 && struct_sz >= 0 && field_off <= struct_sz && field_sz <= struct_sz - field_off)
+{
+    field_off >= 0 && field_sz >= 0 && struct_sz >= 0 && field_off <= struct_sz && field_sz <= struct_sz - field_off
+}
+
+// =========================================================================
+// 1. RTTI Table Registration & O(N) Read-Only Lookup
+// =========================================================================
+pub fn rt_rtti_register(state Int, blob_ptr Int, count Int) {
+    if state == 0 { return }
+    rt_write_i64(state, RT_OFF_RTTI_TABLE_PTR, blob_ptr)
+    rt_write_i64(state, RT_OFF_RTTI_COUNT, count)
+}
+
+pub fn rtti_blob_addr(state Int, rel_off Int) Int {
+    if state == 0 || rel_off <= 0 { return 0 }
+    let blob = rt_read_i64(state, RT_OFF_RTTI_TABLE_PTR)
+    if blob == 0 { 0 } else { blob.wrapping_add(rel_off) }
+}
+
+pub fn rt_rtti_lookup(state Int, tag Int) Int {
+    if state == 0 || tag == 0 { return 0 }
+    let blob = rt_read_i64(state, RT_OFF_RTTI_TABLE_PTR)
+    let cnt = rt_read_i64(state, RT_OFF_RTTI_COUNT)
+    if blob == 0 || cnt <= 0 { return 0 }
+    // Self-relative `.rodata` blob starts with 24-byte header `{ count, fields_off, str_off }`
+    let tbl = blob.wrapping_add(24)
+    var i = 0
+    while i < cnt {
+        let dp = tbl.wrapping_add(i.wrapping_mul(RT_DESC_BYTES))
+        if rt_read_i64(dp, RT_DESC_TAG) == tag {
+            return dp
+        }
+        i = i.wrapping_add(1)
+    }
+    0
+}
+
+// =========================================================================
+// 2. Low-Level Typed Scalar Read / Write Helpers
+// =========================================================================
+pub fn rtti_read_scalar_from_mem(addr Int, kind Int, size Int) Int {
+    if addr == 0 { return 0 }
+    if kind == RK_BOOL || kind == RK_UINT8 {
+        return rt_read_u8(addr, 0) & 255
+    }
+    if kind == RK_INT8 {
+        let b = rt_read_u8(addr, 0) & 255
+        return if b >= 128 { b.wrapping_sub(256) } else { b }
+    }
+    if kind == RK_UINT16 || (kind == RK_INT16) {
+        let b0 = rt_read_u8(addr, 0) & 255
+        let b1 = rt_read_u8(addr, 1) & 255
+        let v = b0 | (b1 << 8)
+        if kind == RK_INT16 && v >= 32768 {
+            return v.wrapping_sub(65536)
+        }
+        return v
+    }
+    if kind == RK_INT32 || kind == RK_UINT32 || kind == RK_FLOAT32 {
+        let b0 = rt_read_u8(addr, 0) & 255
+        let b1 = rt_read_u8(addr, 1) & 255
+        let b2 = rt_read_u8(addr, 2) & 255
+        let b3 = rt_read_u8(addr, 3) & 255
+        let v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        if kind == RK_INT32 && v >= 2147483648 {
+            return v.wrapping_sub(4294967296)
+        }
+        return v
+    }
+    if size <= 1 {
+        return rt_read_u8(addr, 0) & 255
+    }
+    rt_read_i64(addr, 0)
+}
+
+pub fn rtti_write_scalar_to_mem(addr Int, kind Int, size Int, val Int) {
+    if addr == 0 { return }
+    if kind == RK_BOOL || kind == RK_INT8 || kind == RK_UINT8 || size == 1 {
+        rt_write_u8(addr, 0, val & 255)
+        return
+    }
+    if kind == RK_INT16 || kind == RK_UINT16 || size == 2 {
+        rt_write_u8(addr, 0, val & 255)
+        rt_write_u8(addr, 1, (val >> 8) & 255)
+        return
+    }
+    if kind == RK_INT32 || kind == RK_UINT32 || kind == RK_FLOAT32 || size == 4 {
+        rt_write_u8(addr, 0, val & 255)
+        rt_write_u8(addr, 1, (val >> 8) & 255)
+        rt_write_u8(addr, 2, (val >> 16) & 255)
+        rt_write_u8(addr, 3, (val >> 24) & 255)
+        return
+    }
+    rt_write_i64(addr, 0, val)
+}
+
+pub fn rtti_read_val_word(desc Int, data Int, flag Int) Int {
+    if desc == 0 { return 0 }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    if rtti_kind_is_agg(kind) {
+        return data
+    }
+    if flag != 0 {
+        let sz = rt_read_i64(desc, RT_DESC_SIZE)
+        return rtti_read_scalar_from_mem(data, kind, sz)
+    }
+    data
+}
+
+/// Converts IEEE-754 single-precision (`u32` in low 32 bits) to double-precision (`i64` bits).
+pub fn rtti_f32_bits_to_f64_bits(b32 Int) Int {
+    let u = (b32 as UInt64) & 0xFFFFFFFFu64
+    let sign = (u >> 31u64) & 1u64
+    let exp = ((u >> 23u64) & 0xFFu64) as Int
+    let frac = u & 0x7FFFFFu64
+    if exp == 0 {
+        if frac == 0u64 {
+            return (sign << 63u64) as Int
+        }
+        // Subnormal f32 -> normalize into f64
+        var m = frac
+        var e = -126
+        while (m & 0x800000u64) == 0u64 {
+            m = m << 1u64
+            e = e.wrapping_sub(1)
+        }
+        let f64_exp = (e.wrapping_add(1023)) as UInt64
+        let f64_frac = (m & 0x7FFFFFu64) << 29u64
+        return ((sign << 63u64) | (f64_exp << 52u64) | f64_frac) as Int
+    }
+    if exp == 255 {
+        return ((sign << 63u64) | (0x7FFu64 << 52u64) | (frac << 29u64)) as Int
+    }
+    let f64_exp = (exp.wrapping_sub(127).wrapping_add(1023)) as UInt64
+    ((sign << 63u64) | (f64_exp << 52u64) | (frac << 29u64)) as Int
+}
+
+/// Converts IEEE-754 double-precision (`i64` bits) to single-precision (`u32` in low 32 bits).
+pub fn rtti_f64_bits_to_f32_bits(b64 Int) Int {
+    let u = b64 as UInt64
+    let sign = (u >> 63u64) & 1u64
+    let exp = ((u >> 52u64) & 0x7FFu64) as Int
+    let frac = u & 0x000FFFFFFFFFFFFFu64
+    if exp == 0 {
+        return (sign << 31u64) as Int
+    }
+    if exp == 2047 {
+        let nf = if frac != 0u64 { 0x400000u64 } else { 0u64 }
+        return ((sign << 31u64) | (0xFFu64 << 23u64) | nf) as Int
+    }
+    let e32 = exp.wrapping_sub(1023).wrapping_add(127)
+    if e32 <= 0 {
+        return (sign << 31u64) as Int
+    }
+    if e32 >= 255 {
+        return ((sign << 31u64) | (0xFFu64 << 23u64)) as Int
+    }
+    ((sign << 31u64) | ((e32 as UInt64) << 23u64) | (frac >> 29u64)) as Int
+}
+
+// =========================================================================
+// 3. `reflect.StructTag.Lookup` / `.Get` (Exact Go Struct Tag Parser)
+// =========================================================================
+pub fn rt_struct_tag_lookup(tag_hdr Int, key_hdr Int, out_str Int) Int {
+    if out_str != 0 {
+        rt_write_i64(out_str, 0, 0)
+        rt_write_i64(out_str, 8, 0)
+    }
+    if tag_hdr == 0 || key_hdr == 0 { return 0 }
+    let tp = rt_read_i64(tag_hdr, 0)
+    let tl = rt_read_i64(tag_hdr, 8)
+    let kp = rt_read_i64(key_hdr, 0)
+    let kl = rt_read_i64(key_hdr, 8)
+    if tp == 0 || tl <= 0 || kp == 0 || kl <= 0 { return 0 }
+    var i = 0
+    while i < tl {
+        // Skip leading spaces
+        while i < tl && rt_read_u8(tp, i) == 32 {
+            i = i.wrapping_add(1)
+        }
+        if i >= tl { break }
+        // Scan key until `:` (58) or space (32) or `"` (34)
+        let kstart = i
+        while i < tl {
+            let c = rt_read_u8(tp, i)
+            if c <= 32 || c == 58 || c == 34 || c == 127 { break }
+            i = i.wrapping_add(1)
+        }
+        let klen = i.wrapping_sub(kstart)
+        if klen == 0 || i.wrapping_add(1) >= tl || rt_read_u8(tp, i) != 58 || rt_read_u8(tp, i.wrapping_add(1)) != 34 {
+            break
+        }
+        i = i.wrapping_add(2) // skip `:"`
+        let vstart = i
+        while i < tl {
+            let c = rt_read_u8(tp, i)
+            if c == 92 && i.wrapping_add(1) < tl {
+                i = i.wrapping_add(2)
+            } else if c == 34 {
+                break
+            } else {
+                i = i.wrapping_add(1)
+            }
+        }
+        if i >= tl { break }
+        let vlen = i.wrapping_sub(vstart)
+        i = i.wrapping_add(1) // skip closing `"`
+        if klen == kl && rt_str_eq(tp.wrapping_add(kstart), klen, kp, kl) != 0 {
+            if out_str != 0 {
+                rt_write_i64(out_str, 0, tp.wrapping_add(vstart))
+                rt_write_i64(out_str, 8, vlen)
+            }
+            return 1
+        }
+    }
+    0
+}
+
+// =========================================================================
+// 4. `reflect.Type` Introspection Helpers
+// =========================================================================
+pub fn rt_rtype_kind(desc Int) Int {
+    if desc == 0 { 0 } else { rt_read_i64(desc, RT_DESC_KIND) }
+}
+
+pub fn rt_rtype_size(desc Int) Int {
+    if desc == 0 { 0 } else { rt_read_i64(desc, RT_DESC_SIZE) }
+}
+
+pub fn rt_rtype_name(state Int, desc Int, out_str Int) {
+    if out_str == 0 { return }
+    if desc == 0 {
+        rt_write_i64(out_str, 0, 0)
+        rt_write_i64(out_str, 8, 0)
+        return
+    }
+    let noff = rt_read_i64(desc, RT_DESC_NAME_PTR)
+    let nl = rt_read_i64(desc, RT_DESC_NAME_LEN)
+    rt_write_i64(out_str, 0, rtti_blob_addr(state, noff))
+    rt_write_i64(out_str, 8, nl)
+}
+
+pub fn rt_rtype_elem(state Int, desc Int) Int {
+    if desc == 0 { return 0 }
+    rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+}
+
+pub fn rt_rtype_key(state Int, desc Int) Int {
+    if desc == 0 { return 0 }
+    rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_KEY_TAG))
+}
+
+pub fn rt_rtype_num_field(desc Int) Int {
+    if desc == 0 { 0 } else { rt_read_i64(desc, RT_DESC_NFIELDS) }
+}
+
+fn fill_struct_field(state Int, fp Int, out_sf Int) {
+    rt_zero_bytes(out_sf, 72)
+    if fp == 0 { return }
+    let np = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_NAME_PTR))
+    let nl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+    let tp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_TAG_PTR))
+    let tl = rt_read_i64(fp, RT_FLD_TAG_LEN)
+    let ftag = rt_read_i64(fp, RT_FLD_TYPE_TAG)
+    let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+    let fflags = rt_read_i64(fp, RT_FLD_FLAGS)
+    let fdesc = rt_rtti_lookup(state, ftag)
+    // reflect.StructField: 0:Name(16), 16:PkgPath(16), 32:Type(8), 40:Tag(16), 56:Offset(8), 64:Anonymous(8)
+    rt_write_i64(out_sf, 0, np)
+    rt_write_i64(out_sf, 8, nl)
+    rt_write_i64(out_sf, 32, fdesc)
+    rt_write_i64(out_sf, 40, tp)
+    rt_write_i64(out_sf, 48, tl)
+    rt_write_i64(out_sf, 56, foff)
+    rt_write_i64(out_sf, 64, if (fflags & 2) != 0 { 1 } else { 0 })
+}
+
+pub fn rt_rtype_field(state Int, desc Int, idx Int, out_sf Int) {
+    if out_sf == 0 { return }
+    rt_zero_bytes(out_sf, 72)
+    if desc == 0 || idx < 0 { return }
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    if idx >= nf { return }
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 { return }
+    fill_struct_field(state, fbase.wrapping_add(idx.wrapping_mul(RT_FLD_BYTES)), out_sf)
+}
+
+pub fn rt_rtype_field_by_name(state Int, desc Int, name_hdr Int, out_sf Int) Int {
+    if out_sf != 0 { rt_zero_bytes(out_sf, 72) }
+    if desc == 0 || name_hdr == 0 { return 0 }
+    let np = rt_read_i64(name_hdr, 0)
+    let nl = rt_read_i64(name_hdr, 8)
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 || nf <= 0 { return 0 }
+    var i = 0
+    while i < nf {
+        let fp = fbase.wrapping_add(i.wrapping_mul(RT_FLD_BYTES))
+        let fnp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_NAME_PTR))
+        let fnl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+        if rt_str_eq(fnp, fnl, np, nl) != 0 {
+            if out_sf != 0 { fill_struct_field(state, fp, out_sf) }
+            return 1
+        }
+        i = i.wrapping_add(1)
+    }
+    0
+}
+
+// =========================================================================
+// 5. `reflect.Value` Introspection Helpers
+// =========================================================================
+pub fn rt_rval_from_iface(state Int, iface_ptr Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if iface_ptr == 0 { return }
+    let tag = rt_read_i64(iface_ptr, 0)
+    let data = rt_read_i64(iface_ptr, 8)
+    let desc = rt_rtti_lookup(state, tag)
+    rt_write_i64(out_rv, RV_OFF_DESC, desc)
+    rt_write_i64(out_rv, RV_OFF_DATA, data)
+    rt_write_i64(out_rv, RV_OFF_FLAG, 0)
+}
+
+pub fn rt_rval_is_nil(rv Int) Int {
+    if rv == 0 { return 1 }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return 1 }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    let flag = rt_read_i64(rv, RV_OFF_FLAG)
+    if kind == RK_SLICE {
+        if data == 0 { return 1 }
+        return if rt_read_i64(data, 0) == 0 { 1 } else { 0 }
+    }
+    if kind == RK_INTERFACE {
+        if data == 0 { return 1 }
+        return if rt_read_i64(data, 0) == 0 { 1 } else { 0 }
+    }
+    let w = rtti_read_val_word(desc, data, flag)
+    if w == 0 { 1 } else { 0 }
+}
+
+pub fn rt_rval_elem(state Int, rv Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if rv == 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    let flag = rt_read_i64(rv, RV_OFF_FLAG)
+    if kind == RK_PTR {
+        let ptr = rtti_read_val_word(desc, data, flag)
+        if ptr == 0 { return }
+        let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+        if ed == 0 { return }
+        let ek = rt_read_i64(ed, RT_DESC_KIND)
+        rt_write_i64(out_rv, RV_OFF_DESC, ed)
+        rt_write_i64(out_rv, RV_OFF_DATA, ptr)
+        rt_write_i64(out_rv, RV_OFF_FLAG, if rtti_kind_is_agg(ek) { 0 } else { 1 })
+    } else if kind == RK_INTERFACE && data != 0 {
+        rt_rval_from_iface(state, data, out_rv)
+    }
+}
+
+pub fn rt_rval_len(rv Int) Int {
+    if rv == 0 { return 0 }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return 0 }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    let flag = rt_read_i64(rv, RV_OFF_FLAG)
+    if kind == RK_SLICE || kind == RK_STRING {
+        return if data != 0 { rt_read_i64(data, 8) } else { 0 }
+    }
+    if kind == RK_ARRAY {
+        return rt_read_i64(desc, RT_DESC_ARR_LEN)
+    }
+    if kind == RK_MAP {
+        let mh = rtti_read_val_word(desc, data, flag)
+        return rt_map_len(mh)
+    }
+    if kind == RK_CHAN {
+        let ch = rtti_read_val_word(desc, data, flag)
+        return rt_chan_len(ch)
+    }
+    0
+}
+
+pub fn rt_rval_index(state Int, rv Int, idx Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if rv == 0 || idx < 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    if data == 0 { return }
+    let ed = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+    if ed == 0 { return }
+    let esz = rt_read_i64(ed, RT_DESC_SIZE)
+    let ek = rt_read_i64(ed, RT_DESC_KIND)
+    let base = if kind == RK_SLICE { rt_read_i64(data, 0) } else { data }
+    if base == 0 { return }
+    let addr = base.wrapping_add(idx.wrapping_mul(esz))
+    rt_write_i64(out_rv, RV_OFF_DESC, ed)
+    rt_write_i64(out_rv, RV_OFF_DATA, addr)
+    rt_write_i64(out_rv, RV_OFF_FLAG, if rtti_kind_is_agg(ek) { 0 } else { 1 })
+}
+
+pub fn rt_rval_field(state Int, rv Int, idx Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if rv == 0 || idx < 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    if desc == 0 || data == 0 { return }
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    if idx >= nf { return }
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 { return }
+    let fp = fbase.wrapping_add(idx.wrapping_mul(RT_FLD_BYTES))
+    let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+    let fdesc = rt_rtti_lookup(state, rt_read_i64(fp, RT_FLD_TYPE_TAG))
+    if fdesc == 0 { return }
+    let fk = rt_read_i64(fdesc, RT_DESC_KIND)
+    rt_write_i64(out_rv, RV_OFF_DESC, fdesc)
+    rt_write_i64(out_rv, RV_OFF_DATA, data.wrapping_add(foff))
+    rt_write_i64(out_rv, RV_OFF_FLAG, if rtti_kind_is_agg(fk) { 0 } else { 1 })
+}
+
+pub fn rt_rval_field_by_name(state Int, rv Int, name_hdr Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if rv == 0 || name_hdr == 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    if desc == 0 || data == 0 { return }
+    let np = rt_read_i64(name_hdr, 0)
+    let nl = rt_read_i64(name_hdr, 8)
+    let nf = rt_read_i64(desc, RT_DESC_NFIELDS)
+    let fbase = rtti_blob_addr(state, rt_read_i64(desc, RT_DESC_FIELDS))
+    if fbase == 0 { return }
+    var i = 0
+    while i < nf {
+        let fp = fbase.wrapping_add(i.wrapping_mul(RT_FLD_BYTES))
+        let fnp = rtti_blob_addr(state, rt_read_i64(fp, RT_FLD_NAME_PTR))
+        let fnl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+        if rt_str_eq(fnp, fnl, np, nl) != 0 {
+            rt_rval_field(state, rv, i, out_rv)
+            return
+        }
+        i = i.wrapping_add(1)
+    }
+}
+
+pub fn rt_rval_int(rv Int) Int {
+    if rv == 0 { return 0 }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return 0 }
+    rtti_read_val_word(desc, rt_read_i64(rv, RV_OFF_DATA), rt_read_i64(rv, RV_OFF_FLAG))
+}
+
+pub fn rt_rval_float(rv Int) Int {
+    if rv == 0 { return 0 }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return 0 }
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let w = rtti_read_val_word(desc, rt_read_i64(rv, RV_OFF_DATA), rt_read_i64(rv, RV_OFF_FLAG))
+    if kind == RK_FLOAT32 { rtti_f32_bits_to_f64_bits(w) } else { w }
+}
+
+pub fn rt_rval_string(rv Int, out_str Int) {
+    if out_str == 0 { return }
+    rt_write_i64(out_str, 0, 0)
+    rt_write_i64(out_str, 8, 0)
+    if rv == 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    if desc == 0 || data == 0 { return }
+    if rt_read_i64(desc, RT_DESC_KIND) == RK_STRING {
+        rt_write_i64(out_str, 0, rt_read_i64(data, 0))
+        rt_write_i64(out_str, 8, rt_read_i64(data, 8))
+    }
+}
+
+pub fn rt_rval_interface(state Int, rv Int, out_iface Int) {
+    if out_iface == 0 { return }
+    rt_write_i64(out_iface, 0, 0)
+    rt_write_i64(out_iface, 8, 0)
+    if rv == 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 { return }
+    let tag = rt_read_i64(desc, RT_DESC_TAG)
+    let kind = rt_read_i64(desc, RT_DESC_KIND)
+    let data = rt_read_i64(rv, RV_OFF_DATA)
+    let flag = rt_read_i64(rv, RV_OFF_FLAG)
+    if rtti_kind_is_agg(kind) {
+        let sz = rt_read_i64(desc, RT_DESC_SIZE)
+        let copy = rt_gc_alloc(state, if sz > 0 { sz } else { 8 }, -1, 0)
+        if data != 0 && sz > 0 {
+            discard rt_copy_bytes(copy, data, sz)
+        }
+        rt_write_i64(out_iface, 0, tag)
+        rt_write_i64(out_iface, 8, copy)
+    } else {
+        rt_write_i64(out_iface, 0, tag)
+        rt_write_i64(out_iface, 8, rtti_read_val_word(desc, data, flag))
+    }
+}
+
+pub fn rt_rval_map_index(state Int, rv Int, key_rv Int, out_rv Int) {
+    if out_rv == 0 { return }
+    rt_zero_bytes(out_rv, 24)
+    if rv == 0 || key_rv == 0 { return }
+    let desc = rt_read_i64(rv, RV_OFF_DESC)
+    if desc == 0 || rt_read_i64(desc, RT_DESC_KIND) != RK_MAP { return }
+    let mh = rtti_read_val_word(desc, rt_read_i64(rv, RV_OFF_DATA), rt_read_i64(rv, RV_OFF_FLAG))
+    if mh == 0 { return }
+    let kdesc = rt_read_i64(key_rv, RV_OFF_DESC)
+    let vdesc = rt_rtti_lookup(state, rt_read_i64(desc, RT_DESC_ELEM_TAG))
+    if kdesc == 0 || vdesc == 0 { return }
+    let vsz = rt_read_i64(vdesc, RT_DESC_SIZE)
+    let eff_vsz = if vsz > 0 { vsz } else { 8 }
+    let vbuf = rt_gc_alloc(state, eff_vsz, -1, 0)
+    let kk = rt_read_i64(kdesc, RT_DESC_KIND)
+    var found = 0
+    if kk == RK_STRING {
+        let kd = rt_read_i64(key_rv, RV_OFF_DATA)
+        if kd != 0 {
+            found = rt_map_get(mh, rt_read_i64(kd, 0), rt_read_i64(kd, 8), vbuf)
+        }
+    } else {
+        let kw = rtti_read_val_word(kdesc, rt_read_i64(key_rv, RV_OFF_DATA), rt_read_i64(key_rv, RV_OFF_FLAG))
+        found = rt_map_get(mh, kw, 0, vbuf)
+    }
+    if found != 0 {
+        let vk = rt_read_i64(vdesc, RT_DESC_KIND)
+        rt_write_i64(out_rv, RV_OFF_DESC, vdesc)
+        rt_write_i64(out_rv, RV_OFF_DATA, vbuf)
+        rt_write_i64(out_rv, RV_OFF_FLAG, if rtti_kind_is_agg(vk) { 0 } else { 1 })
+    }
+}

@@ -1,0 +1,908 @@
+// runtime/goroutine_chan.taut — Pure-Taut Multi-Threaded Goroutines, Channels, `select`, `sync` & `time`
+//
+// ZERO `.c` files! Directly binds OS threading & synchronization primitives:
+//   - macOS (`libSystem.B.dylib`): pthread_create/detach/mutex/cond, sched_yield, nanosleep, clock_gettime
+//   - Linux (`libc.so.6` glibc >= 2.34): pthread_create/detach/mutex/cond, sched_yield, nanosleep, clock_gettime
+//   - Windows (`msvcrt.dll` + Kova hardware atomics): _beginthreadex, clock, plumb_hw_atomic_*_i64
+//
+// Matches the formal protocol invariants proved in `runtime/protocols.taut`.
+
+import std.ffi
+import std.verify
+
+// =========================================================================
+// 1. Cross-OS External Threading / Sync / Time Bindings (Zero `.c`!)
+// =========================================================================
+@target(os = "macos")
+extern "C" fn pthread_create(th MutPtr[UInt8], attr Ptr[UInt8], start_fn Int, arg Int) Int32
+@target(os = "macos")
+extern "C" fn pthread_detach(th Int) Int32
+@target(os = "macos")
+extern "C" fn pthread_mutex_init(m MutPtr[UInt8], attr Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_mutex_lock(m MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_mutex_unlock(m MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_cond_init(c MutPtr[UInt8], attr Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_cond_wait(c MutPtr[UInt8], m MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_cond_signal(c MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn pthread_cond_broadcast(c MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn sched_yield() Int32
+@target(os = "macos")
+extern "C" fn nanosleep(req Ptr[UInt8], rem MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn clock_gettime(clk_id Int32, tp MutPtr[UInt8]) Int32
+
+@target(os = "linux")
+extern "C" fn pthread_create(th MutPtr[UInt8], attr Ptr[UInt8], start_fn Int, arg Int) Int32
+@target(os = "linux")
+extern "C" fn pthread_detach(th Int) Int32
+@target(os = "linux")
+extern "C" fn pthread_mutex_init(m MutPtr[UInt8], attr Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_mutex_lock(m MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_mutex_unlock(m MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_cond_init(c MutPtr[UInt8], attr Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_cond_wait(c MutPtr[UInt8], m MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_cond_signal(c MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn pthread_cond_broadcast(c MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn sched_yield() Int32
+@target(os = "linux")
+extern "C" fn nanosleep(req Ptr[UInt8], rem MutPtr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn clock_gettime(clk_id Int32, tp MutPtr[UInt8]) Int32
+
+@target(os = "windows")
+extern "C" fn _beginthreadex(
+    sec Ptr[UInt8],
+    stack_sz UInt32,
+    start_fn Int,
+    arg Int,
+    initflag UInt32,
+    thrdaddr MutPtr[UInt8]
+) Int
+@target(os = "windows")
+extern "C" fn clock() Int32
+@target(os = "windows")
+extern "C" fn plumb_hw_atomic_load_i64(addr Int) Int
+@target(os = "windows")
+extern "C" fn plumb_hw_atomic_store_i64(addr Int, val Int)
+@target(os = "windows")
+extern "C" fn plumb_hw_atomic_add_i64(addr Int, delta Int) Int
+@target(os = "windows")
+extern "C" fn plumb_hw_atomic_cas_i64(addr Int, expected Int, desired Int) Int
+
+// =========================================================================
+// 2. Shared Runtime State Block Offsets (inside `@plumb_rt_state`, 256 KB)
+// =========================================================================
+pub const RT_OFF_CONC_INIT        Int = 200768
+pub const RT_OFF_SEL_MTX          Int = 200776 // 96B
+pub const RT_OFF_SEL_COND         Int = 200872 // 96B
+pub const RT_OFF_SEL_EPOCH        Int = 200968 // 8B
+pub const RT_OFF_SEL_SEED         Int = 200976 // 8B
+pub const RT_OFF_SYNC_STRIPES_PTR Int = 200984 // 8B -> 64 * 192B
+pub const RT_OFF_GO_ACTIVE        Int = 200992 // 8B
+pub const RT_OFF_GC_STATE_PTR     Int = 201000 // 8B
+pub const RT_OFF_RTTI_TABLE_PTR   Int = 201008 // 8B
+pub const RT_OFF_RTTI_COUNT       Int = 201016 // 8B
+pub const RT_OFF_KSM0_PTR         Int = 201024 // 8B
+pub const RT_OFF_KSM0_LEN         Int = 201032 // 8B
+
+pub const SYNC_STRIPE_COUNT  Int = 64
+pub const SYNC_STRIPE_STRIDE Int = 192 // 96B mutex + 96B condvar
+
+// Channel object offsets (total 384 bytes)
+const CH_OFF_MTX       Int = 0   // 96B
+const CH_OFF_COND_SND  Int = 96  // 96B
+const CH_OFF_COND_RCV  Int = 192 // 96B
+const CH_OFF_ELEM_SZ   Int = 288
+const CH_OFF_CAP       Int = 296
+const CH_OFF_COUNT     Int = 304
+const CH_OFF_HEAD      Int = 312
+const CH_OFF_TAIL      Int = 320
+const CH_OFF_CLOSED    Int = 328
+const CH_OFF_BUF_PTR   Int = 336
+const CH_OFF_UNBUF_ST  Int = 344 // 0=idle, 1=sender waiting with item, 2=receiver took item
+const CH_OFF_UNBUF_RCV Int = 352 // count of receivers waiting in unbuffered recv
+const CH_OFF_RT_STATE  Int = 360 // back-pointer to `@plumb_rt_state`
+const CH_STRUCT_BYTES  Int = 384
+
+// SelectCase struct offsets (32 bytes each)
+const SC_OFF_DIR     Int = 0  // 0=recv, 1=send
+const SC_OFF_CH      Int = 8
+const SC_OFF_VAL_PTR Int = 16
+const SC_OFF_OK_PTR  Int = 24
+const SC_STRIDE      Int = 32
+
+// =========================================================================
+// 3. Cross-OS Mutex / Condvar / Thread / Time Wrappers
+// =========================================================================
+@target(os = "macos")
+pub fn rt_os_mutex_init(mtx Int) {
+    unsafe { discard pthread_mutex_init(mtx as MutPtr[UInt8], 0 as Ptr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_mutex_init(mtx Int) {
+    unsafe { discard pthread_mutex_init(mtx as MutPtr[UInt8], 0 as Ptr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_mutex_init(mtx Int) {
+    unsafe { plumb_hw_atomic_store_i64(mtx, 0) }
+}
+
+@target(os = "macos")
+pub fn rt_os_mutex_lock(mtx Int) {
+    unsafe { discard pthread_mutex_lock(mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_mutex_lock(mtx Int) {
+    unsafe { discard pthread_mutex_lock(mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_mutex_lock(mtx Int) {
+    var spins = 0
+    while true {
+        let prev = unsafe { plumb_hw_atomic_cas_i64(mtx, 0, 1) }
+        if prev == 0 {
+            return
+        }
+        spins = spins.wrapping_add(1)
+        var k = 0
+        let limit = if spins < 64 { spins } else { 64 }
+        while k < limit {
+            discard unsafe { plumb_hw_atomic_load_i64(mtx) }
+            k = k.wrapping_add(1)
+        }
+    }
+}
+
+@target(os = "macos")
+pub fn rt_os_mutex_unlock(mtx Int) {
+    unsafe { discard pthread_mutex_unlock(mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_mutex_unlock(mtx Int) {
+    unsafe { discard pthread_mutex_unlock(mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_mutex_unlock(mtx Int) {
+    unsafe { plumb_hw_atomic_store_i64(mtx, 0) }
+}
+
+@target(os = "macos")
+pub fn rt_os_cond_init(cnd Int) {
+    unsafe { discard pthread_cond_init(cnd as MutPtr[UInt8], 0 as Ptr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_cond_init(cnd Int) {
+    unsafe { discard pthread_cond_init(cnd as MutPtr[UInt8], 0 as Ptr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_cond_init(cnd Int) {
+    unsafe { plumb_hw_atomic_store_i64(cnd, 0) }
+}
+
+@target(os = "macos")
+pub fn rt_os_cond_wait(cnd Int, mtx Int) {
+    unsafe { discard pthread_cond_wait(cnd as MutPtr[UInt8], mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_cond_wait(cnd Int, mtx Int) {
+    unsafe { discard pthread_cond_wait(cnd as MutPtr[UInt8], mtx as MutPtr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_cond_wait(cnd Int, mtx Int) {
+    let ep = unsafe { plumb_hw_atomic_load_i64(cnd) }
+    rt_os_mutex_unlock(mtx)
+    var tries = 0
+    while tries < 256 {
+        let cur = unsafe { plumb_hw_atomic_load_i64(cnd) }
+        if cur != ep {
+            break
+        }
+        tries = tries.wrapping_add(1)
+    }
+    rt_os_mutex_lock(mtx)
+}
+
+@target(os = "macos")
+pub fn rt_os_cond_signal(cnd Int) {
+    unsafe { discard pthread_cond_signal(cnd as MutPtr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_cond_signal(cnd Int) {
+    unsafe { discard pthread_cond_signal(cnd as MutPtr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_cond_signal(cnd Int) {
+    unsafe { discard plumb_hw_atomic_add_i64(cnd, 1) }
+}
+
+@target(os = "macos")
+pub fn rt_os_cond_broadcast(cnd Int) {
+    unsafe { discard pthread_cond_broadcast(cnd as MutPtr[UInt8]) }
+}
+
+@target(os = "linux")
+pub fn rt_os_cond_broadcast(cnd Int) {
+    unsafe { discard pthread_cond_broadcast(cnd as MutPtr[UInt8]) }
+}
+
+@target(os = "windows")
+pub fn rt_os_cond_broadcast(cnd Int) {
+    unsafe { discard plumb_hw_atomic_add_i64(cnd, 1) }
+}
+
+@target(os = "macos")
+pub fn rt_os_spawn_detached(fn_ptr Int, arg_ptr Int) Int {
+    let th_slot = rt_alloc_zero(16)
+    let rc = unsafe { pthread_create(th_slot as MutPtr[UInt8], 0 as Ptr[UInt8], fn_ptr, arg_ptr) }
+    if rc == 0i32 {
+        let th = rt_read_i64(th_slot, 0)
+        unsafe { discard pthread_detach(th) }
+    }
+    rt_free_raw(th_slot)
+    rc as Int
+}
+
+@target(os = "linux")
+pub fn rt_os_spawn_detached(fn_ptr Int, arg_ptr Int) Int {
+    let th_slot = rt_alloc_zero(16)
+    let rc = unsafe { pthread_create(th_slot as MutPtr[UInt8], 0 as Ptr[UInt8], fn_ptr, arg_ptr) }
+    if rc == 0i32 {
+        let th = rt_read_i64(th_slot, 0)
+        unsafe { discard pthread_detach(th) }
+    }
+    rt_free_raw(th_slot)
+    rc as Int
+}
+
+@target(os = "windows")
+pub fn rt_os_spawn_detached(fn_ptr Int, arg_ptr Int) Int {
+    let tid_slot = rt_alloc_zero(16)
+    let h = unsafe { _beginthreadex(0 as Ptr[UInt8], 0u32, fn_ptr, arg_ptr, 0u32, tid_slot as MutPtr[UInt8]) }
+    rt_free_raw(tid_slot)
+    if h == 0 { 1 } else { 0 }
+}
+
+@target(os = "macos")
+pub fn rt_time_now_ns() Int {
+    let ts = rt_alloc_zero(16)
+    unsafe { discard clock_gettime(6i32, ts as MutPtr[UInt8]) }
+    let sec = rt_read_i64(ts, 0)
+    let nsec = rt_read_i64(ts, 8)
+    rt_free_raw(ts)
+    sec.wrapping_mul(1000000000).wrapping_add(nsec)
+}
+
+@target(os = "linux")
+pub fn rt_time_now_ns() Int {
+    let ts = rt_alloc_zero(16)
+    unsafe { discard clock_gettime(1i32, ts as MutPtr[UInt8]) }
+    let sec = rt_read_i64(ts, 0)
+    let nsec = rt_read_i64(ts, 8)
+    rt_free_raw(ts)
+    sec.wrapping_mul(1000000000).wrapping_add(nsec)
+}
+
+@target(os = "windows")
+pub fn rt_time_now_ns() Int {
+    let c = (unsafe { clock() } as Int) & 0xFFFFFFFF
+    c.wrapping_mul(1000000)
+}
+
+@target(os = "macos")
+pub fn rt_time_sleep_ns(ns Int) {
+    if ns <= 0 {
+        unsafe { discard sched_yield() }
+        return
+    }
+    let ts = rt_alloc_zero(16)
+    let sec = ns / 1000000000
+    let rem = ns % 1000000000
+    rt_write_i64(ts, 0, sec)
+    rt_write_i64(ts, 8, rem)
+    unsafe { discard nanosleep(ts as Ptr[UInt8], 0 as MutPtr[UInt8]) }
+    rt_free_raw(ts)
+}
+
+@target(os = "linux")
+pub fn rt_time_sleep_ns(ns Int) {
+    if ns <= 0 {
+        unsafe { discard sched_yield() }
+        return
+    }
+    let ts = rt_alloc_zero(16)
+    let sec = ns / 1000000000
+    let rem = ns % 1000000000
+    rt_write_i64(ts, 0, sec)
+    rt_write_i64(ts, 8, rem)
+    unsafe { discard nanosleep(ts as Ptr[UInt8], 0 as MutPtr[UInt8]) }
+    rt_free_raw(ts)
+}
+
+@target(os = "windows")
+pub fn rt_time_sleep_ns(ns Int) {
+    if ns <= 0 { return }
+    let start = rt_time_now_ns()
+    let target = start.wrapping_add(ns)
+    while rt_time_now_ns() < target {
+        // bounded poll against msvcrt clock()
+        discard rt_time_now_ns()
+    }
+}
+
+// =========================================================================
+// 4. Concurrency Subsystem Initialization (Called once on main entry!)
+// =========================================================================
+pub fn rt_conc_init(state Int) {
+    if state == 0 { return }
+    if rt_read_i64(state, RT_OFF_CONC_INIT) != 0 {
+        return
+    }
+    rt_os_mutex_init(state.wrapping_add(RT_OFF_SEL_MTX))
+    rt_os_cond_init(state.wrapping_add(RT_OFF_SEL_COND))
+    rt_write_i64(state, RT_OFF_SEL_EPOCH, 1)
+    rt_write_i64(state, RT_OFF_SEL_SEED, 0x9e3779b97f4a7c15)
+    let stripes = rt_alloc_zero(SYNC_STRIPE_COUNT.wrapping_mul(SYNC_STRIPE_STRIDE))
+    var i = 0
+    while i < SYNC_STRIPE_COUNT {
+        let base = stripes.wrapping_add(i.wrapping_mul(SYNC_STRIPE_STRIDE))
+        rt_os_mutex_init(base)
+        rt_os_cond_init(base.wrapping_add(96))
+        i = i.wrapping_add(1)
+    }
+    rt_write_i64(state, RT_OFF_SYNC_STRIPES_PTR, stripes)
+    rt_write_i64(state, RT_OFF_CONC_INIT, 1)
+}
+
+fn rt_select_notify(state Int) {
+    if state == 0 { return }
+    if rt_read_i64(state, RT_OFF_CONC_INIT) == 0 { return }
+    let sm = state.wrapping_add(RT_OFF_SEL_MTX)
+    let sc = state.wrapping_add(RT_OFF_SEL_COND)
+    rt_os_mutex_lock(sm)
+    let ep = rt_read_i64(state, RT_OFF_SEL_EPOCH)
+    rt_write_i64(state, RT_OFF_SEL_EPOCH, ep.wrapping_add(1))
+    rt_os_cond_broadcast(sc)
+    rt_os_mutex_unlock(sm)
+}
+
+// =========================================================================
+// 5. Goroutine Spawning (`go fn(args...)`)
+// =========================================================================
+pub fn rt_go_spawn(state Int, thunk_fn_ptr Int, env_ptr Int) {
+    if thunk_fn_ptr == 0 { return }
+    if state != 0 && rt_read_i64(state, RT_OFF_CONC_INIT) == 0 {
+        rt_conc_init(state)
+    }
+    let rc = rt_os_spawn_detached(thunk_fn_ptr, env_ptr)
+    if rc != 0 {
+        rt_panic_raise(state, 0, 0)
+    }
+}
+
+// =========================================================================
+// 6. Thread-Safe Buffered & Unbuffered Go Channels (`chan T`)
+// =========================================================================
+pub fn rt_chan_make(state Int, elem_sz Int, cap Int) Int {
+    if state != 0 && rt_read_i64(state, RT_OFF_CONC_INIT) == 0 {
+        rt_conc_init(state)
+    }
+    let esz = if elem_sz <= 0 { 8 } else { elem_sz }
+    let c = if cap < 0 { 0 } else { cap }
+    if c > 1048576 || esz > 65536 {
+        rt_panic_raise(state, 0, 0)
+    }
+    let ch = rt_alloc_zero(CH_STRUCT_BYTES)
+    rt_os_mutex_init(ch.wrapping_add(CH_OFF_MTX))
+    rt_os_cond_init(ch.wrapping_add(CH_OFF_COND_SND))
+    rt_os_cond_init(ch.wrapping_add(CH_OFF_COND_RCV))
+    rt_write_i64(ch, CH_OFF_ELEM_SZ, esz)
+    rt_write_i64(ch, CH_OFF_CAP, c)
+    rt_write_i64(ch, CH_OFF_COUNT, 0)
+    rt_write_i64(ch, CH_OFF_HEAD, 0)
+    rt_write_i64(ch, CH_OFF_TAIL, 0)
+    rt_write_i64(ch, CH_OFF_CLOSED, 0)
+    let buf_slots = if c > 0 { c } else { 1 }
+    let buf = rt_alloc_zero(buf_slots.wrapping_mul(esz))
+    rt_write_i64(ch, CH_OFF_BUF_PTR, buf)
+    rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
+    rt_write_i64(ch, CH_OFF_UNBUF_RCV, 0)
+    rt_write_i64(ch, CH_OFF_RT_STATE, state)
+    ch
+}
+
+pub fn rt_chan_len(ch Int) Int {
+    if ch == 0 { return 0 }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    rt_os_mutex_lock(mtx)
+    let n = rt_read_i64(ch, CH_OFF_COUNT)
+    rt_os_mutex_unlock(mtx)
+    n
+}
+
+pub fn rt_chan_cap(ch Int) Int {
+    if ch == 0 { return 0 }
+    rt_read_i64(ch, CH_OFF_CAP)
+}
+
+pub fn rt_chan_close(ch Int) {
+    if ch == 0 { return }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+    rt_os_mutex_lock(mtx)
+    rt_write_i64(ch, CH_OFF_CLOSED, 1)
+    rt_os_cond_broadcast(cs)
+    rt_os_cond_broadcast(cr)
+    rt_os_mutex_unlock(mtx)
+    rt_select_notify(st)
+}
+
+pub fn rt_chan_send(ch Int, val_ptr Int) {
+    if ch == 0 {
+        // Go spec: send on nil channel blocks forever
+        while true { rt_time_sleep_ns(10000000) }
+    }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+
+    rt_os_mutex_lock(mtx)
+    if cap > 0 {
+        while rt_read_i64(ch, CH_OFF_COUNT) >= cap && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            rt_os_cond_wait(cs, mtx)
+        }
+        if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+            rt_os_mutex_unlock(mtx)
+            rt_panic_raise(st, 0, 0)
+        }
+        let tail = rt_read_i64(ch, CH_OFF_TAIL)
+        let dst = buf.wrapping_add(tail.wrapping_mul(esz))
+        discard rt_copy_bytes(dst, val_ptr, esz)
+        let nxt = tail.wrapping_add(1)
+        let ntail = if nxt >= cap { 0 } else { nxt }
+        rt_write_i64(ch, CH_OFF_TAIL, ntail)
+        rt_write_i64(ch, CH_OFF_COUNT, rt_read_i64(ch, CH_OFF_COUNT).wrapping_add(1))
+        rt_os_cond_broadcast(cr)
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        return
+    }
+    // Unbuffered synchronous rendezvous (`cap == 0`)
+    while rt_read_i64(ch, CH_OFF_UNBUF_ST) != 0 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_os_cond_wait(cs, mtx)
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_panic_raise(st, 0, 0)
+    }
+    discard rt_copy_bytes(buf, val_ptr, esz)
+    rt_write_i64(ch, CH_OFF_UNBUF_ST, 1)
+    rt_os_cond_broadcast(cr)
+    rt_os_mutex_unlock(mtx)
+    rt_select_notify(st)
+
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_os_cond_wait(cs, mtx)
+    }
+    let fst = rt_read_i64(ch, CH_OFF_UNBUF_ST)
+    rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
+    rt_os_cond_broadcast(cs)
+    rt_os_mutex_unlock(mtx)
+    if fst != 2 {
+        rt_panic_raise(st, 0, 0)
+    }
+}
+
+pub fn rt_chan_recv(ch Int, out_ptr Int) Int {
+    if ch == 0 {
+        while true { rt_time_sleep_ns(10000000) }
+    }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+
+    rt_os_mutex_lock(mtx)
+    if cap > 0 {
+        while rt_read_i64(ch, CH_OFF_COUNT) == 0 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            rt_os_cond_wait(cr, mtx)
+        }
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt > 0 {
+            let head = rt_read_i64(ch, CH_OFF_HEAD)
+            let src = buf.wrapping_add(head.wrapping_mul(esz))
+            if out_ptr != 0 {
+                discard rt_copy_bytes(out_ptr, src, esz)
+            }
+            let nxt = head.wrapping_add(1)
+            let nhead = if nxt >= cap { 0 } else { nxt }
+            rt_write_i64(ch, CH_OFF_HEAD, nhead)
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+            rt_os_cond_broadcast(cs)
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+            return 1
+        }
+        // Channel closed & drained -> zero value, ok = 0
+        rt_zero_bytes(out_ptr, esz)
+        rt_os_mutex_unlock(mtx)
+        return 0
+    }
+    // Unbuffered synchronous rendezvous (`cap == 0`)
+    rt_write_i64(ch, CH_OFF_UNBUF_RCV, rt_read_i64(ch, CH_OFF_UNBUF_RCV).wrapping_add(1))
+    rt_os_mutex_unlock(mtx)
+    rt_select_notify(st)
+
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(ch, CH_OFF_UNBUF_ST) != 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+        rt_os_cond_wait(cr, mtx)
+    }
+    let wr = rt_read_i64(ch, CH_OFF_UNBUF_RCV)
+    if wr > 0 {
+        rt_write_i64(ch, CH_OFF_UNBUF_RCV, wr.wrapping_sub(1))
+    }
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 {
+        if out_ptr != 0 {
+            discard rt_copy_bytes(out_ptr, buf, esz)
+        }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 2)
+        rt_os_cond_broadcast(cs)
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        return 1
+    }
+    rt_zero_bytes(out_ptr, esz)
+    rt_os_mutex_unlock(mtx)
+    0
+}
+
+fn rt_zero_bytes(dst Int, n Int) {
+    if dst == 0 || n <= 0 { return }
+    var i = 0
+    while i < n {
+        rt_write_u8(dst, i, 0)
+        i = i.wrapping_add(1)
+    }
+}
+
+pub fn rt_chan_try_send(ch Int, val_ptr Int) Int {
+    if ch == 0 { return 0 }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let cr = ch.wrapping_add(CH_OFF_COND_RCV)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+
+    rt_os_mutex_lock(mtx)
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_panic_raise(st, 0, 0)
+    }
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt < cap {
+            let tail = rt_read_i64(ch, CH_OFF_TAIL)
+            discard rt_copy_bytes(buf.wrapping_add(tail.wrapping_mul(esz)), val_ptr, esz)
+            let nxt = tail.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_add(1))
+            rt_os_cond_broadcast(cr)
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+            return 1
+        }
+        rt_os_mutex_unlock(mtx)
+        return 0
+    }
+    // Unbuffered: succeed immediately iff a receiver is waiting and handoff slot is free
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 0 && rt_read_i64(ch, CH_OFF_UNBUF_RCV) > 0 {
+        discard rt_copy_bytes(buf, val_ptr, esz)
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 1)
+        rt_os_cond_broadcast(cr)
+        while rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 && rt_read_i64(ch, CH_OFF_CLOSED) == 0 {
+            rt_os_cond_wait(cs, mtx)
+        }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 0)
+        rt_os_cond_broadcast(cs)
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        return 1
+    }
+    rt_os_mutex_unlock(mtx)
+    0
+}
+
+pub fn rt_chan_try_recv(ch Int, out_ptr Int, ok_ptr Int) Int {
+    if ch == 0 { return 0 }
+    let mtx = ch.wrapping_add(CH_OFF_MTX)
+    let cs = ch.wrapping_add(CH_OFF_COND_SND)
+    let esz = rt_read_i64(ch, CH_OFF_ELEM_SZ)
+    let cap = rt_read_i64(ch, CH_OFF_CAP)
+    let buf = rt_read_i64(ch, CH_OFF_BUF_PTR)
+    let st = rt_read_i64(ch, CH_OFF_RT_STATE)
+
+    rt_os_mutex_lock(mtx)
+    if cap > 0 {
+        let cnt = rt_read_i64(ch, CH_OFF_COUNT)
+        if cnt > 0 {
+            let head = rt_read_i64(ch, CH_OFF_HEAD)
+            if out_ptr != 0 {
+                discard rt_copy_bytes(out_ptr, buf.wrapping_add(head.wrapping_mul(esz)), esz)
+            }
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+            let nxt = head.wrapping_add(1)
+            rt_write_i64(ch, CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
+            rt_write_i64(ch, CH_OFF_COUNT, cnt.wrapping_sub(1))
+            rt_os_cond_broadcast(cs)
+            rt_os_mutex_unlock(mtx)
+            rt_select_notify(st)
+            return 1
+        }
+        if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+            rt_zero_bytes(out_ptr, esz)
+            if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+            rt_os_mutex_unlock(mtx)
+            return 1
+        }
+        rt_os_mutex_unlock(mtx)
+        return 0
+    }
+    if rt_read_i64(ch, CH_OFF_UNBUF_ST) == 1 {
+        if out_ptr != 0 {
+            discard rt_copy_bytes(out_ptr, buf, esz)
+        }
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
+        rt_write_i64(ch, CH_OFF_UNBUF_ST, 2)
+        rt_os_cond_broadcast(cs)
+        rt_os_mutex_unlock(mtx)
+        rt_select_notify(st)
+        return 1
+    }
+    if rt_read_i64(ch, CH_OFF_CLOSED) != 0 {
+        rt_zero_bytes(out_ptr, esz)
+        if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 0) }
+        rt_os_mutex_unlock(mtx)
+        return 1
+    }
+    rt_os_mutex_unlock(mtx)
+    0
+}
+
+// =========================================================================
+// 7. Multi-Case Fair `select` Dispatcher (Zero Lost Wakeups!)
+// =========================================================================
+pub fn rt_select_run(state Int, cases_ptr Int, n_cases Int, has_default Int) Int {
+    if state != 0 && rt_read_i64(state, RT_OFF_CONC_INIT) == 0 {
+        rt_conc_init(state)
+    }
+    if n_cases <= 0 {
+        if has_default != 0 { return -1 }
+        while true { rt_time_sleep_ns(10000000) }
+    }
+    let sm = state.wrapping_add(RT_OFF_SEL_MTX)
+    let sc = state.wrapping_add(RT_OFF_SEL_COND)
+    while true {
+        rt_os_mutex_lock(sm)
+        let ep = rt_read_i64(state, RT_OFF_SEL_EPOCH)
+        let seed = rt_read_i64(state, RT_OFF_SEL_SEED).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        rt_write_i64(state, RT_OFF_SEL_SEED, seed)
+        rt_os_mutex_unlock(sm)
+
+        let raw_start = (seed >> 16) & 0x7fffffff
+        let start = if n_cases > 0 { raw_start % n_cases } else { 0 }
+        var k = 0
+        while k < n_cases {
+            let sum = start.wrapping_add(k)
+            let idx = if sum >= n_cases { sum.wrapping_sub(n_cases) } else { sum }
+            let cp = cases_ptr.wrapping_add(idx.wrapping_mul(SC_STRIDE))
+            let dir = rt_read_i64(cp, SC_OFF_DIR)
+            let ch = rt_read_i64(cp, SC_OFF_CH)
+            let vp = rt_read_i64(cp, SC_OFF_VAL_PTR)
+            let okp = rt_read_i64(cp, SC_OFF_OK_PTR)
+            let hit = if dir == 1 {
+                rt_chan_try_send(ch, vp)
+            } else {
+                rt_chan_try_recv(ch, vp, okp)
+            }
+            if hit != 0 {
+                return idx
+            }
+            k = k.wrapping_add(1)
+        }
+        if has_default != 0 {
+            return -1
+        }
+        rt_os_mutex_lock(sm)
+        if rt_read_i64(state, RT_OFF_SEL_EPOCH) == ep {
+            rt_os_cond_wait(sc, sm)
+        }
+        rt_os_mutex_unlock(sm)
+    }
+    -1
+}
+
+// =========================================================================
+// 8. Zero-Value Striped `sync.Mutex`, `RWMutex`, `WaitGroup`, `Once`
+// =========================================================================
+fn rt_sync_stripe_addr(state Int, obj_ptr Int) Int {
+    if state == 0 { return 0 }
+    if rt_read_i64(state, RT_OFF_CONC_INIT) == 0 {
+        rt_conc_init(state)
+    }
+    let stripes = rt_read_i64(state, RT_OFF_SYNC_STRIPES_PTR)
+    let idx = ((obj_ptr >> 4) ^ (obj_ptr >> 12)) & 63
+    stripes.wrapping_add(idx.wrapping_mul(SYNC_STRIPE_STRIDE))
+}
+
+pub fn rt_sync_mutex_lock(state Int, mu_ptr Int) {
+    if mu_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, mu_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(mu_ptr, 0) != 0 {
+        rt_os_cond_wait(cnd, mtx)
+    }
+    rt_write_i64(mu_ptr, 0, 1)
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_mutex_unlock(state Int, mu_ptr Int) {
+    if mu_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, mu_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    rt_write_i64(mu_ptr, 0, 0)
+    rt_os_cond_broadcast(cnd)
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_rw_rlock(state Int, rw_ptr Int) {
+    if rw_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(rw_ptr, 0) < 0 {
+        rt_os_cond_wait(cnd, mtx)
+    }
+    rt_write_i64(rw_ptr, 0, rt_read_i64(rw_ptr, 0).wrapping_add(1))
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_rw_runlock(state Int, rw_ptr Int) {
+    if rw_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    let nxt = rt_read_i64(rw_ptr, 0).wrapping_sub(1)
+    rt_write_i64(rw_ptr, 0, if nxt < 0 { 0 } else { nxt })
+    if nxt <= 0 {
+        rt_os_cond_broadcast(cnd)
+    }
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_rw_lock(state Int, rw_ptr Int) {
+    if rw_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(rw_ptr, 0) != 0 {
+        rt_os_cond_wait(cnd, mtx)
+    }
+    rt_write_i64(rw_ptr, 0, -1)
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_rw_unlock(state Int, rw_ptr Int) {
+    if rw_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, rw_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    rt_write_i64(rw_ptr, 0, 0)
+    rt_os_cond_broadcast(cnd)
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_wg_add(state Int, wg_ptr Int, delta Int) {
+    if wg_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, wg_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    let cur = rt_read_i64(wg_ptr, 0)
+    let nxt = cur.wrapping_add(delta)
+    if nxt < 0 {
+        rt_os_mutex_unlock(mtx)
+        rt_panic_raise(state, 0, 0)
+    }
+    rt_write_i64(wg_ptr, 0, nxt)
+    if nxt == 0 {
+        rt_os_cond_broadcast(cnd)
+    }
+    rt_os_mutex_unlock(mtx)
+}
+
+pub fn rt_sync_wg_wait(state Int, wg_ptr Int) {
+    if wg_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, wg_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(wg_ptr, 0) > 0 {
+        rt_os_cond_wait(cnd, mtx)
+    }
+    rt_os_mutex_unlock(mtx)
+}
+
+/// Returns `1` if caller won the `Once` gate and must execute `f()`, `0` if already completed.
+pub fn rt_sync_once_begin(state Int, once_ptr Int) Int {
+    if once_ptr == 0 || state == 0 { return 0 }
+    let stripe = rt_sync_stripe_addr(state, once_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    while rt_read_i64(once_ptr, 0) == 1 {
+        rt_os_cond_wait(cnd, mtx)
+    }
+    if rt_read_i64(once_ptr, 0) == 2 {
+        rt_os_mutex_unlock(mtx)
+        return 0
+    }
+    rt_write_i64(once_ptr, 0, 1)
+    rt_os_mutex_unlock(mtx)
+    1
+}
+
+pub fn rt_sync_once_end(state Int, once_ptr Int) {
+    if once_ptr == 0 || state == 0 { return }
+    let stripe = rt_sync_stripe_addr(state, once_ptr)
+    let mtx = stripe
+    let cnd = stripe.wrapping_add(96)
+    rt_os_mutex_lock(mtx)
+    rt_write_i64(once_ptr, 0, 2)
+    rt_os_cond_broadcast(cnd)
+    rt_os_mutex_unlock(mtx)
+}
