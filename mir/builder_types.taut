@@ -1,0 +1,591 @@
+// mir/builder_types.taut — Go-to-MIR Type Resolution & Generic Type-Argument Inference
+//
+// Sibling file of `mir/builder.taut` (D-26 package `mir`) consolidating AST->SemType resolution,
+// generic type instantiation, and Go 1.24 constraint type-argument unification.
+
+import std.collections
+import std.text
+import layout
+import front
+
+pure fn field_layout_input_from_tl(fl layout.TypeLayout) layout.FieldLayoutInput {
+    let fsz = if fl.size <= layout.MAX_LAYOUT_SIZE { fl.size } else { layout.MAX_LAYOUT_SIZE }
+    let fpb = if fl.ptr_bytes <= fsz { fl.ptr_bytes } else { fsz }
+    layout.FieldLayoutInput {
+        size = fsz,
+        align = fl.align,
+        ptr_bytes = fpb,
+        has_pointers = fl.has_pointers,
+    }
+}
+
+pure fn make_generic_struct_sem(
+    ast_fields List[front.FieldDecl],
+    f_tids List[front.GoTypeId],
+    f_inputs List[layout.FieldLayoutInput],
+    mangled Text,
+    tag layout.TypeTag
+) front.SemType {
+    let slay = layout.TypeLayout.go_struct(f_inputs, false).unwrap_or(layout.TypeLayout.empty())
+    var sfields List[front.SemField] = []
+    var fi = 0
+    while fi < len(ast_fields) && fi < len(f_tids) {
+        let off = if fi < len(slay.offsets) { slay.offsets[fi] } else { 0 }
+        sfields.push(front.SemField {
+                name = ast_fields[fi].name,
+                type_id = f_tids[fi],
+                offset = off,
+                embedded = ast_fields[fi].embedded,
+                tag = ast_fields[fi].tag,
+        })
+        fi += 1
+    }
+    front.SemType {
+        kind = layout.GoKind.Struct,
+        name = mangled,
+        elem_ty = front.GoTypeId.none(),
+        key_ty = front.GoTypeId.none(),
+        array_len = 0,
+        cc = layout.CallConv.Go,
+        param_tys = [],
+        result_tys = [],
+        fields = sfields,
+        iface_meths = [],
+        iface_meth_rets = [],
+        type_arg_tids = [],
+        type_layout = slay,
+        type_id_tag = tag,
+    }
+}
+
+impl MirBuilder {
+    // =========================================================================
+    // Type Resolution Helpers inside Builder (supports active generic `tparam_env`)
+    // =========================================================================
+    pure fn resolve_ast_type(inout self, tn_id front.AstTypeId) front.GoTypeId {
+        if tn_id.is_none() || tn_id.idx() >= len(self.prog.file.types) {
+            return front.TY_INT
+        }
+        let tn = self.prog.file.types[tn_id]
+        match tn.kind {
+            front.TypeNodeKind.Ident => {
+                if !tn.pkg_name.is_empty() {
+                    if (tn.pkg_name == "unsafe" || tn.pkg_name == self.prog.unsafe_pkg_alias) && tn.name == "Pointer" {
+                        return front.TY_UNSAFE_PTR
+                    }
+                    let eff_pkg = if !self.prog.reflect_pkg_alias.is_empty()
+                        && tn.pkg_name == self.prog.reflect_pkg_alias {
+                        "reflect"
+                    } else {
+                        tn.pkg_name
+                    }
+                    match self.prog.named_types.get(f"{eff_pkg}.{tn.name}") {
+                        Some(btid) => { return btid }
+                        None => {}
+                    }
+                    if (tn.pkg_name == "regexp" && tn.name == "Regexp")
+                        || (tn.pkg_name == "fmt" && (tn.name == "State" || tn.name == "ScanState"
+                            || tn.name == "Stringer" || tn.name == "Formatter")) {
+                        return front.TY_ANY
+                    }
+                    return front.TY_INT
+                }
+                match self.tparam_env.get(tn.name) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+                match self.prog.named_types.get(tn.name) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+                front.TY_INT
+            }
+            front.TypeNodeKind.Pointer => {
+                let elem = self.resolve_ast_type(tn.elem_ty)
+                self.make_ptr_sem_ty(elem)
+            }
+            front.TypeNodeKind.Slice | front.TypeNodeKind.Ellipsis => {
+                let elem = self.resolve_ast_type(tn.elem_ty)
+                self.make_slice_sem_ty(elem)
+            }
+            front.TypeNodeKind.Chan => {
+                let elem = self.resolve_ast_type(tn.elem_ty)
+                self.prog.intern_chan_type(elem)
+            }
+            front.TypeNodeKind.Array => {
+                let elem = self.resolve_ast_type(tn.elem_ty)
+                var alen = match eval_const_int_expr(self.prog, tn.len_expr) {
+                    Some(n) if n >= 0 => n
+                    _ => -1
+                }
+                if alen < 0 && tn.len_expr.is_valid() && tn.len_expr.idx() < len(self.prog.file.exprs) {
+                    let le = self.prog.file.exprs[tn.len_expr]
+                    if le.kind == front.ExprKind.Call && len(le.args) == 1 {
+                        let cn = self.prog.file.exprs[le.lhs]
+                        if cn.kind == front.ExprKind.Ident && (cn.text == "len" || cn.text == "cap") {
+                            let aty = self.infer_expr_sem_type_no_emit(le.args[0])
+                            if aty.is_valid() && aty.idx() < len(self.prog.sem_types) {
+                                let ast = self.prog.sem_types[aty]
+                                if ast.kind == layout.GoKind.Array {
+                                    alen = ast.array_len
+                                } else if ast.kind == layout.GoKind.Pointer && ast.elem_ty.is_valid()
+                                    && self.prog.sem_types[ast.elem_ty].kind == layout.GoKind.Array
+                                {
+                                    alen = self.prog.sem_types[ast.elem_ty].array_len
+                                }
+                            }
+                        }
+                    }
+                }
+                if alen < 0 { alen = 1 }
+                self.prog.intern_array_type(elem, alen)
+            }
+            front.TypeNodeKind.Map => {
+                let k = self.resolve_ast_type(tn.key_ty)
+                let v = self.resolve_ast_type(tn.elem_ty)
+                self.make_map_sem_ty(k, v)
+            }
+            front.TypeNodeKind.GenericInst => {
+                // Recognize inline `gantry.CFunc[F]` / `gantry.StdcallFunc[F]`!
+                let is_gantry_pkg = !tn.pkg_name.is_empty() && tn.pkg_name == self.prog.gantry_pkg_alias
+                if is_gantry_pkg && (tn.name == "CFunc" || tn.name == "StdcallFunc") && len(tn.type_args) == 1 {
+                    let cc = if tn.name == "StdcallFunc" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+                    let inner_tid = self.resolve_ast_type(tn.type_args[0])
+                    var nst = self.prog.sem_types[inner_tid]
+                    nst.cc = cc
+                    nst.type_layout = layout.TypeLayout.func_value(cc, self.prog.target)
+                    let id = len(self.prog.sem_types)
+                    nst.type_id_tag = layout.TypeTag.from(500 + id)
+                    self.prog.sem_types.push(nst)
+                    return front.GoTypeId.from(id)
+                }
+                var rargs List[front.GoTypeId] = []
+                var i = 0
+                while i < len(tn.type_args) {
+                    rargs.push(self.resolve_ast_type(tn.type_args[i]))
+                    i += 1
+                }
+                // If `tn.name` is a Go 1.24 generic type alias, resolve directly to its aliased target!
+                var td_i = 0
+                while td_i < len(self.prog.file.type_decls) {
+                    let td = self.prog.file.type_decls[td_i]
+                    if td.name == tn.name && td.is_alias {
+                        let saved = self.tparam_env
+                        var pi = 0
+                        while pi < len(td.type_params) && pi < len(rargs) {
+                            self.tparam_env.set(td.type_params[pi].name, rargs[pi])
+                            pi += 1
+                        }
+                        let aliased = self.resolve_ast_type(td.type_id)
+                        self.tparam_env = saved
+                        return aliased
+                    }
+                    td_i += 1
+                }
+                let mangled = front.mangle_generic_name(tn.name, rargs, self.prog.sem_types)
+                match self.prog.named_types.get(mangled) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+                // Instantiate generic struct on demand!
+                self.instantiate_generic_type(tn.name, rargs, mangled)
+            }
+            front.TypeNodeKind.Struct => {
+                var f_inputs List[layout.FieldLayoutInput] = []
+                var f_tids List[front.GoTypeId] = []
+                var fi = 0
+                while fi < len(tn.fields) {
+                    let ftid = self.resolve_ast_type(tn.fields[fi].type_id)
+                    f_tids.push(ftid)
+                    f_inputs.push(field_layout_input_from_tl(self.prog.sem_types[ftid].type_layout))
+                    fi += 1
+                }
+                let slay = layout.TypeLayout.go_struct(f_inputs, false).unwrap_or(layout.TypeLayout.empty())
+                self.prog.intern_anon_struct_type(tn.fields, f_tids, slay)
+            }
+            front.TypeNodeKind.Interface => self.resolve_inline_interface_type(tn)
+            front.TypeNodeKind.Func => {
+                var ptys List[front.GoTypeId] = []
+                var is_var = false
+                var i = 0
+                while i < len(tn.params) {
+                    let ptn_id = tn.params[i].type_id
+                    if ptn_id.is_valid() && ptn_id.idx() < len(self.prog.file.types)
+                        && self.prog.file.types[ptn_id].kind == front.TypeNodeKind.Ellipsis
+                    {
+                        is_var = true
+                    }
+                    ptys.push(self.resolve_ast_type(ptn_id))
+                    i += 1
+                }
+                var rtys List[front.GoTypeId] = []
+                i = 0
+                while i < len(tn.results) {
+                    rtys.push(self.resolve_ast_type(tn.results[i].type_id))
+                    i += 1
+                }
+                self.prog.intern_func_type(ptys, rtys, layout.CallConv.Go, is_var)
+            }
+            _ => front.TY_INT
+        }
+    }
+
+    pure fn instantiate_generic_type(inout self, name Text, rargs List[front.GoTypeId], mangled Text) front.GoTypeId {
+        var found_td = -1
+        var ti = 0
+        while ti < len(self.prog.file.type_decls) {
+            if self.prog.file.type_decls[ti].name == name {
+                found_td = ti
+                break
+            }
+            ti += 1
+        }
+        if found_td < 0 {
+            return front.TY_INT
+        }
+        let td = self.prog.file.type_decls[found_td]
+        // Reserve placeholder slot first to prevent infinite recursion on recursive generic structs!
+        let ph_raw = len(self.prog.sem_types)
+        let ph = front.GoTypeId.from(ph_raw)
+        self.prog.sem_types.push(front.SemType {
+                kind = layout.GoKind.Struct,
+                name = mangled,
+                elem_ty = front.GoTypeId.none(),
+                key_ty = front.GoTypeId.none(),
+                array_len = 0,
+                cc = layout.CallConv.Go,
+                param_tys = [],
+                result_tys = [],
+                fields = [],
+                iface_meths = [],
+                iface_meth_rets = [],
+                type_arg_tids = [],
+                type_layout = layout.TypeLayout.empty(),
+                type_id_tag = layout.TypeTag.from(600 + ph_raw),
+        })
+        self.prog.named_types.set(mangled, ph)
+
+        let saved = self.tparam_env
+        var i = 0
+        while i < len(td.type_params) && i < len(rargs) {
+            self.tparam_env.set(td.type_params[i].name, rargs[i])
+            i += 1
+        }
+        let base_tn = self.prog.file.types[td.type_id]
+        if base_tn.kind == front.TypeNodeKind.Struct {
+            var f_inputs List[layout.FieldLayoutInput] = []
+            var f_tids List[front.GoTypeId] = []
+            var fi = 0
+            while fi < len(base_tn.fields) {
+                let ftid = self.resolve_ast_type(base_tn.fields[fi].type_id)
+                f_tids.push(ftid)
+                f_inputs.push(field_layout_input_from_tl(self.prog.sem_types[ftid].type_layout))
+                fi += 1
+            }
+            var sem_st = make_generic_struct_sem(
+                base_tn.fields,
+                f_tids,
+                f_inputs,
+                mangled,
+                layout.TypeTag.from(600 + ph_raw)
+            )
+            sem_st.type_arg_tids = rargs
+            self.prog.sem_types[ph_raw] = sem_st
+        } else {
+            let res_tid = self.resolve_ast_type(td.type_id)
+            if res_tid.is_valid() && res_tid.idx() < len(self.prog.sem_types) {
+                var st = self.prog.sem_types[res_tid]
+                st.name = mangled
+                st.type_id_tag = layout.TypeTag.from(600 + ph_raw)
+                st.type_arg_tids = rargs
+                self.prog.sem_types[ph_raw] = st
+            }
+        }
+        self.tparam_env = saved
+        ph
+    }
+
+    pure fn make_ptr_sem_ty(inout self, elem front.GoTypeId) front.GoTypeId {
+        self.prog.intern_ptr_type(elem)
+    }
+
+    pure fn make_slice_sem_ty(inout self, elem front.GoTypeId) front.GoTypeId {
+        self.prog.intern_slice_type(elem)
+    }
+
+    pure fn make_map_sem_ty(inout self, k front.GoTypeId, v front.GoTypeId) front.GoTypeId {
+        self.prog.intern_map_type(k, v)
+    }
+
+    pure fn extract_type_name(self, tid front.AstTypeId) Text {
+        if tid.is_none() || tid.idx() >= len(self.prog.file.types) { return "" }
+        let tn = self.prog.file.types[tid]
+        match tn.kind {
+            front.TypeNodeKind.Pointer => self.extract_type_name(tn.elem_ty)
+            front.TypeNodeKind.Ident => {
+                match self.prog.named_types.get(tn.name) {
+                    Some(ntid) if ntid.is_valid() && ntid.idx() < len(self.prog.sem_types)
+                        && !self.prog.sem_types[ntid].name.is_empty() => {
+                        self.prog.sem_types[ntid].name
+                    }
+                    _ => tn.name
+                }
+            }
+            front.TypeNodeKind.GenericInst => tn.name
+            _ => ""
+        }
+    }
+
+    /// Computes `idx * esz` using single-cycle `Shl` when `esz` is a small power of two.
+    pub pure fn emit_scale_index(inout self, idx MirVReg, esz Int) MirVReg {
+        match esz {
+            1 => idx
+            2 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(1), 0, 0, ""))
+            4 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(2), 0, 0, ""))
+            8 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(3), 0, 0, ""))
+            16 => self.emit(make_inst(MirOp.Shl, idx, self.emit_const(4), 0, 0, ""))
+            _ => self.emit(make_inst(MirOp.Mul, idx, self.emit_const(esz), 0, 0, ""))
+        }
+    }
+
+    // 4. Generic type-arg resolution helpers (`AsType[*os.PathError]`, nested pointer inference)
+    pub pure fn resolve_expr_as_type(inout self, eid front.ExprId) front.GoTypeId {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) {
+            return front.TY_INT
+        }
+        let te = self.prog.file.exprs[eid]
+        if te.kind == front.ExprKind.Ident {
+            match self.tparam_env.get(te.text) {
+                Some(t) => { return t }
+                None => {}
+            }
+            return self.prog.named_types.get(te.text).unwrap_or(front.TY_INT)
+        }
+        if te.kind == front.ExprKind.Selector {
+            let lhs_e = self.prog.file.exprs[te.lhs]
+            if lhs_e.kind == front.ExprKind.Ident {
+                let eff_p = if !self.prog.reflect_pkg_alias.is_empty()
+                    && lhs_e.text == self.prog.reflect_pkg_alias { "reflect" } else { lhs_e.text }
+                let qn = f"{eff_p}.{te.text}"
+                match self.prog.named_types.get(qn) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+            }
+            return self.prog.named_types.get(te.text).unwrap_or(front.TY_INT)
+        }
+        if te.kind == front.ExprKind.TypeExpr && te.type_id.is_valid() {
+            return self.resolve_ast_type(te.type_id)
+        }
+        if te.kind == front.ExprKind.Paren {
+            return self.resolve_expr_as_type(te.lhs)
+        }
+        if te.kind == front.ExprKind.Star || (te.kind == front.ExprKind.Unary && te.op == front.TokKind.Star) {
+            let inner = self.resolve_expr_as_type(te.lhs)
+            return self.make_ptr_sem_ty(inner)
+        }
+        if te.kind == front.ExprKind.Index && te.lhs.is_valid() && te.lhs.idx() < len(self.prog.file.exprs) {
+            let le = self.prog.file.exprs[te.lhs]
+            if le.kind == front.ExprKind.Ident {
+                let targs = self.extract_index_type_args(te)
+                let mangled = front.mangle_generic_name(le.text, targs, self.prog.sem_types)
+                match self.prog.named_types.get(mangled) {
+                    Some(t) => { return t }
+                    None => {}
+                }
+                return self.instantiate_generic_type(le.text, targs, mangled)
+            }
+        }
+        front.TY_INT
+    }
+
+    pub pure fn unify_generic_param_type(
+        self,
+        p_tnid front.AstTypeId,
+        arg_tid front.GoTypeId,
+        tp_name Text
+    ) Option[front.GoTypeId] {
+        if p_tnid.is_none() || p_tnid.idx() >= len(self.prog.file.types) || arg_tid.is_none()
+            || arg_tid.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        let ptn = self.prog.file.types[p_tnid]
+        let ast = self.prog.sem_types[arg_tid]
+        if ptn.kind == front.TypeNodeKind.Ident && ptn.name == tp_name {
+            return Some(arg_tid)
+        }
+        if ptn.kind == front.TypeNodeKind.Slice && ast.kind == layout.GoKind.Slice && ast.elem_ty.is_valid() {
+            return self.unify_generic_param_type(ptn.elem_ty, ast.elem_ty, tp_name)
+        }
+        if ptn.kind == front.TypeNodeKind.Pointer && ast.kind == layout.GoKind.Pointer && ast.elem_ty.is_valid() {
+            return self.unify_generic_param_type(ptn.elem_ty, ast.elem_ty, tp_name)
+        }
+        None
+    }
+
+    // =========================================================================
+    // Compound Generic Type Inference + Go 1.24 Constraint Inference (`S ~[]E`)
+    // =========================================================================
+    pure fn expr_is_untyped_for_infer(self, eid front.ExprId) (Bool, Bool) {
+        // Returns `(is_nil, is_untyped_lit)`
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return (false, false) }
+        let e = self.prog.file.exprs[eid]
+        if e.kind == front.ExprKind.Ident {
+            if e.text == "nil" { return (true, true) }
+            if e.text == "true" || e.text == "false" { return (false, true) }
+            if !self.locals.has(e.text) && !self.globals_map.has(e.text)
+                && !self.prog.const_types.has(e.text)
+                && (self.prog.const_ints.has(e.text) || self.prog.const_floats.has(e.text)
+                || self.prog.const_strs.has(e.text)) {
+                return (false, true)
+            }
+            return (false, false)
+        }
+        if e.kind == front.ExprKind.IntLit || e.kind == front.ExprKind.FloatLit
+            || e.kind == front.ExprKind.StringLit || e.kind == front.ExprKind.RuneLit {
+            return (false, true)
+        }
+        (false, false)
+    }
+
+    pure fn unify_type_param_pattern(
+        self,
+        pat_tn_id front.AstTypeId,
+        arg_tid front.GoTypeId,
+        tparam_names collections.Set[Text],
+        inout bound collections.Map[Text, front.GoTypeId]
+    ) {
+        if pat_tn_id.is_none() || pat_tn_id.idx() >= len(self.prog.file.types) { return }
+        if arg_tid.is_none() || arg_tid.idx() >= len(self.prog.sem_types) { return }
+        let ptn = self.prog.file.types[pat_tn_id]
+        let ast = self.prog.sem_types[arg_tid]
+        match ptn.kind {
+            front.TypeNodeKind.Ident => {
+                if ptn.pkg_name.is_empty() && tparam_names.contains(ptn.name) && !bound.has(ptn.name) {
+                    bound.set(ptn.name, arg_tid)
+                }
+            }
+            front.TypeNodeKind.Slice => {
+                if ast.kind == layout.GoKind.Slice && ast.elem_ty.is_valid() {
+                    self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                }
+            }
+            front.TypeNodeKind.Ellipsis => {
+                self.unify_type_param_pattern(ptn.elem_ty, arg_tid, tparam_names, bound)
+            }
+            front.TypeNodeKind.Pointer => {
+                if ast.kind == layout.GoKind.Pointer && ast.elem_ty.is_valid() {
+                    self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                }
+            }
+            front.TypeNodeKind.Map => {
+                if ast.kind == layout.GoKind.Map {
+                    if ast.key_ty.is_valid() {
+                        self.unify_type_param_pattern(ptn.key_ty, ast.key_ty, tparam_names, bound)
+                    }
+                    if ast.elem_ty.is_valid() {
+                        self.unify_type_param_pattern(ptn.elem_ty, ast.elem_ty, tparam_names, bound)
+                    }
+                }
+            }
+            front.TypeNodeKind.Func => {
+                if ast.kind == layout.GoKind.Func {
+                    var i = 0
+                    while i < len(ptn.params) && i < len(ast.param_tys) {
+                        self.unify_type_param_pattern(ptn.params[i].type_id, ast.param_tys[i], tparam_names, bound)
+                        i += 1
+                    }
+                    i = 0
+                    while i < len(ptn.results) && i < len(ast.result_tys) {
+                        self.unify_type_param_pattern(ptn.results[i].type_id, ast.result_tys[i], tparam_names, bound)
+                        i += 1
+                    }
+                }
+            }
+            front.TypeNodeKind.GenericInst => {
+                var i = 0
+                while i < len(ptn.type_args) && i < len(ast.type_arg_tids) {
+                    self.unify_type_param_pattern(ptn.type_args[i], ast.type_arg_tids[i], tparam_names, bound)
+                    i += 1
+                }
+            }
+            front.TypeNodeKind.Union => {
+                var i = 0
+                while i < len(ptn.type_args) {
+                    self.unify_type_param_pattern(ptn.type_args[i], arg_tid, tparam_names, bound)
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pure fn infer_generic_args_full(
+        inout self,
+        fn_idx front.DeclId,
+        arg_exprs List[front.ExprId],
+        has_dots Bool
+    ) Result[List[front.GoTypeId], Text] {
+        let fd = self.prog.file.func_decls[fn_idx]
+        var tparam_names = collections.Set[Text].new()
+        var pi = 0
+        while pi < len(fd.type_params) {
+            tparam_names.insert(fd.type_params[pi].name)
+            pi += 1
+        }
+        var bound = collections.Map[Text, front.GoTypeId].new()
+        // Pass 1: Unify ONLY typed arguments (skip `nil` & untyped literals per Go spec!)
+        var ai = 0
+        while ai < len(fd.params) && ai < len(arg_exprs) {
+            let (_, is_untyped) = self.expr_is_untyped_for_infer(arg_exprs[ai])
+            if !is_untyped {
+                var aty = self.infer_expr_sem_type_no_emit(arg_exprs[ai])
+                let ptid = fd.params[ai].type_id
+                if has_dots && ai == len(fd.params) - 1 && ptid.is_valid() && ptid.idx() < len(self.prog.file.types)
+                    && self.prog.file.types[ptid].kind == front.TypeNodeKind.Ellipsis
+                    && aty.is_valid() && aty.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[aty].kind == layout.GoKind.Slice
+                    && self.prog.sem_types[aty].elem_ty.is_valid()
+                {
+                    aty = self.prog.sem_types[aty].elem_ty
+                }
+                self.unify_type_param_pattern(ptid, aty, tparam_names, bound)
+            }
+            ai += 1
+        }
+        // Pass 2: Go 1.24 Constraint Type-Element Inference (e.g. `func Contains[S ~[]E, E comparable](s S, v E)`:
+        // once `S = []Type` is bound, unify `S`'s constraint `~[]E` against `[]Type` to infer `E = Type`!)
+        var round = 0
+        while round < 3 {
+            pi = 0
+            while pi < len(fd.type_params) {
+                let tp = fd.type_params[pi]
+                match bound.get(tp.name) {
+                    Some(concrete_tid) if tp.constraint_ty.is_valid() => {
+                        self.unify_type_param_pattern(tp.constraint_ty, concrete_tid, tparam_names, bound)
+                    }
+                    _ => {}
+                }
+                pi += 1
+            }
+            round += 1
+        }
+        // Pass 3: Unify deferred untyped non-nil literal arguments for any still-unbound type parameters
+        ai = 0
+        while ai < len(fd.params) && ai < len(arg_exprs) {
+            let (is_nil, is_untyped) = self.expr_is_untyped_for_infer(arg_exprs[ai])
+            if is_untyped && !is_nil {
+                let aty = self.infer_expr_sem_type_no_emit(arg_exprs[ai])
+                self.unify_type_param_pattern(fd.params[ai].type_id, aty, tparam_names, bound)
+            }
+            ai += 1
+        }
+        var out List[front.GoTypeId] = []
+        pi = 0
+        while pi < len(fd.type_params) {
+            out.push(bound.get(fd.type_params[pi].name).unwrap_or(front.TY_INT))
+            pi += 1
+        }
+        Ok(out)
+    }
+}

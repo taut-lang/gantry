@@ -1,0 +1,896 @@
+// mir/builder_defer.taut — Go Open-Coded & Dynamic Loop `defer`, `panic` / `recover` & Epilogue Lowering
+//
+// Sibling file of `mir/builder.taut` (D-26 package `mir`).
+
+import std.collections
+import std.text
+import layout
+import front
+import front.{ExprKind, StmtKind, TokKind}
+
+impl MirBuilder {
+    pure fn setup_defer_prologue(inout self, body_stmt front.StmtId) {
+        let (has_loop_d, can_panic) = self.analyze_defer_body(body_stmt)
+        let ep_bb = self.cur_fn.add_block("epilogue")
+        let body_bb = self.cur_fn.add_block("body_start")
+        self.epilogue_bb = ep_bb
+        self.defer_needs_catch = can_panic
+        let dmask = self.emit_alloca(8, 8)
+        self.defer_mask_slot = dmask
+        let z = self.emit_const(0)
+        self.emit_store_w(dmask, z, 8)
+        let st_ptr = self.emit_rt_state_ptr()
+        if has_loop_d {
+            self.defer_mark_val = self.emit_rt_call("gantry_rt_defer_mark", [st_ptr], 8)
+        } else {
+            self.defer_mark_val = VNONE
+        }
+        if can_panic {
+            let unw = self.emit_alloca(8, 8)
+            self.is_unwind_slot = unw
+            self.emit_store_w(unw, z, 8)
+            self.mod.ensure_extern(MirExternFn {
+                    name = "_setjmp",
+                    cc = layout.CallConv.C,
+                    param_w = [9],
+                    ret_w = 4,
+                    ret_twice = true,
+                    fixed_param_count = -1,
+            })
+            let jb = self.emit_alloca(512, 16)
+            self.jmp_buf_slot = jb
+            discard self.emit_rt_call("gantry_rt_panic_push_jmp", [st_ptr, jb], 8)
+            let jres = self.emit(make_inst(MirOp.SetJmp, jb, VNONE, 4, 0, "_setjmp"))
+            let is_unw = self.emit(make_inst(MirOp.CmpNe, jres, z, 0, 0, ""))
+            self.emit_store_w(unw, is_unw, 8)
+            discard self.emit(make_branch(is_unw, ep_bb, body_bb))
+        } else {
+            self.is_unwind_slot = VNONE
+            self.jmp_buf_slot = VNONE
+            discard self.emit(make_jump(body_bb))
+        }
+        self.cur_bb = body_bb
+    }
+
+    pure fn bind_param_var(inout self, name Text, sem_ty front.GoTypeId, pval MirVReg) {
+        let is_box = self.should_box_local(name, sem_ty)
+        let sz = type_byte_size(self.prog, sem_ty)
+        let slot = if is_box { self.emit_heap_alloc(sz) } else { self.emit_alloca(sz, 8) }
+        if is_agg_type(self.prog, sem_ty) {
+            self.emit_copy_agg(slot, pval, sz)
+        } else {
+            self.emit_store_w(slot, pval, scalar_mem_width(self.prog, sem_ty))
+        }
+        self.locals.set(name, LocalVar { name, slot_val = slot, sem_ty, is_boxed = is_box, scope_depth = ScopeId.from(1) })
+        self.register_gc_root_slot(slot, sem_ty, is_box, ScopeId.from(1))
+    }
+
+    pure fn emit_raw_return(inout self) {
+        let n_res = len(self.ret_slots)
+        if n_res == 0 {
+            self.emit_call_leave_if_needed()
+            self.emit_gc_frame_pop()
+            discard self.emit(make_inst(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+        } else if n_res == 1 {
+            let rt = self.ret_tys[0]
+            let rslot = self.ret_slots[0]
+            if is_agg_type(self.prog, rt) {
+                let h = if self.prog.sem_types[rt.idx()].kind == layout.GoKind.Func {
+                    self.emit_func_return_box(rslot)
+                } else {
+                    let sz = type_byte_size(self.prog, rt)
+                    let hb = if sz > 0 && sz <= 512 {
+                        let st_ptr = self.emit_rt_state_ptr()
+                        self.emit_rt_call("gantry_rt_ret_buf", [st_ptr, self.emit_const(sz)], 8)
+                    } else {
+                        self.emit_heap_alloc(sz)
+                    }
+                    self.emit_copy_agg(hb, rslot, sz)
+                    hb
+                }
+                self.emit_call_leave_if_needed()
+                self.emit_gc_frame_pop()
+                discard self.emit(make_inst(MirOp.Ret, h, VNONE, 8, 0, ""))
+            } else {
+                let v = self.emit_load_w(rslot, scalar_mem_width(self.prog, rt), scalar_is_signed(self.prog, rt))
+                self.emit_call_leave_if_needed()
+                self.emit_gc_frame_pop()
+                discard self.emit(make_inst(MirOp.Ret, v, VNONE, 8, 0, ""))
+            }
+        } else {
+            var total_sz = n_res * 8
+            var i = 0
+            while i < n_res {
+                let rt = self.ret_tys[i]
+                if is_agg_type(self.prog, rt) && self.prog.sem_types[rt.idx()].kind != layout.GoKind.Func {
+                    let sz = type_byte_size(self.prog, rt)
+                    let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                    total_sz += eff
+                }
+                i += 1
+            }
+            let use_ring = total_sz <= 512
+            let tup = if use_ring {
+                let st_ptr = self.emit_rt_state_ptr()
+                self.emit_rt_call("gantry_rt_ret_buf", [st_ptr, self.emit_const(total_sz)], 8)
+            } else {
+                self.emit_heap_alloc(n_res * 8)
+            }
+            var cur_off = n_res * 8
+            i = 0
+            while i < n_res {
+                let rt = self.ret_tys[i]
+                let rslot = self.ret_slots[i]
+                let wval = if is_agg_type(self.prog, rt) {
+                    if self.prog.sem_types[rt.idx()].kind == layout.GoKind.Func {
+                        self.emit_func_return_box(rslot)
+                    } else if use_ring {
+                        let sz = type_byte_size(self.prog, rt)
+                        let dst = self.emit_ptr_add_imm(tup, cur_off)
+                        self.emit_copy_agg(dst, rslot, sz)
+                        let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                        cur_off += eff
+                        dst
+                    } else {
+                        let sz = type_byte_size(self.prog, rt)
+                        let h = self.emit_heap_alloc(sz)
+                        self.emit_copy_agg(h, rslot, sz)
+                        h
+                    }
+                } else {
+                    self.emit_load_w(rslot, scalar_mem_width(self.prog, rt), scalar_is_signed(self.prog, rt))
+                }
+                self.emit_store_w(self.emit_ptr_add_imm(tup, i * 8), wval, 8)
+                i += 1
+            }
+            self.emit_call_leave_if_needed()
+            self.emit_gc_frame_pop()
+            discard self.emit(make_inst(MirOp.Ret, tup, VNONE, 8, 0, ""))
+        }
+    }
+
+    pure fn emit_defer_epilogue(inout self) Result[Bool, Text] {
+        self.cur_bb = self.epilogue_bb
+        let st_ptr = self.emit_rt_state_ptr()
+        let z = self.emit_const(0)
+        let fdepth = if self.cur_frame_depth_val.is_valid() { self.cur_frame_depth_val } else { z }
+        let need_ep_catch = self.defer_needs_catch && (self.has_loop_defer || len(self.open_defers) > 1)
+        if self.defer_needs_catch {
+            discard self.emit_epilogue_catch_setup(st_ptr, fdepth, need_ep_catch)
+        }
+
+        // 1. Drain any dynamic loop defers above `defer_mark_val` in LIFO order (ONLY if dynamic defers exist!)
+        let open_start = self.cur_fn.add_block("ep_open_defers")
+        if self.has_loop_defer && self.defer_mark_val.is_valid() {
+            let pair_slot = self.emit_alloca(16, 8)
+            let loop_hdr = self.cur_fn.add_block("ep_ld_hdr")
+            let loop_run = self.cur_fn.add_block("ep_ld_run")
+            discard self.emit(make_jump(loop_hdr))
+
+            self.cur_bb = loop_hdr
+            let got = self.emit_rt_call("gantry_rt_defer_pop_above", [st_ptr, self.defer_mark_val, pair_slot], 8)
+            let has_more = self.emit(make_inst(MirOp.CmpNe, got, z, 0, 0, ""))
+            discard self.emit(make_branch(has_more, loop_run, open_start))
+
+            self.cur_bb = loop_run
+            let dfn = self.emit_load_w(pair_slot, 8, 0)
+            let darg = self.emit_load_w(self.emit_ptr_add_imm(pair_slot, 8), 8, 0)
+            var dcall = make_inst(MirOp.CallIndirect, dfn, VNONE, 0, 1, "")
+            dcall.args = [darg]
+            dcall.arg_w = [8]
+            discard self.emit(dcall)
+            discard self.emit(make_jump(loop_hdr))
+        } else {
+            discard self.emit(make_jump(open_start))
+        }
+
+        // 2. Execute Open-Coded bitmask defers in strictly descending LIFO order (`k = N-1 .. 0`)!
+        self.cur_bb = open_start
+        let n_open = len(self.open_defers)
+        var exec_order List[DeferSlotId] = []
+        var full_mask = 0
+        var k = n_open - 1
+        while k >= 0 {
+            exec_order.push(DeferSlotId.from(k))
+            if k < MAX_OPEN_DEFER_SLOTS {
+                full_mask = full_mask | (1 << k)
+            }
+            let od = self.open_defers[k]
+            let dmask_slot = self.defer_mask_slot
+            let mask_val = self.emit_load_w(dmask_slot, 8, 0)
+            let bit_c = self.emit_const(1 << k)
+            let masked = self.emit(make_inst(MirOp.BitAnd, mask_val, bit_c, 0, 0, ""))
+            let is_set = self.emit(make_inst(MirOp.CmpNe, masked, z, 0, 0, ""))
+            let run_bb = self.cur_fn.add_block(f"ep_od_run_{k}")
+            let nxt_bb = self.cur_fn.add_block(f"ep_od_nxt_{k}")
+            discard self.emit(make_branch(is_set, run_bb, nxt_bb))
+
+            self.cur_bb = run_bb
+            let clr_mask = self.emit(make_inst(MirOp.BitAnd, mask_val, self.emit_const(~(1 << k)), 0, 0, ""))
+            self.emit_store_w(dmask_slot, clr_mask, 8)
+            self.emit_open_defer_call(od)?
+            if !self.cur_fn.block_has_terminator(self.cur_bb) {
+                discard self.emit(make_jump(nxt_bb))
+            }
+            self.cur_bb = nxt_bb
+            k -= 1
+        }
+        // Attach machine-checkable `OpenDeferCert` audited by `mir/cert.taut`!
+        if n_open > 0 && n_open <= MAX_OPEN_DEFER_SLOTS {
+            self.cur_fn.defer_cert = Some(OpenDeferCert {
+                    slot_count = n_open,
+                    exec_order,
+                    active_mask = full_mask,
+            })
+        }
+
+        if !self.defer_needs_catch {
+            self.emit_raw_return()
+            return Ok(true)
+        }
+        if need_ep_catch {
+            discard self.emit_rt_call("gantry_rt_panic_pop_jmp", [st_ptr], 0)
+        }
+        let unw_slot = self.is_unwind_slot
+        let unw_end = self.emit_load_w(unw_slot, 8, 0)
+        let still_act = self.emit_rt_call("gantry_rt_panic_should_reraise", [st_ptr, fdepth, unw_end], 8)
+        let is_pan = self.emit(make_inst(MirOp.CmpNe, still_act, z, 0, 0, ""))
+        let reraise_bb = self.cur_fn.add_block("ep_reraise")
+        let done_bb = self.cur_fn.add_block("ep_ret")
+        discard self.emit(make_branch(is_pan, reraise_bb, done_bb))
+
+        self.cur_bb = reraise_bb
+        self.emit_call_leave_if_needed()
+        self.emit_gc_frame_pop()
+        discard self.emit_rt_call("gantry_rt_panic_reraise", [st_ptr], 0)
+        discard self.emit(make_inst(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+
+        self.cur_bb = done_bb
+        self.emit_raw_return()
+        Ok(true)
+    }
+
+    pure fn lower_defer_stmt(inout self, s front.StmtNode) Result[Bool, Text] {
+        let ce = self.prog.file.exprs[s.expr]
+        if ce.kind != ExprKind.Call {
+            return Ok(true)
+        }
+        // Inside a loop, after any dynamic defer, closure without open-defer frame, OR > 8 open-coded defers:
+        if self.loop_depth > 0 || self.has_loop_defer || self.defer_mask_slot.is_none()
+            || len(self.open_defers) >= MAX_OPEN_DEFER_SLOTS {
+            self.has_loop_defer = true
+            let n_args = len(ce.args)
+            let pack = self.emit_heap_alloc((n_args + 2) * 8)
+            var loop_arg_tys List[front.GoTypeId] = []
+            var ai = 0
+            while ai < n_args {
+                let (av, aty) = self.lower_expr(ce.args[ai])?
+                loop_arg_tys.push(aty)
+                let wv = if is_agg_type(self.prog, aty) {
+                    let sz = type_byte_size(self.prog, aty)
+                    let h = self.emit_heap_alloc(sz)
+                    self.emit_copy_agg(h, av, sz)
+                    h
+                } else {
+                    av
+                }
+                self.emit_store_w(self.emit_ptr_add_imm(pack, ai * 8), wv, 8)
+                ai += 1
+            }
+            let thunk_sym = self.build_loop_defer_thunk(ce, loop_arg_tys)?
+            let callee_n = self.prog.file.exprs[ce.lhs]
+            if callee_n.kind == ExprKind.FuncLit || self.locals.has(callee_n.text) {
+                let (cv, _) = self.lower_expr(ce.lhs)?
+                let cptr = self.emit_load_w(cv, 8, 0)
+                let eptr = self.emit_load_w(self.emit_ptr_add_imm(cv, 8), 8, 0)
+                self.emit_store_w(self.emit_ptr_add_imm(pack, n_args * 8), cptr, 8)
+                self.emit_store_w(self.emit_ptr_add_imm(pack, (n_args + 1) * 8), eptr, 8)
+            }
+            let taddr = self.emit(make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, thunk_sym))
+            let st_ptr = self.emit_rt_state_ptr()
+            discard self.emit_rt_call("gantry_rt_defer_push", [st_ptr, taddr, pack], 0)
+            return Ok(true)
+        }
+
+        // Open-coded bitmask defer (`slot < 8`): evaluate args now into stack slots & flip bit!
+        let slot_raw = len(self.open_defers)
+        let slot_idx = DeferSlotId.from(slot_raw)
+        var arg_slots List[MirVReg] = []
+        var arg_tys List[front.GoTypeId] = []
+        var ai = 0
+        while ai < len(ce.args) {
+            let (av, aty) = self.lower_expr(ce.args[ai])?
+            let sz = type_byte_size(self.prog, aty)
+            let aslot = self.emit_alloca(sz, 8)
+            if is_agg_type(self.prog, aty) {
+                self.emit_copy_agg(aslot, av, sz)
+            } else {
+                self.emit_store_w(aslot, av, scalar_mem_width(self.prog, aty))
+            }
+            arg_slots.push(aslot)
+            arg_tys.push(aty)
+            ai += 1
+        }
+        var callee_slot = VNONE
+        var callee_ty = front.GoTypeId.none()
+        let cn = self.prog.file.exprs[ce.lhs]
+        if cn.kind == ExprKind.FuncLit || (cn.kind == ExprKind.Ident && self.locals.has(cn.text)) {
+            let prev_sc = self.stack_alloc_clos
+            if cn.kind == ExprKind.FuncLit {
+                self.stack_alloc_clos = true
+            }
+            let (cv, ct) = self.lower_expr(ce.lhs)?
+            self.stack_alloc_clos = prev_sc
+            callee_slot = self.emit_alloca(16, 8)
+            self.emit_copy_agg(callee_slot, cv, 16)
+            callee_ty = ct
+        } else if cn.kind == ExprKind.Selector {
+            let (rv, rt) = self.lower_expr(cn.lhs)?
+            let rst = self.prog.sem_types[rt]
+            let s_ty = if rst.kind == layout.GoKind.Pointer && rst.elem_ty.is_valid() { rst.elem_ty } else { rt }
+            let want_ptr_recv = match self.prog.find_method_on_tid(s_ty, cn.text) {
+                Some(m) => m.ptr_recv && rst.kind != layout.GoKind.Pointer
+                None => false
+            }
+            if want_ptr_recv {
+                // Pointer-receiver method on addressable value (e.g. `defer t.mu.Unlock()`):
+                // save the ADDRESS of the receiver, NOT a value copy!
+                let addr = if is_agg_type(self.prog, rt) {
+                    rv
+                } else {
+                    let (a, _) = self.lower_lvalue(cn.lhs)?
+                    a
+                }
+                callee_slot = self.emit_alloca(8, 8)
+                self.emit_store_w(callee_slot, addr, 8)
+                callee_ty = self.make_ptr_sem_ty(rt)
+            } else {
+                let rsz = type_byte_size(self.prog, rt)
+                callee_slot = self.emit_alloca(rsz, 8)
+                if is_agg_type(self.prog, rt) {
+                    self.emit_copy_agg(callee_slot, rv, rsz)
+                } else {
+                    self.emit_store_w(callee_slot, rv, scalar_mem_width(self.prog, rt))
+                }
+                callee_ty = rt
+            }
+        }
+        self.open_defers.push(OpenDeferEntry {
+                slot_idx,
+                call_expr = s.expr,
+                arg_slots,
+                arg_tys,
+                callee_slot,
+                callee_ty,
+        })
+        let dmask_slot = self.defer_mask_slot
+        let cur_mask = self.emit_load_w(dmask_slot, 8, 0)
+        let bit = self.emit_const(1 << slot_raw)
+        let new_mask = self.emit(make_inst(MirOp.BitOr, cur_mask, bit, 0, 0, ""))
+        self.emit_store_w(dmask_slot, new_mask, 8)
+        Ok(true)
+    }
+
+    pure fn build_loop_defer_thunk(inout self, ce front.ExprNode, arg_tys List[front.GoTypeId]) Result[Text, Text] {
+        let tid = self.fresh_id()
+        let sym = f"__gantry_ld_thunk_{tid}"
+        var tf = MirFunc.new(sym, layout.CallConv.C, 1, 0)
+        var bb = tf.add_block("entry")
+        let pack = tf.emit(bb, make_inst(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let n_args = len(ce.args)
+        var unpacked List[MirVReg] = []
+        var unw List[Int] = []
+        var i = 0
+        while i < n_args {
+            let ap = if i == 0 { pack } else { tf.emit(bb, make_inst(MirOp.PtrAddImm, pack, VNONE, 0, i * 8, "")) }
+            unpacked.push(tf.emit(bb, make_inst(MirOp.Load, ap, VNONE, 8, 0, "")))
+            unw.push(8)
+            i += 1
+        }
+        let cn = self.prog.file.exprs[ce.lhs]
+        if cn.kind == ExprKind.FuncLit || (cn.kind == ExprKind.Ident && self.locals.has(cn.text)) {
+            let cp = tf.emit(bb, make_inst(MirOp.PtrAddImm, pack, VNONE, 0, n_args * 8, ""))
+            let ep = tf.emit(bb, make_inst(MirOp.PtrAddImm, pack, VNONE, 0, (n_args + 1) * 8, ""))
+            let cptr = tf.emit(bb, make_inst(MirOp.Load, cp, VNONE, 8, 0, ""))
+            let eptr = tf.emit(bb, make_inst(MirOp.Load, ep, VNONE, 8, 0, ""))
+            var fa List[MirVReg] = [eptr]
+            var fw List[Int] = [8]
+            i = 0
+            while i < len(unpacked) {
+                fa.push(unpacked[i])
+                fw.push(8)
+                i += 1
+            }
+            var ci = make_inst(MirOp.CallIndirect, cptr, VNONE, 0, 0, "")
+            ci.args = fa
+            ci.arg_w = fw
+            discard tf.emit(bb, ci)
+        } else if cn.kind == ExprKind.Ident {
+            if cn.text == "print" || cn.text == "println" {
+                var atys List[front.GoTypeId] = []
+                var ai = 0
+                while ai < len(ce.args) {
+                    atys.push(self.infer_expr_sem_type_no_emit(ce.args[ai]))
+                    ai += 1
+                }
+                self.emit_print_in_thunk(tf, bb, unpacked, atys, cn.text == "println")
+            } else if cn.text == "delete" && len(unpacked) >= 2 && len(ce.args) >= 2 {
+                let mval = unpacked[0]
+                let mty = self.infer_expr_sem_type_no_emit(ce.args[0])
+                let kty = if mty.is_valid() && mty.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[mty].key_ty.is_valid() {
+                    self.prog.sem_types[mty].key_ty
+                } else {
+                    self.infer_expr_sem_type_no_emit(ce.args[1])
+                }
+                if kty == front.TY_STRING {
+                    self.mod.ensure_extern(MirExternFn { name = "gantry_rt_map_delete", cc = layout.CallConv.C, param_w = [8, 8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    let kp = tf.emit(bb, make_inst(MirOp.Load, unpacked[1], VNONE, 8, 0, ""))
+                    let klp = tf.emit(bb, make_inst(MirOp.PtrAddImm, unpacked[1], VNONE, 0, 8, ""))
+                    let kl = tf.emit(bb, make_inst(MirOp.Load, klp, VNONE, 8, 0, ""))
+                    var ci = make_inst(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_map_delete")
+                    ci.args = [mval, kp, kl]
+                    ci.arg_w = [8, 8, 8]
+                    discard tf.emit(bb, ci)
+                } else if is_agg_type(self.prog, kty) {
+                    self.mod.ensure_extern(MirExternFn { name = "gantry_rt_map_delete", cc = layout.CallConv.C, param_w = [8, 8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    let ksz = tf.emit(bb, make_inst(MirOp.ConstInt, VNONE, VNONE, 0, type_byte_size(self.prog, kty), ""))
+                    var ci = make_inst(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_map_delete")
+                    ci.args = [mval, unpacked[1], ksz]
+                    ci.arg_w = [8, 8, 8]
+                    discard tf.emit(bb, ci)
+                } else {
+                    self.mod.ensure_extern(MirExternFn { name = "gantry_rt_map_delete_i64", cc = layout.CallConv.C, param_w = [8, 8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
+                    var ci = make_inst(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_map_delete_i64")
+                    ci.args = [mval, unpacked[1]]
+                    ci.arg_w = [8, 8]
+                    discard tf.emit(bb, ci)
+                }
+            } else if cn.text != "close" && cn.text != "recover" {
+                let saved_fn = self.cur_fn
+                let saved_bb = self.cur_bb
+                let saved_gcf = self.gc_frame_slot
+                self.cur_fn = tf
+                self.cur_bb = bb
+                self.gc_frame_slot = VNONE
+                self.emit_direct_defer_call(cn.text, unpacked, arg_tys, ce.has_dots)
+                tf = self.cur_fn
+                bb = self.cur_bb
+                self.cur_fn = saved_fn
+                self.cur_bb = saved_bb
+                self.gc_frame_slot = saved_gcf
+            }
+        }
+        discard tf.emit(bb, make_inst(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+        self.pending_funcs.push(tf)
+        Ok(sym)
+    }
+
+    pub pure fn emit_open_defer_iface_call(
+        inout self,
+        rval MirVReg,
+        rty front.GoTypeId,
+        mname Text,
+        eval_args List[MirVReg]
+    ) {
+        let rst = self.prog.sem_types[rty]
+        let dyn_tag = self.emit_load_w(rval, 8, 0)
+        let dyn_data = self.emit_load_w(self.emit_ptr_add_imm(rval, 8), 8, 0)
+        self.emit_nil_panic_guard(dyn_tag, "runtime error: invalid memory address or nil pointer dereference")
+        var found_ret = front.GoTypeId.none()
+        var imi = 0
+        while imi < len(rst.iface_meths) && imi < len(rst.iface_meth_rets) {
+            if rst.iface_meths[imi] == mname {
+                found_ret = rst.iface_meth_rets[imi]
+                break
+            }
+            imi += 1
+        }
+        let mh = iface_method_hash(self.prog, mname, found_ret)
+        self.used_iface_mhashes.insert(mh)
+        let st_ptr = self.emit_rt_state_ptr()
+        let fn_ptr = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, dyn_tag, self.emit_const(mh.raw())], 8)
+        var cargs List[MirVReg] = [dyn_data]
+        var cw List[Int] = [8]
+        var i = 0
+        while i < len(eval_args) {
+            cargs.push(eval_args[i])
+            cw.push(8)
+            i += 1
+        }
+        let rw = if found_ret.is_valid() && found_ret != front.TY_VOID { 8 } else { 0 }
+        var ci = make_inst(MirOp.CallIndirect, fn_ptr, VNONE, rw, 0, "")
+        ci.args = cargs
+        ci.arg_w = cw
+        discard self.emit(ci)
+    }
+
+    pub pure fn emit_static_zero_env_closure(inout self, synth_name Text) MirVReg {
+        let gsym = f"__gantry_sclos_{synth_name}"
+        if !self.tramp_seen.contains(gsym) {
+            self.tramp_seen.insert(gsym)
+            self.mod.add_global(gsym, 16, 8)
+        }
+        let gp = self.emit(make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, gsym))
+        let cp = self.emit(make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, synth_name))
+        self.emit_store_w(gp, cp, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(gp, 8), self.emit_const(0), 8)
+        gp
+    }
+
+    pub pure fn emit_func_return_box(inout self, rslot MirVReg) MirVReg {
+        let gsym = f"__gantry_fnret_{self.cur_fn.name}"
+        if !self.tramp_seen.contains(gsym) {
+            self.tramp_seen.insert(gsym)
+            self.mod.add_global(gsym, 16, 8)
+        }
+        let code_v = self.emit_load_w(rslot, 8, 0)
+        let env_v = self.emit_load_w(self.emit_ptr_add_imm(rslot, 8), 8, 0)
+        let is_zero = self.emit(make_inst(MirOp.CmpEq, env_v, self.emit_const(0), 0, 0, ""))
+        let out_slot = self.emit_alloca(8, 8)
+        let z_bb = self.cur_fn.add_block("fnret_stat")
+        let h_bb = self.cur_fn.add_block("fnret_heap")
+        let m_bb = self.cur_fn.add_block("fnret_done")
+        discard self.emit(make_branch(is_zero, z_bb, h_bb))
+        self.cur_bb = z_bb
+        let gp = self.emit(make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, gsym))
+        self.emit_store_w(gp, code_v, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(gp, 8), self.emit_const(0), 8)
+        self.emit_store_w(out_slot, gp, 8)
+        discard self.emit(make_jump(m_bb))
+        self.cur_bb = h_bb
+        let hp = self.emit_heap_alloc(16)
+        self.emit_store_w(hp, code_v, 8)
+        self.emit_store_w(self.emit_ptr_add_imm(hp, 8), env_v, 8)
+        self.emit_store_w(out_slot, hp, 8)
+        discard self.emit(make_jump(m_bb))
+        self.cur_bb = m_bb
+        self.emit_load_w(out_slot, 8, 0)
+    }
+
+    pub pure fn emit_open_defer_delete(inout self, eval_args List[MirVReg], arg_tys List[front.GoTypeId]) {
+        let mval = eval_args[0]
+        let kty = if len(arg_tys) >= 1 && self.prog.sem_types[arg_tys[0]].key_ty.is_valid() {
+            self.prog.sem_types[arg_tys[0]].key_ty
+        } else if len(arg_tys) >= 2 {
+            arg_tys[1]
+        } else {
+            front.TY_INT
+        }
+        if kty == front.TY_STRING {
+            let kp = self.emit_load_w(eval_args[1], 8, 0)
+            let kl = self.emit_load_w(self.emit_ptr_add_imm(eval_args[1], 8), 8, 0)
+            discard self.emit_rt_call("gantry_rt_map_delete", [mval, kp, kl], 0)
+        } else if is_agg_type(self.prog, kty) {
+            let kbox = self.coerce_arg_value(eval_args[1], arg_tys[1], kty)
+            let ksz = self.emit_const(type_byte_size(self.prog, kty))
+            discard self.emit_rt_call("gantry_rt_map_delete", [mval, kbox, ksz], 0)
+        } else {
+            discard self.emit_rt_call("gantry_rt_map_delete_i64", [mval, eval_args[1]], 0)
+        }
+    }
+
+    /// Static scan of a defer-bearing function body to determine:
+    ///   - `has_loop_defer`: whether any `defer` occurs inside a loop (or >8 open defers exist)
+    ///   - `body_can_panic`: whether any body operation outside defer closures can panic
+    /// Enables zero-`_setjmp`, zero-`defer_mark` lowering for pure open-coded defer wrappers!
+    pub pure fn analyze_defer_body(self, body_stmt front.StmtId) (Bool, Bool) {
+        var has_loop = false
+        var can_panic = false
+        var defer_cnt = 0
+        var sstack List[(front.StmtId, Bool)] = [(body_stmt, false)]
+        var estack List[front.ExprId] = []
+        let stmts = self.prog.file.stmts
+        let exprs = self.prog.file.exprs
+        while len(sstack) > 0 || len(estack) > 0 {
+            while len(sstack) > 0 {
+                let (sid, in_loop) = sstack[len(sstack) - 1]
+                discard sstack.pop()
+                if sid.is_none() || sid.idx() >= len(stmts) { continue }
+                let s = stmts[sid]
+                if s.kind == front.StmtKind.Defer {
+                    defer_cnt += 1
+                    if in_loop || defer_cnt > MAX_OPEN_DEFER_SLOTS {
+                        has_loop = true
+                    }
+                    if s.expr.is_valid() && s.expr.idx() < len(exprs) {
+                        let ce = exprs[s.expr]
+                        if ce.kind == front.ExprKind.Call {
+                            var ai = 0
+                            while ai < len(ce.args) {
+                                estack.push(ce.args[ai])
+                                ai += 1
+                            }
+                            if ce.lhs.is_valid() && ce.lhs.idx() < len(exprs)
+                                && exprs[ce.lhs].kind != front.ExprKind.FuncLit {
+                                estack.push(ce.lhs)
+                            }
+                        } else {
+                            estack.push(s.expr)
+                        }
+                    }
+                    continue
+                }
+                if s.kind == front.StmtKind.Send || s.kind == front.StmtKind.GoStmt
+                    || s.kind == front.StmtKind.ForRange {
+                    can_panic = true
+                }
+                let child_loop = in_loop || s.kind == front.StmtKind.For || s.kind == front.StmtKind.ForRange
+                if s.expr.is_valid() { estack.push(s.expr) }
+                if s.cond_expr.is_valid() { estack.push(s.cond_expr) }
+                if (s.kind == front.StmtKind.VarDecl || s.kind == front.StmtKind.ConstDecl)
+                    && s.decl_idx.is_valid() && s.decl_idx.idx() < len(self.prog.file.val_decls) {
+                    let vd = self.prog.file.val_decls[s.decl_idx]
+                    var vi = 0
+                    while vi < len(vd.values) {
+                        if vd.values[vi].is_valid() { estack.push(vd.values[vi]) }
+                        vi += 1
+                    }
+                }
+                var i = 0
+                while i < len(s.lhs_list) {
+                    if s.lhs_list[i].is_valid() { estack.push(s.lhs_list[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.rhs_list) {
+                    if s.rhs_list[i].is_valid() { estack.push(s.rhs_list[i]) }
+                    i += 1
+                }
+                if s.init_stmt.is_valid() { sstack.push((s.init_stmt, child_loop)) }
+                if s.post_stmt.is_valid() { sstack.push((s.post_stmt, child_loop)) }
+                if s.body_stmt.is_valid() { sstack.push((s.body_stmt, child_loop)) }
+                if s.else_stmt.is_valid() { sstack.push((s.else_stmt, child_loop)) }
+                i = 0
+                while i < len(s.stmts) {
+                    if s.stmts[i].is_valid() { sstack.push((s.stmts[i], child_loop)) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.cases) {
+                    let cc = s.cases[i]
+                    if cc.comm_stmt.is_valid() { sstack.push((cc.comm_stmt, child_loop)) }
+                    var j = 0
+                    while j < len(cc.exprs) {
+                        if cc.exprs[j].is_valid() { estack.push(cc.exprs[j]) }
+                        j += 1
+                    }
+                    j = 0
+                    while j < len(cc.stmts) {
+                        if cc.stmts[j].is_valid() { sstack.push((cc.stmts[j], child_loop)) }
+                        j += 1
+                    }
+                    i += 1
+                }
+            }
+            while len(estack) > 0 {
+                let eid = estack[len(estack) - 1]
+                discard estack.pop()
+                if eid.is_none() || eid.idx() >= len(exprs) { continue }
+                let e = exprs[eid]
+                match e.kind {
+                    front.ExprKind.Call
+                        | front.ExprKind.Index
+                        | front.ExprKind.Slice
+                        | front.ExprKind.TypeAssert
+                        | front.ExprKind.Selector => {
+                        can_panic = true
+                    }
+                    front.ExprKind.Unary if e.op == front.TokKind.Star || e.op == front.TokKind.Arrow => {
+                        can_panic = true
+                    }
+                    front.ExprKind.Binary if e.op == front.TokKind.Slash || e.op == front.TokKind.Percent => {
+                        can_panic = true
+                    }
+                    front.ExprKind.FuncLit => { continue }
+                    _ => {}
+                }
+                if e.lhs.is_valid() { estack.push(e.lhs) }
+                if e.rhs.is_valid() { estack.push(e.rhs) }
+                if e.extra.is_valid() { estack.push(e.extra) }
+                if e.max_expr.is_valid() { estack.push(e.max_expr) }
+                var ai = 0
+                while ai < len(e.args) {
+                    if e.args[ai].is_valid() { estack.push(e.args[ai]) }
+                    ai += 1
+                }
+            }
+        }
+        (has_loop, can_panic || has_loop || defer_cnt >= 2)
+    }
+
+    pub pure fn emit_epilogue_catch_setup(
+        inout self,
+        st_ptr MirVReg,
+        fdepth MirVReg,
+        need_ep_catch Bool
+    ) (MirBlockId, MirBlockId) {
+        let z = self.emit_const(0)
+        let catch_top = self.cur_fn.add_block("ep_catch_top")
+        let drain_bb = self.cur_fn.add_block("ep_drain_loop_defers")
+        let unw_slot = self.is_unwind_slot
+        let jmp_slot = self.jmp_buf_slot
+        let unw0 = self.emit_load_w(unw_slot, 8, 0)
+        let pop_bb = self.cur_fn.add_block("ep_pop_jmp")
+        let is_norm = self.emit(make_inst(MirOp.CmpEq, unw0, z, 0, 0, ""))
+        discard self.emit(make_branch(is_norm, pop_bb, catch_top))
+        self.cur_bb = pop_bb
+        discard self.emit_rt_call("gantry_rt_panic_pop_jmp", [st_ptr], 0)
+        discard self.emit(make_jump(catch_top))
+        self.cur_bb = catch_top
+        let unw_now = self.emit_load_w(unw_slot, 8, 0)
+        discard self.emit_rt_call("gantry_rt_panic_epilogue_begin", [st_ptr, fdepth, unw_now], 0)
+        if need_ep_catch {
+            let catch_unw = self.cur_fn.add_block("ep_catch_unw")
+            discard self.emit_rt_call("gantry_rt_panic_push_jmp", [st_ptr, jmp_slot], 8)
+            let j2 = self.emit(make_inst(MirOp.SetJmp, jmp_slot, VNONE, 4, 0, "_setjmp"))
+            let pan_in_def = self.emit(make_inst(MirOp.CmpNe, j2, z, 0, 0, ""))
+            discard self.emit(make_branch(pan_in_def, catch_unw, drain_bb))
+            self.cur_bb = catch_unw
+            self.emit_store_w(unw_slot, self.emit_const(1), 8)
+            discard self.emit(make_jump(catch_top))
+        } else {
+            discard self.emit(make_jump(drain_bb))
+        }
+        self.cur_bb = drain_bb
+        (catch_top, drain_bb)
+    }
+
+    pub pure fn emit_open_defer_call(inout self, od OpenDeferEntry) Result[Bool, Text] {
+        // Load saved evaluated arguments and invoke deferred call!
+        let call_e = self.prog.file.exprs[od.call_expr.idx()]
+        var eval_args List[MirVReg] = []
+        var i = 0
+        while i < len(od.arg_slots) {
+            let aty = od.arg_tys[i]
+            if is_agg_type(self.prog, aty) {
+                eval_args.push(od.arg_slots[i])
+            } else {
+                eval_args.push(self.emit_load_w(od.arg_slots[i], scalar_mem_width(self.prog, aty), scalar_is_signed(self.prog, aty)))
+            }
+            i += 1
+        }
+        let cn = self.prog.file.exprs[call_e.lhs.idx()]
+        if cn.kind == front.ExprKind.Selector && od.callee_slot.is_valid() {
+            let rty = od.callee_ty
+            let rval = if is_agg_type(self.prog, rty) {
+                od.callee_slot
+            } else {
+                self.emit_load_w(od.callee_slot, scalar_mem_width(self.prog, rty), scalar_is_signed(self.prog, rty))
+            }
+            let rst = self.prog.sem_types[rty.idx()]
+            let s_ty = if rst.kind == layout.GoKind.Pointer && rst.elem_ty.is_valid() { rst.elem_ty } else { rty }
+            let sname = self.prog.sem_types[s_ty.idx()].name
+            var full_args List[MirVReg] = [rval]
+            var full_w List[Int] = [8]
+            i = 0
+            while i < len(eval_args) {
+                full_args.push(eval_args[i])
+                full_w.push(8)
+                i += 1
+            }
+            if sname == "os.File" && cn.text == "Close" {
+                self.ensure_os_file_methods()
+                var ci = make_inst(MirOp.Call, VNONE, VNONE, 8, 0, "gom_os_File__Close")
+                ci.args = [rval]
+                ci.arg_w = [8]
+                discard self.emit(ci)
+                return Ok(true)
+            }
+            if (sname == "net.Conn" || sname == "net.Listener") && cn.text == "Close" {
+                discard self.emit_rt_call("gantry_rt_tcp_close", [rval], 8)
+                return Ok(true)
+            }
+            if (sname == "sync.Mutex" || sname == "p_sync__Mutex") && cn.text == "Unlock" {
+                let stp = self.emit_rt_state_ptr()
+                discard self.emit_rt_call("gantry_rt_sync_mutex_unlock", [stp, rval], 0)
+                return Ok(true)
+            }
+            if (sname == "sync.RWMutex" || sname == "p_sync__RWMutex")
+                && (cn.text == "Unlock" || cn.text == "RUnlock") {
+                let stp = self.emit_rt_state_ptr()
+                let fn_s = if cn.text == "RUnlock" { "gantry_rt_sync_rw_runlock" } else { "gantry_rt_sync_rw_unlock" }
+                discard self.emit_rt_call(fn_s, [stp, rval], 0)
+                return Ok(true)
+            }
+            if (sname == "sync.WaitGroup" || sname == "p_sync__WaitGroup") && cn.text == "Done" {
+                let stp = self.emit_rt_state_ptr()
+                discard self.emit_rt_call("gantry_rt_sync_wg_add", [stp, rval, self.emit_const(-1)], 0)
+                return Ok(true)
+            }
+            if rst.kind == layout.GoKind.Interface {
+                self.emit_open_defer_iface_call(rval, rty, cn.text, eval_args)
+                return Ok(true)
+            }
+            match self.prog.find_method_on_tid(s_ty, cn.text) {
+                Some(m) => {
+                    let eff_recv = if m.recv_name != sname {
+                        self.resolve_embedded_recv_ptr(rval, s_ty, m.recv_name, 0)
+                    } else {
+                        rval
+                    }
+                    full_args[0] = eff_recv
+                    let fd = self.prog.file.func_decls[m.fn_idx.idx()]
+                    let rw = if len(fd.results) > 0 { 8 } else { 0 }
+                    var ci = make_inst(MirOp.Call, VNONE, VNONE, rw, 0, go_method_symbol(m.recv_name, m.name))
+                    ci.args = full_args
+                    ci.arg_w = full_w
+                    discard self.emit(ci)
+                    return Ok(true)
+                }
+                None => {}
+            }
+            return Ok(true)
+        }
+        if od.callee_slot.is_valid() {
+            // Closure call `{code_ptr, env_ptr}` (guard nil function value per Go spec!)
+            let cptr = self.emit_load_w(od.callee_slot, 8, 0)
+            self.emit_nil_panic_guard(cptr, "runtime error: invalid memory address or nil pointer dereference")
+            let eptr = self.emit_load_w(self.emit_ptr_add_imm(od.callee_slot, 8), 8, 0)
+            let has_ptys = od.callee_ty.is_valid() && od.callee_ty.idx() < len(self.prog.sem_types)
+            var full_args List[MirVReg] = [eptr]
+            var full_w List[Int] = [8]
+            i = 0
+            while i < len(eval_args) {
+                let av = if has_ptys && i < len(self.prog.sem_types[od.callee_ty.idx()].param_tys) {
+                    let pty_i = self.prog.sem_types[od.callee_ty.idx()].param_tys[i]
+                    self.coerce_arg_value(eval_args[i], od.arg_tys[i], pty_i)
+                } else {
+                    eval_args[i]
+                }
+                full_args.push(av)
+                full_w.push(8)
+                i += 1
+            }
+            let clos_rw = if od.callee_ty.is_valid() && od.callee_ty.idx() < len(self.prog.sem_types)
+                && len(self.prog.sem_types[od.callee_ty.idx()].result_tys) > 0 {
+                8
+            } else {
+                0
+            }
+            var ci = make_inst(MirOp.CallIndirect, cptr, VNONE, clos_rw, 0, "")
+            ci.args = full_args
+            ci.arg_w = full_w
+            discard self.emit(ci)
+            return Ok(true)
+        }
+        // Direct function or builtin call
+        if cn.kind == front.ExprKind.Ident {
+            if cn.text == "println" || cn.text == "print" {
+                self.emit_builtin_print(eval_args, od.arg_tys, cn.text == "println")
+                return Ok(true)
+            }
+            if cn.text == "delete" && len(eval_args) >= 2 {
+                self.emit_open_defer_delete(eval_args, od.arg_tys)
+                return Ok(true)
+            }
+            if cn.text == "clear" && len(eval_args) >= 1 {
+                discard self.emit_rt_call("gantry_rt_map_clear", [eval_args[0]], 0)
+                return Ok(true)
+            }
+            if cn.text == "close" && len(eval_args) >= 1 {
+                discard self.emit_rt_call("gantry_rt_chan_close", [eval_args[0]], 0)
+                return Ok(true)
+            }
+            if cn.text == "recover" {
+                let st_p = self.emit_rt_state_ptr()
+                discard self.emit_rt_call("gantry_rt_panic_recover", [st_p, self.emit_const(0)], 8)
+                return Ok(true)
+            }
+            self.emit_direct_defer_call(cn.text, eval_args, od.arg_tys, call_e.has_dots)
+        }
+        Ok(true)
+    }
+}
+
+pub pure fn scan_prog_uses_recover(prog front.CheckedProgram) Bool {
+    var i = 0
+    while i < len(prog.file.exprs) {
+        let e = prog.file.exprs[i]
+        if e.kind == front.ExprKind.Ident && e.text == "recover" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
