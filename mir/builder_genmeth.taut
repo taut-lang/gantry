@@ -13,6 +13,107 @@ import front
 
 impl MirBuilder {
     // =========================================================================
+    // 0. Fast O(1) Inline Itab Lookup & Zero-Alloc Call Return Materialization
+    // =========================================================================
+    pub pure fn emit_itab_lookup_fast(
+        inout self,
+        st_ptr MirVReg,
+        dyn_tag MirVReg,
+        c_mh MirVReg
+    ) MirVReg {
+        let mult = self.emit(make_inst(MirOp.Mul, dyn_tag, self.emit_const(0x9e3779b97f4a7c15), 0, 0, ""))
+        let xh = self.emit(make_inst(MirOp.BitXor, mult, c_mh, 0, 0, ""))
+        let idx = self.emit(make_inst(MirOp.BitAnd, xh, self.emit_const(8191), 0, 0, ""))
+        let roff = self.emit(make_inst(MirOp.Mul, idx, self.emit_const(24), 0, 0, ""))
+        let base = self.emit_ptr_add_imm(st_ptr, 4160)
+        let row_ptr = self.emit(make_inst(MirOp.PtrAdd, base, roff, 0, 0, ""))
+        let r_tid = self.emit_load_w(row_ptr, 8, 0)
+        let r_mid = self.emit_load_w(self.emit_ptr_add_imm(row_ptr, 8), 8, 0)
+        let r_fn = self.emit_load_w(self.emit_ptr_add_imm(row_ptr, 16), 8, 0)
+        let eq1 = self.emit(make_inst(MirOp.CmpEq, r_tid, dyn_tag, 0, 0, ""))
+        let eq2 = self.emit(make_inst(MirOp.CmpEq, r_mid, c_mh, 0, 0, ""))
+        let hit = self.emit(make_inst(MirOp.BitAnd, eq1, eq2, 0, 0, ""))
+        let res_slot = self.emit_alloca(8, 8)
+        let hit_bb = self.cur_fn.add_block("itab_hit")
+        let miss_bb = self.cur_fn.add_block("itab_miss")
+        let done_bb = self.cur_fn.add_block("itab_done")
+        discard self.emit(make_branch(hit, hit_bb, miss_bb))
+        self.cur_bb = hit_bb
+        self.emit_store_w(res_slot, r_fn, 8)
+        discard self.emit(make_jump(done_bb))
+        self.cur_bb = miss_bb
+        let slow_fn = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, dyn_tag, c_mh], 8)
+        self.emit_store_w(res_slot, slow_fn, 8)
+        discard self.emit(make_jump(done_bb))
+        self.cur_bb = done_bb
+        self.emit_load_w(res_slot, 8, 0)
+    }
+
+    /// Immediately copies aggregate/multi-return payloads out of the 32-slot zero-alloc return ring
+    /// into a caller stack `Alloca` so nested calls or GC safepoints can never alias the ring slot.
+    pub pure fn materialize_call_return(
+        inout self,
+        rv MirVReg,
+        res_tys List[front.GoTypeId]
+    ) MirVReg {
+        let n = len(res_tys)
+        if n == 0 || rv.is_none() {
+            return rv
+        }
+        if n == 1 {
+            let rt = res_tys[0]
+            if rt.is_valid() && rt.idx() < len(self.prog.sem_types)
+                && is_agg_type(self.prog, rt)
+                && self.prog.sem_types[rt.idx()].kind != layout.GoKind.Func {
+                let sz = type_byte_size(self.prog, rt)
+                if sz > 0 && sz <= 512 {
+                    let s = self.emit_alloca(sz, 8)
+                    self.emit_copy_agg(s, rv, sz)
+                    return s
+                }
+            }
+            return rv
+        }
+        var total_sz = n * 8
+        var i = 0
+        while i < n {
+            let rt = res_tys[i]
+            if rt.is_valid() && rt.idx() < len(self.prog.sem_types)
+                && is_agg_type(self.prog, rt)
+                && self.prog.sem_types[rt.idx()].kind != layout.GoKind.Func {
+                let sz = type_byte_size(self.prog, rt)
+                let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                total_sz += eff
+            }
+            i += 1
+        }
+        if total_sz > 512 {
+            return rv
+        }
+        let buf = self.emit_alloca(total_sz, 8)
+        var cur_off = n * 8
+        i = 0
+        while i < n {
+            let rt = res_tys[i]
+            let w = self.emit_load_w(self.emit_ptr_add_imm(rv, i * 8), 8, 0)
+            if rt.is_valid() && rt.idx() < len(self.prog.sem_types)
+                && is_agg_type(self.prog, rt)
+                && self.prog.sem_types[rt.idx()].kind != layout.GoKind.Func {
+                let sz = type_byte_size(self.prog, rt)
+                let dst = self.emit_ptr_add_imm(buf, cur_off)
+                self.emit_copy_agg(dst, w, sz)
+                self.emit_store_w(self.emit_ptr_add_imm(buf, i * 8), dst, 8)
+                let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                cur_off += eff
+            } else {
+                self.emit_store_w(self.emit_ptr_add_imm(buf, i * 8), w, 8)
+            }
+            i += 1
+        }
+        buf
+    }
+
+    // =========================================================================
     // 1. Variadic-Aware Interface Method Dispatch (`I.Sum(1, 2, 3)`)
     // =========================================================================
     pub pure fn lower_iface_method_call(
@@ -43,8 +144,9 @@ impl MirBuilder {
         let mh = iface_method_hash(self.prog, mname, found_iface_ret)
         self.used_iface_mhashes.insert(mh)
         let c_mh = self.emit_const(mh.raw())
-        let fn_ptr = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, dyn_tag, c_mh], 8)
+        let fn_ptr = self.emit_itab_lookup_fast(st_ptr, dyn_tag, c_mh)
         var mi_sig = 0
+        var found_sig = false
         while mi_sig < len(self.prog.methods) {
             let mm = self.prog.methods[mi_sig]
             if mm.name == mname {
@@ -73,6 +175,7 @@ impl MirBuilder {
                         res_tys.push(self.resolve_ast_type(mfd.results[rri].type_id))
                         rri += 1
                     }
+                    found_sig = true
                     break
                 }
             }
@@ -122,7 +225,13 @@ impl MirBuilder {
         var ci = make_inst(MirOp.CallIndirect, fn_ptr, VNONE, rw, 0, "")
         ci.args = cargs
         ci.arg_w = cw
-        Ok((self.emit(ci), ret_ty))
+        let raw_rv = self.emit(ci)
+        let rv = if found_sig || found_iface_ret.is_valid() {
+            self.materialize_call_return(raw_rv, res_tys)
+        } else {
+            raw_rv
+        }
+        Ok((rv, ret_ty))
     }
 
     // =========================================================================
@@ -355,7 +464,8 @@ impl MirBuilder {
                 var ci = make_inst(MirOp.Call, VNONE, VNONE, rw, 0, mangled)
                 ci.args = cargs
                 ci.arg_w = cw
-                return Ok(Some((self.emit(ci), ret_ty)))
+                let rv = self.materialize_call_return(self.emit(ci), rlist)
+                return Ok(Some((rv, ret_ty)))
             }
             None => Ok(None)
         }
@@ -830,6 +940,416 @@ impl MirBuilder {
         }
         false
     }
+
+    /// Returns `true` when an open-coded `defer func(...) { ... }(...)` body contains no nested
+    /// closures, no `go` statements, and no unary `&` (so captured outer locals stay stack-safe!).
+    pub pure fn funclit_body_is_stack_safe(self, body_stmt front.StmtId) Bool {
+        var sstack List[front.StmtId] = [body_stmt]
+        var estack List[front.ExprId] = []
+        let stmts = self.prog.file.stmts
+        let exprs = self.prog.file.exprs
+        while len(sstack) > 0 || len(estack) > 0 {
+            while len(sstack) > 0 {
+                let sid = sstack[len(sstack) - 1]
+                discard sstack.pop()
+                if sid.is_none() || sid.idx() >= len(stmts) { continue }
+                let s = stmts[sid]
+                if s.kind == front.StmtKind.GoStmt || s.kind == front.StmtKind.Defer {
+                    return false
+                }
+                if s.expr.is_valid() { estack.push(s.expr) }
+                if s.cond_expr.is_valid() { estack.push(s.cond_expr) }
+                var i = 0
+                while i < len(s.lhs_list) {
+                    if s.lhs_list[i].is_valid() { estack.push(s.lhs_list[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.rhs_list) {
+                    if s.rhs_list[i].is_valid() { estack.push(s.rhs_list[i]) }
+                    i += 1
+                }
+                if s.init_stmt.is_valid() { sstack.push(s.init_stmt) }
+                if s.post_stmt.is_valid() { sstack.push(s.post_stmt) }
+                if s.body_stmt.is_valid() { sstack.push(s.body_stmt) }
+                if s.else_stmt.is_valid() { sstack.push(s.else_stmt) }
+                i = 0
+                while i < len(s.stmts) {
+                    if s.stmts[i].is_valid() { sstack.push(s.stmts[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.cases) {
+                    let cc = s.cases[i]
+                    if cc.comm_stmt.is_valid() { sstack.push(cc.comm_stmt) }
+                    var j = 0
+                    while j < len(cc.exprs) {
+                        if cc.exprs[j].is_valid() { estack.push(cc.exprs[j]) }
+                        j += 1
+                    }
+                    j = 0
+                    while j < len(cc.stmts) {
+                        if cc.stmts[j].is_valid() { sstack.push(cc.stmts[j]) }
+                        j += 1
+                    }
+                    i += 1
+                }
+            }
+            while len(estack) > 0 {
+                let eid = estack[len(estack) - 1]
+                discard estack.pop()
+                if eid.is_none() || eid.idx() >= len(exprs) { continue }
+                let e = exprs[eid]
+                if e.kind == front.ExprKind.FuncLit { return false }
+                if e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp { return false }
+                if e.lhs.is_valid() { estack.push(e.lhs) }
+                if e.rhs.is_valid() { estack.push(e.rhs) }
+                if e.extra.is_valid() { estack.push(e.extra) }
+                if e.max_expr.is_valid() { estack.push(e.max_expr) }
+                var ai = 0
+                while ai < len(e.args) {
+                    if e.args[ai].is_valid() { estack.push(e.args[ai]) }
+                    ai += 1
+                }
+            }
+        }
+        true
+    }
+
+    pure fn expr_refs_any_local(self, eid front.ExprId) Bool {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return false }
+        var stack List[front.ExprId] = [eid]
+        var steps = 0
+        while len(stack) > 0 && steps < 64 {
+            steps += 1
+            let cur = stack[len(stack) - 1]
+            discard stack.pop()
+            if cur.is_none() || cur.idx() >= len(self.prog.file.exprs) { continue }
+            let e = self.prog.file.exprs[cur]
+            if e.kind == front.ExprKind.Ident && self.locals.has(e.text) { return true }
+            if e.lhs.is_valid() { stack.push(e.lhs) }
+            if e.rhs.is_valid() { stack.push(e.rhs) }
+            var ai = 0
+            while ai < len(e.args) {
+                if e.args[ai].is_valid() { stack.push(e.args[ai]) }
+                ai += 1
+            }
+        }
+        false
+    }
+
+    pure fn try_lower_const_int_switch(
+        inout self,
+        tag_val MirVReg,
+        tag_ty front.GoTypeId,
+        s front.StmtNode,
+        case_bbs List[MirBlockId],
+        def_idx Int,
+        end_bb MirBlockId
+    ) Bool {
+        if tag_ty.is_none() || tag_ty.idx() >= len(self.prog.sem_types) { return false }
+        let tk = self.prog.sem_types[tag_ty].kind
+        let is_int = match tk {
+            layout.GoKind.Int | layout.GoKind.Int8 | layout.GoKind.Int16
+                | layout.GoKind.Int32 | layout.GoKind.Int64
+                | layout.GoKind.Uint | layout.GoKind.Uint8 | layout.GoKind.Uint16
+                | layout.GoKind.Uint32 | layout.GoKind.Uint64 | layout.GoKind.Uintptr => true
+            _ => false
+        }
+        if !is_int { return false }
+        var pairs List[Int] = []
+        var seen = collections.Set[Int].new()
+        var ci = 0
+        while ci < len(s.cases) {
+            let cc = s.cases[ci]
+            if !cc.is_default {
+                let body_bb = case_bbs[ci]
+                var ei = 0
+                while ei < len(cc.exprs) {
+                    let ceid = cc.exprs[ei]
+                    if self.expr_refs_any_local(ceid) { return false }
+                    match eval_const_int_expr(self.prog, ceid) {
+                        Some(cv) => {
+                            if cv < -2147483648 || cv > 2147483647 { return false }
+                            if !seen.contains(cv) {
+                                seen.insert(cv)
+                                pairs.push(cv)
+                                pairs.push(body_bb.raw())
+                            }
+                        }
+                        None => { return false }
+                    }
+                    ei += 1
+                }
+            }
+            ci += 1
+        }
+        let n_entries = len(pairs) / 2
+        if n_entries < 4 || n_entries > 4096 { return false }
+        let def_bb = if def_idx >= 0 { case_bbs[def_idx] } else { end_bb }
+        discard self.emit(make_switch(tag_val, def_bb, pairs))
+        true
+    }
+
+    pure fn try_extract_loop_iv_bounds(self, s front.StmtNode) Option[(Text, Int, Int)] {
+        if !s.init_stmt.is_valid() || !s.cond_expr.is_valid() || !s.post_stmt.is_valid() || !s.body_stmt.is_valid() {
+            return None
+        }
+        let init_n = self.prog.file.stmts[s.init_stmt]
+        if init_n.kind != front.StmtKind.Assign
+            || (init_n.op != front.TokKind.Define && init_n.op != front.TokKind.Assign)
+            || len(init_n.lhs_list) != 1 || len(init_n.rhs_list) != 1 {
+            return None
+        }
+        let iv_e = self.prog.file.exprs[init_n.lhs_list[0]]
+        if iv_e.kind != front.ExprKind.Ident || iv_e.text == "_" || self.fn_escaping_locals.contains(iv_e.text) {
+            return None
+        }
+        let iv_name = iv_e.text
+        match self.locals.get(iv_name) {
+            Some(lv) => {
+                if lv.is_boxed || lv.sem_ty.is_none() || lv.sem_ty.idx() >= len(self.prog.sem_types) { return None }
+                let ok_ty = match self.prog.sem_types[lv.sem_ty].kind {
+                    layout.GoKind.Int | layout.GoKind.Int64 | layout.GoKind.Uint | layout.GoKind.Uint64
+                        | layout.GoKind.Int32 | layout.GoKind.Uint32 => true
+                    _ => false
+                }
+                if !ok_ty { return None }
+            }
+            None => { return None }
+        }
+        if self.expr_refs_any_local(init_n.rhs_list[0]) { return None }
+        let lo = match eval_const_int_expr(self.prog, init_n.rhs_list[0]) {
+            Some(v) if v >= 0 && v <= 1000000000 => v
+            _ => { return None }
+        }
+        let cond_e = self.prog.file.exprs[s.cond_expr]
+        if cond_e.kind != front.ExprKind.Binary
+            || (cond_e.op != front.TokKind.Lt && cond_e.op != front.TokKind.Le) {
+            return None
+        }
+        let cl = self.prog.file.exprs[cond_e.lhs]
+        if cl.kind != front.ExprKind.Ident || cl.text != iv_name { return None }
+        if self.expr_refs_any_local(cond_e.rhs) { return None }
+        let bound = match eval_const_int_expr(self.prog, cond_e.rhs) {
+            Some(v) if v >= 0 && v <= 1000000000 => v
+            _ => { return None }
+        }
+        let hi = if cond_e.op == front.TokKind.Lt { bound - 1 } else { bound }
+        if hi < lo { return None }
+        let post_n = self.prog.file.stmts[s.post_stmt]
+        var step_ok = false
+        if post_n.kind == front.StmtKind.IncDec && post_n.op == front.TokKind.Inc && post_n.expr.is_valid() {
+            let pe = self.prog.file.exprs[post_n.expr]
+            if pe.kind == front.ExprKind.Ident && pe.text == iv_name { step_ok = true }
+        } else if post_n.kind == front.StmtKind.Assign && post_n.op == front.TokKind.PlusAssign
+            && len(post_n.lhs_list) == 1 && len(post_n.rhs_list) == 1 {
+            let pe = self.prog.file.exprs[post_n.lhs_list[0]]
+            if pe.kind == front.ExprKind.Ident && pe.text == iv_name && !self.expr_refs_any_local(post_n.rhs_list[0]) {
+                match eval_const_int_expr(self.prog, post_n.rhs_list[0]) {
+                    Some(k) if k >= 1 && k <= 65536 => { step_ok = true }
+                    _ => {}
+                }
+            }
+        }
+        if !step_ok || stmt_modifies_or_addrs_var(self.prog, s.body_stmt, iv_name) {
+            return None
+        }
+        Some((iv_name, lo, hi))
+    }
+
+    pure fn eval_expr_range_bounds(self, eid front.ExprId) Option[(Int, Int)] {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return None }
+        let e = self.prog.file.exprs[eid]
+        match e.kind {
+            front.ExprKind.IntLit | front.ExprKind.RuneLit => Some((e.int_val, e.int_val))
+            front.ExprKind.Paren => self.eval_expr_range_bounds(e.lhs)
+            front.ExprKind.Ident => {
+                match self.loop_iv_bounds.get(e.text) {
+                    Some(b) => Some(b)
+                    None => if !self.locals.has(e.text) {
+                        match self.prog.const_ints.get(e.text) {
+                            Some(c) => Some((c, c))
+                            None => None
+                        }
+                    } else { None }
+                }
+            }
+            front.ExprKind.Binary => {
+                let (l0, l1) = self.eval_expr_range_bounds(e.lhs)?
+                let (r0, r1) = self.eval_expr_range_bounds(e.rhs)?
+                if l0 < -1000000000 || l1 > 1000000000 || r0 < -1000000000 || r1 > 1000000000 {
+                    return None
+                }
+                match e.op {
+                    front.TokKind.Plus => Some((l0 + r0, l1 + r1))
+                    front.TokKind.Minus => Some((l0 - r1, l1 - r0))
+                    front.TokKind.Star if l0 >= 0 && r0 >= 0 && l1 <= 100000 && r1 <= 100000 => Some((l0 * r0, l1 * r1))
+                    front.TokKind.Amp if r0 == r1 && r0 >= 0 => Some((0, r0))
+                    front.TokKind.Amp if l0 == l1 && l0 >= 0 => Some((0, l0))
+                    front.TokKind.Shr if l0 >= 0 && r0 == r1 && r0 >= 0 && r0 < 62 => Some((l0 >> r0, l1 >> r0))
+                    _ => None
+                }
+            }
+            _ => None
+        }
+    }
+
+    /// Direct short-circuit CFG branching for `if` and `for` conditions (`&&`, `||`, `!`, `(...)`):
+    /// avoids temporary boolean `Alloca(8)` join slots and skips evaluating right-hand operands
+    /// immediately on short-circuit (critical for tight loops like WasmVM's `for in.Count != 0 && ...`).
+    pure fn lower_cond_branch(
+        inout self,
+        eid front.ExprId,
+        true_bb MirBlockId,
+        false_bb MirBlockId
+    ) Result[Bool, Text] {
+        if eid.is_valid() && eid.idx() < len(self.prog.file.exprs) {
+            let e = self.prog.file.exprs[eid]
+            if e.kind == front.ExprKind.Paren {
+                return self.lower_cond_branch(e.lhs, true_bb, false_bb)
+            }
+            if e.kind == front.ExprKind.Unary && e.op == front.TokKind.Bang {
+                return self.lower_cond_branch(e.lhs, false_bb, true_bb)
+            }
+            if e.kind == front.ExprKind.Binary && e.op == front.TokKind.LAnd {
+                let rhs_bb = self.cur_fn.add_block("and_rhs")
+                self.lower_cond_branch(e.lhs, rhs_bb, false_bb)?
+                self.cur_bb = rhs_bb
+                return self.lower_cond_branch(e.rhs, true_bb, false_bb)
+            }
+            if e.kind == front.ExprKind.Binary && e.op == front.TokKind.LOr {
+                let rhs_bb = self.cur_fn.add_block("or_rhs")
+                self.lower_cond_branch(e.lhs, true_bb, rhs_bb)?
+                self.cur_bb = rhs_bb
+                return self.lower_cond_branch(e.rhs, true_bb, false_bb)
+            }
+        }
+        let (cond, _) = self.lower_expr(eid)?
+        let z = self.emit_const(0)
+        let cbool = self.emit(make_inst(MirOp.CmpNe, cond, z, 0, 0, ""))
+        discard self.emit(make_branch(cbool, true_bb, false_bb))
+        Ok(true)
+    }
+}
+
+pub pure fn stmt_modifies_or_addrs_var(prog front.CheckedProgram, sid front.StmtId, vname Text) Bool {
+    if sid.is_none() || sid.idx() >= len(prog.file.stmts) { return true }
+    var sstack List[front.StmtId] = [sid]
+    var estack List[front.ExprId] = []
+    var steps = 0
+    while len(sstack) > 0 {
+        steps += 1
+        if steps > 1024 { return true }
+        let cur = sstack[len(sstack) - 1]
+        discard sstack.pop()
+        if cur.is_none() || cur.idx() >= len(prog.file.stmts) { continue }
+        let s = prog.file.stmts[cur]
+        match s.kind {
+            front.StmtKind.Assign => {
+                var i = 0
+                while i < len(s.lhs_list) {
+                    let le = prog.file.exprs[s.lhs_list[i]]
+                    if le.kind == front.ExprKind.Ident && le.text == vname { return true }
+                    estack.push(s.lhs_list[i])
+                    i += 1
+                }
+                i = 0
+                while i < len(s.rhs_list) {
+                    estack.push(s.rhs_list[i])
+                    i += 1
+                }
+            }
+            front.StmtKind.VarDecl | front.StmtKind.ConstDecl => {
+                if s.decl_idx.is_valid() && s.decl_idx.idx() < len(prog.file.val_decls) {
+                    let vd = prog.file.val_decls[s.decl_idx]
+                    var i = 0
+                    while i < len(vd.names) {
+                        if vd.names[i] == vname { return true }
+                        i += 1
+                    }
+                    i = 0
+                    while i < len(vd.values) {
+                        estack.push(vd.values[i])
+                        i += 1
+                    }
+                }
+            }
+            front.StmtKind.IncDec => {
+                if s.expr.is_valid() {
+                    let pe = prog.file.exprs[s.expr]
+                    if pe.kind == front.ExprKind.Ident && pe.text == vname { return true }
+                    estack.push(s.expr)
+                }
+            }
+            front.StmtKind.ForRange => {
+                var i = 0
+                while i < len(s.lhs_list) {
+                    let le = prog.file.exprs[s.lhs_list[i]]
+                    if le.kind == front.ExprKind.Ident && le.text == vname { return true }
+                    i += 1
+                }
+                if s.expr.is_valid() { estack.push(s.expr) }
+                if s.body_stmt.is_valid() { sstack.push(s.body_stmt) }
+            }
+            _ => {
+                if s.expr.is_valid() { estack.push(s.expr) }
+                if s.cond_expr.is_valid() { estack.push(s.cond_expr) }
+                if s.init_stmt.is_valid() { sstack.push(s.init_stmt) }
+                if s.post_stmt.is_valid() { sstack.push(s.post_stmt) }
+                if s.body_stmt.is_valid() { sstack.push(s.body_stmt) }
+                if s.else_stmt.is_valid() { sstack.push(s.else_stmt) }
+                var i = 0
+                while i < len(s.stmts) {
+                    if s.stmts[i].is_valid() { sstack.push(s.stmts[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.rhs_list) {
+                    if s.rhs_list[i].is_valid() { estack.push(s.rhs_list[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.cases) {
+                    let cc = s.cases[i]
+                    var j = 0
+                    while j < len(cc.exprs) {
+                        if cc.exprs[j].is_valid() { estack.push(cc.exprs[j]) }
+                        j += 1
+                    }
+                    j = 0
+                    while j < len(cc.stmts) {
+                        if cc.stmts[j].is_valid() { sstack.push(cc.stmts[j]) }
+                        j += 1
+                    }
+                    i += 1
+                }
+            }
+        }
+        while len(estack) > 0 {
+            let eid = estack[len(estack) - 1]
+            discard estack.pop()
+            if eid.is_none() || eid.idx() >= len(prog.file.exprs) { continue }
+            let e = prog.file.exprs[eid]
+            if e.kind == front.ExprKind.FuncLit { return true }
+            if e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp {
+                if e.lhs.is_valid() && prog.file.exprs[e.lhs].kind == front.ExprKind.Ident
+                    && prog.file.exprs[e.lhs].text == vname {
+                    return true
+                }
+            }
+            if e.lhs.is_valid() { estack.push(e.lhs) }
+            if e.rhs.is_valid() { estack.push(e.rhs) }
+            if e.extra.is_valid() { estack.push(e.extra) }
+            if e.max_expr.is_valid() { estack.push(e.max_expr) }
+            var ai = 0
+            while ai < len(e.args) {
+                if e.args[ai].is_valid() { estack.push(e.args[ai]) }
+                ai += 1
+            }
+        }
+    }
+    false
 }
 
 pub pure fn compound_assign_op(op front.TokKind, signed Bool) MirOp {
