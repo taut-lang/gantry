@@ -44,6 +44,7 @@ def tautBor  (a b : Int) : Int := (BitVec.ofInt 64 a ||| BitVec.ofInt 64 b).toIn
 def tautBxor (a b : Int) : Int := (BitVec.ofInt 64 a ^^^ BitVec.ofInt 64 b).toInt
 def tautShl  (a b : Int) : Int := (BitVec.ofInt 64 a <<< b.toNat).toInt
 def tautShr  (a b : Int) : Int := ((BitVec.ofInt 64 a).sshiftRight b.toNat).toInt
+def tautUshr (a b : Int) : Int := ((BitVec.ofInt 64 a).ushiftRight b.toNat).toInt
 
 theorem taut_bv_ofInt_bor (a b : Int) :
     BitVec.ofInt 64 (tautBor a b) = BitVec.ofInt 64 a ||| BitVec.ofInt 64 b := BitVec.ofInt_toInt
@@ -55,6 +56,8 @@ theorem taut_bv_ofInt_shl (a b : Int) :
     BitVec.ofInt 64 (tautShl a b) = BitVec.ofInt 64 a <<< b.toNat := BitVec.ofInt_toInt
 theorem taut_bv_ofInt_shr (a b : Int) :
     BitVec.ofInt 64 (tautShr a b) = (BitVec.ofInt 64 a).sshiftRight b.toNat := BitVec.ofInt_toInt
+theorem taut_bv_ofInt_ushr (a b : Int) :
+    BitVec.ofInt 64 (tautUshr a b) = (BitVec.ofInt 64 a).ushiftRight b.toNat := BitVec.ofInt_toInt
 theorem taut_bv_and_idem (a m : BitVec 64) :
     (a &&& m) &&& m = a &&& m := by
   rw [BitVec.and_assoc, BitVec.and_self]
@@ -88,6 +91,12 @@ theorem taut_bv_shr_eq_int (a s b : Int)
     (h : (BitVec.ofInt 64 a).sshiftRight s.toNat = BitVec.ofInt 64 b) :
     tautShr a s = b := by
   dsimp only [tautShr]; rw [h]; exact taut_ofInt_toInt_nonneg b hb
+
+theorem taut_bv_ushr_eq_int (a s b : Int)
+    (hb : 0 ≤ b ∧ b < ((2^63 : Nat) : Int))
+    (h : (BitVec.ofInt 64 a).ushiftRight s.toNat = BitVec.ofInt 64 b) :
+    tautUshr a s = b := by
+  dsimp only [tautUshr]; rw [h]; exact taut_ofInt_toInt_nonneg b hb
 
 theorem taut_bv_extract_or (a b m : BitVec 64) (s : Nat) :
     ((a ||| b).sshiftRight s) &&& m = ((a.sshiftRight s) &&& m) ||| ((b.sshiftRight s) &&& m) := by
@@ -404,11 +413,8 @@ theorem tautPack_shr_hi_lo (tag payload : Int) (s w : Nat)
     rw [hp_msb, ht_msb, Bool.or_false]
     exact (taut_bv_getLsbD_ofInt_zero tag w i (by omega) (by omega) (by omega)).symm
 
-def TLAB_HDR_BYTES : Int := 32
-def TLAB_SLAB_BYTES : Int := 65536
 def KernelPow2Align := { value : Int // (((1 ≤ value) ∧ (value ≤ 16)) ∧ (((((value = 1) ∨ (value = 2)) ∨ (value = 4)) ∨ (value = 8)) ∨ (value = 16))) }
 def KernelLayoutSize := { value : Int // ((0 ≤ value) ∧ (value ≤ 1073741824)) }
-def KernelCapBound := { value : Int // ((0 ≤ value) ∧ (value ≤ 1073741824)) }
 
 def pack_rtti_header (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) : Int :=
   (tautBor (tautBor (tautBor (tautBor (tautBor (tautShl (tautBand is_host_layout 1) 20) (tautShl (tautBand is_cfunc 1) 19)) (tautShl (tautBand has_ptrs 1) 18)) (tautShl (tautBand align_log2 15) 14)) (tautShl (tautBand tflag 255) 6)) (tautBand kind 63))
@@ -461,80 +467,12 @@ theorem taut_obl_pack_rtti_header_ensures_5 (kind : Int) (tflag : Int) (align_lo
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self is_host_layout 20 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 19 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 18 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 6 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 20 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
-def pack_gc_header (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) : Int :=
-  (tautBor (tautBor (tautBor (tautShl (tautBand obj_size 4194303) 10) (tautShl (tautBand size_class 127) 3)) (tautShl (tautBand noscan 1) 2)) (tautBand color 3))
-
--- Taut Obligation: pack_gc_header::ensures_0 [ensures] sha256=e5f3af0bfdc59d4d
-theorem taut_obl_pack_gc_header_ensures_0 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand result 3) = color)) := by
-  dsimp only [pack_gc_header]
-  apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
-  rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 10 2 (by omega) (by omega), taut_bv_disjoint_hi0 _ 3 2 (by omega) (by omega), taut_bv_disjoint_hi0 _ 2 2 (by omega) (by omega), taut_bv_extract_self0 color 2 (by omega) (by omega)]
-  simp only [BitVec.zero_or, BitVec.or_zero]
-
--- Taut Obligation: pack_gc_header::ensures_1 [ensures] sha256=e3602b894601e7c7
-theorem taut_obl_pack_gc_header_ensures_1 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 2) 1) = noscan)) := by
-  dsimp only [pack_gc_header]
-  apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
-  rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 10 2 1 (by omega) (by omega), taut_bv_disjoint_hi _ 3 2 1 (by omega) (by omega), taut_bv_extract_masked_self noscan 2 1 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 2 1 (by omega) (by omega) (by omega)]
-  simp only [BitVec.zero_or, BitVec.or_zero]
-
--- Taut Obligation: pack_gc_header::ensures_2 [ensures] sha256=4c559c39eeaead0d
-theorem taut_obl_pack_gc_header_ensures_2 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 3) 127) = size_class)) := by
-  dsimp only [pack_gc_header]
-  apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
-  rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 10 3 7 (by omega) (by omega), taut_bv_extract_masked_self size_class 3 7 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 2 3 7 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 3 7 (by omega) (by omega) (by omega)]
-  simp only [BitVec.zero_or, BitVec.or_zero]
-
--- Taut Obligation: pack_gc_header::ensures_3 [ensures] sha256=24a5c74eb6c9c804
-theorem taut_obl_pack_gc_header_ensures_3 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 10) 4194303) = obj_size)) := by
-  dsimp only [pack_gc_header]
-  apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
-  rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self obj_size 10 22 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 3 10 22 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 2 10 22 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 10 22 (by omega) (by omega) (by omega)]
-  simp only [BitVec.zero_or, BitVec.or_zero]
-
 def clamp_align (a : Int) (max_align : Int) : Int :=
   (if (a ≤ max_align) then a else max_align)
 
 -- Taut Obligation: clamp_align::ensures_0 [ensures] sha256=64ee4d54bb1ee2e9
 theorem taut_obl_clamp_align_ensures_0 (a : Int) (max_align : Int) (h_alias_a : (((1 ≤ a) ∧ (a ≤ 16)) ∧ (((((a = 1) ∨ (a = 2)) ∨ (a = 4)) ∨ (a = 8)) ∨ (a = 16)))) (h_alias_max_align : (((1 ≤ max_align) ∧ (max_align ≤ 16)) ∧ (((((max_align = 1) ∨ (max_align = 2)) ∨ (max_align = 4)) ∨ (max_align = 8)) ∨ (max_align = 16)))) : (let result := (clamp_align a max_align); (((result ≥ 1) ∧ (result ≤ max_align)) ∧ (result ≤ a))) := by
   dsimp only [clamp_align]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
--- Imperative/loop obligation `nextslicecap::ensures_0` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
-
--- Imperative/loop obligation `nextslicecap::ensures_1` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
-
--- Imperative/loop obligation `nextslicecap::ensures_2` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
-
-def ring_next_idx (idx : Int) (cap : Int) : Int :=
-  (let nxt := (idx + 1); (if (nxt = cap) then 0 else nxt))
-
--- Taut Obligation: ring_next_idx::ensures_0 [ensures] sha256=a985b8f3fcc8fac2
-theorem taut_obl_ring_next_idx_ensures_0 (idx : Int) (cap : Int) (h_ref_idx : ((0 ≤ idx) ∧ (idx < 1048576))) (h_ref_cap : ((1 ≤ cap) ∧ (cap ≤ 1048576))) (h_req_0 : (idx < cap)) : (let result := (ring_next_idx idx cap); ((0 ≤ result) ∧ (result < cap))) := by
-  dsimp only [ring_next_idx]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def runq_size (head : Int) (tail : Int) : Int :=
-  (tail - head)
-
--- Taut Obligation: runq_size::ensures_0 [ensures] sha256=15949e8f68b9c6a7
-theorem taut_obl_runq_size_ensures_0 (head : Int) (tail : Int) (h_ref_head : (0 ≤ head)) (h_ref_tail : (0 ≤ tail)) (h_req_0 : (head ≤ tail)) : (let result := (runq_size head tail); ((result = (tail - head)) ∧ (result ≥ 0))) := by
-  dsimp only [runq_size]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def sync_stripe_index (addr : Int) : Int :=
-  (let r := (addr % 64); (if (r < 0) then (r + 64) else r))
-
--- Taut Obligation: sync_stripe_index::ensures_0 [ensures] sha256=bd3f9504c1599d11
-theorem taut_obl_sync_stripe_index_ensures_0 (addr : Int) : (let result := (sync_stripe_index addr); ((0 ≤ result) ∧ (result < 64))) := by
-  dsimp only [sync_stripe_index]
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
@@ -579,31 +517,6 @@ def dag_edge_order_valid (importer_rank : Int) (dep_rank : Int) (n_nodes : Int) 
 -- Taut Obligation: dag_edge_order_valid::ensures_0 [ensures] sha256=d894accbc31d9d46
 theorem taut_obl_dag_edge_order_valid_ensures_0 (importer_rank : Int) (dep_rank : Int) (n_nodes : Int) : (let result := (dag_edge_order_valid importer_rank dep_rank n_nodes); (result = (((decide (dep_rank ≥ 0)) && (decide (dep_rank < importer_rank))) && (decide (importer_rank < n_nodes))))) := by
   first | rfl | (dsimp only [dag_edge_order_valid]; rfl)
-
-def utf8_lead_width (b : Int) : Int :=
-  (if (b < 128) then 1 else (if ((b ≥ 194) ∧ (b ≤ 223)) then 2 else (if ((b ≥ 224) ∧ (b ≤ 239)) then 3 else (if ((b ≥ 240) ∧ (b ≤ 244)) then 4 else 1))))
-
--- Taut Obligation: utf8_lead_width::ensures_0 [ensures] sha256=f9154801629c22af
-theorem taut_obl_utf8_lead_width_ensures_0 (b : Int) (h_ref_b : ((0 ≤ b) ∧ (b ≤ 255))) : (let result := (utf8_lead_width b); ((1 ≤ result) ∧ (result ≤ 4))) := by
-  dsimp only [utf8_lead_width]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def utf8_rune_width (r : Int) : Int :=
-  (if (((r < 0) ∨ (r > 1114111)) ∨ ((r ≥ 55296) ∧ (r ≤ 57343))) then 3 else (if (r ≤ 127) then 1 else (if (r ≤ 2047) then 2 else (if (r ≤ 65535) then 3 else 4))))
-
--- Taut Obligation: utf8_rune_width::ensures_0 [ensures] sha256=26a5add04e5454c5
-theorem taut_obl_utf8_rune_width_ensures_0 (r : Int) : (let result := (utf8_rune_width r); ((1 ≤ result) ∧ (result ≤ 4))) := by
-  dsimp only [utf8_rune_width]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def utf8_step_in_bounds (pos : Int) (slen : Int) (width : Int) : Bool :=
-  (((((decide (pos ≥ 0)) && (decide (width ≥ 1))) && (decide (width ≤ 4))) && (decide (slen ≥ width))) && (decide (pos ≤ (slen - width))))
-
--- Taut Obligation: utf8_step_in_bounds::ensures_0 [ensures] sha256=d75041fed5351fae
-theorem taut_obl_utf8_step_in_bounds_ensures_0 (pos : Int) (slen : Int) (width : Int) : (let result := (utf8_step_in_bounds pos slen width); (result = (((((decide (pos ≥ 0)) && (decide (width ≥ 1))) && (decide (width ≤ 4))) && (decide (slen ≥ width))) && (decide (pos ≤ (slen - width)))))) := by
-  first | rfl | (dsimp only [utf8_step_in_bounds]; rfl)
 
 def abi0_align_up (off : Int) (align : Int) : Int :=
   (if (align = 1) then off else (if (align = 2) then (let r := (off % 2); (if (r = 0) then off else (off + (2 - r)))) else (if (align = 4) then (let r := (off % 4); (if (r = 0) then off else (off + (4 - r)))) else (let r := (off % 8); (if (r = 0) then off else (off + (8 - r)))))))
@@ -658,71 +571,12 @@ theorem taut_obl_f64_exp_to_f32_exp_ensures_0 (exp64 : Int) (h_ref_exp64 : ((0 �
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
-def gc_size_class (size : Int) : Int :=
-  (if (size ≤ 16) then 0 else (if (size ≤ 32) then 1 else (if (size ≤ 64) then 2 else (if (size ≤ 128) then 3 else (if (size ≤ 256) then 4 else (if (size ≤ 512) then 5 else (if (size ≤ 1024) then 6 else (if (size ≤ 2048) then 7 else (if (size ≤ 4096) then 8 else 127)))))))))
-
--- Taut Obligation: gc_size_class::ensures_0 [ensures] sha256=4bbb6763a93306a4
-theorem taut_obl_gc_size_class_ensures_0 (size : Int) : (let result := (gc_size_class size); (((0 ≤ result) ∧ (result < 9)) ∨ (result = 127))) := by
-  dsimp only [gc_size_class]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def gc_class_bytes (sc : Int) : Int :=
-  (if (sc = 0) then 16 else (if (sc = 1) then 32 else (if (sc = 2) then 64 else (if (sc = 3) then 128 else (if (sc = 4) then 256 else (if (sc = 5) then 512 else (if (sc = 6) then 1024 else (if (sc = 7) then 2048 else 4096))))))))
-
--- Taut Obligation: gc_class_bytes::ensures_0 [ensures] sha256=68fa2694892809ce
-theorem taut_obl_gc_class_bytes_ensures_0 (sc : Int) (h_ref_sc : ((0 ≤ sc) ∧ (sc < 9))) : (let result := (gc_class_bytes sc); ((16 ≤ result) ∧ (result ≤ 4096))) := by
-  dsimp only [gc_class_bytes]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def gc_next_target (live_bytes : Int) : Int :=
-  (let doubled := (live_bytes + live_bytes); (if (doubled > 4194304) then doubled else 4194304))
-
--- Taut Obligation: gc_next_target::ensures_0 [ensures] sha256=ca01bec2713310f4
-theorem taut_obl_gc_next_target_ensures_0 (live_bytes : Int) (h_ref_live_bytes : ((0 ≤ live_bytes) ∧ (live_bytes ≤ 536870912))) : (let result := (gc_next_target live_bytes); (result ≥ 4194304)) := by
-  dsimp only [gc_next_target]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
 def ksm0_slot_in_bounds (slot_off : Int) (frame_sz : Int) : Bool :=
   ((((decide (slot_off ≥ 0)) && (decide (frame_sz ≥ 16))) && ((frame_sz % 16) == 0)) && (decide (slot_off ≤ (frame_sz - 8))))
 
 -- Taut Obligation: ksm0_slot_in_bounds::ensures_0 [ensures] sha256=5923c93761690e56
 theorem taut_obl_ksm0_slot_in_bounds_ensures_0 (slot_off : Int) (frame_sz : Int) : (let result := (ksm0_slot_in_bounds slot_off frame_sz); (result = ((((decide (slot_off ≥ 0)) && (decide (frame_sz ≥ 16))) && ((frame_sz % 16) == 0)) && (decide (slot_off ≤ (frame_sz - 8)))))) := by
   first | rfl | (dsimp only [ksm0_slot_in_bounds]; rfl)
-
-def rtti_field_offset_in_bounds (field_off : Int) (field_sz : Int) (struct_sz : Int) : Bool :=
-  (((((decide (field_off ≥ 0)) && (decide (field_sz ≥ 0))) && (decide (struct_sz ≥ 0))) && (decide (field_off ≤ struct_sz))) && (decide (field_sz ≤ (struct_sz - field_off))))
-
--- Taut Obligation: rtti_field_offset_in_bounds::ensures_0 [ensures] sha256=0b842ff822371051
-theorem taut_obl_rtti_field_offset_in_bounds_ensures_0 (field_off : Int) (field_sz : Int) (struct_sz : Int) : (let result := (rtti_field_offset_in_bounds field_off field_sz struct_sz); (result = (((((decide (field_off ≥ 0)) && (decide (field_sz ≥ 0))) && (decide (struct_sz ≥ 0))) && (decide (field_off ≤ struct_sz))) && (decide (field_sz ≤ (struct_sz - field_off)))))) := by
-  first | rfl | (dsimp only [rtti_field_offset_in_bounds]; rfl)
-
-def tlab_slot_stride (payload_bytes : Int) : Int :=
-  (let raw := (32 + payload_bytes); let rem := (raw % 16); (if (rem = 0) then raw else (raw + (16 - rem))))
-
--- Taut Obligation: tlab_slot_stride::ensures_0 [ensures] sha256=56b9a61562d739cd
-theorem taut_obl_tlab_slot_stride_ensures_0 (payload_bytes : Int) (h_ref_payload_bytes : ((16 ≤ payload_bytes) ∧ (payload_bytes ≤ 256))) : (let result := (tlab_slot_stride payload_bytes); (((48 ≤ result) ∧ (result ≤ 288)) ∧ ((result % 16) = 0))) := by
-  dsimp only [tlab_slot_stride]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def tlab_can_bump (cur : Int) (stride : Int) (limit : Int) : Bool :=
-  ((((((decide (cur ≥ 32)) && (decide (stride ≥ 48))) && (decide (stride ≤ 288))) && (decide (limit ≥ 32))) && (decide (cur ≤ limit))) && (decide (stride ≤ (limit - cur))))
-
--- Taut Obligation: tlab_can_bump::ensures_0 [ensures] sha256=56eb707a8963ce96
-theorem taut_obl_tlab_can_bump_ensures_0 (cur : Int) (stride : Int) (limit : Int) : (let result := (tlab_can_bump cur stride limit); (result = ((((((decide (cur ≥ 32)) && (decide (stride ≥ 48))) && (decide (stride ≤ 288))) && (decide (limit ≥ 32))) && (decide (cur ≤ limit))) && (decide (stride ≤ (limit - cur)))))) := by
-  first | rfl | (dsimp only [tlab_can_bump]; rfl)
-
-def tlab_next_cursor (cur : Int) (stride : Int) (limit : Int) : Int :=
-  (cur + stride)
-
--- Taut Obligation: tlab_next_cursor::ensures_0 [ensures] sha256=626625f3e391654f
-theorem taut_obl_tlab_next_cursor_ensures_0 (cur : Int) (stride : Int) (limit : Int) (h_ref_cur : ((32 ≤ cur) ∧ (cur ≤ 65536))) (h_ref_stride : ((48 ≤ stride) ∧ (stride ≤ 288))) (h_ref_limit : ((32 ≤ limit) ∧ (limit ≤ 65536))) (h_req_0 : ((cur ≤ limit) ∧ (stride ≤ (limit - cur)))) : (let result := (tlab_next_cursor cur stride limit); (((result = (cur + stride)) ∧ (result ≤ limit)) ∧ (result ≥ 80))) := by
-  dsimp only [tlab_next_cursor]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
 def coro_frame_align_size (raw_bytes : Int) : Int :=
   (let base := (if (raw_bytes < 32) then 32 else raw_bytes); let rem := (base % 16); (if (rem = 0) then base else (base + (16 - rem))))
@@ -732,13 +586,6 @@ theorem taut_obl_coro_frame_align_size_ensures_0 (raw_bytes : Int) (h_ref_raw_by
   dsimp only [coro_frame_align_size]
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def chan_needs_wake (waiters : Int) : Bool :=
-  (decide (waiters > 0))
-
--- Taut Obligation: chan_needs_wake::ensures_0 [ensures] sha256=2979841273a66dc9
-theorem taut_obl_chan_needs_wake_ensures_0 (waiters : Int) (h_ref_waiters : (0 ≤ waiters)) : (let result := (chan_needs_wake waiters); (result = (decide (waiters > 0)))) := by
-  first | rfl | (dsimp only [chan_needs_wake]; rfl)
 
 def coro_effect_join (a : Int) (b : Int) : Int :=
   (if (a ≥ b) then a else b)
@@ -781,22 +628,6 @@ def coro_fused_frame_bytes (parent_bytes : Int) (child_bytes : Int) : Int :=
 -- Taut Obligation: coro_fused_frame_bytes::ensures_0 [ensures] sha256=29a19b6594ab5744
 theorem taut_obl_coro_fused_frame_bytes_ensures_0 (parent_bytes : Int) (child_bytes : Int) (h_ref_parent_bytes : ((48 ≤ parent_bytes) ∧ (parent_bytes ≤ 65536))) (h_ref_child_bytes : ((0 ≤ child_bytes) ∧ (child_bytes ≤ 65536))) : (let result := (coro_fused_frame_bytes parent_bytes child_bytes); (((result ≥ (parent_bytes + child_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 131088))) := by
   dsimp only [coro_fused_frame_bytes]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
-
-def coro_deque_push_ok (head : Int) (tail : Int) (cap : Int) : Bool :=
-  ((decide (head ≤ tail)) && (decide ((tail - head) < cap)))
-
--- Taut Obligation: coro_deque_push_ok::ensures_0 [ensures] sha256=8abbf4b1145a4ba2
-theorem taut_obl_coro_deque_push_ok_ensures_0 (head : Int) (tail : Int) (cap : Int) (h_ref_head : ((0 ≤ head) ∧ (head ≤ 1048576))) (h_ref_tail : ((0 ≤ tail) ∧ (tail ≤ 1048576))) (h_ref_cap : ((1 ≤ cap) ∧ (cap ≤ 1048576))) : (let result := (coro_deque_push_ok head tail cap); (result = ((decide (head ≤ tail)) && (decide ((tail - head) < cap))))) := by
-  first | rfl | (dsimp only [coro_deque_push_ok]; rfl)
-
-def chan_waitq_count_after (cur : Int) (delta : Int) : Int :=
-  (let nxt := (cur + delta); (if (nxt < 0) then 0 else nxt))
-
--- Taut Obligation: chan_waitq_count_after::ensures_0 [ensures] sha256=3979e9c3382633a1
-theorem taut_obl_chan_waitq_count_after_ensures_0 (cur : Int) (delta : Int) (h_ref_cur : ((0 ≤ cur) ∧ (cur ≤ 1048576))) (h_ref_delta : (((-1) ≤ delta) ∧ (delta ≤ 1))) : (let result := (chan_waitq_count_after cur delta); ((0 ≤ result) ∧ (result ≤ 1048577))) := by
-  dsimp only [chan_waitq_count_after]
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, and_true, true_and] at *
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
