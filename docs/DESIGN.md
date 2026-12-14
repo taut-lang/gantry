@@ -53,7 +53,7 @@ It is built around four non-negotiable engineering axioms:
 
 | Package | Files | Responsibilities |
 |---|---|---|
-| `toolchain/` | `langver.taut`, `gomod.taut`, `buildtags.taut`, `fetcher.taut` | Go 1.24–1.28 policy gate, `go.mod` parser, `//go:build` evaluator, `~/.gantry/toolchains/go<ver>/src` resolver & `std.os.http` downloader |
+| `toolchain/` | `langver.taut`, `gomod.taut`, `buildtags.taut`, `fetcher.taut` | Go 1.24–1.28 policy gate, `go.mod` parser, `//go:build` evaluator, `~/.gantry/toolchains/go<ver>/src` resolver & `std.net.http` downloader |
 | `layout/` | `layout.taut`, `cabi.taut` | Formally verified `TypeLayout`, `align_up`, `pack_bits[UInt32]` RTTI headers, `structs.HostLayout`, AAPCS64/SysV/Win64/Win32 `stdcall`/Wasm32 C-ABI classification & C variadic promotion |
 | `front/` | `tokens.taut`, `directives.taut`, `lexer.taut`, `ast.taut`, `parser.taut`, `parser_stmt_expr.taut`, `checker.taut`, `checker_body.taut` | Comptime keyword/precedence/builtin tables, Go 1.24–1.28 scanner & parser, standard Go directives, type checking, closure capture analysis, `CFunc`/`StdcallFunc` enforcement |
 | `mir/` | `mir.taut`, `builder.taut`, `builder_stmt.taut`, `builder_expr.taut`, `builder_call.taut`, `passes.taut`, `cert.taut` | Comptime Go-MIR opcode descriptor table, SSA lowering (generics, closures, interfaces, OpenDefer, SJLJ panic/recover, `C.*`/`stdcall.` externs/exports/trampolines), independent `@verify.checkfree` certificate auditor |
