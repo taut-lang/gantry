@@ -1,0 +1,481 @@
+// mir/builder_closures.taut — Go Closure Literals (`func(...) { ... }`) & Promoted Field Addressing
+//
+// Sibling file of `mir/builder_ext.taut` (D-26 package `mir`).
+
+import std.collections
+import std.text
+import layout
+import front
+import front.{ExprKind, StmtKind, TokKind}
+
+impl MirBuilder {
+    // =========================================================================
+    // 7. Closure Literal (`func(...) { ... }`) Lowering (incl. Generic-Fn Captures!)
+    // =========================================================================
+    pub pure fn lower_func_lit(inout self, eid front.ExprId, e front.ExprNode) Result[(MirVReg, front.GoTypeId), Text] {
+        var is_dyn_generic = false
+        var synth_name = ""
+        var captures List[Text] = []
+        match self.prog.find_closure(eid) {
+            Some(c) => {
+                synth_name = c.synth_name
+                captures = c.captures
+            }
+            None => {
+                // Inside a monomorphized generic function (e.g. `maps.Keys`, `maps.Values`, `slices.All`):
+                // snapshot all currently live outer locals (excluding closure params) onto heap cells!
+                is_dyn_generic = true
+                synth_name = f"__gantry_clos_dyn_{self.fresh_id()}"
+                var param_names = collections.Set[Text].new()
+                var pni = 0
+                while pni < len(e.params) {
+                    if !e.params[pni].name.is_empty() {
+                        param_names.insert(e.params[pni].name)
+                    }
+                    pni += 1
+                }
+                let outer_keys = self.locals.keys()
+                var oki = 0
+                while oki < len(outer_keys) {
+                    let ok = outer_keys[oki]
+                    if !param_names.contains(ok) {
+                        captures.push(ok)
+                    }
+                    oki += 1
+                }
+            }
+        }
+
+        // Build closure environment `{ptr_to_cell_0, ptr_to_cell_1, ...}` on heap
+        let n_cap = len(captures)
+        var cap_tys List[front.GoTypeId] = []
+        let env_ptr = if n_cap > 0 {
+            let ep = if self.stack_alloc_clos {
+                self.emit_alloca(n_cap * 8, 8)
+            } else {
+                self.emit_heap_alloc(n_cap * 8)
+            }
+            var ci = 0
+            while ci < n_cap {
+                let cname = captures[ci]
+                match self.locals.get(cname) {
+                    Some(lv) => {
+                        let cell_ptr = if !self.stack_alloc_clos && is_dyn_generic && !lv.is_boxed {
+                            // Heap-copy unboxed stack slot so returned closures (e.g. `maps.Keys`) stay valid!
+                            let csz = type_byte_size(self.prog, lv.sem_ty)
+                            let hc = self.emit_heap_alloc(csz)
+                            if is_agg_type(self.prog, lv.sem_ty) {
+                                self.emit_copy_agg(hc, lv.slot_val, csz)
+                            } else {
+                                let w = scalar_mem_width(self.prog, lv.sem_ty)
+                                let sv = self.emit_load_w(lv.slot_val, w, scalar_is_signed(self.prog, lv.sem_ty))
+                                self.emit_store_w(hc, sv, w)
+                            }
+                            hc
+                        } else {
+                            lv.slot_val
+                        }
+                        self.emit_store_w(self.emit_ptr_add_imm(ep, ci * 8), cell_ptr, 8)
+                        cap_tys.push(lv.sem_ty)
+                    }
+                    None => {
+                        let z = self.emit_const(0)
+                        self.emit_store_w(self.emit_ptr_add_imm(ep, ci * 8), z, 8)
+                        cap_tys.push(front.TY_INT)
+                    }
+                }
+                ci += 1
+            }
+            ep
+        } else {
+            self.emit_const(0)
+        }
+
+        // Synthesize closure body function `(env_ptr, params...) -> result`!
+        let saved_fn = self.cur_fn
+        let saved_goto = self.goto_bbs
+        self.goto_bbs = collections.Map[Text, MirBlockId].new()
+        let saved_bb = self.cur_bb
+        let saved_locals = self.locals
+        let saved_uc = self.local_untyped_consts
+        let saved_loops = self.loop_stack
+        let saved_ld = self.loop_depth
+        let saved_rslots = self.ret_slots
+        let saved_rtys = self.ret_tys
+        let saved_hd = self.has_defers
+        let saved_ep = self.epilogue_bb
+        let saved_dm = self.defer_mask_slot
+        let saved_dmk = self.defer_mark_val
+        let saved_od = self.open_defers
+        let saved_hld = self.has_loop_defer
+        let saved_dnc = self.defer_needs_catch
+        let saved_sac = self.stack_alloc_clos
+        let saved_jb = self.jmp_buf_slot
+        let saved_unw = self.is_unwind_slot
+        let saved_fd = self.cur_frame_depth_val
+
+        let pcnt = len(e.params)
+        let nres = len(e.results)
+        let rw = if nres > 0 { 8 } else { 0 }
+        var cf = MirFunc.new(synth_name, layout.CallConv.Go, 1 + pcnt, rw)
+        let entry_bb = cf.add_block("entry")
+        self.cur_fn = cf
+        self.cur_bb = entry_bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.local_untyped_consts = collections.Set[Text].new()
+        self.loop_stack = []
+        self.loop_depth = 0
+        let saved_ivb = self.loop_iv_bounds
+        self.loop_iv_bounds = collections.Map[Text, (Int, Int)].new()
+        self.ret_slots = []
+        self.ret_tys = []
+        let body_has_defer = self.stmt_has_defer(e.body_stmt)
+        self.has_defers = body_has_defer
+        self.epilogue_bb = BNONE
+        let saved_scope_depth = self.cur_scope_depth
+        let saved_esc = self.fn_escaping_locals
+        let saved_esc_ind = self.fn_indirect_esc_locals
+        let saved_caps = self.fn_closure_caps
+        let saved_gcf = self.gc_frame_slot
+        let saved_gci = self.gc_frame_next_idx
+        let saved_gcs = self.gc_scope_slots
+        let child_go_name = self.next_closure_go_name()
+        let saved_pfid = self.prof.cur_func_id
+        let saved_pfn = self.prof.cur_go_fn_name
+        let saved_pcidx = self.prof.cur_clos_idx
+        self.cur_scope_depth = ScopeId.from(0)
+        let (esc_dir, esc_ind, esc_caps) = self.collect_escaping_locals(e.body_stmt)
+        self.fn_escaping_locals = esc_dir
+        self.fn_indirect_esc_locals = esc_ind
+        self.fn_closure_caps = esc_caps
+        self.gc_frame_slot = VNONE
+        self.gc_frame_next_idx = 0
+        self.gc_scope_slots = []
+        if self.closure_needs_gc_frame(e, n_cap) {
+            self.setup_gc_frame_prologue()
+        }
+        self.open_defers = []
+        self.has_loop_defer = false
+        self.jmp_buf_slot = VNONE
+        self.is_unwind_slot = VNONE
+
+        // Param 0: `env_ptr` -> root in shadow frame and unpack captured outer variable cell pointers!
+        let env_param = self.emit(make_inst(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        if n_cap > 0 {
+            self.register_gc_root_slot(env_param, front.TY_UNSAFE_PTR, true, ScopeId.from(0))
+        }
+        var ci = 0
+        while ci < n_cap {
+            let cell_ptr = self.emit_load_w(self.emit_ptr_add_imm(env_param, ci * 8), 8, 0)
+            self.locals.set(captures[ci], LocalVar {
+                    name = captures[ci],
+                    slot_val = cell_ptr,
+                    sem_ty = cap_tys[ci],
+                    is_boxed = true,
+                    scope_depth = ScopeId.from(0),
+            })
+            ci += 1
+        }
+        // User parameters 1..=pcnt
+        var ptys List[front.GoTypeId] = []
+        var is_var = false
+        var pi = 0
+        while pi < pcnt {
+            let p = e.params[pi]
+            if p.type_id.is_valid() && p.type_id.idx() < len(self.prog.file.types)
+                && self.prog.file.types[p.type_id].kind == front.TypeNodeKind.Ellipsis
+            {
+                is_var = true
+            }
+            let pt = self.resolve_ast_type(p.type_id)
+            ptys.push(pt)
+            let pv = self.emit(make_inst(MirOp.Param, VNONE, VNONE, 8, pi + 1, ""))
+            if !p.name.is_empty() && p.name != "_" {
+                self.bind_param_var(p.name, pt, pv)
+            }
+            pi += 1
+        }
+        var rtys List[front.GoTypeId] = []
+        var ri = 0
+        while ri < nres {
+            let r = e.results[ri]
+            let rt = self.resolve_ast_type(r.type_id)
+            rtys.push(rt)
+            let rsz = type_byte_size(self.prog, rt)
+            let r_is_box = !r.name.is_empty() && self.should_box_local(r.name, rt)
+            let rslot = if r_is_box {
+                self.emit_heap_alloc(rsz)
+            } else {
+                let s = self.emit_alloca(rsz, 8)
+                self.emit_zero_slot(s, rsz)
+                s
+            }
+            self.ret_slots.push(rslot)
+            self.ret_tys.push(rt)
+            self.register_gc_root_slot(rslot, rt, r_is_box, ScopeId.from(1))
+            if !r.name.is_empty() && r.name != "_" {
+                self.locals.set(r.name, LocalVar { name = r.name, slot_val = rslot, sem_ty = rt, is_boxed = r_is_box, scope_depth = ScopeId.from(1) })
+            }
+            ri += 1
+        }
+
+        self.emit_call_enter_if_needed()
+        self.enter_go_func_prof(synth_name, child_go_name, e.line)
+        if body_has_defer {
+            self.setup_defer_prologue(e.body_stmt)
+        }
+        self.lower_stmt(e.body_stmt)?
+        if !self.cur_fn.block_has_terminator(self.cur_bb) {
+            if self.has_defers {
+                discard self.emit(make_jump(self.epilogue_bb))
+            } else {
+                self.emit_raw_return()
+            }
+        }
+        if self.has_defers {
+            self.emit_defer_epilogue()?
+        }
+        self.record_ksm0_func_safepoint()
+        self.pending_funcs.push(self.cur_fn)
+        self.cur_scope_depth = saved_scope_depth
+        self.fn_escaping_locals = saved_esc
+        self.fn_indirect_esc_locals = saved_esc_ind
+        self.fn_closure_caps = saved_caps
+        self.prof.cur_func_id = saved_pfid
+        self.prof.cur_go_fn_name = saved_pfn
+        self.prof.cur_clos_idx = saved_pcidx
+
+        // Restore caller builder context
+        self.cur_fn = saved_fn
+        self.goto_bbs = saved_goto
+        self.cur_bb = saved_bb
+        self.locals = saved_locals
+        self.local_untyped_consts = saved_uc
+        self.loop_stack = saved_loops
+        self.loop_depth = saved_ld
+        self.loop_iv_bounds = saved_ivb
+        self.ret_slots = saved_rslots
+        self.ret_tys = saved_rtys
+        self.has_defers = saved_hd
+        self.epilogue_bb = saved_ep
+        self.defer_mask_slot = saved_dm
+        self.defer_mark_val = saved_dmk
+        self.open_defers = saved_od
+        self.has_loop_defer = saved_hld
+        self.defer_needs_catch = saved_dnc
+        self.stack_alloc_clos = saved_sac
+        self.jmp_buf_slot = saved_jb
+        self.is_unwind_slot = saved_unw
+        self.cur_frame_depth_val = saved_fd
+        self.gc_frame_slot = saved_gcf
+        self.gc_frame_next_idx = saved_gci
+        self.gc_scope_slots = saved_gcs
+
+        // Construct 2-word closure value `{code_ptr, env_ptr}` (zero-alloc static box when `n_cap == 0`!)
+        let clos_slot = if n_cap == 0 {
+            self.emit_static_zero_env_closure(synth_name)
+        } else {
+            let code_ptr = self.emit(make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, synth_name))
+            let cs = self.emit_alloca(16, 8)
+            self.emit_store_w(cs, code_ptr, 8)
+            self.emit_store_w(self.emit_ptr_add_imm(cs, 8), env_ptr, 8)
+            cs
+        }
+
+        let fty_id = self.prog.intern_func_type(ptys, rtys, layout.CallConv.Go, is_var)
+        Ok((clos_slot, fty_id))
+    }
+
+    /// Resolves field address on a struct (or `*Struct`) including value-embedded AND
+    /// pointer-embedded (`*Embedded`) field promotion (emitting pointer loads as needed!).
+    pub pure fn lower_field_addr(
+        inout self,
+        base_ptr MirVReg,
+        base_ty front.GoTypeId,
+        field_name Text,
+        depth Int
+    ) Option[(MirVReg, front.GoTypeId)] {
+        if depth > 8 || base_ty.is_none() || base_ty.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        let bst = self.prog.sem_types[base_ty]
+        let st_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty.is_valid() { bst.elem_ty } else { base_ty }
+        if st_ty.is_none() || st_ty.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        let st = self.prog.sem_types[st_ty]
+        if st.kind != layout.GoKind.Struct {
+            return None
+        }
+        // 1. Direct fields take precedence over embedded fields
+        var i = 0
+        while i < len(st.fields) {
+            if st.fields[i].name == field_name {
+                if bst.kind == layout.GoKind.Pointer {
+                    self.emit_nil_panic_guard(base_ptr, "runtime error: invalid memory address or nil pointer dereference")
+                }
+                return Some((self.emit_ptr_add_imm(base_ptr, st.fields[i].offset.raw()), st.fields[i].type_id))
+            }
+            i += 1
+        }
+        // 2. Embedded struct fields (both value embeds `Base` and pointer embeds `*Meta`!)
+        i = 0
+        while i < len(st.fields) {
+            let f = st.fields[i]
+            if f.embedded && f.type_id.is_valid() && f.type_id.idx() < len(self.prog.sem_types) {
+                let fst = self.prog.sem_types[f.type_id]
+                if bst.kind == layout.GoKind.Pointer && self.has_promoted_field(f.type_id, field_name, depth + 1) {
+                    self.emit_nil_panic_guard(base_ptr, "runtime error: invalid memory address or nil pointer dereference")
+                }
+                let fptr = self.emit_ptr_add_imm(base_ptr, f.offset.raw())
+                if fst.kind == layout.GoKind.Pointer && fst.elem_ty.is_valid() {
+                    if self.has_promoted_field(fst.elem_ty, field_name, depth + 1) {
+                        let loaded = self.emit_load_w(fptr, 8, 0)
+                        return self.lower_field_addr(loaded, fst.elem_ty, field_name, depth + 1)
+                    }
+                } else {
+                    match self.lower_field_addr(fptr, f.type_id, field_name, depth + 1) {
+                        Some(res) => { return Some(res) }
+                        None => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        None
+    }
+
+    pure fn has_promoted_field(self, tid front.GoTypeId, field_name Text, depth Int) Bool {
+        if depth > 8 || tid.is_none() || tid.idx() >= len(self.prog.sem_types) { return false }
+        let st = self.prog.sem_types[tid]
+        let s_tid = if st.kind == layout.GoKind.Pointer && st.elem_ty.is_valid() { st.elem_ty } else { tid }
+        let sst = self.prog.sem_types[s_tid]
+        if sst.kind != layout.GoKind.Struct { return false }
+        var i = 0
+        while i < len(sst.fields) {
+            if sst.fields[i].name == field_name { return true }
+            i += 1
+        }
+        i = 0
+        while i < len(sst.fields) {
+            let f = sst.fields[i]
+            if f.embedded && self.has_promoted_field(f.type_id, field_name, depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    /// Maps a scalar/pointer Go semantic type to Kova KIR / `p9ir` width code:
+    /// `1 = i8`, `2 = i16`, `4 = i32`, `8 = i64`, `9 = ptr<as0>`.
+    pure fn p9_scalar_kir_w(self, tid front.GoTypeId) Int {
+        if tid.is_none() || tid.idx() >= len(self.prog.sem_types) { return 8 }
+        match self.prog.sem_types[tid].kind {
+            layout.GoKind.Bool | layout.GoKind.Int8 | layout.GoKind.Uint8 => 1
+            layout.GoKind.Int16 | layout.GoKind.Uint16 => 2
+            layout.GoKind.Int32 | layout.GoKind.Uint32 => 4
+            layout.GoKind.Pointer | layout.GoKind.UnsafePointer => 9
+            _ => 8
+        }
+    }
+
+    /// Emits a Go-ABI -> Plan 9 `p9ir` bridge wrapper for a bodyless Go declaration backed by
+    /// `TEXT ·Sym(SB)` or `TEXT ·Sym<ABIInternal>(SB)` in the package's `.s` files.
+    pure fn build_p9_asm_bridge(
+        inout self,
+        fn_sym Text,
+        fd front.FuncDeclItem,
+        asm_info front.AsmSymbolInfo
+    ) MirFunc {
+        let n_params = len(fd.params)
+        let n_res = len(fd.results)
+        let go_rw = if n_res > 0 { 8 } else { 0 }
+        var mf = MirFunc.new(fn_sym, layout.CallConv.Go, n_params, go_rw)
+        let bb = mf.add_block("entry")
+
+        var call_args List[MirVReg] = []
+        var call_w List[Int] = []
+        var pi = 0
+        while pi < n_params {
+            let pv = mf.emit(bb, make_inst(MirOp.Param, VNONE, VNONE, 8, pi, ""))
+            let pt = self.resolve_ast_type(fd.params[pi].type_id)
+            let pkind = if pt.is_valid() && pt.idx() < len(self.prog.sem_types) {
+                self.prog.sem_types[pt].kind
+            } else {
+                layout.GoKind.Int64
+            }
+            if pkind == layout.GoKind.Slice {
+                // Go `[]T` header `{ptr, len, cap}` -> 3 words `(ptr<as0>, i64, i64)`
+                let dptr = mf.emit(bb, make_inst(MirOp.Load, pv, VNONE, 8, 0, ""))
+                let p8 = mf.emit(bb, make_inst(MirOp.PtrAddImm, pv, VNONE, 0, 8, ""))
+                let slen = mf.emit(bb, make_inst(MirOp.Load, p8, VNONE, 8, 0, ""))
+                let p16 = mf.emit(bb, make_inst(MirOp.PtrAddImm, pv, VNONE, 0, 16, ""))
+                let scap = mf.emit(bb, make_inst(MirOp.Load, p16, VNONE, 8, 0, ""))
+                call_args.push(dptr)
+                call_w.push(9)
+                call_args.push(slen)
+                call_w.push(8)
+                call_args.push(scap)
+                call_w.push(8)
+            } else if pkind == layout.GoKind.String {
+                // Go `string` header `{ptr, len}` -> 2 words `(ptr<as0>, i64)`
+                let dptr = mf.emit(bb, make_inst(MirOp.Load, pv, VNONE, 8, 0, ""))
+                let p8 = mf.emit(bb, make_inst(MirOp.PtrAddImm, pv, VNONE, 0, 8, ""))
+                let slen = mf.emit(bb, make_inst(MirOp.Load, p8, VNONE, 8, 0, ""))
+                call_args.push(dptr)
+                call_w.push(9)
+                call_args.push(slen)
+                call_w.push(8)
+            } else {
+                call_args.push(pv)
+                call_w.push(self.p9_scalar_kir_w(pt))
+            }
+            pi += 1
+        }
+
+        var ret_w_list List[Int] = []
+        var call_rw = 0
+        var extern_rw = 0
+        if n_res > 0 {
+            let rt = self.resolve_ast_type(fd.results[0].type_id)
+            let rw = self.p9_scalar_kir_w(rt)
+            ret_w_list.push(rw)
+            extern_rw = rw
+            if rw == 4 && scalar_is_signed(self.prog, rt) == 0 {
+                call_rw = 14 // unsigned u32 zero-extension
+            } else {
+                call_rw = rw
+            }
+        }
+
+        self.mod.asm_bridges.push(MirAsmBridge {
+                go_sym = fn_sym,
+                p9_sym = asm_info.p9_sym,
+                p9_prefix = asm_info.p9_prefix,
+                bare_name = asm_info.bare_name,
+                is_abi_internal = asm_info.is_abi_internal,
+                param_kir_w = call_w,
+                ret_kir_w = ret_w_list,
+        })
+        self.mod.ensure_extern(MirExternFn {
+                name = asm_info.p9_sym,
+                cc = layout.CallConv.C,
+                param_w = call_w,
+                ret_w = extern_rw,
+                ret_twice = false,
+                fixed_param_count = -1,
+        })
+
+        var ci = make_inst(MirOp.Call, VNONE, VNONE, call_rw, 0, asm_info.p9_sym)
+        ci.args = call_args
+        ci.arg_w = call_w
+        let rval = mf.emit(bb, ci)
+        if go_rw > 0 {
+            discard mf.emit(bb, make_inst(MirOp.Ret, rval, VNONE, 8, 0, ""))
+        } else {
+            discard mf.emit(bb, make_inst(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+        }
+        mf
+    }
+}
