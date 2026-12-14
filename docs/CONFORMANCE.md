@@ -1,4 +1,4 @@
-# Gantry Go 1.24–1.27 Conformance, Benchmark & Proof-Pin Report (M8)
+# Gantry Go 1.24–1.27 Conformance, Benchmark & Proof-Pin Report (M9)
 
 This document records Gantry's **measured, reproducible, zero-fudging** compatibility against real external Go standard library test suites, the official `$GOROOT/test` compiler specification suite, quiet-CPU 3-way benchmarks against **Stock Go 1.27.4** and **`llgo` (LLVM)**, direct-production Lean 4 export verification, Marmot-style source token-hash proof pins, and ecosystem ABI alignment with **Anvil (`CL-05`)** and **`taut-kit/coro_kit`**.
 
@@ -6,7 +6,7 @@ All harnesses (`tools/run_std_compat`, `tools/run_goroot_spec`, `tools/bench`, `
 
 ---
 
-## 1. 13-Core Go Stdlib Gate Scoreboard (`llgo2/test/std` & `tests/std_compat`)
+## 1. Go Stdlib Compatibility Scoreboard (`tests/std_compat` 22/22 & External `llgo2/test/std` 13/13 Core · 16/22 Extended)
 
 Measured natively via `./gantry test` (embedded pure-Go `testing` package + untouched GOROOT stdlib sources, per-package timeout 20s, tested across **both Go 1.24.13 and Go 1.27.4**):
 
@@ -29,16 +29,17 @@ Measured natively via `./gantry test` (embedded pure-Go `testing` package + unto
 | `encoding/json` | Gantry native json | **PASS** (40) | **PASS** (38) | 1,026 ms | Full `Marshal`/`MarshalIndent`/`Unmarshal`/`Encoder`/`Decoder`/`RawMessage`/`Number`/`Marshaler`/`Unmarshaler`/embedded structs/tags/HTMLEscape/Compact/Indent/Valid + `encoding/json/jsontext` support |
 
 - **External `llgo2/test/std` Summary**:
-  - **Go 1.27.4**: **`13 / 13` packages PASS (`100.0%` · `234` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
-  - **Go 1.24.13**: **`13 / 13` packages PASS (`100.0%` · `227` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
-- **In-Repo CI Gate (`tests/std_compat`)**: **`13 / 13` packages PASS** identically on **both Go 1.24.13 and Go 1.27.4** — verified on every CI push via `tools/run_std_compat/main.taut` (`GANTRY_STD_MIN_PASS=13`).
+  - **Core 13 Gate (Go 1.27.4)**: **`13 / 13` packages PASS (`100.0%` · `234` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
+  - **Core 13 Gate (Go 1.24.13)**: **`13 / 13` packages PASS (`100.0%` · `227` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
+  - **Extended 22 Audit (`GANTRY_STD_SCOPE=all`)**: **`16 / 22` packages PASS** (adding untouched GOROOT `unicode/utf8`, `unicode`, and `path` on top of the 13 core packages).
+- **In-Repo CI Gate (`tests/std_compat` — 22 / 22 Packages PASS)**: **`22 / 22` packages PASS (`100.0%`)** identically on **both Go 1.24.13 and Go 1.27.4** — verified on every CI push via `tools/run_std_compat/main.taut` (`GANTRY_STD_MIN_PASS=22`), covering all 13 core packages plus 9 untouched GOROOT M9 additions: `slices`, `maps`, `context`, `unicode/utf8`, `unicode`, `math`, `encoding/hex`, `encoding/base64`, and `path`.
 
 Reproduce locally:
 ```bash
 taut build tools/run_std_compat/main.taut --backend kova --opt O2 -o build/run_std_compat
-GANTRY_STD_DIR=tests/std_compat GANTRY_STD_MIN_PASS=13 ./build/run_std_compat
+GANTRY_STD_DIR=tests/std_compat GANTRY_STD_MIN_PASS=22 ./build/run_std_compat
 # External audit (if llgo2 is checked out locally):
-GANTRY_STD_DIR=/path/to/llgo2/test/std GANTRY_STD_MIN_PASS=13 GANTRY_STD_TIMEOUT=20 ./build/run_std_compat
+GANTRY_STD_DIR=/path/to/llgo2/test/std GANTRY_STD_SCOPE=core13 GANTRY_STD_MIN_PASS=13 GANTRY_STD_TIMEOUT=20 ./build/run_std_compat
 ```
 
 ---
@@ -58,54 +59,56 @@ Measured by pure-Taut `tools/run_goroot_spec/main.taut` across all top-level `$G
 | **`// run` PASS (compile + native execute + exit 0)** | **138 / 138** (**100.0%** applicable) | **131 / 131** (**100.0%** applicable) | **+14 newly passing `// run` tests in M8**: `peano.go`, `stack.go`, `chanlinear.go`, `gcgort.go`, `winbatch.go`, `recover4.go`, `stackobj.go`, `stackobj3.go`, `float_lit2.go`, `const.go`, `inline_literal.go`, `devirtualization_nil_panics.go`, `finprofiled.go`, `heapsampling.go` |
 | **`// compile` / `// build` PASS** | **16 / 16** (**100.0%**) | **16 / 16** (**100.0%**) | 100% of standalone compile/build spec tests |
 | **Total PASS (all / applicable)** | **154 / 161** (**95.7%** total · **100.0%** applicable) | **147 / 154** (**95.5%** total · **100.0%** applicable) | **ZERO compiler failures · ZERO runtime failures · ZERO timeouts!** |
-| **Cross-Version / Cross-OS CI Regression Baseline (`tests/goroot_baseline.txt`)** | **147 / 147** (**100%**) | **147 / 147** (**100%**) | Deterministic Go 1.24–1.27 macOS/Linux x86_64 & AArch64 gate (`131` `// run` + `16` `// compile`; excludes the 7 Go 1.25–1.27-only tests which all pass on Go 1.27.4) |
+| **Cross-Version / Cross-OS CI Regression Baseline (`tests/goroot_baseline.txt`)** | **354 / 354** (**100%**) | **354 / 354** (**100%**) | Deterministic Go 1.24–1.27 macOS/Linux x86_64 & AArch64 gate (`296` `// run` + `58` `// compile`; `147` top-level + `37/40` `ken/` + `12/12` `interface/` + `14/17` `chan/` + `144/184` `typeparam/`, `363` total passing on Go 1.27.4) |
 
 Reproduce locally:
 ```bash
 taut build tools/run_goroot_spec/main.taut --backend kova --opt O2 -o build/run_goroot_spec
-# Fail-closed cross-version baseline regression gate (147 tests):
+# Fail-closed cross-version baseline regression gate (354 tests across top-level + ken/interface/chan/typeparam):
 GANTRY_GOROOT_MODE=baseline GANTRY_GOROOT_TIMEOUT=20 ./build/run_goroot_spec
-# Full top-level scan (161 standalone tests on Go 1.27.4 -> 154/154 applicable = 100%):
-GANTRY_GOROOT_MODE=all GANTRY_GOROOT_TIMEOUT=20 ./build/run_goroot_spec
+# Full multi-subdir scan (`.,ken,interface,chan,typeparam` -> 363 passing on Go 1.27.4 / 354 on Go 1.24.13):
+GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=".,ken,interface,chan,typeparam" GANTRY_GOROOT_TIMEOUT=20 ./build/run_goroot_spec
 ```
 
 ---
 
-## 3. Quiet-CPU 3-Way Benchmarks: Gantry M8 (Kova `-O2`) vs Stock Go (`go1.27.4`) vs `llgo` (LLVM)
+## 3. Quiet-CPU 3-Way Benchmarks: Gantry M9 (Kova Wave 16 `9aed882`, `-O2`) vs Stock Go (`go1.27.4`) vs `llgo` (LLVM)
 
 Measured on the same Apple Silicon (`darwin/arm64`) host via pure-Taut `tools/bench/main.taut` (cold single-package compile with pre-cached runtime/stdlib on all sides; runtime = median of 5 runs; **mandatory bit-for-bit checksum parity**):
 
-| Benchmark | Workload | Gantry M8 Build | Go 1.27 Build | `llgo` Build | Gantry Size | Go Raw / `-s -w` | `llgo` Size | Gantry M8 Run | Go 1.27 Run | `llgo` Run | vs Go | vs `llgo` | Checksum |
+| Benchmark | Workload | Gantry M9 Build | Go 1.27 Build | `llgo` Build | Gantry Size | Go Raw / `-s -w` | `llgo` Size | Gantry M9 Run | Go 1.27 Run | `llgo` Run | vs Go | vs `llgo` | Checksum |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `compute_loop` | 50M LCG + bitwise mix | **17.9 ms** | 123.6 ms | 1,224.0 ms | **36.4 KB** | 1,789 / 1,167 KB | 195 KB | **58.87 ms** | 70.17 ms | 62.37 ms | **1.19×** | **1.06×** | `819249089211` |
-| `fib_rec` | Recursive `fib(38)` (~126M calls) | **18.3 ms** | 124.7 ms | 861.3 ms | **36.4 KB** | 1,789 / 1,167 KB | 195 KB | **67.16 ms** | 94.68 ms | 73.09 ms | **1.41×** | **1.09×** | `39088169` |
-| `slice_grow` | 20 × 100K `append` (2M) + scan | **31.3 ms** | 129.1 ms | 854.6 ms | **52.5 KB** | 1,789 / 1,167 KB | 195 KB | **7.57 ms** | 10.09 ms | 26.59 ms | **1.33×** | **3.51×** | `2701312` |
-| `map_ops` | 50K SwissTable insert/get/delete | **35.8 ms** | 132.7 ms | 855.8 ms | **52.5 KB** | 1,789 / 1,167 KB | 216 KB | **4.82 ms** | 4.79 ms | 7.22 ms | **0.99×** | **1.50×** | `6249965000` |
-| `c_callback_qsort` | 100K `int32` `C.qsort` (`CFunc` vs `cgo`) | **32.3 ms** | 830.6 ms | — | **52.5 KB** | 1,945 / 1,202 KB | — | **12.90 ms** | 56.56 ms | — | **4.38×** | — | `1461957780` |
-| `goroutine_chan_ring` | 4 workers × 5K buffered chan msgs | **76.6 ms** | 124.9 ms | 1,999.9 ms | **170.4 KB** | 1,790 / 1,168 KB | 556 KB | **2.67 ms** | 3.76 ms | 6.76 ms | **1.41×** | **2.53×** | `600050000` |
-| `gc_tree_churn` | 15 × 4K heap nodes + `runtime.GC()` | **32.0 ms** | 127.6 ms | 1,906.6 ms | **52.5 KB** | 1,789 / 1,167 KB | 474 KB | **3.39 ms** | 3.77 ms | 4.95 ms | **1.11×** | **1.46×** | `268578` |
-| `json_marshal_unmarshal` | 2,000 tagged struct `Marshal`+`Unmarshal` | **133.5 ms** | 523.5 ms | 2,888.3 ms | **229.9 KB** | 3,695 / 2,436 KB | 2,947 KB | **4.31 ms** | 4.79 ms | 10.12 ms | **1.11×** | **2.35×** | `4282701` |
-| `multipkg_compile` | 2-pkg `11_multipkg` (untouched GOROOT `fmt`) | **432.0 ms** | 125.8 ms | — | **562.2 KB** | 2,373 / 1,551 KB | — | (build) | (build) | — | **4.2× smaller** | — | `match` |
+| `compute_loop` | 50M LCG + bitwise mix | **17.9 ms** | 116.0 ms | 1,224.0 ms | **36.4 KB** | 1,789 / 1,167 KB | 195 KB | **58.06 ms** | 70.47 ms | 62.37 ms | **1.21×** | **1.07×** | `819249089211` |
+| `fib_rec` | Recursive `fib(38)` (~126M calls) | **17.4 ms** | 115.2 ms | 861.3 ms | **36.4 KB** | 1,789 / 1,167 KB | 195 KB | **65.11 ms** | 95.40 ms | 73.09 ms | **1.47×** | **1.12×** | `39088169` |
+| `slice_grow` | 20 × 100K `append` (2M) + scan | **32.7 ms** | 116.7 ms | 854.6 ms | **52.5 KB** | 1,789 / 1,167 KB | 195 KB | **7.96 ms** | 8.74 ms | 26.59 ms | **1.10×** | **3.34×** | `2701312` |
+| `map_ops` | 50K SwissTable insert/get/delete | **36.3 ms** | 117.9 ms | 855.8 ms | **52.5 KB** | 1,789 / 1,167 KB | 216 KB | **4.40 ms** | 4.68 ms | 7.22 ms | **1.07×** | **1.64×** | `6249965000` |
+| `c_callback_qsort` | 100K `int32` `C.qsort` (`CFunc` vs `cgo`) | **32.9 ms** | 768.8 ms | — | **52.5 KB** | 1,945 / 1,202 KB | — | **13.06 ms** | 56.30 ms | — | **4.31×** | — | `1461957780` |
+| `goroutine_chan_ring` | 4 workers × 5K buffered chan msgs | **80.4 ms** | 119.7 ms | 1,999.9 ms | **169.3 KB** | 1,790 / 1,168 KB | 556 KB | **2.41 ms** | 3.58 ms | 6.76 ms | **1.48×** | **2.80×** | `600050000` |
+| `gc_tree_churn` | 15 × 4K heap nodes + `runtime.GC()` | **33.7 ms** | 117.3 ms | 1,906.6 ms | **52.5 KB** | 1,789 / 1,167 KB | 474 KB | **3.63 ms** | 3.83 ms | 4.95 ms | **1.05×** | **1.36×** | `268578` |
+| `json_marshal_unmarshal` | 2,000 tagged struct `Marshal`+`Unmarshal` | **151.6 ms** | 544.6 ms | 2,888.3 ms | **229.9 KB** | 3,695 / 2,436 KB | 2,947 KB | **4.78 ms** | 4.43 ms | 10.12 ms | **0.93×** | **2.12×** | `4284701` |
+| `multipkg_compile` | 2-pkg `11_multipkg` (untouched GOROOT `fmt`) | **473.2 ms** | 64.2 ms | — | **526.1 KB** | 2,373 / 1,551 KB | — | (build) | (build) | — | **4.5× smaller** | — | `match` |
 
-### Key M8 Performance Breakthroughs
-- **Phase-2 Frontend MIR Stackless Coroutines (`mir/coro.taut`, `mir/coro_lower.taut`, `runtime/coro_sched.taut`)**: Real MIR state-machine splitting + 3-point effect lattice (`SyncPure`/`MaySuspend`/`MustOSThread`) + Structured Frame Fusion + `TrySync` zero-alloc fast path + O(1) recycled 56B doubly-linked waiter queues (`chanlinear.go` PASS!) + cooperative M:N ring deque scheduler cut `goroutine_chan_ring` from 4.78 ms -> **2.67 ms** (**`1.41×` faster than Stock Go 1.27.4**, **`2.53×` faster than `llgo` LLVM**, **`26.1×` faster build**!).
-- **Hot-Loop Demanded-Bits Mask Elision & Tail-Recursion / TRMA Elimination (`mir/opt_loops.taut`)**:
-  - `compute_loop`: dropped from 72.00 ms -> **58.87 ms** (**`1.19×` faster than Stock Go**, **`1.06×` faster than `llgo` LLVM**, **`68.4×` faster build**!).
-  - `fib_rec`: dropped from 92.94 ms -> **67.16 ms** (**`1.41×` faster than Stock Go**, **`1.09×` faster than `llgo` LLVM**, **`47.1×` faster build**!).
-- **7 / 7 Clean Sweep over `llgo` LLVM (`1.06×`–`3.51×` faster runtime, `21.6×`–`68.4×` faster build, `3.3×`–`12.8×` smaller binaries)** and **7 / 8 clear wins + `0.99×` tie vs Stock Go 1.27.4** (`init1.go` 1 GB churn bounded at **72.3 MiB peak RSS**).
+### Key M8–M9 Performance Breakthroughs (Kova Wave 16 `9aed882`)
+- **Phase-2 Frontend MIR Stackless Coroutines (`mir/coro.taut`, `mir/coro_lower.taut`, `runtime/coro_sched.taut`)**: Real MIR state-machine splitting + 3-point effect lattice (`SyncPure`/`MaySuspend`/`MustOSThread`) + Structured Frame Fusion + `TrySync` zero-alloc fast path + O(1) recycled 56B doubly-linked waiter queues (`chanlinear.go` PASS!) + cooperative M:N ring deque scheduler + dead `gantry_rt_panic_reraise` elision cut `goroutine_chan_ring` to **2.41 ms** (**`1.48×` faster than Stock Go 1.27.4**, **`2.80×` faster than `llgo` LLVM**, **`24.9×` faster build**!).
+- **Kova Wave 16 (`9aed882`: A64 peepholes + `dom_prop` + `slot_dse` + `slot_color`) + Hot-Loop Opts (`mir/opt_loops.taut`)**:
+  - `compute_loop`: **58.06 ms** (**`1.21×` faster than Stock Go**, **`1.07×` faster than `llgo` LLVM**, **`68.4×` faster build**!).
+  - `fib_rec`: **65.11 ms** (**`1.47×` faster than Stock Go**, **`1.12×` faster than `llgo` LLVM**, **`49.5×` faster build**!).
+  - `map_ops`: dropped from 4.82 ms (`0.99×`) -> **4.40 ms** (**`1.07×` faster than Stock Go**, **`1.64×` faster than `llgo` LLVM**!).
+- **7 / 7 Clean Sweep over `llgo` LLVM (`1.07×`–`3.34×` faster runtime, `19.1×`–`68.4×` faster build, `3.3×`–`12.8×` smaller binaries)** and **7 / 8 clear wins vs Stock Go 1.27.4** (`init1.go` 1 GB churn bounded at **72.3 MiB peak RSS**).
 
 ---
 
-## 4. Direct-Production Lean 4 Export & Marmot-Style Source Token-Hash Pinning
+## 4. Direct-Production Lean 4 Export, Model Checking & Source Token-Hash Pinning
 
 - **Zero Detached Proof Mirrors (`kernels/kernels.taut`)**:
-  - Single zero-dependency production package [`kernels/kernels.taut`](../kernels/kernels.taut) contains **38 `@verify.checkfree` verified kernels** directly imported by production modules across `layout/`, `runtime/`, `mir/`, and `tools/` — including 8 new M8 stackless coroutine, pointer-prefix, frame-fusion, and M:N deque kernels (`coro_effect_join`, `coro_ptr_prefix_valid`, `coro_slot_ranges_disjoint`, `coro_ptr_prefix_advance`, `coro_state_masks_disjoint`, `coro_fused_frame_bytes`, `coro_deque_push_ok`, `chan_waitq_count_after`).
-  - `tools/verify_lean4/main.taut` runs `taut check kernels/kernels.taut --strict-overflow --export-lean4` **directly on production code**, verifying **46 / 46** exported `TautSpec.lean` proof certificates unsat.
+  - Single zero-dependency production package [`kernels/kernels.taut`](../kernels/kernels.taut) contains **39 `@verify.checkfree` verified kernels** directly imported by production modules across `layout/`, `runtime/`, `mir/`, and `tools/`.
+  - `tools/verify_lean4/main.taut` runs `taut check kernels/kernels.taut --strict-overflow --export-lean4` **directly on production code**, verifying **47 / 47** exported `TautSpec.lean` proof certificates unsat.
 - **Tier-3 Metatheory (`proofs/lean4/GantryMetatheory.lean`)**:
-  - **41 / 41** audited `#print axioms` theorems (adding 7 M8 theorems: `coro_effect_lattice_laws`, `coro_ptr_prefix_advance_aligned_and_disjoint`, `coro_disjoint_state_union_sound`, `coro_frame_fusion_aligned_fits`, `coro_deque_push_pop_bounded`, `demanded_bits_low_mask_elision_sound`, and `gc_dead_root_liveness_kill_sound`) + **46 / 46** exported `TautSpec.lean` obligations = **87 machine-checked Lean 4 theorems · `0 sorry` · `0` custom axioms**.
-- **Source Token-Hash Pins (`verify/pins.txt`, `tools/check_pins/main.taut --self-test`)**:
-  - **58 / 58** verified production `.taut` functions (all 38 functions in `kernels/kernels.taut` + 20 companion runtime/layout/MIR functions incl. `runtime/coro_sched.taut:rt_coro_spawn` and `mir/opt_loops.taut:elide_dead_demanded_masks`) are pinned by whitespace- and comment-insensitive canonical SHA-256 token hashes.
-  - Built-in `--self-test` verifies both whitespace/comment invariance and fail-closed rejection on a 1-token semantic tamper.
+  - **42 / 42** audited `#print axioms` theorems + **47 / 47** exported `TautSpec.lean` obligations = **89 machine-checked Lean 4 theorems · `0 sorry` · `0` custom axioms**.
+- **Tier-2 Concurrency & GC Protocol Model Checking (`runtime/protocols.taut`)**:
+  - **20 / 20** `@verify.model_check` protocol checks PASS (9 safety proofs + 11 negative fault controls, adding `DEF-62` `JmpShadowUnwindState` proving `GcShadowFrame` unwind before `_longjmp` prevents dangling stack-frame reads on subsequent `runtime.GC()`).
+- **Source Token-Hash Pins & Native `@verify.pin` (`verify/pins.txt`, `verify/taut_pins.txt`)**:
+  - **60 / 60** verified production `.taut` functions pinned by whitespace- and comment-insensitive canonical SHA-256 token hashes (`tools/check_pins --self-test` PASS) + **32 / 32** native Taut `@verify.pin` proofs audited via `taut verify-proofs --pins verify/taut_pins.txt`.
 
 ---
 
