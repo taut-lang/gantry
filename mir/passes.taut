@@ -19,19 +19,60 @@ pub record PassSummary {
 
 pub pure fn run_mir_passes(inout m MirModule, verify_certs Bool) Result[PassSummary, Text] {
     prune_unreachable_funcs(m)
+    let may_recover = compute_may_recover_funcs(m)
+    let may_gc = compute_may_gc_funcs(m)
     var folded = 0
     var promoted = 0
+    // Pre-inline cleanup: elide leaf call-depth & dead GC frames, promote entry/same-block
+    // locals, fold constants & constant branches, and fuse linear blocks so tiny helpers
+    // shrink dramatically before inlining!
     var fi = 0
     while fi < len(m.funcs) {
         var f = m.funcs[fi]
-        elide_dead_gc_frames(f)
+        elide_leaf_call_depth(f, may_recover)
+        elide_dead_gc_frames(f, may_gc)
         promoted += promote_entry_ssa_locals(f)
         folded += fold_constants_in_func(f)
         folded += simplify_bool_branches(f)
+        folded += merge_trivial_blocks(f)
+        m.funcs[fi] = f
+        fi += 1
+    }
+    let inlined = inline_small_funcs(m, may_gc)
+    if inlined > 0 {
+        prune_unreachable_funcs(m)
+    }
+    folded += inlined
+    // Post-inline optimization sweep: fold newly exposed constant args (e.g. `rotr32(e, 6)`),
+    // collapse folded shift-guard branches, prune dead blocks, fuse linear blocks (shrinking CFG
+    // `nb` for Kova mem2reg!), promote newly single-store/same-block slots, eliminate demanded masks,
+    // and apply tail-recursion elimination.
+    fi = 0
+    while fi < len(m.funcs) {
+        var f = m.funcs[fi]
+        promoted += promote_entry_ssa_locals(f)
+        folded += fold_constants_in_func(f)
+        folded += simplify_bool_branches(f)
+        folded += elide_redundant_nil_checks(f)
+        discard prune_unreachable_blocks(f)
+        folded += merge_trivial_blocks(f)
+        promoted += promote_entry_ssa_locals(f)
+        folded += fold_constants_in_func(f)
+        folded += simplify_bool_branches(f)
+        folded += elide_redundant_nil_checks(f)
+        discard prune_unreachable_blocks(f)
+        folded += merge_trivial_blocks(f)
         folded += prune_dead_bool_casts(f)
         folded += elide_dead_demanded_masks(f)
         folded += elim_tail_recursion(f)
         discard kill_dead_gc_roots_before_calls(f)
+        let fwd = forward_local_alloca_loads(f)
+        if fwd > 0 {
+            folded += fwd
+            folded += elide_redundant_nil_checks(f)
+            discard prune_unreachable_blocks(f)
+            folded += merge_trivial_blocks(f)
+        }
         analyze_escape_in_func(f)
         m.funcs[fi] = f
         fi += 1
@@ -180,32 +221,285 @@ pure fn resolve_ssa_rep(rep collections.Map[MirVReg, MirVReg], id MirVReg) MirVR
     cur
 }
 
-/// Dead GC Shadow-Stack Frame Elision (runs before SSA promotion):
-/// A function needs a GC shadow-stack frame ONLY if BOTH:
-///   (1) it has at least one registered pointer-bearing root slot (`PtrAddImm` into `frame_id`), AND
-///   (2) it contains at least one non-GC call / indirect call that could reach a GC safepoint.
-/// Leaf callbacks (`qsort` comparators), scalar recursive functions (`fib`), and pointer-free loops
-/// drop their 800-byte stack frame and `push_frame`/`pop_frame` calls completely (zero GC overhead!).
-pure fn elide_dead_gc_frames(inout f MirFunc) {
-    var frame_id = VNONE
-    var has_real_call = false
+/// Runtime helpers that provably NEVER trigger garbage collection (safe to keep outside GC shadow frames).
+pure fn is_non_gc_rt_helper(sym Text) Bool {
+    sym == "gantry_rt_gc_pop_frame"
+        || sym == "gantry_rt_call_enter"
+        || sym == "gantry_rt_call_leave"
+        || sym == "gantry_rt_gc_alloc_nogc"
+        || sym == "gantry_rt_ret_buf"
+        || sym == "gantry_rt_copy_bytes"
+        || sym == "gantry_rt_slice_copy"
+        || sym == "gantry_rt_zero_bytes"
+        || sym == "gantry_rt_itab_lookup"
+        || sym == "gantry_rt_defer_mark"
+        || sym == "gantry_rt_defer_pop_above"
+        || sym == "gantry_rt_defer_push"
+        || sym == "gantry_rt_panic_push_jmp"
+        || sym == "gantry_rt_panic_pop_jmp"
+        || sym == "gantry_rt_panic_epilogue_begin"
+        || sym == "gantry_rt_panic_should_reraise"
+        || sym == "gantry_rt_panic_raise"
+        || sym == "gantry_rt_panic_reraise"
+        || sym == "gantry_rt_panic_recover"
+        || sym == "gantry_rt_panic_is_active"
+        || sym == "gantry_rt_panic_rterr"
+        || sym == "gantry_rt_panic_str"
+        || sym == "gantry_rt_panic_val"
+        || sym == "gantry_rt_set_rterr_tag"
+        || sym == "_setjmp"
+        || sym == "setjmp"
+        || sym == "gantry_rt_chan_len"
+        || sym == "gantry_rt_chan_cap"
+        || sym == "gantry_rt_map_len"
+        || sym == "gantry_rt_map_get"
+        || sym == "gantry_rt_map_get_i64"
+        || sym == "gantry_rt_map_get_ok"
+        || sym == "gantry_rt_map_delete"
+        || sym == "gantry_rt_map_delete_i64"
+        || sym == "gantry_rt_str_eq"
+        || sym == "gantry_rt_str_cmp"
+        || sym == "gantry_rt_str_index_byte"
+        || sym == "gantry_rt_frame_push"
+        || sym == "gantry_rt_frame_pop"
+        || sym == "gantry_rt_set_cur_line"
+        || sym.starts_with("gantry_rt_atomic_")
+        || sym.starts_with("gantry_rt_sync_")
+        || sym.starts_with("gantry_rt_print_")
+}
+
+/// Interprocedural call-graph fixpoint: computes the exact set of Go functions that can
+/// transitively reach a GC safepoint (`CallIndirect` or any GC-capable extern call).
+/// Any function NOT in this set provably never triggers GC, allowing `elide_dead_gc_frames`
+/// to drop `GcShadowFrame` push/pop across entire hot helper call chains (`Memory.*`, `poll`, etc.).
+pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
+    var defined = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(m.funcs) {
+        defined.insert(m.funcs[fi].name)
+        fi += 1
+    }
+    var may_gc = collections.Set[Text].new()
+    var edges = collections.Map[Text, List[Text]].new()
+    fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var local_gc = false
+        var callees List[Text] = []
+        var i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op == MirOp.CallIndirect {
+                local_gc = true
+            } else if ins.op == MirOp.Call {
+                let s = ins.sym_name
+                if s != "gantry_rt_gc_push_frame" && !is_non_gc_rt_helper(s) {
+                    if defined.contains(s) {
+                        callees.push(s)
+                    } else {
+                        local_gc = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if local_gc {
+            may_gc.insert(f.name)
+        } else if len(callees) > 0 {
+            edges.set(f.name, callees)
+        }
+        fi += 1
+    }
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 32 {
+        changed = false
+        rounds += 1
+        fi = 0
+        while fi < len(m.funcs) {
+            let fname = m.funcs[fi].name
+            if !may_gc.contains(fname) {
+                match edges.get(fname) {
+                    Some(cs) => {
+                        var ci = 0
+                        while ci < len(cs) {
+                            if may_gc.contains(cs[ci]) {
+                                may_gc.insert(fname)
+                                changed = true
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+    }
+    may_gc
+}
+
+/// Interprocedural call-graph fixpoint: computes the exact set of Go functions that can
+/// transitively invoke `recover()`, `defer`, `SetJmp`, or an indirect call.
+pure fn compute_may_recover_funcs(m MirModule) collections.Set[Text] {
+    var defined = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(m.funcs) {
+        defined.insert(m.funcs[fi].name)
+        fi += 1
+    }
+    var may_rec = collections.Set[Text].new()
+    var edges = collections.Map[Text, List[Text]].new()
+    fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var local_rec = false
+        var callees List[Text] = []
+        var i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op == MirOp.CallIndirect || ins.op == MirOp.SetJmp {
+                local_rec = true
+            } else if ins.op == MirOp.Call {
+                let s = ins.sym_name
+                if s == "gantry_rt_panic_recover"
+                    || s == "gantry_rt_panic_epilogue_begin"
+                    || s == "gantry_rt_panic_push_jmp"
+                    || s == "gantry_rt_defer_mark"
+                    || s == "gantry_rt_defer_push"
+                    || s == "gantry_rt_defer_pop_above"
+                    || s == "_setjmp"
+                    || s == "setjmp" {
+                    local_rec = true
+                } else if !s.starts_with("gantry_rt_") {
+                    if defined.contains(s) {
+                        callees.push(s)
+                    } else {
+                        local_rec = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if local_rec {
+            may_rec.insert(f.name)
+        } else if len(callees) > 0 {
+            edges.set(f.name, callees)
+        }
+        fi += 1
+    }
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 32 {
+        changed = false
+        rounds += 1
+        fi = 0
+        while fi < len(m.funcs) {
+            let fname = m.funcs[fi].name
+            if !may_rec.contains(fname) {
+                match edges.get(fname) {
+                    Some(cs) => {
+                        var ci = 0
+                        while ci < len(cs) {
+                            if may_rec.contains(cs[ci]) {
+                                may_rec.insert(fname)
+                                changed = true
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+    }
+    may_rec
+}
+
+/// Elides `gantry_rt_call_enter` / `gantry_rt_call_leave` on Go functions that provably cannot
+/// transitively reach `recover()`, `defer`, or any indirect/unknown callee (and whose enter result is unused).
+/// Also unblocks `elide_dead_gc_frames` and `elim_tail_recursion` in programs that import `fmt`.
+pure fn elide_leaf_call_depth(inout f MirFunc, may_recover collections.Set[Text]) {
+    if may_recover.contains(f.name) {
+        return
+    }
+    var enter_id = VNONE
+    var has_leave = false
     var i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
         if ins.op == MirOp.Call {
-            if ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
-                frame_id = ins.args[1]
-            } else if ins.sym_name != "gantry_rt_gc_pop_frame" {
-                has_real_call = true
+            if ins.sym_name == "gantry_rt_call_enter" {
+                enter_id = ins.id
+            } else if ins.sym_name == "gantry_rt_call_leave" {
+                has_leave = true
             }
-        } else if ins.op == MirOp.CallIndirect {
-            has_real_call = true
+        }
+        i += 1
+    }
+    if enter_id.is_none() && !has_leave {
+        return
+    }
+    // Fail-closed: verify `enter_id` has zero uses before eliding
+    if enter_id.is_valid() {
+        i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op != MirOp.Nop {
+                if ins.a0 == enter_id || ins.a1 == enter_id {
+                    return
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai] == enter_id {
+                        return
+                    }
+                    ai += 1
+                }
+            }
+            i += 1
+        }
+    }
+    i = 0
+    while i < len(f.insts) {
+        var ins = f.insts[i]
+        if ins.op == MirOp.Call && (ins.sym_name == "gantry_rt_call_enter" || ins.sym_name == "gantry_rt_call_leave") {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+}
+
+/// Dead GC Shadow-Stack Frame Elision (runs before inlining & SSA promotion):
+/// A function needs a GC shadow-stack frame ONLY if BOTH:
+///   (1) it has at least one registered pointer-bearing root slot (`PtrAddImm` into `frame_id`), AND
+///   (2) it is in `may_gc` (can transitively reach a GC safepoint).
+/// GC-free helper trees (`Memory.*`, `Execution.poll`, `littleEndian.*`, `parseLine`, `rotr32`)
+/// drop their 800-byte stack frame and `push_frame`/`pop_frame` calls completely (zero GC overhead!).
+pure fn elide_dead_gc_frames(inout f MirFunc, may_gc collections.Set[Text]) {
+    var frame_id = VNONE
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
+            frame_id = ins.args[1]
+            break
         }
         i += 1
     }
     if frame_id.is_none() {
         return
     }
+    let has_real_call = may_gc.contains(f.name)
     var frame_ptrs = collections.Set[MirVReg].new()
     var max_off = 24
     i = 0
@@ -250,20 +544,43 @@ pure fn elide_dead_gc_frames(inout f MirFunc) {
     }
 }
 
-/// SSA Local Promotion (`mem2reg` pass for single-def entry-block scalar `Alloca`s):
+/// SSA Local Promotion (`mem2reg` pass for entry-block AND same-block single-def scalar `Alloca`s):
 /// Strictly O(N) in `len(f.insts)` with zero COW list cloning!
-/// Promotes every non-address-taken 8-byte `Alloca` whose single 8-byte `Store` resides in `bb0`
-/// (dominating the entire CFG), replacing all `Load`s directly with the stored SSA value, and
-/// eliminates write-only dead scalar `Alloca`s + their dead `Store`s.
+/// Promotes:
+///   1. Every write-only dead non-address-taken scalar `Alloca` (width 1/2/4/8) + its dead `Store`s.
+///   2. Every non-address-taken 8-byte `Alloca` whose single 8-byte `Store` is in `bb0` (dominates CFG)
+///      OR whose single `Store` and ALL `Load`s live in the SAME basic block `b` with `st_pos < min_ld_pos`!
+///   3. Same-block & `bb0` single-def unsigned 4-byte `Alloca`s whose stored value is already a
+///      provably zero-extended 32-bit value (unsigned `Load` w=4, `BitAnd(..., 0xffffffff)`, or small `ConstInt`)!
 pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
     if len(f.blocks) == 0 || len(f.insts) == 0 {
         return 0
     }
-    var bb0_pos = collections.Map[MirVReg, Int].new()
-    var bi0 = 0
-    while bi0 < len(f.blocks[0].insts) {
-        bb0_pos.set(f.blocks[0].insts[bi0], bi0)
-        bi0 += 1
+    // Map each instruction -> `(block_idx, pos_in_block)` in one linear pass
+    var inst_blk = collections.Map[MirVReg, Int].new()
+    var inst_pos = collections.Map[MirVReg, Int].new()
+    var b_idx = 0
+    while b_idx < len(f.blocks) {
+        let bis = f.blocks[b_idx].insts
+        var p = 0
+        while p < len(bis) {
+            inst_blk.set(bis[p], b_idx)
+            inst_pos.set(bis[p], p)
+            p += 1
+        }
+        b_idx += 1
+    }
+
+    // Track `Alloca` widths for scalar candidates (1, 2, 4, 8)
+    var slot_w = collections.Map[MirVReg, Int].new()
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Alloca
+            && (ins.int_val == 1 || ins.int_val == 2 || ins.int_val == 4 || ins.int_val == 8) {
+            slot_w.set(ins.id, ins.int_val)
+        }
+        i += 1
     }
 
     var addr_taken = collections.Set[MirVReg].new()
@@ -271,30 +588,47 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
     var store_inst = collections.Map[MirVReg, MirVReg].new()
     var store_val = collections.Map[MirVReg, MirVReg].new()
     var load_cnt = collections.Map[MirVReg, Int].new()
+    var load_signed = collections.Set[MirVReg].new()
+    var load_blk = collections.Map[MirVReg, Int].new() // -2 if multiple blocks
+    var first_load_pos = collections.Map[MirVReg, Int].new()
     var first_bb0_load = collections.Map[MirVReg, Int].new()
 
-    var i = 0
+    i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
         match ins.op {
             MirOp.Load => {
                 if ins.a0.is_valid() {
-                    if ins.aux != 8 {
+                    let sw = slot_w.get(ins.a0).unwrap_or(-1)
+                    if sw <= 0 || ins.aux != sw {
                         addr_taken.insert(ins.a0)
                     } else {
+                        if ins.int_val != 0 {
+                            load_signed.insert(ins.a0)
+                        }
                         load_cnt.set(ins.a0, load_cnt.get(ins.a0).unwrap_or(0) + 1)
-                        match bb0_pos.get(ins.id) {
-                            Some(pos) => {
+                        let lb = inst_blk.get(ins.id).unwrap_or(-1)
+                        let lp = inst_pos.get(ins.id).unwrap_or(-1)
+                        if lb >= 0 {
+                            match load_blk.get(ins.a0) {
+                                Some(prev_b) if prev_b != lb => { load_blk.set(ins.a0, -2) }
+                                None => { load_blk.set(ins.a0, lb) }
+                                _ => {}
+                            }
+                            match first_load_pos.get(ins.a0) {
+                                Some(prev_p) => {
+                                    if lp < prev_p { first_load_pos.set(ins.a0, lp) }
+                                }
+                                None => { first_load_pos.set(ins.a0, lp) }
+                            }
+                            if lb == 0 {
                                 match first_bb0_load.get(ins.a0) {
                                     Some(prev) => {
-                                        if pos < prev {
-                                            first_bb0_load.set(ins.a0, pos)
-                                        }
+                                        if lp < prev { first_bb0_load.set(ins.a0, lp) }
                                     }
-                                    None => { first_bb0_load.set(ins.a0, pos) }
+                                    None => { first_bb0_load.set(ins.a0, lp) }
                                 }
                             }
-                            None => {}
                         }
                     }
                 }
@@ -304,7 +638,8 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                     addr_taken.insert(ins.a1)
                 }
                 if ins.a0.is_valid() {
-                    if ins.aux != 8 {
+                    let sw = slot_w.get(ins.a0).unwrap_or(-1)
+                    if sw <= 0 || ins.aux != sw {
                         addr_taken.insert(ins.a0)
                     } else {
                         let c = store_cnt.get(ins.a0).unwrap_or(0) + 1
@@ -338,7 +673,9 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
     i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
-        if ins.op == MirOp.Alloca && ins.int_val == 8 && !addr_taken.contains(ins.id) {
+        if ins.op == MirOp.Alloca
+            && (ins.int_val == 1 || ins.int_val == 2 || ins.int_val == 4 || ins.int_val == 8)
+            && !addr_taken.contains(ins.id) {
             let lcnt = load_cnt.get(ins.id).unwrap_or(0)
             if lcnt == 0 {
                 dead_allocas.insert(ins.id)
@@ -346,20 +683,41 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
             } else if store_cnt.get(ins.id).unwrap_or(0) == 1 {
                 let st_id = store_inst.get(ins.id).unwrap_or(VNONE)
                 let val_id = store_val.get(ins.id).unwrap_or(VNONE)
-                match bb0_pos.get(st_id) {
-                    Some(st_pos) if val_id.is_valid() => {
-                        let safe = match first_bb0_load.get(ins.id) {
-                            Some(ld_pos) => ld_pos > st_pos
+                let width_ok = if ins.int_val == 8 {
+                    true
+                } else if ins.int_val == 4 && !load_signed.contains(ins.id) && val_id.is_valid()
+                    && val_id.idx() < len(f.insts) {
+                    let vi = f.insts[val_id.idx()]
+                    (vi.op == MirOp.Load && vi.aux == 4 && vi.int_val == 0)
+                        || (vi.op == MirOp.ConstInt && vi.int_val >= 0 && vi.int_val <= 4294967295)
+                        || (vi.op == MirOp.BitAnd && vi.a1.is_valid() && vi.a1.idx() < len(f.insts)
+                        && f.insts[vi.a1.idx()].op == MirOp.ConstInt && f.insts[vi.a1.idx()].int_val == 4294967295)
+                } else {
+                    false
+                }
+                if width_ok && st_id.is_valid() && val_id.is_valid() {
+                    let sb = inst_blk.get(st_id).unwrap_or(-1)
+                    let sp = inst_pos.get(st_id).unwrap_or(-1)
+                    let lb = load_blk.get(ins.id).unwrap_or(-2)
+                    let safe = if sb == 0 {
+                        match first_bb0_load.get(ins.id) {
+                            Some(ld_pos) => ld_pos > sp
                             None => true
                         }
-                        if safe {
-                            dead_allocas.insert(ins.id)
-                            dead_stores.insert(st_id)
-                            prom_alloca_val.set(ins.id, val_id)
-                            promoted += 1
+                    } else if sb > 0 && lb == sb {
+                        match first_load_pos.get(ins.id) {
+                            Some(ld_pos) => ld_pos > sp
+                            None => false
                         }
+                    } else {
+                        false
                     }
-                    _ => {}
+                    if safe {
+                        dead_allocas.insert(ins.id)
+                        dead_stores.insert(st_id)
+                        prom_alloca_val.set(ins.id, val_id)
+                        promoted += 1
+                    }
                 }
             }
         }
@@ -441,7 +799,9 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
     promoted
 }
 
-/// Simplifies redundant `Branch(CmpNe(Cmp*(a, b), ConstInt(0)))` -> `Branch(Cmp*(a, b))`.
+/// Simplifies:
+///   1. `Branch(ConstInt(c), T, F)` -> `Jump(if c != 0 { T } else { F })` (collapses constant shift/cond guards!)
+///   2. `Branch(CmpNe(Cmp*(a, b), ConstInt(0)))` -> `Branch(Cmp*(a, b))`.
 pure fn simplify_bool_branches(inout f MirFunc) Int {
     var simplified = 0
     var i = 0
@@ -449,7 +809,15 @@ pure fn simplify_bool_branches(inout f MirFunc) Int {
         let ins = f.insts[i]
         if ins.op == MirOp.Branch && ins.a0.is_valid() && ins.a0.idx() < len(f.insts) {
             let cond = f.insts[ins.a0.idx()]
-            if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a0.idx() < len(f.insts)
+            if cond.op == MirOp.ConstInt {
+                var rep = ins
+                rep.op = MirOp.Jump
+                rep.a0 = VNONE
+                rep.target_bb = if cond.int_val != 0 { ins.target_bb } else { ins.false_bb }
+                rep.false_bb = BNONE
+                f.insts[i] = rep
+                simplified += 1
+            } else if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a0.idx() < len(f.insts)
                 && cond.a1.is_valid() && cond.a1.idx() < len(f.insts) {
                 let lhs = f.insts[cond.a0.idx()]
                 let rhs = f.insts[cond.a1.idx()]
@@ -464,6 +832,352 @@ pure fn simplify_bool_branches(inout f MirFunc) Int {
         i += 1
     }
     simplified
+}
+
+/// Eliminates repeated `Branch(CmpEq(ptr, 0), trap_bb, ok_bb)` nil-pointer checks on the
+/// exact same SSA value `ptr` along single-predecessor dominated chains (plus from `bb0`'s
+/// entry spine to all blocks). Collapses e.g. `h[0]..h[7]` in `sha256Block` from 16 checks -> 1!
+pure fn elide_redundant_nil_checks(inout f MirFunc) Int {
+    let nb = len(f.blocks)
+    if nb <= 2 {
+        return 0
+    }
+    // Count incoming edges per block
+    var preds = List.filled(nb, 0)
+    var b = 0
+    while b < nb {
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < len(bis) {
+            let ins = f.insts[bis[k].idx()]
+            if ins.op == MirOp.Jump {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                    preds[ins.target_bb.idx()] += 1
+                }
+                break
+            } else if ins.op == MirOp.Branch {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                    preds[ins.target_bb.idx()] += 1
+                }
+                if ins.false_bb.is_valid() && ins.false_bb.idx() < nb {
+                    preds[ins.false_bb.idx()] += 1
+                }
+                break
+            } else if ins.op == MirOp.Switch {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                    preds[ins.target_bb.idx()] += 1
+                }
+                var sk = 1
+                while sk < len(ins.arg_w) {
+                    let sbb = ins.arg_w[sk]
+                    if sbb >= 0 && sbb < nb { preds[sbb] += 1 }
+                    sk += 2
+                }
+                break
+            } else if op_is_terminator(ins.op) {
+                break
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Helper: check if block `b` ends in `Branch(CmpEq(ptr, ConstInt(0)), trap_bb, ok_bb)` where
+    // `trap_bb` terminates in `Unreachable` (so `ok_bb` proves `ptr != 0`!).
+    var blk_term = List.filled(nb, VNONE)
+    var blk_chk_ptr = List.filled(nb, VNONE)
+    var blk_ok_bb = List.filled(nb, -1)
+    b = 0
+    while b < nb {
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < len(bis) {
+            let id = bis[k]
+            let ins = f.insts[id.idx()]
+            if op_is_terminator(ins.op) {
+                blk_term[b] = id
+                if ins.op == MirOp.Branch && ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                    && ins.target_bb.is_valid() && ins.false_bb.is_valid() {
+                    let cond = f.insts[ins.a0.idx()]
+                    if cond.op == MirOp.CmpEq && cond.a0.is_valid() && cond.a1.is_valid()
+                        && cond.a1.idx() < len(f.insts) && f.insts[cond.a1.idx()].op == MirOp.ConstInt
+                        && f.insts[cond.a1.idx()].int_val == 0 {
+                        let tbis = f.blocks[ins.target_bb.idx()].insts
+                        if len(tbis) > 0 && f.insts[tbis[len(tbis) - 1].idx()].op == MirOp.Unreachable {
+                            blk_chk_ptr[b] = cond.a0
+                            blk_ok_bb[b] = ins.false_bb.idx()
+                        }
+                    }
+                }
+                break
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Walk every single-predecessor chain starting at each block; fold repeated checks on the same `ptr`!
+    var elided = 0
+    var visited_start = List.filled(nb, false)
+    b = 0
+    while b < nb {
+        if !visited_start[b] && blk_chk_ptr[b].is_valid() {
+            var known = collections.Set[MirVReg].new()
+            var cur = b
+            var steps = 0
+            while cur >= 0 && cur < nb && steps < 128 {
+                visited_start[cur] = true
+                let cp = blk_chk_ptr[cur]
+                if cp.is_valid() {
+                    let ok_dst = blk_ok_bb[cur]
+                    if known.contains(cp) {
+                        let tid = blk_term[cur]
+                        var rep = f.insts[tid.idx()]
+                        rep.op = MirOp.Jump
+                        rep.a0 = VNONE
+                        rep.target_bb = MirBlockId.from(ok_dst)
+                        rep.false_bb = BNONE
+                        f.insts[tid.idx()] = rep
+                        elided += 1
+                    } else {
+                        known.insert(cp)
+                    }
+                    if ok_dst > 0 && ok_dst < nb && preds[ok_dst] == 1 {
+                        cur = ok_dst
+                        steps += 1
+                        continue
+                    }
+                    break
+                }
+                let tid = blk_term[cur]
+                if tid.is_valid() && f.insts[tid.idx()].op == MirOp.Jump {
+                    let dst = f.insts[tid.idx()].target_bb.idx()
+                    if dst > 0 && dst < nb && preds[dst] == 1 {
+                        cur = dst
+                        steps += 1
+                        continue
+                    }
+                }
+                break
+            }
+        }
+        b += 1
+    }
+    elided
+}
+
+/// Prunes blocks unreachable from `bb0` (e.g., dead arms left after `Branch(ConstInt)` folding),
+/// NOPing all instructions inside dead blocks so `merge_trivial_blocks` sees exact live `preds`
+/// and `promote_entry_ssa_locals` sees exact live `store_cnt`!
+pure fn prune_unreachable_blocks(inout f MirFunc) Int {
+    let nb = len(f.blocks)
+    if nb <= 1 {
+        return 0
+    }
+    var reach = List.filled(nb, false)
+    reach[0] = true
+    var work List[Int] = [0]
+    var wi = 0
+    while wi < len(work) {
+        let b = work[wi]
+        wi += 1
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < len(bis) {
+            let ins = f.insts[bis[k].idx()]
+            if ins.op == MirOp.Jump {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb && !reach[ins.target_bb.idx()] {
+                    reach[ins.target_bb.idx()] = true
+                    work.push(ins.target_bb.idx())
+                }
+                break
+            } else if ins.op == MirOp.Branch {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb && !reach[ins.target_bb.idx()] {
+                    reach[ins.target_bb.idx()] = true
+                    work.push(ins.target_bb.idx())
+                }
+                if ins.false_bb.is_valid() && ins.false_bb.idx() < nb && !reach[ins.false_bb.idx()] {
+                    reach[ins.false_bb.idx()] = true
+                    work.push(ins.false_bb.idx())
+                }
+                break
+            } else if ins.op == MirOp.Switch {
+                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb && !reach[ins.target_bb.idx()] {
+                    reach[ins.target_bb.idx()] = true
+                    work.push(ins.target_bb.idx())
+                }
+                var sk = 1
+                while sk < len(ins.arg_w) {
+                    let sbb = ins.arg_w[sk]
+                    if sbb >= 0 && sbb < nb && !reach[sbb] {
+                        reach[sbb] = true
+                        work.push(sbb)
+                    }
+                    sk += 2
+                }
+                break
+            } else if op_is_terminator(ins.op) {
+                break
+            }
+            k += 1
+        }
+    }
+    var hoisted_allocas List[MirVReg] = []
+    var pruned = 0
+    var b = 1
+    while b < nb {
+        if !reach[b] && len(f.blocks[b].insts) > 0 {
+            let bis = f.blocks[b].insts
+            var k = 0
+            while k < len(bis) {
+                let id = bis[k]
+                var ins = f.insts[id.idx()]
+                if ins.op == MirOp.Alloca {
+                    // Preserve `Alloca`s (e.g. open-defer arg/callee slots inside constant-folded
+                    // `if false { defer ... }` blocks) by hoisting them to `bb0` instead of NOPing!
+                    hoisted_allocas.push(id)
+                } else {
+                    ins.op = MirOp.Nop
+                    ins.a0 = VNONE
+                    ins.a1 = VNONE
+                    ins.target_bb = BNONE
+                    ins.false_bb = BNONE
+                    ins.args = []
+                    ins.arg_w = []
+                    ins.sym_name = ""
+                    f.insts[id.idx()] = ins
+                }
+                k += 1
+            }
+            var blk = f.blocks[b]
+            blk.insts = []
+            f.blocks[b] = blk
+            pruned += 1
+        }
+        b += 1
+    }
+    if len(hoisted_allocas) > 0 {
+        var b0 = f.blocks[0]
+        var n0 = hoisted_allocas
+        var k0 = 0
+        while k0 < len(b0.insts) {
+            n0.push(b0.insts[k0])
+            k0 += 1
+        }
+        b0.insts = n0
+        f.blocks[0] = b0
+    }
+    pruned
+}
+
+/// Fuses linear single-predecessor `Jump(target)` chains (`A -> B` where `B != bb0` has only 1 pred)
+/// after constant-branch folding & inlining. Dramatically lowers CFG block count so Kova's `mem2reg`
+/// promotes all hot loop state variables (`a..hh` in SHA-256, `pc`/`top` in WasmVM) into registers!
+pure fn merge_trivial_blocks(inout f MirFunc) Int {
+    let nb = len(f.blocks)
+    if nb <= 2 {
+        return 0
+    }
+    var merged = 0
+    var round = 0
+    while round < 6 {
+        var preds = List.filled(nb, 0)
+        var b = 0
+        while b < nb {
+            let bis = f.blocks[b].insts
+            var k = 0
+            while k < len(bis) {
+                let ins = f.insts[bis[k].idx()]
+                if ins.op == MirOp.Jump {
+                    if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                        preds[ins.target_bb.idx()] += 1
+                    }
+                    break
+                } else if ins.op == MirOp.Branch {
+                    if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                        preds[ins.target_bb.idx()] += 1
+                    }
+                    if ins.false_bb.is_valid() && ins.false_bb.idx() < nb {
+                        preds[ins.false_bb.idx()] += 1
+                    }
+                    break
+                } else if ins.op == MirOp.Switch {
+                    if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                        preds[ins.target_bb.idx()] += 1
+                    }
+                    var sk = 1
+                    while sk < len(ins.arg_w) {
+                        let sbb = ins.arg_w[sk]
+                        if sbb >= 0 && sbb < nb { preds[sbb] += 1 }
+                        sk += 2
+                    }
+                    break
+                } else if op_is_terminator(ins.op) {
+                    break
+                }
+                k += 1
+            }
+            b += 1
+        }
+        var round_merged = 0
+        b = 0
+        while b < nb {
+            let bis = f.blocks[b].insts
+            if len(bis) > 0 {
+                // Find active terminator of block `b`
+                var term_pos = -1
+                var k = 0
+                while k < len(bis) {
+                    if op_is_terminator(f.insts[bis[k].idx()].op) {
+                        term_pos = k
+                        break
+                    }
+                    k += 1
+                }
+                if term_pos >= 0 {
+                    let tid = bis[term_pos]
+                    let tins = f.insts[tid.idx()]
+                    if tins.op == MirOp.Jump && tins.target_bb.is_valid() {
+                        let dst = tins.target_bb.idx()
+                        if dst > 0 && dst != b && dst < nb && preds[dst] == 1 && len(f.blocks[dst].insts) > 0 {
+                            // Fuse `dst` into `b`!
+                            var new_bis List[MirVReg] = []
+                            var j = 0
+                            while j < term_pos {
+                                new_bis.push(bis[j])
+                                j += 1
+                            }
+                            let dbis = f.blocks[dst].insts
+                            j = 0
+                            while j < len(dbis) {
+                                new_bis.push(dbis[j])
+                                j += 1
+                            }
+                            var blk_b = f.blocks[b]
+                            blk_b.insts = new_bis
+                            f.blocks[b] = blk_b
+                            var blk_d = f.blocks[dst]
+                            blk_d.insts = []
+                            f.blocks[dst] = blk_d
+                            var dead_j = f.insts[tid.idx()]
+                            dead_j.op = MirOp.Nop
+                            dead_j.target_bb = BNONE
+                            f.insts[tid.idx()] = dead_j
+                            preds[dst] = 0
+                            round_merged += 1
+                        }
+                    }
+                }
+            }
+            b += 1
+        }
+        merged += round_merged
+        if round_merged == 0 {
+            break
+        }
+        round += 1
+    }
+    merged
 }
 
 pure fn fold_constants_in_func(inout f MirFunc) Int {
@@ -484,12 +1198,19 @@ pure fn fold_constants_in_func(inout f MirFunc) Int {
                         MirOp.BitAnd => Some(va & vb)
                         MirOp.BitOr => Some(va | vb)
                         MirOp.BitXor => Some(va ^ vb)
+                        MirOp.Shl if vb >= 0 && vb < 64 => Some(wrapping { va << vb })
+                        MirOp.LShr if vb >= 0 && vb < 64 => Some(((va as UInt64) >> (vb as UInt64)) as Int)
+                        MirOp.AShr if vb >= 0 && vb < 64 => Some(va >> vb)
                         MirOp.CmpEq => Some(if va == vb { 1 } else { 0 })
                         MirOp.CmpNe => Some(if va != vb { 1 } else { 0 })
                         MirOp.CmpSlt => Some(if va < vb { 1 } else { 0 })
                         MirOp.CmpSle => Some(if va <= vb { 1 } else { 0 })
                         MirOp.CmpSgt => Some(if va > vb { 1 } else { 0 })
                         MirOp.CmpSge => Some(if va >= vb { 1 } else { 0 })
+                        MirOp.CmpUlt => Some(if (va as UInt64) < (vb as UInt64) { 1 } else { 0 })
+                        MirOp.CmpUle => Some(if (va as UInt64) <= (vb as UInt64) { 1 } else { 0 })
+                        MirOp.CmpUgt => Some(if (va as UInt64) > (vb as UInt64) { 1 } else { 0 })
+                        MirOp.CmpUge => Some(if (va as UInt64) >= (vb as UInt64) { 1 } else { 0 })
                         _ => None
                     }
                     match res {

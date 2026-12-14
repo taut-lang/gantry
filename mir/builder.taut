@@ -55,6 +55,7 @@ pub record MirBuilder {
     globals_map    collections.Map[Text, front.GoTypeId] // global var name -> sem_ty
     loop_stack     List[LoopTargets]
     loop_depth     Int
+    loop_iv_bounds collections.Map[Text, (Int, Int)]
     tparam_env     collections.Map[Text, front.GoTypeId]
     generic_queue  List[GenericSpecWork]
     generic_seen   collections.Set[Text]
@@ -74,6 +75,8 @@ pub record MirBuilder {
     defer_mark_val MirVReg
     open_defers    List[OpenDeferEntry]
     has_loop_defer Bool
+    defer_needs_catch Bool
+    stack_alloc_clos  Bool
     jmp_buf_slot   MirVReg
     is_unwind_slot MirVReg
 
@@ -88,6 +91,8 @@ pub record MirBuilder {
     yield_ret_flag_ptr    MirVReg
     local_untyped_consts  collections.Set[Text]
     fn_escaping_locals    collections.Set[Text]
+    fn_indirect_esc_locals collections.Set[Text]
+    fn_closure_caps       collections.Set[Text]
     cur_scope_depth       ScopeId
     cur_local_iota        Int
     // Tricolor GC shadow-stack root frame & Kova `KSM0` stackmap metadata
@@ -227,6 +232,7 @@ impl MirBuilder {
             globals_map = collections.Map[Text, front.GoTypeId].new(),
             loop_stack = [],
             loop_depth = 0,
+            loop_iv_bounds = collections.Map[Text, (Int, Int)].new(),
             tparam_env = collections.Map[Text, front.GoTypeId].new(),
             generic_queue = [],
             generic_seen = collections.Set[Text].new(),
@@ -244,6 +250,8 @@ impl MirBuilder {
             defer_mark_val = VNONE,
             open_defers = [],
             has_loop_defer = false,
+            defer_needs_catch = false,
+            stack_alloc_clos = false,
             jmp_buf_slot = VNONE,
             is_unwind_slot = VNONE,
             in_global_init = false,
@@ -256,6 +264,8 @@ impl MirBuilder {
             yield_ret_flag_ptr = VNONE,
             local_untyped_consts = collections.Set[Text].new(),
             fn_escaping_locals = collections.Set[Text].new(),
+            fn_indirect_esc_locals = collections.Set[Text].new(),
+            fn_closure_caps = collections.Set[Text].new(),
             cur_scope_depth = ScopeId.zero(),
             cur_local_iota = -1,
             gc_frame_slot = VNONE,
@@ -335,14 +345,35 @@ impl MirBuilder {
 
     pure fn emit_copy_agg(inout self, dst MirVReg, src MirVReg, byte_len Int) {
         if byte_len <= 0 { return }
-        if byte_len <= 24 && (byte_len % 8) == 0 {
+        if byte_len <= 64 {
             var off = 0
-            while off < byte_len {
+            while off + 8 <= byte_len {
                 let sp = self.emit_ptr_add_imm(src, off)
                 let dp = self.emit_ptr_add_imm(dst, off)
                 let v = self.emit_load_w(sp, 8, 0)
                 self.emit_store_w(dp, v, 8)
                 off += 8
+            }
+            if off + 4 <= byte_len {
+                let sp = self.emit_ptr_add_imm(src, off)
+                let dp = self.emit_ptr_add_imm(dst, off)
+                let v = self.emit_load_w(sp, 4, 0)
+                self.emit_store_w(dp, v, 4)
+                off += 4
+            }
+            if off + 2 <= byte_len {
+                let sp = self.emit_ptr_add_imm(src, off)
+                let dp = self.emit_ptr_add_imm(dst, off)
+                let v = self.emit_load_w(sp, 2, 0)
+                self.emit_store_w(dp, v, 2)
+                off += 2
+            }
+            while off < byte_len {
+                let sp = self.emit_ptr_add_imm(src, off)
+                let dp = self.emit_ptr_add_imm(dst, off)
+                let v = self.emit_load_w(sp, 1, 0)
+                self.emit_store_w(dp, v, 1)
+                off += 1
             }
         } else {
             let cn = self.emit_const(byte_len)
@@ -351,12 +382,32 @@ impl MirBuilder {
     }
 
     pure fn emit_zero_slot(inout self, ptr MirVReg, byte_len Int) {
+        if byte_len <= 0 { return }
+        if byte_len > 64 {
+            let cn = self.emit_const(byte_len)
+            discard self.emit_rt_call("gantry_rt_zero_bytes", [ptr, cn], 0)
+            return
+        }
         let z = self.emit_const(0)
+        if byte_len == 1 || byte_len == 2 || byte_len == 4 || byte_len == 8 {
+            self.emit_store_w(ptr, z, byte_len)
+            return
+        }
         var off = 0
         while off + 8 <= byte_len {
             let p = self.emit_ptr_add_imm(ptr, off)
             self.emit_store_w(p, z, 8)
             off += 8
+        }
+        if off + 4 <= byte_len {
+            let p = self.emit_ptr_add_imm(ptr, off)
+            self.emit_store_w(p, z, 4)
+            off += 4
+        }
+        if off + 2 <= byte_len {
+            let p = self.emit_ptr_add_imm(ptr, off)
+            self.emit_store_w(p, z, 2)
+            off += 2
         }
         while off < byte_len {
             let p = self.emit_ptr_add_imm(ptr, off)
@@ -1068,7 +1119,10 @@ impl MirBuilder {
         self.cur_bb = entry_bb
         self.locals = collections.Map[Text, LocalVar].new()
         self.local_untyped_consts = collections.Set[Text].new()
-        self.fn_escaping_locals = self.collect_escaping_locals(fd.body_stmt)
+        let (esc_dir, esc_ind, esc_caps) = self.collect_escaping_locals(fd.body_stmt)
+        self.fn_escaping_locals = esc_dir
+        self.fn_indirect_esc_locals = esc_ind
+        self.fn_closure_caps = esc_caps
         self.cur_scope_depth = ScopeId.zero()
         self.loop_stack = []
         self.loop_depth = 0
@@ -1126,14 +1180,16 @@ impl MirBuilder {
             let r = fd.results[ri]
             let rt = self.resolve_ast_type(r.type_id)
             let rsz = type_byte_size(self.prog, rt)
-            let rslot = if !r.name.is_empty() && self.fn_escaping_locals.contains(r.name) {
+            let r_is_box = !r.name.is_empty() && self.should_box_local(r.name, rt)
+            let rslot = if r_is_box {
                 self.emit_heap_alloc(rsz)
             } else {
                 let s = self.emit_alloca(rsz, 8)
-                self.emit_zero_slot(s, rsz)
+                if !r.name.is_empty() || body_has_defer || is_agg_type(self.prog, rt) {
+                    self.emit_zero_slot(s, rsz)
+                }
                 s
             }
-            let r_is_box = !r.name.is_empty() && self.fn_escaping_locals.contains(r.name)
             self.ret_slots.push(rslot)
             self.ret_tys.push(rt)
             self.register_gc_root_slot(rslot, rt, r_is_box, ScopeId.from(1))
@@ -1152,11 +1208,12 @@ impl MirBuilder {
         self.emit_call_enter_if_needed()
         self.enter_go_func_prof(fn_sym, self.format_go_fn_name_for_decl(fd.name, recv_ty), fd.line)
         if body_has_defer {
-            self.setup_defer_prologue()
+            self.setup_defer_prologue(fd.body_stmt)
         }
 
         // Lower function body (or runtime-backed `sync`/`syscall`/`runtime/debug` override)
         let overridden = self.try_emit_sys_fn_override(fd, param_vals)
+            || self.try_emit_fast_method_override(fd, recv_ty, param_vals)
             || self.try_emit_sync_method_override(fd, recv_ty, recv_param_val, param_vals)?
         if !overridden {
             self.lower_stmt(fd.body_stmt)?
@@ -1181,39 +1238,51 @@ impl MirBuilder {
         Ok(self.cur_fn)
     }
 
-    pure fn setup_defer_prologue(inout self) {
+    pure fn setup_defer_prologue(inout self, body_stmt front.StmtId) {
+        let (has_loop_d, can_panic) = self.analyze_defer_body(body_stmt)
         let ep_bb = self.cur_fn.add_block("epilogue")
         let body_bb = self.cur_fn.add_block("body_start")
         self.epilogue_bb = ep_bb
+        self.defer_needs_catch = can_panic
         let dmask = self.emit_alloca(8, 8)
         self.defer_mask_slot = dmask
         let z = self.emit_const(0)
         self.emit_store_w(dmask, z, 8)
-        let unw = self.emit_alloca(8, 8)
-        self.is_unwind_slot = unw
-        self.emit_store_w(unw, z, 8)
         let st_ptr = self.emit_rt_state_ptr()
-        self.defer_mark_val = self.emit_rt_call("gantry_rt_defer_mark", [st_ptr], 8)
-        self.mod.ensure_extern(MirExternFn {
-                name = "_setjmp",
-                cc = layout.CallConv.C,
-                param_w = [9],
-                ret_w = 4,
-                ret_twice = true,
-                fixed_param_count = -1,
-        })
-        let jb = self.emit_alloca(512, 16)
-        self.jmp_buf_slot = jb
-        discard self.emit_rt_call("gantry_rt_panic_push_jmp", [st_ptr, jb], 8)
-        let jres = self.emit(make_inst(MirOp.SetJmp, jb, VNONE, 4, 0, "_setjmp"))
-        let is_unw = self.emit(make_inst(MirOp.CmpNe, jres, z, 0, 0, ""))
-        self.emit_store_w(unw, is_unw, 8)
-        discard self.emit(make_branch(is_unw, ep_bb, body_bb))
+        if has_loop_d {
+            self.defer_mark_val = self.emit_rt_call("gantry_rt_defer_mark", [st_ptr], 8)
+        } else {
+            self.defer_mark_val = VNONE
+        }
+        if can_panic {
+            let unw = self.emit_alloca(8, 8)
+            self.is_unwind_slot = unw
+            self.emit_store_w(unw, z, 8)
+            self.mod.ensure_extern(MirExternFn {
+                    name = "_setjmp",
+                    cc = layout.CallConv.C,
+                    param_w = [9],
+                    ret_w = 4,
+                    ret_twice = true,
+                    fixed_param_count = -1,
+            })
+            let jb = self.emit_alloca(512, 16)
+            self.jmp_buf_slot = jb
+            discard self.emit_rt_call("gantry_rt_panic_push_jmp", [st_ptr, jb], 8)
+            let jres = self.emit(make_inst(MirOp.SetJmp, jb, VNONE, 4, 0, "_setjmp"))
+            let is_unw = self.emit(make_inst(MirOp.CmpNe, jres, z, 0, 0, ""))
+            self.emit_store_w(unw, is_unw, 8)
+            discard self.emit(make_branch(is_unw, ep_bb, body_bb))
+        } else {
+            self.is_unwind_slot = VNONE
+            self.jmp_buf_slot = VNONE
+            discard self.emit(make_jump(body_bb))
+        }
         self.cur_bb = body_bb
     }
 
     pure fn bind_param_var(inout self, name Text, sem_ty front.GoTypeId, pval MirVReg) {
-        let is_box = self.fn_escaping_locals.contains(name)
+        let is_box = self.should_box_local(name, sem_ty)
         let sz = type_byte_size(self.prog, sem_ty)
         let slot = if is_box { self.emit_heap_alloc(sz) } else { self.emit_alloca(sz, 8) }
         if is_agg_type(self.prog, sem_ty) {
@@ -1239,7 +1308,12 @@ impl MirBuilder {
                     self.emit_func_return_box(rslot)
                 } else {
                     let sz = type_byte_size(self.prog, rt)
-                    let hb = self.emit_heap_alloc(sz)
+                    let hb = if sz > 0 && sz <= 512 {
+                        let st_ptr = self.emit_rt_state_ptr()
+                        self.emit_rt_call("gantry_rt_ret_buf", [st_ptr, self.emit_const(sz)], 8)
+                    } else {
+                        self.emit_heap_alloc(sz)
+                    }
                     self.emit_copy_agg(hb, rslot, sz)
                     hb
                 }
@@ -1253,16 +1327,45 @@ impl MirBuilder {
                 discard self.emit(make_inst(MirOp.Ret, v, VNONE, 8, 0, ""))
             }
         } else {
-            let tup = self.emit_heap_alloc(n_res * 8)
+            var total_sz = n_res * 8
             var i = 0
+            while i < n_res {
+                let rt = self.ret_tys[i]
+                if is_agg_type(self.prog, rt) && self.prog.sem_types[rt.idx()].kind != layout.GoKind.Func {
+                    let sz = type_byte_size(self.prog, rt)
+                    let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                    total_sz += eff
+                }
+                i += 1
+            }
+            let use_ring = total_sz <= 512
+            let tup = if use_ring {
+                let st_ptr = self.emit_rt_state_ptr()
+                self.emit_rt_call("gantry_rt_ret_buf", [st_ptr, self.emit_const(total_sz)], 8)
+            } else {
+                self.emit_heap_alloc(n_res * 8)
+            }
+            var cur_off = n_res * 8
+            i = 0
             while i < n_res {
                 let rt = self.ret_tys[i]
                 let rslot = self.ret_slots[i]
                 let wval = if is_agg_type(self.prog, rt) {
-                    let sz = type_byte_size(self.prog, rt)
-                    let h = self.emit_heap_alloc(sz)
-                    self.emit_copy_agg(h, rslot, sz)
-                    h
+                    if self.prog.sem_types[rt.idx()].kind == layout.GoKind.Func {
+                        self.emit_func_return_box(rslot)
+                    } else if use_ring {
+                        let sz = type_byte_size(self.prog, rt)
+                        let dst = self.emit_ptr_add_imm(tup, cur_off)
+                        self.emit_copy_agg(dst, rslot, sz)
+                        let eff = if sz <= 0 { 8 } else { ((sz + 7) / 8) * 8 }
+                        cur_off += eff
+                        dst
+                    } else {
+                        let sz = type_byte_size(self.prog, rt)
+                        let h = self.emit_heap_alloc(sz)
+                        self.emit_copy_agg(h, rslot, sz)
+                        h
+                    }
                 } else {
                     self.emit_load_w(rslot, scalar_mem_width(self.prog, rt), scalar_is_signed(self.prog, rt))
                 }
@@ -1280,28 +1383,35 @@ impl MirBuilder {
         let st_ptr = self.emit_rt_state_ptr()
         let z = self.emit_const(0)
         let fdepth = if self.cur_frame_depth_val.is_valid() { self.cur_frame_depth_val } else { z }
-        discard self.emit_epilogue_catch_setup(st_ptr, fdepth)
+        let need_ep_catch = self.defer_needs_catch && (self.has_loop_defer || len(self.open_defers) > 1)
+        if self.defer_needs_catch {
+            discard self.emit_epilogue_catch_setup(st_ptr, fdepth, need_ep_catch)
+        }
 
-        // 1. Drain any dynamic loop defers above `defer_mark_val` in LIFO order
-        let pair_slot = self.emit_alloca(16, 8)
-        let loop_hdr = self.cur_fn.add_block("ep_ld_hdr")
-        let loop_run = self.cur_fn.add_block("ep_ld_run")
+        // 1. Drain any dynamic loop defers above `defer_mark_val` in LIFO order (ONLY if dynamic defers exist!)
         let open_start = self.cur_fn.add_block("ep_open_defers")
-        discard self.emit(make_jump(loop_hdr))
+        if self.has_loop_defer && self.defer_mark_val.is_valid() {
+            let pair_slot = self.emit_alloca(16, 8)
+            let loop_hdr = self.cur_fn.add_block("ep_ld_hdr")
+            let loop_run = self.cur_fn.add_block("ep_ld_run")
+            discard self.emit(make_jump(loop_hdr))
 
-        self.cur_bb = loop_hdr
-        let got = self.emit_rt_call("gantry_rt_defer_pop_above", [st_ptr, self.defer_mark_val, pair_slot], 8)
-        let has_more = self.emit(make_inst(MirOp.CmpNe, got, z, 0, 0, ""))
-        discard self.emit(make_branch(has_more, loop_run, open_start))
+            self.cur_bb = loop_hdr
+            let got = self.emit_rt_call("gantry_rt_defer_pop_above", [st_ptr, self.defer_mark_val, pair_slot], 8)
+            let has_more = self.emit(make_inst(MirOp.CmpNe, got, z, 0, 0, ""))
+            discard self.emit(make_branch(has_more, loop_run, open_start))
 
-        self.cur_bb = loop_run
-        let dfn = self.emit_load_w(pair_slot, 8, 0)
-        let darg = self.emit_load_w(self.emit_ptr_add_imm(pair_slot, 8), 8, 0)
-        var dcall = make_inst(MirOp.CallIndirect, dfn, VNONE, 0, 1, "")
-        dcall.args = [darg]
-        dcall.arg_w = [8]
-        discard self.emit(dcall)
-        discard self.emit(make_jump(loop_hdr))
+            self.cur_bb = loop_run
+            let dfn = self.emit_load_w(pair_slot, 8, 0)
+            let darg = self.emit_load_w(self.emit_ptr_add_imm(pair_slot, 8), 8, 0)
+            var dcall = make_inst(MirOp.CallIndirect, dfn, VNONE, 0, 1, "")
+            dcall.args = [darg]
+            dcall.arg_w = [8]
+            discard self.emit(dcall)
+            discard self.emit(make_jump(loop_hdr))
+        } else {
+            discard self.emit(make_jump(open_start))
+        }
 
         // 2. Execute Open-Coded bitmask defers in strictly descending LIFO order (`k = N-1 .. 0`)!
         self.cur_bb = open_start
@@ -1343,7 +1453,13 @@ impl MirBuilder {
             })
         }
 
-        discard self.emit_rt_call("gantry_rt_panic_pop_jmp", [st_ptr], 0)
+        if !self.defer_needs_catch {
+            self.emit_raw_return()
+            return Ok(true)
+        }
+        if need_ep_catch {
+            discard self.emit_rt_call("gantry_rt_panic_pop_jmp", [st_ptr], 0)
+        }
         let unw_slot = self.is_unwind_slot
         let unw_end = self.emit_load_w(unw_slot, 8, 0)
         let still_act = self.emit_rt_call("gantry_rt_panic_should_reraise", [st_ptr, fdepth, unw_end], 8)

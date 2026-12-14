@@ -1,0 +1,817 @@
+// tools/bench_suite/main.taut — Frozen 6-Compiler Go Benchmark Harness (100% Pure Taut, ZERO Python!)
+//
+// Compares all 6 Go compilers on identical frozen workloads with mandatory bit-for-bit checksum parity:
+//   1. Gantry (`./gantry build --opt O3`, Pure Taut + Zero-LLVM Kova)
+//   2. Stock Go 1.27.4 (`/opt/homebrew/bin/go`)
+//   3. LLGo (`/Users/lijie/go/bin/llgo`, LLVM)
+//   4. LLGo2 (`/tmp/gantry-m10-llgo2`, LLVM -O3)
+//   5. TinyGo 0.39.0 (`/opt/homebrew/bin/tinygo`, Go 1.25 + LLVM)
+//   6. Marmot v0.1.0 (`/tmp/bench-tools/marmot/.../marmot`, MLIR + LLVM)
+//
+// Measures 4 mandatory dimensions per workload:
+//   - Runtime (median of interleaved warm rounds, strict watchdog timeout + checksum parity)
+//   - Binary Size (unstripped & stripped Mach-O/ELF bytes)
+//   - Compile Speed (cold single-pkg + Cold / Warm / Incremental 1-line edit on 5-pkg `inc_multipkg`)
+//   - Peak RSS (`/usr/bin/time -l` maximum resident set size)
+
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+
+pub record WorkloadSpec {
+    name       Text
+    category   Text // "single", "conc", "net", "app"
+    desc       Text
+    gantry_dir Text
+    go_dir     Text
+    is_wasmvm  Bool
+}
+
+pub record ContenderResult {
+    compiler    Text
+    status      Text // "OK", "UNSUPPORTED", "MISMATCH", "TIMEOUT", "UNAVAILABLE"
+    compile_ms  Float
+    run_ms      Float
+    raw_bytes   Int
+    strip_bytes Int
+    rss_kb      Int
+    checksum    Text
+    note        Text
+}
+
+pub record WorkloadRow {
+    spec    WorkloadSpec
+    results List[ContenderResult]
+}
+
+pub record IncBuildRow {
+    compiler Text
+    status   Text
+    cold_ms  Float
+    warm_ms  Float
+    inc_ms   Float
+    raw_kb   Float
+    note     Text
+}
+
+pure fn sort_floats(xs List[Float]) List[Float] {
+    var out = xs
+    var i = 1
+    while i < len(out) {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+pure fn median_float(xs List[Float]) Float {
+    if len(xs) == 0 { return 0.0 }
+    let s = sort_floats(xs)
+    s[len(s) / 2]
+}
+
+pure fn parse_pos_int(s Text, def_val Int) Int {
+    let t = s.trim()
+    if t.is_empty() { return def_val }
+    var v = 0
+    var i = 0
+    while i < t.len() {
+        let b = t.byte_at(i) as Int
+        if b < 48 || b > 57 { return def_val }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    v
+}
+
+pure fn single_line(s Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i) as Int
+        if b == 10 || b == 13 || b == 9 {
+            tb.push_byte(32)
+        } else {
+            tb.push_byte(b)
+        }
+        i += 1
+    }
+    tb.finish().trim()
+}
+
+pure fn json_escape(s Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i) as Int
+        if b == 34 {
+            tb.push("\\\"")
+        } else if b == 92 {
+            tb.push("\\\\")
+        } else if b == 10 || b == 13 {
+            tb.push(" ")
+        } else if b >= 32 {
+            tb.push_byte(b)
+        }
+        i += 1
+    }
+    tb.finish()
+}
+
+fn find_timeout_bin() Text {
+    for _, c in ["/opt/homebrew/bin/timeout", "/usr/bin/timeout", "/usr/local/bin/timeout"] {
+        if fs.is_file(c) { return c }
+    }
+    ""
+}
+
+fn run_sh(cmd Text, timeout_s Int) process.CommandOutput {
+    let tb = find_timeout_bin()
+    if !tb.is_empty() && timeout_s > 0 {
+        return process.Process.spawn_capture(tb, ["-k", "2", f"{timeout_s}", "/bin/sh", "-c", cmd])
+    }
+    process.Process.spawn_capture("/bin/sh", ["-c", cmd])
+}
+
+fn parse_macos_rss_kb(stderr_txt Text) Int {
+    let lines = stderr_txt.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.contains("maximum resident set size") {
+            let parts = ln.split(" ")
+            if len(parts) > 0 {
+                let bytes = parse_pos_int(parts[0], 0)
+                if bytes > 0 {
+                    return bytes / 1024
+                }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+fn last_nonempty_line(s Text) Text {
+    let lines = s.trim().split("\n")
+    var i = len(lines) - 1
+    while i >= 0 {
+        let t = lines[i].trim()
+        if !t.is_empty() && !t.starts_with("BUILT ") && !t.starts_with("WARNING:") {
+            return t
+        }
+        i -= 1
+    }
+    ""
+}
+
+fn first_error_snippet(out process.CommandOutput) Text {
+    let comb = f"{out.stderr}\n{out.stdout}"
+    let lines = comb.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let t = lines[i].trim()
+        if !t.is_empty() && !t.starts_with("WARNING:") && !t.starts_with("# ") {
+            let sl = single_line(t)
+            if sl.len() > 72 {
+                return f"{sl[..69]}..."
+            }
+            return sl
+        }
+        i += 1
+    }
+    f"exit={out.exit_code}"
+}
+
+fn measure_stripped_bytes(exe_path Text, is_go Bool, go_bin Text, go_cwd Text, go_pkg Text) Int {
+    if !fs.is_file(exe_path) { return 0 }
+    let spath = f"{exe_path}.stripped"
+    discard fs.remove_file(spath)
+    if is_go {
+        let cmd = f"cd '{go_cwd}' && '{go_bin}' build -ldflags='-s -w' -o '{spath}' '{go_pkg}'"
+        let r = run_sh(cmd, 30)
+        if r.exit_code == 0 && fs.is_file(spath) {
+            let sz = fs.stat(spath).size
+            discard fs.remove_file(spath)
+            return sz
+        }
+    }
+    let r2 = run_sh(f"cp '{exe_path}' '{spath}' && strip '{spath}' 2>/dev/null", 15)
+    if r2.exit_code == 0 && fs.is_file(spath) {
+        let sz = fs.stat(spath).size
+        discard fs.remove_file(spath)
+        return sz
+    }
+    discard fs.remove_file(spath)
+    fs.stat(exe_path).size
+}
+
+fn build_cmd_for(
+    compiler Text,
+    cwd Text,
+    src_cwd Text,
+    src_pkg Text,
+    out_exe Text,
+    fresh_cache_dir Text,
+    gantry_bin Text,
+    go_bin Text,
+    llgo_bin Text,
+    llgo2_bin Text,
+    llgo2_root Text,
+    tinygo_bin Text,
+    go125_root Text,
+    marmot_bin Text
+) Text {
+    let goroot = env.Env.get("GANTRY_GOROOT").unwrap_or("/opt/homebrew/Cellar/go/1.27.4/libexec")
+    let go_cache_pfx = if fresh_cache_dir.is_empty() { "" } else { f"GOCACHE='{fresh_cache_dir}' " }
+    match compiler {
+        "gantry" => {
+            let full_src = if src_pkg == "." { src_cwd } else { f"{src_cwd}/{src_pkg}" }
+            f"cd '{cwd}' && GANTRY_GOROOT='{goroot}' '{gantry_bin}' build '{full_src}' --opt O3 -o '{out_exe}'"
+        }
+        "go" => f"cd '{src_cwd}' && {go_cache_pfx}'{go_bin}' build -o '{out_exe}' '{src_pkg}'"
+        "llgo" => f"cd '{src_cwd}' && {go_cache_pfx}'{llgo_bin}' build -o '{out_exe}' '{src_pkg}'"
+        "llgo2" => {
+            let cache_env = if fresh_cache_dir.is_empty() { "" } else { f"LLGO2_CACHE='{fresh_cache_dir}' " }
+            f"cd '{src_cwd}' && LLGO2_ROOT='{llgo2_root}' {cache_env}{go_cache_pfx}'{llgo2_bin}' build -O3 -o '{out_exe}' '{src_pkg}'"
+        }
+        "tinygo" => {
+            let cache_env = if fresh_cache_dir.is_empty() { "" } else { f"GOCACHE='{fresh_cache_dir}' " }
+            f"cd '{src_cwd}' && PATH='{go125_root}/bin:'\"$PATH\" GOROOT='{go125_root}' {cache_env}'{tinygo_bin}' build -o '{out_exe}' '{src_pkg}'"
+        }
+        "marmot" => {
+            let cache_env = if fresh_cache_dir.is_empty() { "" } else { f"GOCACHE='{fresh_cache_dir}' " }
+            f"cd '{src_cwd}' && {cache_env}'{marmot_bin}' build -o '{out_exe}' '{src_pkg}'"
+        }
+        _ => ""
+    }
+}
+
+fn compiler_available(
+    compiler Text,
+    gantry_bin Text,
+    go_bin Text,
+    llgo_bin Text,
+    llgo2_bin Text,
+    tinygo_bin Text,
+    marmot_bin Text
+) Bool {
+    match compiler {
+        "gantry" => fs.is_file(gantry_bin)
+        "go" => fs.is_file(go_bin)
+        "llgo" => fs.is_file(llgo_bin)
+        "llgo2" => fs.is_file(llgo2_bin)
+        "tinygo" => fs.is_file(tinygo_bin)
+        "marmot" => fs.is_file(marmot_bin)
+        _ => false
+    }
+}
+
+fn all_workloads() List[WorkloadSpec] {
+    [
+        // Category 1: Single-Thread & Language Mechanisms
+        WorkloadSpec { name = "compute_loop", category = "single", desc = "50M LCG + bitwise mix loop", gantry_dir = "bench/compute_loop", go_dir = "bench/compute_loop", is_wasmvm = false },
+        WorkloadSpec { name = "fib_rec", category = "single", desc = "Recursive fib(38) (~126M calls)", gantry_dir = "bench/fib_rec", go_dir = "bench/fib_rec", is_wasmvm = false },
+        WorkloadSpec { name = "slice_grow", category = "single", desc = "20 x 100K append (2M) + scan", gantry_dir = "bench/slice_grow", go_dir = "bench/slice_grow", is_wasmvm = false },
+        WorkloadSpec { name = "map_ops", category = "single", desc = "50K map insert/get/delete", gantry_dir = "bench/map_ops", go_dir = "bench/map_ops", is_wasmvm = false },
+        WorkloadSpec { name = "gc_tree_churn", category = "single", desc = "15 x 4K heap nodes + runtime.GC()", gantry_dir = "bench/gc_tree_churn", go_dir = "bench/gc_tree_churn", is_wasmvm = false },
+        WorkloadSpec { name = "json_marshal_unmarshal", category = "single", desc = "2,000 tagged struct JSON roundtrips", gantry_dir = "bench/json_marshal_unmarshal", go_dir = "bench/json_marshal_unmarshal", is_wasmvm = false },
+        WorkloadSpec { name = "c_callback_qsort", category = "single", desc = "100K int32 C.qsort (CFunc vs cgo)", gantry_dir = "bench/c_callback_qsort", go_dir = "bench/c_callback_qsort_cgo", is_wasmvm = false },
+        WorkloadSpec { name = "iface_dispatch", category = "single", desc = "10M virtual interface calls + type switch", gantry_dir = "benchmarks/iface_dispatch", go_dir = "benchmarks/iface_dispatch", is_wasmvm = false },
+        WorkloadSpec { name = "closure_generics", category = "single", desc = "100K generic qsort + closure map-reduce", gantry_dir = "benchmarks/closure_generics", go_dir = "benchmarks/closure_generics", is_wasmvm = false },
+        WorkloadSpec { name = "defer_recover", category = "single", desc = "500K defer frames + 20K panic/recover", gantry_dir = "benchmarks/defer_recover", go_dir = "benchmarks/defer_recover", is_wasmvm = false },
+        WorkloadSpec { name = "sha256_pure_go", category = "single", desc = "Pure-Go SHA-256 hashing 16 MiB", gantry_dir = "benchmarks/sha256_pure_go", go_dir = "benchmarks/sha256_pure_go", is_wasmvm = false },
+        WorkloadSpec { name = "string_parse_alloc", category = "single", desc = "100K string scan + strings.Builder", gantry_dir = "benchmarks/string_parse_alloc", go_dir = "benchmarks/string_parse_alloc", is_wasmvm = false },
+        // Category 2: Concurrency, Scheduling & Ping-Pong
+        WorkloadSpec { name = "goroutine_chan_ring", category = "conc", desc = "4 workers x 5K buffered chan ring", gantry_dir = "bench/goroutine_chan_ring", go_dir = "bench/goroutine_chan_ring", is_wasmvm = false },
+        WorkloadSpec { name = "chan_pingpong_unbuf", category = "conc", desc = "50K unbuffered chan ping-pong", gantry_dir = "benchmarks/chan_pingpong_unbuf", go_dir = "benchmarks/chan_pingpong_unbuf", is_wasmvm = false },
+        WorkloadSpec { name = "chan_pingpong_buf", category = "conc", desc = "200K buffered chan ping-pong (cap=64)", gantry_dir = "benchmarks/chan_pingpong_buf", go_dir = "benchmarks/chan_pingpong_buf", is_wasmvm = false },
+        WorkloadSpec { name = "fanout_fanin", category = "conc", desc = "8 workers fan-out / fan-in (80K jobs)", gantry_dir = "benchmarks/fanout_fanin", go_dir = "benchmarks/fanout_fanin", is_wasmvm = false },
+        WorkloadSpec { name = "mutex_contention", category = "conc", desc = "4 goroutines x 50K sync.Mutex + atomic", gantry_dir = "benchmarks/mutex_contention", go_dir = "benchmarks/mutex_contention", is_wasmvm = false },
+        // Category 3: Network / HTTP Loopback Server
+        WorkloadSpec { name = "http_loopback", category = "net", desc = "4 clients x 500 HTTP/1.1 TCP loopback reqs", gantry_dir = "benchmarks/http_loopback", go_dir = "benchmarks/http_loopback", is_wasmvm = false },
+        // Category 4: Real Large Go Application Workload
+        WorkloadSpec { name = "wasmvm_exec", category = "app", desc = "Untouched cpunion/wasmvm (5M int + 3M mem + 150K calls)", gantry_dir = "benchmarks/wasmvm_exec", go_dir = "benchmarks/wasmvm_exec", is_wasmvm = true },
+    ]
+}
+
+fn stage_wasmvm_dir(cwd Text, tmp_root Text, wasmvm_dir Text) Text {
+    let st = f"{tmp_root}/wasmvm_stage"
+    discard fs.remove_dir_all(st)
+    discard fs.mkdir_all(st)
+    let mod_txt = f"module wasmvm_exec\n\ngo 1.26.0\n\nrequire github.com/cpunion/wasmvm v0.0.0\n\nreplace github.com/cpunion/wasmvm => {wasmvm_dir}\n"
+    discard fs.write(f"{st}/go.mod", mod_txt)
+    let src = fs.read(f"{cwd}/benchmarks/wasmvm_exec/main.go").unwrap_or("")
+    discard fs.write(f"{st}/main.go", src)
+    st
+}
+
+fn run_one_workload(
+    cwd Text,
+    tmp_root Text,
+    ws WorkloadSpec,
+    compilers List[Text],
+    samples Int,
+    gantry_bin Text,
+    go_bin Text,
+    llgo_bin Text,
+    llgo2_bin Text,
+    llgo2_root Text,
+    tinygo_bin Text,
+    go125_root Text,
+    marmot_bin Text,
+    wasmvm_dir Text
+) WorkloadRow {
+    var exes List[Text] = []
+    var res List[ContenderResult] = []
+    var ok_flags List[Bool] = []
+    var stage_dir = ""
+    if ws.is_wasmvm {
+        if fs.is_dir(wasmvm_dir) {
+            stage_dir = stage_wasmvm_dir(cwd, tmp_root, wasmvm_dir)
+        }
+    }
+
+    // Phase 1: Build every compiler & collect binary size + compile time
+    var ci = 0
+    while ci < len(compilers) {
+        let comp = compilers[ci]
+        let exe = f"{tmp_root}/{ws.name}_{comp}"
+        exes.push(exe)
+        discard fs.remove_file(exe)
+        if !compiler_available(comp, gantry_bin, go_bin, llgo_bin, llgo2_bin, tinygo_bin, marmot_bin) {
+            res.push(ContenderResult { compiler = comp, status = "UNAVAILABLE", compile_ms = 0.0, run_ms = 0.0, raw_bytes = 0, strip_bytes = 0, rss_kb = 0, checksum = "", note = "binary not installed" })
+            ok_flags.push(false)
+            ci += 1
+            continue
+        }
+        if ws.is_wasmvm && stage_dir.is_empty() {
+            res.push(ContenderResult { compiler = comp, status = "UNAVAILABLE", compile_ms = 0.0, run_ms = 0.0, raw_bytes = 0, strip_bytes = 0, rss_kb = 0, checksum = "", note = "wasmvm dir not found" })
+            ok_flags.push(false)
+            ci += 1
+            continue
+        }
+        // Skip cgo workload for non-cgo compilers that cannot build bench/c_callback_qsort_cgo cleanly if needed;
+        // still attempt honestly so UNSUPPORTED reason is exact!
+        let src_cwd = if ws.is_wasmvm { stage_dir } else { cwd }
+        let src_pkg = if ws.is_wasmvm {
+            "."
+        } else if comp == "gantry" {
+            ws.gantry_dir
+        } else {
+            f"./{ws.go_dir}"
+        }
+        let bcmd = build_cmd_for(
+            comp, cwd, src_cwd, src_pkg, exe, "",
+            gantry_bin, go_bin, llgo_bin, llgo2_bin, llgo2_root, tinygo_bin, go125_root, marmot_bin
+        )
+        let t0 = time.monotonic_ns()
+        let bout = run_sh(bcmd, 60)
+        let c_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if bout.exit_code != 0 || !fs.is_file(exe) {
+            let st = if bout.exit_code == 124 || bout.exit_code == 137 { "TIMEOUT" } else { "UNSUPPORTED" }
+            res.push(ContenderResult {
+                    compiler = comp,
+                    status = st,
+                    compile_ms = c_ms,
+                    run_ms = 0.0,
+                    raw_bytes = 0,
+                    strip_bytes = 0,
+                    rss_kb = 0,
+                    checksum = "",
+                    note = first_error_snippet(bout),
+            })
+            ok_flags.push(false)
+            ci += 1
+            continue
+        }
+        let raw_sz = fs.stat(exe).size
+        let strip_sz = measure_stripped_bytes(exe, comp == "go", go_bin, src_cwd, src_pkg)
+        // Warmup run (clean stdout/stderr checksum capture without `/usr/bin/time -l` noise)
+        let wout = run_sh(f"GANTRY_MAX_HEAP_MB=1024 '{exe}'", 25)
+        if wout.exit_code != 0 {
+            let st = if wout.exit_code == 124 || wout.exit_code == 137 { "TIMEOUT" } else { "UNSUPPORTED" }
+            res.push(ContenderResult {
+                    compiler = comp,
+                    status = st,
+                    compile_ms = c_ms,
+                    run_ms = 0.0,
+                    raw_bytes = raw_sz,
+                    strip_bytes = strip_sz,
+                    rss_kb = 0,
+                    checksum = "",
+                    note = f"runtime err: {first_error_snippet(wout)}",
+            })
+            ok_flags.push(false)
+            ci += 1
+            continue
+        }
+        let chk = last_nonempty_line(if !wout.stdout.trim().is_empty() { wout.stdout } else { wout.stderr })
+        let rss_out = run_sh(f"GANTRY_MAX_HEAP_MB=1024 /usr/bin/time -l '{exe}' >/dev/null", 25)
+        let rss = parse_macos_rss_kb(rss_out.stderr)
+        res.push(ContenderResult {
+                compiler = comp,
+                status = "OK",
+                compile_ms = c_ms,
+                run_ms = 0.0,
+                raw_bytes = raw_sz,
+                strip_bytes = strip_sz,
+                rss_kb = rss,
+                checksum = chk,
+                note = "",
+        })
+        ok_flags.push(true)
+        ci += 1
+    }
+
+    // Phase 2: Interleaved timed rounds across ALL ready contenders
+    var times_by_comp List[List[Float]] = []
+    ci = 0
+    while ci < len(compilers) {
+        times_by_comp.push([])
+        ci += 1
+    }
+    var r = 0
+    while r < samples {
+        ci = 0
+        while ci < len(compilers) {
+            if ok_flags[ci] {
+                let exe = exes[ci]
+                let t0 = time.monotonic_ns()
+                let rout = process.Process.spawn_capture(exe, [])
+                let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+                if rout.exit_code == 0 {
+                    var row_t = times_by_comp[ci]
+                    row_t.push(dt_ms)
+                    times_by_comp[ci] = row_t
+                } else {
+                    ok_flags[ci] = false
+                    var cr = res[ci]
+                    cr.status = "UNSUPPORTED"
+                    cr.note = f"run exit={rout.exit_code}"
+                    res[ci] = cr
+                }
+            }
+            ci += 1
+        }
+        r += 1
+    }
+
+    // Phase 3: Compute medians + verify bit-for-bit checksum parity against Stock Go
+    var ref_chk = ""
+    ci = 0
+    while ci < len(compilers) {
+        if compilers[ci] == "go" && res[ci].status == "OK" {
+            ref_chk = res[ci].checksum
+        }
+        ci += 1
+    }
+    ci = 0
+    while ci < len(compilers) {
+        if res[ci].status == "OK" {
+            var cr = res[ci]
+            cr.run_ms = median_float(times_by_comp[ci])
+            if !ref_chk.is_empty() && cr.checksum != ref_chk {
+                cr.status = "MISMATCH"
+                cr.note = f"got={cr.checksum} want={ref_chk}"
+            }
+            res[ci] = cr
+        }
+        discard fs.remove_file(exes[ci])
+        ci += 1
+    }
+    if !stage_dir.is_empty() {
+        discard fs.remove_dir_all(stage_dir)
+    }
+    WorkloadRow { spec = ws, results = res }
+}
+
+fn run_incremental_build_suite(
+    cwd Text,
+    tmp_root Text,
+    compilers List[Text],
+    gantry_bin Text,
+    go_bin Text,
+    llgo_bin Text,
+    llgo2_bin Text,
+    llgo2_root Text,
+    tinygo_bin Text,
+    go125_root Text,
+    marmot_bin Text
+) List[IncBuildRow] {
+    let fixture_src = f"{cwd}/benchmarks/inc_multipkg"
+    var rows List[IncBuildRow] = []
+    var ci = 0
+    while ci < len(compilers) {
+        let comp = compilers[ci]
+        if !compiler_available(comp, gantry_bin, go_bin, llgo_bin, llgo2_bin, tinygo_bin, marmot_bin) {
+            rows.push(IncBuildRow { compiler = comp, status = "UNAVAILABLE", cold_ms = 0.0, warm_ms = 0.0, inc_ms = 0.0, raw_kb = 0.0, note = "not installed" })
+            ci += 1
+            continue
+        }
+        let work_dir = f"{tmp_root}/inc_{comp}"
+        let cache_dir = f"{tmp_root}/cache_{comp}"
+        let exe = f"{tmp_root}/inc_bin_{comp}"
+        discard fs.remove_dir_all(work_dir)
+        discard fs.remove_dir_all(cache_dir)
+        discard fs.mkdir_all(cache_dir)
+        discard run_sh(f"cp -R '{fixture_src}' '{work_dir}'", 15)
+
+        // 1. Cold build (fresh empty cache)
+        let cmd_cold = build_cmd_for(
+            comp, cwd, work_dir, "./cmd", exe, cache_dir,
+            gantry_bin, go_bin, llgo_bin, llgo2_bin, llgo2_root, tinygo_bin, go125_root, marmot_bin
+        )
+        let tc0 = time.monotonic_ns()
+        let r_cold = run_sh(cmd_cold, 60)
+        let cold_ms = ((time.monotonic_ns() - tc0) as Float) / 1000000.0
+        if r_cold.exit_code != 0 || !fs.is_file(exe) {
+            rows.push(IncBuildRow { compiler = comp, status = "UNSUPPORTED", cold_ms, warm_ms = 0.0, inc_ms = 0.0, raw_kb = 0.0, note = first_error_snippet(r_cold) })
+            discard fs.remove_dir_all(work_dir)
+            discard fs.remove_dir_all(cache_dir)
+            ci += 1
+            continue
+        }
+        let raw_kb = (fs.stat(exe).size as Float) / 1024.0
+
+        // 2. Warm rebuild (unchanged sources, populated cache)
+        let tw0 = time.monotonic_ns()
+        let r_warm = run_sh(cmd_cold, 60)
+        let warm_ms = ((time.monotonic_ns() - tw0) as Float) / 1000000.0
+
+        // 3. Incremental 1-line edit (`const buildSalt uint64 = 1` -> `= 2` in `cmd/main.go`)
+        let main_go = f"{work_dir}/cmd/main.go"
+        let orig = fs.read(main_go).unwrap_or("")
+        let pat = "const buildSalt uint64 = 1"
+        let edited = match orig.find(pat) {
+            Some(idx) => f"{orig[..idx]}const buildSalt uint64 = 2{orig[idx + pat.len()..]}"
+            None => orig
+        }
+        discard fs.write(main_go, edited)
+        let ti0 = time.monotonic_ns()
+        let r_inc = run_sh(cmd_cold, 60)
+        let inc_ms = ((time.monotonic_ns() - ti0) as Float) / 1000000.0
+
+        let ok = r_warm.exit_code == 0 && r_inc.exit_code == 0
+        rows.push(IncBuildRow {
+                compiler = comp,
+                status = if ok { "OK" } else { "UNSUPPORTED" },
+                cold_ms,
+                warm_ms,
+                inc_ms,
+                raw_kb,
+                note = if ok { "" } else { first_error_snippet(r_inc) },
+        })
+        discard fs.remove_file(exe)
+        discard fs.remove_dir_all(work_dir)
+        discard fs.remove_dir_all(cache_dir)
+        ci += 1
+    }
+    rows
+}
+
+fn find_res(results List[ContenderResult], comp Text) ContenderResult {
+    var i = 0
+    while i < len(results) {
+        if results[i].compiler == comp {
+            return results[i]
+        }
+        i += 1
+    }
+    ContenderResult { compiler = comp, status = "UNAVAILABLE", compile_ms = 0.0, run_ms = 0.0, raw_bytes = 0, strip_bytes = 0, rss_kb = 0, checksum = "", note = "" }
+}
+
+fn fmt_ms(r ContenderResult) Text {
+    if r.status == "OK" { return f"{r.run_ms:.2f}" }
+    if r.status == "MISMATCH" { return "MISMATCH" }
+    if r.status == "TIMEOUT" { return "TIMEOUT" }
+    "—"
+}
+
+fn fmt_ratio(gantry_ms Float, other ContenderResult) Text {
+    if gantry_ms <= 0.0 || other.status != "OK" || other.run_ms <= 0.0 {
+        return "—"
+    }
+    let ratio = other.run_ms / gantry_ms
+    if ratio >= 1.0 {
+        f"**{ratio:.2f}×**"
+    } else {
+        f"{ratio:.2f}×"
+    }
+}
+
+fn fmt_kb(bytes Int, status Text) Text {
+    if status != "OK" || bytes <= 0 { return "—" }
+    let kb = (bytes as Float) / 1024.0
+    f"{kb:.1f}"
+}
+
+fn render_markdown(rows List[WorkloadRow], inc_rows List[IncBuildRow], samples Int) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("# Gantry M10 Frozen 6-Compiler Comprehensive Benchmarks\n\n")
+    tb.push(f"Reproducible Apple Silicon (`darwin/arm64`) benchmark matrix generated by pure-Taut `tools/bench_suite/main.taut` ({samples} interleaved warm runs per contender, mandatory exact bit-for-bit checksum parity against Stock Go 1.27.4).\n\n")
+    tb.push("Contenders: **Gantry** (`--opt O3`, Pure Taut + Zero-LLVM Kova) · **Go 1.27.4** · **LLGo** (LLVM) · **LLGo2** (`-O3`, LLVM) · **TinyGo 0.39.0** (Go 1.25 + LLVM) · **Marmot v0.1.0** (MLIR + LLVM).\n\n")
+
+    tb.push("## 1. Runtime Execution Latency (ms, lower is better) & Gantry Speedup\n\n")
+    tb.push("| Workload | Cat | Gantry | Go 1.27 | LLGo | LLGo2 | TinyGo | Marmot | vs Go | vs LLGo | vs LLGo2 | Checksum |\n")
+    tb.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+    var i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        let g = find_res(row.results, "gantry")
+        let go_r = find_res(row.results, "go")
+        let lg = find_res(row.results, "llgo")
+        let lg2 = find_res(row.results, "llgo2")
+        let tg = find_res(row.results, "tinygo")
+        let mm = find_res(row.results, "marmot")
+        let gms = if g.status == "OK" { g.run_ms } else { 0.0 }
+        let chk = if go_r.status == "OK" { go_r.checksum } else { g.checksum }
+        tb.push(f"| `{row.spec.name}` | {row.spec.category} | **{fmt_ms(g)}** | {fmt_ms(go_r)} | {fmt_ms(lg)} | {fmt_ms(lg2)} | {fmt_ms(tg)} | {fmt_ms(mm)} | {fmt_ratio(gms, go_r)} | {fmt_ratio(gms, lg)} | {fmt_ratio(gms, lg2)} | `{chk}` |\n")
+        i += 1
+    }
+
+    tb.push("\n## 2. Binary Size (KB: Unstripped / Stripped) & Peak Runtime RSS (MiB)\n\n")
+    tb.push("| Workload | Gantry KB (raw/strip) | Go 1.27 KB (raw/strip) | LLGo KB | LLGo2 KB | TinyGo KB | Marmot KB | Gantry RSS | Go RSS |\n")
+    tb.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+    i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        let g = find_res(row.results, "gantry")
+        let go_r = find_res(row.results, "go")
+        let lg = find_res(row.results, "llgo")
+        let lg2 = find_res(row.results, "llgo2")
+        let tg = find_res(row.results, "tinygo")
+        let mm = find_res(row.results, "marmot")
+        let g_rss = if g.status == "OK" { f"{(g.rss_kb as Float) / 1024.0:.1f} MiB" } else { "—" }
+        let go_rss = if go_r.status == "OK" { f"{(go_r.rss_kb as Float) / 1024.0:.1f} MiB" } else { "—" }
+        tb.push(f"| `{row.spec.name}` | **{fmt_kb(g.raw_bytes, g.status)} / {fmt_kb(g.strip_bytes, g.status)}** | {fmt_kb(go_r.raw_bytes, go_r.status)} / {fmt_kb(go_r.strip_bytes, go_r.status)} | {fmt_kb(lg.raw_bytes, lg.status)} | {fmt_kb(lg2.raw_bytes, lg2.status)} | {fmt_kb(tg.raw_bytes, tg.status)} | {fmt_kb(mm.raw_bytes, mm.status)} | {g_rss} | {go_rss} |\n")
+        i += 1
+    }
+
+    tb.push("\n## 3. Single-Package Compile Time (ms)\n\n")
+    tb.push("| Workload | Gantry | Go 1.27 | LLGo | LLGo2 | TinyGo | Marmot |\n")
+    tb.push("|---|---:|---:|---:|---:|---:|---:|\n")
+    i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        let g = find_res(row.results, "gantry")
+        let go_r = find_res(row.results, "go")
+        let lg = find_res(row.results, "llgo")
+        let lg2 = find_res(row.results, "llgo2")
+        let tg = find_res(row.results, "tinygo")
+        let mm = find_res(row.results, "marmot")
+        let gc = if g.status == "OK" { f"**{g.compile_ms:.1f}**" } else { "—" }
+        let goc = if go_r.status == "OK" { f"{go_r.compile_ms:.1f}" } else { "—" }
+        let lgc = if lg.status == "OK" { f"{lg.compile_ms:.1f}" } else { "—" }
+        let lg2c = if lg2.status == "OK" { f"{lg2.compile_ms:.1f}" } else { "—" }
+        let tgc = if tg.status == "OK" { f"{tg.compile_ms:.1f}" } else { "—" }
+        let mmc = if mm.status == "OK" { f"{mm.compile_ms:.1f}" } else { "—" }
+        tb.push(f"| `{row.spec.name}` | {gc} | {goc} | {lgc} | {lg2c} | {tgc} | {mmc} |\n")
+        i += 1
+    }
+
+    tb.push("\n## 4. Multi-Package Cold / Warm / Incremental (1-Line Edit) Build (`benchmarks/inc_multipkg`)\n\n")
+    tb.push("| Compiler | Status | Cold (ms) | Warm (ms) | Incremental 1-Line Edit (ms) | Binary (KB) | Notes |\n")
+    tb.push("|---|---|---:|---:|---:|---:|---|\n")
+    var ii = 0
+    while ii < len(inc_rows) {
+        let r = inc_rows[ii]
+        if r.status == "OK" {
+            tb.push(f"| `{r.compiler}` | **OK** | {r.cold_ms:.1f} | {r.warm_ms:.1f} | {r.inc_ms:.1f} | {r.raw_kb:.1f} | {r.note} |\n")
+        } else {
+            tb.push(f"| `{r.compiler}` | {r.status} | — | — | — | — | {r.note} |\n")
+        }
+        ii += 1
+    }
+
+    tb.push("\n## 5. Unsupported / Failed Contender Diagnostics (Honest Audit)\n\n")
+    var any_un = false
+    i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        var j = 0
+        while j < len(row.results) {
+            let cr = row.results[j]
+            if cr.status != "OK" {
+                any_un = true
+                tb.push(f"- `{row.spec.name}` / `{cr.compiler}`: **{cr.status}** — {cr.note}\n")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !any_un {
+        tb.push("- All 6 contenders passed every workload.\n")
+    }
+    tb.finish()
+}
+
+fn render_json(rows List[WorkloadRow], inc_rows List[IncBuildRow], samples Int) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("{\n")
+    tb.push(f"  \"schema\": \"gantry-bench-v1\",\n  \"platform\": \"darwin/arm64\",\n  \"samples\": {samples},\n")
+    tb.push("  \"workloads\": [\n")
+    var i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        tb.push("    {\n")
+        tb.push(f"      \"name\": \"{json_escape(row.spec.name)}\",\n")
+        tb.push(f"      \"category\": \"{json_escape(row.spec.category)}\",\n")
+        tb.push(f"      \"desc\": \"{json_escape(row.spec.desc)}\",\n")
+        tb.push("      \"results\": [\n")
+        var j = 0
+        while j < len(row.results) {
+            let cr = row.results[j]
+            let comma = if j + 1 < len(row.results) { "," } else { "" }
+            tb.push(f"        {{\"compiler\":\"{cr.compiler}\",\"status\":\"{cr.status}\",\"compile_ms\":{cr.compile_ms:.2f},\"run_ms\":{cr.run_ms:.2f},\"raw_bytes\":{cr.raw_bytes},\"strip_bytes\":{cr.strip_bytes},\"rss_kb\":{cr.rss_kb},\"checksum\":\"{json_escape(cr.checksum)}\",\"note\":\"{json_escape(cr.note)}\"}}{comma}\n")
+            j += 1
+        }
+        let wcomma = if i + 1 < len(rows) { "," } else { "" }
+        tb.push(f"      ]\n    }}{wcomma}\n")
+        i += 1
+    }
+    tb.push("  ],\n  \"incremental_build\": [\n")
+    var ii = 0
+    while ii < len(inc_rows) {
+        let r = inc_rows[ii]
+        let ic = if ii + 1 < len(inc_rows) { "," } else { "" }
+        tb.push(f"    {{\"compiler\":\"{r.compiler}\",\"status\":\"{r.status}\",\"cold_ms\":{r.cold_ms:.2f},\"warm_ms\":{r.warm_ms:.2f},\"inc_ms\":{r.inc_ms:.2f},\"raw_kb\":{r.raw_kb:.1f},\"note\":\"{json_escape(r.note)}\"}}{ic}\n")
+        ii += 1
+    }
+    tb.push("  ]\n}\n")
+    tb.finish()
+}
+
+pub fn main() Int {
+    let cwd = env.Env.cwd()
+    let gantry_bin = env.Env.get("GANTRY_BIN").unwrap_or(f"{cwd}/gantry")
+    let go_bin = env.Env.get("BENCH_GO_BIN").unwrap_or("/opt/homebrew/bin/go")
+    let llgo_bin = env.Env.get("BENCH_LLGO_BIN").unwrap_or("/Users/lijie/go/bin/llgo")
+    let llgo2_bin = env.Env.get("BENCH_LLGO2_BIN").unwrap_or("/tmp/gantry-m10-llgo2")
+    let llgo2_root = env.Env.get("LLGO2_ROOT").unwrap_or("/Users/lijie/source/goplus/llgo2")
+    let tinygo_bin = env.Env.get("BENCH_TINYGO_BIN").unwrap_or("/opt/homebrew/bin/tinygo")
+    let go125_root = env.Env.get("BENCH_GO125_ROOT").unwrap_or("/opt/homebrew/Cellar/go@1.25/1.25.14/libexec")
+    let marmot_bin = env.Env.get("BENCH_MARMOT_BIN").unwrap_or("/tmp/bench-tools/marmot/marmot-v0.1.0-darwin-arm64/build/bin/marmot")
+    let wasmvm_dir = env.Env.get("GANTRY_WASMVM_DIR").unwrap_or("/Users/lijie/source/goplus/wasmvm")
+    let samples = parse_pos_int(env.Env.get("GANTRY_BENCH_SAMPLES").unwrap_or("5"), 5)
+    let filter = env.Env.get("GANTRY_BENCH_FILTER").unwrap_or("")
+    let comps_raw = env.Env.get("GANTRY_BENCH_COMPILERS").unwrap_or("gantry,go,llgo,llgo2,tinygo,marmot")
+    let md_out = env.Env.get("GANTRY_BENCH_MD_OUT").unwrap_or("")
+    let json_out = env.Env.get("GANTRY_BENCH_JSON_OUT").unwrap_or("")
+
+    var compilers List[Text] = []
+    for _, c in comps_raw.split(",") {
+        let t = c.trim()
+        if !t.is_empty() { compilers.push(t) }
+    }
+
+    let tmp_root = f"/tmp/gantry_bench_suite_{time.monotonic_ns()}"
+    discard fs.mkdir_all(tmp_root)
+
+    let specs = all_workloads()
+    var rows List[WorkloadRow] = []
+    var i = 0
+    while i < len(specs) {
+        let ws = specs[i]
+        if filter.is_empty() || ws.name.contains(filter) || ws.category == filter {
+            io.eprintln(f"[{i + 1}/{len(specs)}] benchmarking `{ws.name}` ({ws.category})...")
+            let row = run_one_workload(
+                cwd, tmp_root, ws, compilers, samples,
+                gantry_bin, go_bin, llgo_bin, llgo2_bin, llgo2_root, tinygo_bin, go125_root, marmot_bin, wasmvm_dir
+            )
+            rows.push(row)
+        }
+        i += 1
+    }
+
+    let inc_rows = if filter.is_empty() || filter == "inc" {
+        io.eprintln("[inc] benchmarking Cold / Warm / Incremental 1-line edit on `benchmarks/inc_multipkg`...")
+        run_incremental_build_suite(
+            cwd, tmp_root, compilers,
+            gantry_bin, go_bin, llgo_bin, llgo2_bin, llgo2_root, tinygo_bin, go125_root, marmot_bin
+        )
+    } else {
+        []
+    }
+
+    let md = render_markdown(rows, inc_rows, samples)
+    io.println(md)
+    if !md_out.is_empty() {
+        discard fs.write(md_out, md)
+    }
+    if !json_out.is_empty() {
+        let js = render_json(rows, inc_rows, samples)
+        discard fs.write(json_out, js)
+    }
+    discard fs.remove_dir_all(tmp_root)
+    0
+}
