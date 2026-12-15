@@ -80,6 +80,7 @@ pub record CheckedProgram {
     pub target            layout.TargetSpec
     pub sem_types         List[SemType]
     pub named_types       collections.Map[Text, GoTypeId]
+    pub type_underlying   collections.Map[Int, Int] // defined-type `sem_types` idx -> RHS underlying idx
     pub const_ints        collections.Map[Text, Int]
     pub const_floats      collections.Map[Text, Int] // exact IEEE-754 f64 bits for float constants (e.g. `math.Pi`, `MaxFloat64`)
     pub const_complex     collections.Map[Text, (Int, Int)] // exact IEEE-754 `(real_f64_bits, imag_f64_bits)` for complex constants
@@ -126,7 +127,7 @@ impl CheckedProgram {
         }
     }
 
-    pure fn find_method_on_tid_depth(self, tid GoTypeId, method_name Text, depth Int) Option[(Int, SemMethod)] {
+    pub pure fn find_method_on_tid_depth(self, tid GoTypeId, method_name Text, depth Int) Option[(Int, SemMethod)] {
         if depth > 32 || tid.is_none() || tid.idx() >= len(self.sem_types) {
             return None
         }
@@ -350,9 +351,13 @@ impl CheckedProgram {
         id
     }
 
-    pub pure fn find_field_path(self, struct_tid GoTypeId, field_name Text) Option[(layout.FieldOffset, GoTypeId)] {
-        // Returns (byte_offset, field_sem_type_id) including promoted embedded struct fields!
-        if struct_tid.is_none() || struct_tid.idx() >= len(self.sem_types) {
+    pub pure fn find_field_path_depth(
+        self,
+        struct_tid GoTypeId,
+        field_name Text,
+        depth Int
+    ) Option[(Int, layout.FieldOffset, GoTypeId)] {
+        if depth > 32 || struct_tid.is_none() || struct_tid.idx() >= len(self.sem_types) {
             return None
         }
         var st = self.sem_types[struct_tid.idx()]
@@ -362,33 +367,44 @@ impl CheckedProgram {
         if st.kind != layout.GoKind.Struct {
             return None
         }
-        // Direct field first
+        // Direct field first (depth)
         var i = 0
         while i < len(st.fields) {
             if st.fields[i].name == field_name {
                 let off_raw = st.fields[i].offset.raw()
                 let off = layout.FieldOffset.from(if off_raw >= 0 { off_raw } else { 0 })
-                return Some((off, st.fields[i].type_id))
+                return Some((depth, off, st.fields[i].type_id))
             }
             i += 1
         }
-        // Embedded struct field promotion
+        // Embedded struct field promotion (shallowest depth wins per Go Spec §Selectors!)
+        var best Option[(Int, layout.FieldOffset, GoTypeId)] = None
         i = 0
         while i < len(st.fields) {
             let f = st.fields[i]
             if f.embedded {
-                match self.find_field_path(f.type_id, field_name) {
-                    Some((sub_off, sub_tid)) => {
+                match self.find_field_path_depth(f.type_id, field_name, depth + 1) {
+                    Some((sub_d, sub_off, sub_tid)) => {
                         let sum = f.offset.raw() + sub_off.raw()
                         let off = layout.FieldOffset.from(if sum >= 0 { sum } else { 0 })
-                        return Some((off, sub_tid))
+                        match best {
+                            Some((bd, _, _)) if sub_d >= bd => {}
+                            _ => { best = Some((sub_d, off, sub_tid)) }
+                        }
                     }
                     None => {}
                 }
             }
             i += 1
         }
-        None
+        best
+    }
+
+    pub pure fn find_field_path(self, struct_tid GoTypeId, field_name Text) Option[(layout.FieldOffset, GoTypeId)] {
+        match self.find_field_path_depth(struct_tid, field_name, 0) {
+            Some((_, off, tid)) => Some((off, tid))
+            None => None
+        }
     }
 }
 
@@ -659,6 +675,7 @@ impl Checker {
             target,
             sem_types,
             named_types = named,
+            type_underlying = collections.Map[Int, Int].new(),
             const_ints = collections.Map[Text, Int].new(),
             const_floats = collections.Map[Text, Int].new(),
             const_complex = collections.Map[Text, (Int, Int)].new(),
@@ -922,23 +939,7 @@ impl Checker {
                 prev_inferred_ct = GoTypeId.none()
             } else if len(vd.values) > 0 {
                 prev_type_id = AstTypeId.none()
-                prev_inferred_ct = GoTypeId.none()
-                let ev = self.prog.file.exprs[vd.values[0].idx()]
-                if ev.kind == ExprKind.Ident {
-                    match self.prog.const_types.get(ev.text) {
-                        Some(inherited_ct) => { prev_inferred_ct = inherited_ct }
-                        None => {}
-                    }
-                } else if ev.kind == ExprKind.Call && len(ev.args) == 1 && ev.lhs.is_valid() {
-                    let cn = self.prog.file.exprs[ev.lhs.idx()]
-                    if cn.kind == ExprKind.Ident && cn.text == "float32" {
-                        prev_inferred_ct = TY_FLOAT32
-                    } else if cn.kind == ExprKind.Ident && cn.text == "float64" {
-                        prev_inferred_ct = TY_FLOAT64
-                    } else if cn.kind == ExprKind.Ident && is_named_int_scalar(self.prog, cn.text) {
-                        prev_inferred_ct = self.prog.named_types.get(cn.text).unwrap_or(GoTypeId.none())
-                    }
-                }
+                prev_inferred_ct = infer_const_decl_expr_type(self.prog, vd.values[0], 0)
             }
             let ctid = if prev_type_id.is_valid() {
                 self.resolve_type_node(prev_type_id, "")?
@@ -989,7 +990,10 @@ impl Checker {
                 st.type_id_tag = self.prog.sem_types[ph.idx()].type_id_tag
             }
             self.prog.sem_types[ph.idx()] = st
-            recompute_stale_composite_layouts(self.prog.sem_types, ph.idx())
+            if resolved.idx() != ph.idx() {
+                self.prog.type_underlying.set(ph.idx(), resolved.idx())
+            }
+            recompute_stale_composite_layouts(self.prog.sem_types, self.prog.type_underlying)?
         }
         self.resolved_type_decls.insert(td.name)
         Ok(ph)
@@ -1337,7 +1341,10 @@ impl Checker {
                             st.type_id_tag = self.prog.sem_types[ph.idx()].type_id_tag
                             st.type_arg_tids = resolved_args
                             self.prog.sem_types[ph.idx()] = st
-                            recompute_stale_composite_layouts(self.prog.sem_types, ph.idx())
+                            if inst_tid.idx() != ph.idx() {
+                                self.prog.type_underlying.set(ph.idx(), inst_tid.idx())
+                            }
+                            recompute_stale_composite_layouts(self.prog.sem_types, self.prog.type_underlying)?
                         }
                         return Ok(ph)
                     }
@@ -1351,97 +1358,5 @@ impl Checker {
             }
             _ => Ok(TY_ANY)
         }
-    }
-}
-
-/// Fixpoint recomputation of dependent struct/array layouts created at index `>= start_idx`
-/// after a recursive generic placeholder (e.g. `type A[T any] [1]*B[T]; type B[T any] struct { X A[T]; Y int }`)
-/// receives its final size/align.
-pub pure fn recompute_stale_composite_layouts(inout sem_types List[SemType], start_idx Int) {
-    let n = len(sem_types)
-    if start_idx < 0 || start_idx >= n { return }
-    var pass = 0
-    while pass < 64 {
-        var changed = false
-        var i = start_idx
-        while i < n {
-            var st = sem_types[i]
-            if st.kind == layout.GoKind.Array && st.elem_ty.is_valid() && st.elem_ty.idx() < n {
-                let el = sem_types[st.elem_ty.idx()].type_layout
-                match layout.TypeLayout.go_array(el, st.array_len) {
-                    Ok(nl) => {
-                        if nl.size != st.type_layout.size
-                            || nl.align != st.type_layout.align
-                            || nl.ptr_bytes != st.type_layout.ptr_bytes
-                        {
-                            st.type_layout = nl
-                            sem_types[i] = st
-                            changed = true
-                        }
-                    }
-                    Err(_) => {}
-                }
-            } else if st.kind == layout.GoKind.Struct && len(st.fields) > 0 {
-                var finputs List[layout.FieldLayoutInput] = []
-                var fi = 0
-                var all_valid = true
-                while fi < len(st.fields) {
-                    let ftid = st.fields[fi].type_id
-                    if ftid.is_none() || ftid.idx() >= n {
-                        all_valid = false
-                        break
-                    }
-                    let fl = sem_types[ftid.idx()].type_layout
-                    let fsz = if fl.size <= layout.MAX_LAYOUT_SIZE { fl.size } else { layout.MAX_LAYOUT_SIZE }
-                    let fpb = if fl.ptr_bytes <= fsz { fl.ptr_bytes } else { fsz }
-                    finputs.push(layout.FieldLayoutInput {
-                            size = fsz,
-                            align = fl.align,
-                            ptr_bytes = fpb,
-                            has_pointers = fl.has_pointers,
-                    })
-                    fi += 1
-                }
-                if all_valid {
-                    match layout.TypeLayout.go_struct(finputs, st.type_layout.host_layout) {
-                        Ok(nl) => {
-                            var diff = nl.size != st.type_layout.size
-                                || nl.align != st.type_layout.align
-                                || nl.ptr_bytes != st.type_layout.ptr_bytes
-                            if !diff && len(nl.offsets) == len(st.fields) {
-                                var oi = 0
-                                while oi < len(st.fields) {
-                                    if nl.offsets[oi] != st.fields[oi].offset {
-                                        diff = true
-                                        break
-                                    }
-                                    oi += 1
-                                }
-                            }
-                            if diff {
-                                var new_fs List[SemField] = []
-                                var oi = 0
-                                while oi < len(st.fields) {
-                                    var f = st.fields[oi]
-                                    if oi < len(nl.offsets) {
-                                        f.offset = nl.offsets[oi]
-                                    }
-                                    new_fs.push(f)
-                                    oi += 1
-                                }
-                                st.fields = new_fs
-                                st.type_layout = nl
-                                sem_types[i] = st
-                                changed = true
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-            i += 1
-        }
-        if !changed { break }
-        pass += 1
     }
 }

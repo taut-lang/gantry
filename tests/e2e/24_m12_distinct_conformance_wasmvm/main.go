@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	tm "time"
 	u "unsafe"
 )
 
@@ -107,10 +108,90 @@ type fakePathErr struct {
 
 func (e fakePathErr) Error() string { return "fake path err" }
 
-// R3 #5: Unexported vs exported struct field settability
+// R3 #5: Unexported vs exported struct field settability (+ R4 #9 RO bits)
 type privFieldStruct struct {
 	secret int
 	Public int
+	privSl []int
+}
+
+type embUnexpInner struct {
+	Exp  int
+	priv int
+}
+
+type embUnexpOuter struct {
+	embUnexpInner
+}
+
+// R4 #10: Wrong-signature method (`M() string` vs `mCaller.M() int`)
+type wrongSigM struct{}
+
+func (wrongSigM) M() string { return "wrong" }
+
+// R4 #11: Bare user `PathError` MUST NOT be unwrapped by `os.IsNotExist`
+type PathError struct {
+	Op   string
+	Path string
+	Err  error
+}
+
+func (e *PathError) Error() string { return e.Op + " " + e.Path }
+
+// R4 #12: Depth-2 embedded interface beats depth-3 concrete promoted method
+type midWithIface struct {
+	depthIfaceM
+}
+
+type deepConcreteWrap struct {
+	depthMid
+}
+
+type outerDepth2Iface struct {
+	deepConcreteWrap
+	midWithIface
+}
+
+type deferBumpIface interface {
+	Bump()
+}
+
+type deferBumpImpl struct{ n *int }
+
+func (b deferBumpImpl) Bump() { *b.n++ }
+
+type deferBumpWrap struct {
+	deferBumpIface
+}
+
+// R4 #12: Defined-type placeholder layout propagation (`type defArr [1][]defNode; type defAliasArr defArr`)
+type defArr [1][]defNode
+type defAliasArr defArr
+type defNode struct {
+	X defAliasArr
+	Y int64
+}
+
+// R4 #12: Top-level inferred typed constant (`const r4HighU64 = uint64(1) << 63`)
+const r4HighU64 = uint64(1) << 63
+
+// R4 #3/#5 helpers
+func freshHeapInt(v int) *int {
+	p := new(int)
+	*p = v
+	return p
+}
+
+func consumePtrPair(p *int, _ int) bool {
+	return *p == 77
+}
+
+func switchCaseGCNoLocals() bool {
+	switch {
+	case consumePtrPair(freshHeapInt(77), forceGCInt(1)):
+		return true
+	}
+	return false
 }
 
 // R3 #6: Defined string key type & composite key containing interface field
@@ -723,6 +804,173 @@ func testM12R3Regressions() {
 	shiftN := uint(63)
 	if (uint64(1)<<63)>>shiftN != 1 {
 		panic("folded uint64(1)<<63 lost unsignedness on variable right shift")
+	}
+
+	// === R4 Regressions ===
+	// R4 #3: Zero-local switch case expression GC frame
+	if !switchCaseGCNoLocals() {
+		panic("switchCaseGCNoLocals swept temp ptr")
+	}
+
+	// R4 #4: Slice header snapshot across mutating/GC bounds `getSnapSrc()[replace():clearAndGC()]`
+	snapSrc := []byte{10, 20, 30, 40, 50, 60}
+	getSnapSrc := func() []byte { return snapSrc }
+	replaceS := func() int {
+		snapSrc = []byte{99, 99}
+		return 1
+	}
+	clearAndGCS := func() int {
+		snapSrc = nil
+		return forceGCInt(5)
+	}
+	snapSub := getSnapSrc()[replaceS():clearAndGCS()]
+	if len(snapSub) != 4 || snapSub[0] != 20 || snapSub[3] != 50 {
+		panic(fmt.Sprintf("slice header snapshot failed: len=%d vals=%v", len(snapSub), snapSub))
+	}
+
+	// R4 #5: Temporary stack-backed array with GC pointer elems
+	if *[1]*int{freshHeapInt(55)}[forceGCInt(0)] != 55 {
+		panic("temp stack array pointer element swept by GC")
+	}
+
+	// R4 #6: Comma-ok map lookup roots temporary map across GC key evaluation
+	mkTmpMap := func() map[string]int {
+		return map[string]int{"ok": 88}
+	}
+	gcKey := func() string {
+		_ = forceGCInt(0)
+		return "ok"
+	}
+	if mv, ok := mkTmpMap()[gcKey()]; !ok || mv != 88 {
+		panic(fmt.Sprintf("comma-ok temp map swept: mv=%d ok=%v", mv, ok))
+	}
+
+	// R4 #7: Compound shift RHS does NOT inherit narrow LHS type (`u8 >>= 256 >> n`)
+	u8v := uint8(16)
+	sh7 := uint(7)
+	u8v >>= 256 >> sh7
+	if u8v != 4 {
+		panic(fmt.Sprintf("u8 >>= 256 >> 7 = %d, want 4", u8v))
+	}
+	u8sl := []uint8{32}
+	u8sl[0] >>= 256 >> sh7
+	if u8sl[0] != 8 {
+		panic(fmt.Sprintf("u8sl[0] >>= 256 >> 7 = %d, want 8", u8sl[0]))
+	}
+	u8mp := map[int]uint8{0: 64}
+	u8mp[0] >>= 256 >> sh7
+	if u8mp[0] != 16 {
+		panic(fmt.Sprintf("u8mp[0] >>= 256 >> 7 = %d, want 16", u8mp[0]))
+	}
+
+	// R4 #8: Closed-file Write returns error matching `errors.Is(err, os.ErrClosed)`
+	clDir, clErr := os.MkdirTemp("", "gantry_r4_cl_")
+	if clErr != nil {
+		panic(clErr.Error())
+	}
+	defer os.RemoveAll(clDir)
+	clPath := filepath.Join(clDir, "closed.txt")
+	clF, clErr := os.Create(clPath)
+	if clErr != nil {
+		panic(clErr.Error())
+	}
+	_ = clF.Close()
+	if _, wErr := clF.Write([]byte("x")); !errors.Is(wErr, os.ErrClosed) {
+		panic(fmt.Sprintf("closed file Write err=%v, want errors.Is(os.ErrClosed)", wErr))
+	}
+
+	// R4 #9: Reflect STICKY_RO vs EMBED_RO
+	psSl := privFieldStruct{secret: 1, Public: 2, privSl: []int{11, 22}}
+	rpsSl := reflect.ValueOf(&psSl).Elem()
+	if rpsSl.Field(2).Index(0).CanSet() {
+		panic("element of unexported slice field must not be settable")
+	}
+	mustPanic("SetZero(unexported-slice-elem)", func() {
+		rpsSl.Field(2).Index(0).SetZero()
+	})
+	eo := embUnexpOuter{embUnexpInner: embUnexpInner{Exp: 44, priv: 55}}
+	reo := reflect.ValueOf(&eo).Elem()
+	if reo.Field(0).CanSet() {
+		panic("unexported embedded struct itself must not be settable")
+	}
+	if !reo.Field(0).Field(0).CanSet() {
+		panic("exported field inside unexported embedded struct must be settable")
+	}
+	reo.Field(0).Field(0).SetZero()
+	if eo.Exp != 0 || eo.priv != 55 {
+		panic("SetZero on exported field of unexported embedded struct failed")
+	}
+	if reo.Field(0).Field(1).CanSet() {
+		panic("unexported field inside unexported embedded struct must not be settable")
+	}
+
+	// R4 #10: Static interface assignability, signature matching, exact composite element identity
+	mcMap := map[int]mCaller{}
+	var nilAny any
+	mustPanic("SetMapIndex(nil-any-into-mCaller)", func() {
+		reflect.ValueOf(mcMap).SetMapIndex(reflect.ValueOf(1), reflect.ValueOf(&nilAny).Elem())
+	})
+	mustPanic("SetMapIndex(wrong-sig-M-into-mCaller)", func() {
+		reflect.ValueOf(mcMap).SetMapIndex(reflect.ValueOf(1), reflect.ValueOf(wrongSigM{}))
+	})
+	arrStrMap := map[[1]string]int{[1]string{"a"}: 1}
+	mustPanic("MapIndex([1]myStrKey-into-[1]string)", func() {
+		reflect.ValueOf(arrStrMap).MapIndex(reflect.ValueOf([1]myStrKey{"a"}))
+	})
+	mustPanic("SetMapIndex([1]myStrKey-into-[1]string)", func() {
+		reflect.ValueOf(arrStrMap).SetMapIndex(reflect.ValueOf([1]myStrKey{"a"}), reflect.ValueOf(2))
+	})
+
+	// R4 #11: Exact os.IsNotExist / os.IsExist rules
+	if os.IsNotExist(errors.New("file does not exist")) {
+		panic("os.IsNotExist must NOT match arbitrary errors.New text")
+	}
+	if os.IsNotExist(fmt.Errorf("wrap: %w", os.ErrNotExist)) {
+		panic("os.IsNotExist must NOT unwrap fmt.Errorf")
+	}
+	if os.IsNotExist(&PathError{Op: "open", Path: "x", Err: os.ErrNotExist}) {
+		panic("os.IsNotExist must NOT unwrap bare user PathError")
+	}
+	if !os.IsNotExist(&os.PathError{Op: "open", Path: "x", Err: os.ErrNotExist}) {
+		panic("os.IsNotExist must unwrap real *os.PathError")
+	}
+	if !os.IsExist(syscall.ENOTEMPTY) {
+		panic("os.IsExist(syscall.ENOTEMPTY) must be true")
+	}
+
+	// R4 #12: Depth-2 embedded iface > depth-3 concrete, open-coded defer, single-eval recv, new(tm.Time),
+	//         top-level typed const shift, defined-type placeholder layout
+	od2 := outerDepth2Iface{midWithIface: midWithIface{depthIfaceM: implDepthIfaceM{}}}
+	var mcD2 mCaller = od2
+	if od2.M() != 333 || mcD2.M() != 333 {
+		panic(fmt.Sprintf("depth-2 embedded iface failed vs depth-3 concrete: direct=%d iface=%d", od2.M(), mcD2.M()))
+	}
+	deferRan := 0
+	func() {
+		bw := deferBumpWrap{deferBumpIface: deferBumpImpl{n: &deferRan}}
+		defer bw.Bump()
+	}()
+	if deferRan != 1 {
+		panic(fmt.Sprintf("open-coded defer on embedded iface did not run: %d", deferRan))
+	}
+	recvEvals := 0
+	getOd2 := func() outerDepth2Iface {
+		recvEvals++
+		return od2
+	}
+	if getOd2().M() != 333 || recvEvals != 1 {
+		panic(fmt.Sprintf("embedded iface recv evaluated %d times", recvEvals))
+	}
+	if new(tm.Time) == nil {
+		panic("new(tm.Time) returned nil")
+	}
+	if r4HighU64>>shiftN != 1 {
+		panic("top-level const r4HighU64 lost uint64 type")
+	}
+	var dn defNode
+	dn.Y = 0x7788
+	if u.Offsetof(dn.Y) != 24 || dn.Y != 0x7788 {
+		panic(fmt.Sprintf("defined-type placeholder layout broken: off=%d Y=%x", u.Offsetof(dn.Y), dn.Y))
 	}
 }
 

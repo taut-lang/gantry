@@ -606,3 +606,183 @@ impl Checker {
         }
     }
 }
+
+/// Infers the explicit Go type of a constant declaration's RHS expression (e.g. `const high = uint64(1) << 63`,
+/// `const mask = ^(uint32(0))`, `const f = float32(1.5)`) so typed constants retain signedness/width!
+pub pure fn infer_const_decl_expr_type(prog CheckedProgram, eid ExprId, depth Int) GoTypeId {
+    if depth > 32 || eid.is_none() || eid.idx() >= len(prog.file.exprs) {
+        return GoTypeId.none()
+    }
+    let e = prog.file.exprs[eid.idx()]
+    match e.kind {
+        ExprKind.Paren | ExprKind.Unary => infer_const_decl_expr_type(prog, e.lhs, depth + 1)
+        ExprKind.Ident => prog.const_types.get(e.text).unwrap_or(GoTypeId.none())
+        ExprKind.Call => {
+            if len(e.args) == 1 && e.lhs.is_valid() && e.lhs.idx() < len(prog.file.exprs) {
+                let cn = prog.file.exprs[e.lhs.idx()]
+                if cn.kind == ExprKind.Ident {
+                    if cn.text == "float32" { return TY_FLOAT32 }
+                    if cn.text == "float64" { return TY_FLOAT64 }
+                    if cn.text == "complex64" { return TY_COMPLEX64 }
+                    if cn.text == "complex128" { return TY_COMPLEX128 }
+                    if cn.text == "bool" { return TY_BOOL }
+                    if cn.text == "string" { return TY_STRING }
+                    if is_named_int_scalar(prog, cn.text) {
+                        return prog.named_types.get(cn.text).unwrap_or(GoTypeId.none())
+                    }
+                    match prog.named_types.get(cn.text) {
+                        Some(tid) if tid.is_valid() && tid.idx() < len(prog.sem_types) => {
+                            let k = prog.sem_types[tid.idx()].kind
+                            if k == layout.GoKind.Float32 || k == layout.GoKind.Float64
+                                || k == layout.GoKind.Complex64 || k == layout.GoKind.Complex128
+                                || k == layout.GoKind.Bool || k == layout.GoKind.String
+                            {
+                                return tid
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            GoTypeId.none()
+        }
+        ExprKind.Binary => {
+            if e.op == TokKind.Eq || e.op == TokKind.Ne || e.op == TokKind.Lt
+                || e.op == TokKind.Le || e.op == TokKind.Gt || e.op == TokKind.Ge
+            {
+                return GoTypeId.none()
+            }
+            let lt = infer_const_decl_expr_type(prog, e.lhs, depth + 1)
+            if e.op == TokKind.Shl || e.op == TokKind.Shr {
+                return lt
+            }
+            if lt.is_valid() { lt } else { infer_const_decl_expr_type(prog, e.rhs, depth + 1) }
+        }
+        _ => GoTypeId.none()
+    }
+}
+
+/// Fixpoint recomputation of dependent defined-type, array, and struct layouts after a recursive
+/// placeholder (e.g. `type A [1][]B; type C A; type B struct { X C; Y int }` or recursive generic
+/// `type A[T any] [1]*B[T]`) receives its final size/align. Loops up to `len(sem_types) + 16`
+/// passes and fails closed (`Err`) if layouts still fail to converge.
+pub pure fn recompute_stale_composite_layouts(
+    inout sem_types List[SemType],
+    type_underlying collections.Map[Int, Int]
+) Result[Unit, Text] {
+    let n = len(sem_types)
+    if n <= 25 { return Ok(()) }
+    let max_passes = n + 16
+    var pass = 0
+    while pass < max_passes {
+        var changed = false
+        var i = 25
+        while i < n {
+            var st = sem_types[i]
+            match type_underlying.get(i) {
+                Some(uidx) if uidx >= 0 && uidx < n && uidx != i => {
+                    let ust = sem_types[uidx]
+                    if ust.kind != st.kind
+                        || ust.type_layout.size != st.type_layout.size
+                        || ust.type_layout.align != st.type_layout.align
+                        || ust.type_layout.ptr_bytes != st.type_layout.ptr_bytes
+                        || ust.elem_ty != st.elem_ty
+                        || ust.array_len != st.array_len
+                        || len(ust.fields) != len(st.fields)
+                    {
+                        st.kind = ust.kind
+                        st.elem_ty = ust.elem_ty
+                        st.key_ty = ust.key_ty
+                        st.array_len = ust.array_len
+                        st.fields = ust.fields
+                        st.iface_meths = ust.iface_meths
+                        st.iface_meth_rets = ust.iface_meth_rets
+                        st.iface_meth_sigs = ust.iface_meth_sigs
+                        st.type_layout = ust.type_layout
+                        sem_types[i] = st
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+            st = sem_types[i]
+            if st.kind == layout.GoKind.Array && st.elem_ty.is_valid() && st.elem_ty.idx() < n {
+                let el = sem_types[st.elem_ty.idx()].type_layout
+                match layout.TypeLayout.go_array(el, st.array_len) {
+                    Ok(nl) => {
+                        if nl.size != st.type_layout.size
+                            || nl.align != st.type_layout.align
+                            || nl.ptr_bytes != st.type_layout.ptr_bytes
+                        {
+                            st.type_layout = nl
+                            sem_types[i] = st
+                            changed = true
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if st.kind == layout.GoKind.Struct && len(st.fields) > 0 {
+                var finputs List[layout.FieldLayoutInput] = []
+                var fi = 0
+                var all_valid = true
+                while fi < len(st.fields) {
+                    let ftid = st.fields[fi].type_id
+                    if ftid.is_none() || ftid.idx() >= n {
+                        all_valid = false
+                        break
+                    }
+                    let fl = sem_types[ftid.idx()].type_layout
+                    let fsz = if fl.size <= layout.MAX_LAYOUT_SIZE { fl.size } else { layout.MAX_LAYOUT_SIZE }
+                    let fpb = if fl.ptr_bytes <= fsz { fl.ptr_bytes } else { fsz }
+                    finputs.push(layout.FieldLayoutInput {
+                            size = fsz,
+                            align = fl.align,
+                            ptr_bytes = fpb,
+                            has_pointers = fl.has_pointers,
+                    })
+                    fi += 1
+                }
+                if all_valid {
+                    match layout.TypeLayout.go_struct(finputs, st.type_layout.host_layout) {
+                        Ok(nl) => {
+                            var diff = nl.size != st.type_layout.size
+                                || nl.align != st.type_layout.align
+                                || nl.ptr_bytes != st.type_layout.ptr_bytes
+                            if !diff && len(nl.offsets) == len(st.fields) {
+                                var oi = 0
+                                while oi < len(st.fields) {
+                                    if nl.offsets[oi] != st.fields[oi].offset {
+                                        diff = true
+                                        break
+                                    }
+                                    oi += 1
+                                }
+                            }
+                            if diff {
+                                var new_fs List[SemField] = []
+                                var oi = 0
+                                while oi < len(st.fields) {
+                                    var f = st.fields[oi]
+                                    if oi < len(nl.offsets) {
+                                        f.offset = nl.offsets[oi]
+                                    }
+                                    new_fs.push(f)
+                                    oi += 1
+                                }
+                                st.fields = new_fs
+                                st.type_layout = nl
+                                sem_types[i] = st
+                                changed = true
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        if !changed { return Ok(()) }
+        pass += 1
+    }
+    Err("E_CYCLIC_LAYOUT: composite type layouts failed to converge")
+}
