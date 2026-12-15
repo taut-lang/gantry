@@ -925,6 +925,104 @@ func readCycleY() int {
 	return cycleY
 }
 
+// R6#1: Ordinary `:=` LHS declaration idents MUST NOT trigger package-helper traversal (no false cycle),
+// while `:=` RHS MUST still evaluate in the previous environment!
+var r6DefY = r6ReadDefX()
+var r6DefX = r6LocalShadowHelper()
+
+func r6LocalShadowHelper() int {
+	r6ReadDefY := func() int { return 88 }
+	return r6ReadDefY()
+}
+
+func r6ReadDefX() int { return r6DefX }
+func r6ReadDefY() int { return r6DefY }
+
+var r6RhsFirst = r6RhsUsesPrevEnv()
+var r6RhsSecond = initR6RhsSecond()
+
+func r6RhsUsesPrevEnv() int {
+	r6RhsSecond := r6RhsSecond + 1
+	return r6RhsSecond
+}
+
+func initR6RhsSecond() int { return 120 }
+
+// R6#2: `ForRange` bindings MUST NOT leak to subsequent sibling statements, AND the range
+// expression (`for x := range x`) MUST evaluate in the outer environment before `x` binds!
+var r6RangeAfter = r6RangeNoLeak()
+var r6RangeK = initR6RangeK()
+var r6RangeV = initR6RangeV()
+
+func r6RangeNoLeak() int {
+	xs := []int{10}
+	for r6RangeK, r6RangeV := range xs {
+		_, _ = r6RangeK, r6RangeV
+	}
+	return r6RangeK + r6RangeV
+}
+
+func initR6RangeK() int { return 200 }
+func initR6RangeV() int { return 30 }
+
+var r6RangeSelf = r6RangeSelfExpr()
+var r6RangeSrc = initR6RangeSrc()
+
+func r6RangeSelfExpr() int {
+	sum := 0
+	for r6RangeSrc := range r6RangeSrc {
+		sum += r6RangeSrc + 1
+	}
+	return sum
+}
+
+func initR6RangeSrc() []int { return []int{5, 6} }
+
+// R6#2: `TypeSwitch` guard (`switch x := x.(type)`) MUST evaluate BEFORE introducing `x`,
+// cases MUST see shadowed `x`, and subsequent sibling statements MUST see outer `x`!
+var r6TsGuardUse = r6TypeSwitchGuard()
+var r6TsGuard any = initR6TsGuard()
+
+func r6TypeSwitchGuard() int {
+	switch r6TsGuard := r6TsGuard.(type) {
+	case int:
+		return r6TsGuard + 5
+	default:
+		return -1
+	}
+}
+
+func initR6TsGuard() any { return 40 }
+
+var r6TsAfter = r6TypeSwitchSiblingNoLeak()
+var r6TsAfterVal = initR6TsAfterVal()
+
+func r6TypeSwitchSiblingNoLeak() int {
+	var v any = 1
+	switch r6TsAfterVal := v.(type) {
+	case int:
+		_ = r6TsAfterVal
+	}
+	return r6TsAfterVal
+}
+
+func initR6TsAfterVal() int { return 55 }
+
+var r6TsCycleY = r6ReadTsCycleX()
+var r6TsCycleX = r6TypeSwitchCaseShadow()
+
+func r6TypeSwitchCaseShadow() int {
+	var v any = func() int { return 66 }
+	switch r6ReadTsCycleY := v.(type) {
+	case func() int:
+		return r6ReadTsCycleY()
+	}
+	return 0
+}
+
+func r6ReadTsCycleX() int { return r6TsCycleX }
+func r6ReadTsCycleY() int { return r6TsCycleY }
+
 func testR3Regressions() {
 	// #6: >512B composite & >256B interface keys survive GC and stay distinct on `P`
 	mStruct, mAny, p1, p2 := makeBigCompositeMaps()
@@ -1000,6 +1098,19 @@ func testR3Regressions() {
 	// #12 & R4#7: Parameter shadowing must preserve transitive global dep AND avoid false helper cycles
 	if shadX != 314 || shadA != 314 || cycleX != 77 || cycleY != 77 || readCycleY() != 77 {
 		panic(fmt.Sprintf("R3#12 FAIL: shadX=%d shadA=%d cycleX=%d cycleY=%d", shadX, shadA, cycleX, cycleY))
+	}
+	// R6#1 & R6#2: `:=` LHS declaration skip + RHS prev env + ForRange/TypeSwitch exact block scoping
+	if r6DefX != 88 || r6DefY != 88 || r6ReadDefY() != 88 {
+		panic(fmt.Sprintf("R6#1 FAIL: r6DefX=%d r6DefY=%d", r6DefX, r6DefY))
+	}
+	if r6RhsFirst != 121 || r6RhsSecond != 120 {
+		panic(fmt.Sprintf("R6#1 RHS FAIL: r6RhsFirst=%d r6RhsSecond=%d", r6RhsFirst, r6RhsSecond))
+	}
+	if r6RangeAfter != 230 || r6RangeSelf != 3 {
+		panic(fmt.Sprintf("R6#2 Range FAIL: r6RangeAfter=%d r6RangeSelf=%d", r6RangeAfter, r6RangeSelf))
+	}
+	if r6TsGuardUse != 45 || r6TsAfter != 55 || r6TsCycleX != 66 || r6TsCycleY != 66 || r6ReadTsCycleY() != 66 {
+		panic(fmt.Sprintf("R6#2 TypeSwitch FAIL: guard=%d after=%d cx=%d cy=%d", r6TsGuardUse, r6TsAfter, r6TsCycleX, r6TsCycleY))
 	}
 	fmt.Println("R3 OK")
 }
