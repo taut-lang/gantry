@@ -91,7 +91,7 @@ GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL GANTRY_GOROOT_TIMEOUT=20 \
     - `benchmarks/wasmvm_exec`: **100% exact checksum parity (`17976504292948862973`)**.
 - **`@distinct ... where` Domain Invariants (User Directive #80)**:
   - Upgraded from **`8 / 40`** to **`24 / 51`** `@distinct ... where` types (**`24 / 24 = 100%`** of bounded non-sentinel/non-VA domains: 5 bare upgraded `TypeTag`, `MethodHash`, `DeclId`, `DeferSlotId`, `TcpFd` + 11 new bounded domains `RodataBlobId`, `GcRootSlotId`, `CoroStateId`, `TcpPort`, `GcSizeClass`, `ItabBucketIdx`, `JmpSlotIdx`, `PanicSlotIdx`, `DeferStackIdx`, `RetRingSlot`, `SyncStripeIdx`; remaining 21 64-bit VA pointers + 6 `-1`-sentinel arena IDs intentionally preserved bare without vacuous loosening).
-  - Formal proof & codegen impact: `runtime --strict-overflow` **`663 -> 768` proofs (`+105`), `294 -> 388` `.nsw` ops / `0 .ovf` ops (`+94 .nsw`)** (incl. wiring SWAR `match_full` into `map_rehash` and `grow_target_cap` into slice growth for **`32 / 32` `--strict-wired` / `0 unwired` pins**), `layout --strict-overflow` **`452 -> 462` (`+10` L0-fast)**, `cmd/gantry` **`8,898 -> 9,285` (`+387` proofs)**, redundant runtime `DeferSlotId` range check eliminated from `mir/cert.taut:verify_opendefer_cert`, and `0` `kova_taut_` runtime symbol leaks in `build/gantry_rt.kir`.
+  - Formal proof & codegen impact: `runtime --strict-overflow` **`663 -> 761` proofs (`+98`), `294 -> 383` `.nsw` ops / `0 .ovf` ops (`+89 .nsw`)** (incl. wiring SWAR `match_full` into `map_rehash` and `grow_target_cap` into slice growth for **`32 / 32` `--strict-wired` / `0 unwired` pins**), `layout --strict-overflow` **`452 -> 462` (`+10` L0-fast)**, `cmd/gantry` **`8,898 -> 9,306` (`+408` proofs)**, redundant runtime `DeferSlotId` range check eliminated from `mir/cert.taut:verify_opendefer_cert`, and `0` `kova_taut_` runtime symbol leaks in `build/gantry_rt.kir`.
 
 ---
 
@@ -109,9 +109,9 @@ The complete 19-workload + Cold/Warm/Incremental multi-package benchmark matrix 
 
 - **Zero Detached Proof Mirrors (`kernels/kernels.taut`)**:
   - Single zero-dependency production package [`kernels/kernels.taut`](../kernels/kernels.taut) contains **39 `@verify.checkfree` verified kernels** directly imported by production modules across `layout/`, `runtime/`, `mir/`, and `tools/`.
-  - `tools/verify_lean4/main.taut` runs `taut check kernels/kernels.taut --strict-overflow --export-lean4` **directly on production code**, verifying **47 / 47** exported `TautSpec.lean` proof certificates unsat.
+  - `tools/verify_lean4/main.taut` runs `taut check --strict-overflow --export-lean4` **directly on production code** (`kernels` + `kernels/rt`), verifying **48 / 48** exported `TautSpec.lean` proof certificates unsat.
 - **Tier-3 Metatheory (`proofs/lean4/GantryMetatheory.lean`)**:
-  - **42 / 42** audited `#print axioms` theorems + **47 / 47** exported `TautSpec.lean` obligations = **89 machine-checked Lean 4 theorems · `0 sorry` · `0` custom axioms**.
+  - **42 / 42** audited `#print axioms` theorems + **48 / 48** exported `TautSpec.lean` obligations = **90 machine-checked Lean 4 theorems · `0 sorry` · `0` custom axioms**.
 - **Tier-2 Concurrency & GC Protocol Model Checking (`runtime/protocols.taut`)**:
   - **22 / 22** `@verify.model_check` protocol checks PASS (10 safety proofs + 12 negative fault controls, including `DEF-62` `JmpShadowUnwindState` proving `GcShadowFrame` unwind before `_longjmp` and `Mutex3State` [`deadlock_free = true`] proving 3-thread 3-state atomic futex-style mutex mutual exclusion & zero lost wakeups).
 - **Source Token-Hash Pins & Native `@verify.pin` (`verify/pins.txt`, `verify/taut_pins.txt`)**:

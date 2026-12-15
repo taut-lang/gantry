@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	u "unsafe"
 )
 
@@ -86,6 +87,95 @@ type recArr[T any] [1]*recNode[T]
 type recNode[T any] struct {
 	X recArr[T]
 	Y int64
+}
+
+// R3 #12: Non-generic placeholder referencing recursive generic struct
+type nonGenArr [1]*genRecNode[int]
+type genRecNode[T any] struct {
+	X nonGenArr
+	Y int64
+}
+
+// R3 #2: Concrete non-interface error & unrelated multi-field struct error (must NOT deref / duck-type)
+type myIntErr int
+
+func (e myIntErr) Error() string { return "file does not exist" }
+
+type fakePathErr struct {
+	a, b, c int
+}
+
+func (e fakePathErr) Error() string { return "fake path err" }
+
+// R3 #5: Unexported vs exported struct field settability
+type privFieldStruct struct {
+	secret int
+	Public int
+}
+
+// R3 #6: Defined string key type & composite key containing interface field
+type myStrKey string
+
+type ifaceFieldKey struct {
+	X any
+}
+
+// R3 #11: Embedded interface at depth 1 MUST beat concrete promoted method at depth 2
+type depthIfaceM interface {
+	M() int
+}
+
+type implDepthIfaceM struct{}
+
+func (implDepthIfaceM) M() int { return 333 }
+
+type outerWithDepthIface struct {
+	depthMid
+	depthIfaceM
+}
+
+// R3 #3a: Array slice aliasing & non-dangling return
+func sliceArrMut(a *[4]int) []int {
+	return (*a)[:3:4]
+}
+
+// R3 #3b: Function with ZERO GC-bearing locals/params/results slicing temp across GC
+func forceGCInt(ret int) int {
+	for k := 0; k < 200; k++ {
+		junk := make([]byte, 64)
+		junk[0] = byte(k)
+		_ = junk
+	}
+	runtime.GC()
+	for k := 0; k < 200; k++ {
+		junk := make([]byte, 64)
+		junk[0] = 0xAA
+		_ = junk
+	}
+	return ret
+}
+
+func mkSlice99() []int {
+	s := make([]int, 8)
+	s[0] = 99
+	return s
+}
+
+func noLocalsSliceGC() int {
+	return mkSlice99()[:8:forceGCInt(8)][0]
+}
+
+func newNonPtrArr() *[8]byte {
+	a := new([8]byte)
+	for i := 0; i < 8; i++ {
+		a[i] = byte(i + 1)
+	}
+	return a
+}
+
+// R3 #13: Local parameter named `unsafe` must NOT shadow aliased `u "unsafe"`
+func shadowedUnsafeParam(unsafe int) uintptr {
+	return u.Sizeof(unsafe)
 }
 
 func mustPanic(name string, fn func()) {
@@ -447,6 +537,195 @@ func testComplexSmithDiv() {
 	}
 }
 
+func testM12R3Regressions() {
+	// R3 P0 #1: reflect.Value.Index bounds check (slice, array, string)
+	mustPanic("Index(slice-oob-hi)", func() {
+		reflect.ValueOf([]int{1, 2}).Index(2)
+	})
+	mustPanic("Index(slice-oob-neg)", func() {
+		reflect.ValueOf([]int{1, 2}).Index(-1)
+	})
+	mustPanic("Index(array-oob)", func() {
+		arr := [2]int{1, 2}
+		reflect.ValueOf(&arr).Elem().Index(2)
+	})
+	mustPanic("Index(string-oob)", func() {
+		reflect.ValueOf("ab").Index(2)
+	})
+	slIdx := []int{10, 20}
+	reflect.ValueOf(&slIdx).Elem().Index(1).SetZero()
+	if slIdx[0] != 10 || slIdx[1] != 0 {
+		panic("valid reflect Index.SetZero failed")
+	}
+
+	// R3 P0 #2: os.IsNotExist / os.IsExist concrete error, no duck-typing, Errno, sentinels, os.Open
+	if os.IsNotExist(myIntErr(1)) || os.IsExist(myIntErr(1)) {
+		panic("concrete scalar myIntErr(1) misclassified")
+	}
+	if os.IsNotExist(fakePathErr{1, 2, 3}) || os.IsExist(fakePathErr{1, 2, 3}) {
+		panic("unrelated fakePathErr struct misclassified")
+	}
+	if os.IsNotExist(errors.New("item does not exist")) || os.IsExist(errors.New("item already exists")) {
+		panic("substring error text misclassified")
+	}
+	if !os.IsNotExist(os.ErrNotExist) || os.IsExist(os.ErrNotExist) {
+		panic("os.ErrNotExist misclassified")
+	}
+	if !os.IsExist(os.ErrExist) || os.IsNotExist(os.ErrExist) {
+		panic("os.ErrExist misclassified")
+	}
+	if !os.IsNotExist(syscall.ENOENT) || os.IsExist(syscall.ENOENT) {
+		panic("syscall.ENOENT misclassified")
+	}
+	if !os.IsExist(syscall.EEXIST) || os.IsNotExist(syscall.EEXIST) {
+		panic("syscall.EEXIST misclassified")
+	}
+	if _, err := os.Open("/nonexistent_gantry_r3_missing_file_xyz"); err == nil || !os.IsNotExist(err) || os.IsExist(err) {
+		panic("os.Open missing file must satisfy os.IsNotExist(err)")
+	}
+
+	// R3 P0 #3: Array slice aliasing + non-dangling return + zero-locals GC frame + non-ptr-elem *[8]byte
+	arr4 := [4]int{1, 2, 3, 4}
+	slMut := sliceArrMut(&arr4)
+	slMut[0] = 777
+	runtime.GC()
+	if arr4[0] != 777 || slMut[2] != 3 {
+		panic(fmt.Sprintf("array slice aliasing broken: arr4[0]=%d slMut[2]=%d", arr4[0], slMut[2]))
+	}
+	if got := noLocalsSliceGC(); got != 99 {
+		panic(fmt.Sprintf("noLocalsSliceGC got %d want 99", got))
+	}
+	arrBytes := (*newNonPtrArr())[:forceGCInt(8)]
+	bSum := 0
+	for _, b := range arrBytes {
+		bSum += int(b)
+	}
+	if bSum != 36 {
+		panic(fmt.Sprintf("(*new([8]byte))[:forceGC()] swept: sum=%d want 36", bSum))
+	}
+
+	// R3 P0 #4: Unrooted temp base across index++ AND lexical eval order `base()[idx()] += rhs()`
+	make([]int, 1)[forceGCInt(0)]++
+	var order []string
+	ordSlice := []int{10, 20}
+	getBase := func() []int {
+		order = append(order, "base")
+		return ordSlice
+	}
+	getI := func() int {
+		order = append(order, "idx")
+		return 1
+	}
+	getRhs := func() int {
+		order = append(order, "rhs")
+		return 5
+	}
+	getBase()[getI()] += getRhs()
+	if strings.Join(order, ",") != "base,idx,rhs" || ordSlice[1] != 25 {
+		panic(fmt.Sprintf("compound assign order=%v val=%d", order, ordSlice[1]))
+	}
+	var morder []string
+	ordMap := map[string]int{"k": 10}
+	getMBase := func() map[string]int {
+		morder = append(morder, "mbase")
+		return ordMap
+	}
+	getMKey := func() string {
+		morder = append(morder, "mkey")
+		return "k"
+	}
+	getMRhs := func() int {
+		morder = append(morder, "mrhs")
+		return 7
+	}
+	getMBase()[getMKey()] += getMRhs()
+	if strings.Join(morder, ",") != "mbase,mkey,mrhs" || ordMap["k"] != 17 {
+		panic(fmt.Sprintf("map compound assign order=%v val=%d", morder, ordMap["k"]))
+	}
+
+	// R3 P1 #5: Unexported struct field CanSet == false & SetZero panics
+	ps := privFieldStruct{secret: 7, Public: 9}
+	rps := reflect.ValueOf(&ps).Elem()
+	if rps.Field(0).CanSet() {
+		panic("unexported field must not be settable")
+	}
+	mustPanic("SetZero(unexported-field)", func() {
+		rps.Field(0).SetZero()
+	})
+	if !rps.Field(1).CanSet() {
+		panic("exported field must be settable")
+	}
+	rps.Field(1).SetZero()
+	if ps.secret != 7 || ps.Public != 0 {
+		panic("unexported/exported SetZero corrupted struct")
+	}
+
+	// R3 P1 #6: reflect map parity (interface impl, bad key panic, nil map delete no-op, MyStr key, unhashable iface field)
+	errMap := map[int]error{}
+	mustPanic("SetMapIndex(int-into-error)", func() {
+		reflect.ValueOf(errMap).SetMapIndex(reflect.ValueOf(1), reflect.ValueOf(42))
+	})
+	reflect.ValueOf(errMap).SetMapIndex(reflect.ValueOf(1), reflect.ValueOf(errors.New("boom")))
+	if errMap[1] == nil || errMap[1].Error() != "boom" {
+		panic("SetMapIndex(error) failed")
+	}
+	mustPanic("MapIndex(bad-key-type)", func() {
+		reflect.ValueOf(map[string]int{"a": 1}).MapIndex(reflect.ValueOf(123))
+	})
+	var nilMap map[string]int
+	reflect.ValueOf(nilMap).SetMapIndex(reflect.ValueOf("k"), reflect.Value{})
+	mustPanic("SetMapIndex(nil-map-insert)", func() {
+		reflect.ValueOf(nilMap).SetMapIndex(reflect.ValueOf("k"), reflect.ValueOf(1))
+	})
+	msMap := map[myStrKey]int{"hi": 11}
+	rms := reflect.ValueOf(msMap)
+	if rms.MapIndex(reflect.ValueOf(myStrKey("hi"))).Int() != 11 {
+		panic("reflect MapIndex on defined string key failed")
+	}
+	rms.SetMapIndex(reflect.ValueOf(myStrKey("bye")), reflect.ValueOf(22))
+	if msMap[myStrKey("bye")] != 22 {
+		panic("reflect SetMapIndex on defined string key failed")
+	}
+	msSum := 0
+	for k, v := range msMap {
+		if k == "hi" || k == "bye" {
+			msSum += v
+		}
+	}
+	if msSum != 33 {
+		panic(fmt.Sprintf("for-range on map[myStrKey]int sum=%d want 33", msSum))
+	}
+	mustPanic("SetMapIndex(unhashable-iface-field)", func() {
+		ukMap := map[ifaceFieldKey]int{}
+		reflect.ValueOf(ukMap).SetMapIndex(reflect.ValueOf(ifaceFieldKey{X: []int{1}}), reflect.ValueOf(1))
+	})
+
+	// R3 P1 #11: Embedded interface at depth 1 beats concrete promoted method at depth 2
+	oi := outerWithDepthIface{depthIfaceM: implDepthIfaceM{}}
+	var mcI mCaller = oi
+	if oi.M() != 333 || mcI.M() != 333 {
+		panic(fmt.Sprintf("embedded depth-1 iface failed to beat depth-2 concrete: direct=%d iface=%d", oi.M(), mcI.M()))
+	}
+
+	// R3 P1 #12: Non-generic placeholder referencing recursive generic struct
+	gn := genRecNode[int]{Y: 0x55AA}
+	gn.X[0] = &gn
+	if u.Offsetof(gn.Y) != 8 || gn.X[0].Y != 0x55AA {
+		panic(fmt.Sprintf("non-generic recursive layout broken: off=%d Y=%x", u.Offsetof(gn.Y), gn.X[0].Y))
+	}
+
+	// R3 P1 #13: Aliased builtin `unsafe` unshadowed by local parameter named `unsafe`
+	if shadowedUnsafeParam(42) != 8 || helperShadowedUnsafe(42) != 8 {
+		panic("shadowed unsafe parameter broke aliased unsafe import")
+	}
+
+	// R3 P1 #14: Runtime variable right shift on folded unsigned constant `uint64(1)<<63`
+	shiftN := uint(63)
+	if (uint64(1)<<63)>>shiftN != 1 {
+		panic("folded uint64(1)<<63 lost unsignedness on variable right shift")
+	}
+}
+
 func main() {
 	testThreeIndexSlice()
 	testThreeIndexSliceGcRooting()
@@ -456,6 +735,7 @@ func main() {
 	testReflectAndJsonAndLargeFile()
 	testComplexSmithDiv()
 	testConcurrentRandAndM12R2()
+	testM12R3Regressions()
 
 	// Promoted-method depth-1 priority over depth-2
 	ob := &outerBackend{}

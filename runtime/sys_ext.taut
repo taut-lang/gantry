@@ -86,6 +86,10 @@ extern "C" fn _unlock_file(stream MutPtr[UInt8])
 extern "C" fn _fseeki64(stream MutPtr[UInt8], offset Int, origin Int32) Int32
 @target(os = "windows")
 extern "C" fn _ftelli64(stream MutPtr[UInt8]) Int
+@target(os = "windows")
+extern "C" fn GetFileAttributesExA(path Ptr[UInt8], info_level Int32, out_info MutPtr[UInt8]) Int32
+@target(os = "windows")
+extern "C" fn GetLastError() UInt32
 
 /// Linux `p9ir` Plan 9 `SYSCALL`/`SVC` raw kernel-convention bridge:
 /// delegates to glibc `syscall(num, a1..a6)` and returns raw `-errno` (`-4095..-1`) on error
@@ -689,10 +693,36 @@ pub fn rt_os_stat(path_ptr Int, path_len Int, follow_links Int, out_info Int) In
 }
 
 @target(os = "windows")
-pub fn rt_os_stat(path_ptr Int, path_len Int, _follow_links Int, out_info Int) Int {
+pub fn rt_os_stat(path_ptr Int, path_len Int, follow_links Int, out_info Int) Int {
     if out_info != 0 { rt_zero_bytes(out_info, 40) }
     if path_ptr == 0 || path_len <= 0 || path_len > 65536 { return 1 }
     let cpath = rt_sys_cstr_dup(path_ptr, path_len)
+    if follow_links == 0 {
+        // Win32 `GetFileAttributesExA` does NOT follow reparse points/symlinks (`0x400`)!
+        let ad = rt_alloc_zero(40)
+        let ok = unsafe { GetFileAttributesExA(cpath as Ptr[UInt8], 0i32, ad as MutPtr[UInt8]) }
+        if ok == 0i32 {
+            let gle = (unsafe { GetLastError() } as Int) & 0xFFFFFFFF
+            rt_free_raw(ad)
+            rt_free_raw(cpath)
+            if gle == 2 || gle == 3 { return 1 }
+            if gle == 80 || gle == 183 { return 2 }
+            if gle == 5 { return 3 }
+            return 4
+        }
+        let attrs = rt_read_u32_le(ad, 0)
+        let hi = rt_read_u32_le(ad, 28) & 0xFFFFFFFF
+        let lo = rt_read_u32_le(ad, 32) & 0xFFFFFFFF
+        let sz = (hi << 32) | lo
+        rt_free_raw(ad)
+        rt_free_raw(cpath)
+        let is_rep = (attrs & 0x400) != 0
+        let is_dir = if !is_rep && (attrs & 0x10) != 0 { 1 } else { 0 }
+        let perm = if is_dir != 0 { 0x1ff } else if (attrs & 1) != 0 { 0x124 } else { 0x1b6 }
+        let mode = perm | (if is_rep { 0x08000000 } else if is_dir != 0 { 0x80000000 } else { 0 })
+        rt_os_stat_fill(path_ptr, path_len, if sz > 0 { sz } else { 0 }, is_dir, mode, out_info)
+        return 0
+    }
     let sb = rt_alloc_zero(64)
     let rc = unsafe { _stat64(cpath as Ptr[UInt8], sb as MutPtr[UInt8]) }
     if rc != 0i32 {
@@ -736,7 +766,8 @@ pub fn rt_os_read_at(fp Int, dst_ptr Int, max_len Int, off Int) Int {
         } else if rt_os_last_errno() == 4 {
             continue
         } else {
-            return if total > 0 { total } else { -1 }
+            // Encode partial-read I/O error as `-(total + 1)` so caller recovers `(total, err)` (never masked as EOF)!
+            return 0.wrapping_sub(total.wrapping_add(1))
         }
     }
     total
@@ -761,7 +792,7 @@ pub fn rt_os_read_at(fp Int, dst_ptr Int, max_len Int, off Int) Int {
         } else if rt_os_last_errno() == 4 {
             continue
         } else {
-            return if total > 0 { total } else { -1 }
+            return 0.wrapping_sub(total.wrapping_add(1))
         }
     }
     total
@@ -776,26 +807,28 @@ pub fn rt_os_read_at(fp Int, dst_ptr Int, max_len Int, off Int) Int {
     let stream = fp as MutPtr[UInt8]
     unsafe { _lock_file(stream) }
     let orig = unsafe { _ftelli64(stream) }
-    var total = -1
+    var res = -1
     if unsafe { _fseeki64(stream, off, 0i32) } == 0i32 {
-        total = 0
+        var total = 0
+        var had_err = false
         while total < max_len {
             let rem = max_len.wrapping_sub(total)
             let got = unsafe { fread(dst_ptr.wrapping_add(total) as MutPtr[UInt8], 1usize, rem as USize, stream) } as Int
             if got <= 0 {
-                if unsafe { ferror(stream) } != 0i32 && total == 0 {
-                    total = -1
+                if unsafe { ferror(stream) } != 0i32 {
+                    had_err = true
                 }
                 break
             }
             total = total.wrapping_add(got)
         }
+        res = if had_err { 0.wrapping_sub(total.wrapping_add(1)) } else { total }
         if orig >= 0 {
             unsafe { discard _fseeki64(stream, orig, 0i32) }
         }
     }
     unsafe { _unlock_file(stream) }
-    total
+    res
 }
 
 /// Writes canonical OS error text (`{ptr, len}`) for `err_code` (`1`=ENOENT, `2`=EEXIST, `3`=EACCES, `4`=EIO).
@@ -816,131 +849,134 @@ pub fn rt_os_err_str(err_code Int, out_str Int) {
     }
 }
 
-fn rt_ascii_lower(c Int) Int {
-    if c >= 65 && c <= 90 { c.wrapping_add(32) } else { c }
+fn rt_desc_name_eq(state RtStateHandle, desc TypeDescPtr, target Int, tlen Int) Bool {
+    if desc.is_null() || target == 0 || tlen <= 0 { return false }
+    let nl = desc.read_i64(RT_DESC_NAME_LEN)
+    if nl != tlen { return false }
+    let np = rtti_blob_addr(state, desc.read_i64(RT_DESC_NAME_PTR))
+    np != 0 && rt_str_eq(np, nl, target, tlen) != 0
 }
 
-fn rt_ascii_contains_ci(hay Int, hlen Int, ned Int, nlen Int) Bool {
-    if hay == 0 || ned == 0 || nlen <= 0 || hlen < nlen || hlen > 4096 || nlen > 64 {
-        return false
-    }
-    let last = hlen - nlen
-    var i = 0
-    while i <= last
-        invariant 0 <= i && i <= last + 1
-    {
-        var j = 0
-        var ok = true
-        while j < nlen
-            invariant 0 <= j && j <= nlen
-        {
-            let a = rt_ascii_lower(rt_read_u8(hay, i.wrapping_add(j)) & 255)
-            let b = rt_ascii_lower(rt_read_u8(ned, j) & 255)
-            if a != b {
-                ok = false
-                break
-            }
-            j += 1
-        }
-        if ok { return true }
-        i += 1
-    }
-    false
-}
-
-fn rt_os_str_matches_kind(sp Int, sl Int, want_kind Int) Int {
+fn rt_os_canonical_str_matches(sp Int, sl Int, want_kind Int, allow_os_errno_text Bool) Int {
     if sp == 0 || sl <= 0 { return 0 }
     if want_kind == 1 {
-        if rt_ascii_contains_ci(sp, sl, c"no such file" as Int, 12)
-            || rt_ascii_contains_ci(sp, sl, c"does not exist" as Int, 14)
-            || rt_ascii_contains_ci(sp, sl, c"not exist" as Int, 9)
-        {
-            return 1
-        }
+        if rt_str_eq(sp, sl, c"file does not exist" as Int, 19) != 0 { return 1 }
+        if allow_os_errno_text && rt_str_eq(sp, sl, c"no such file or directory" as Int, 25) != 0 { return 1 }
     } else if want_kind == 2 {
-        if rt_ascii_contains_ci(sp, sl, c"file exists" as Int, 11)
-            || rt_ascii_contains_ci(sp, sl, c"already exists" as Int, 14)
-        {
-            return 1
-        }
+        if rt_str_eq(sp, sl, c"file already exists" as Int, 19) != 0 { return 1 }
+        if allow_os_errno_text && rt_str_eq(sp, sl, c"file exists" as Int, 11) != 0 { return 1 }
     }
     0
 }
 
+fn rt_struct_field_kind_at(state RtStateHandle, sdesc TypeDescPtr, fi Int, want_off Int, want_kind Int) Bool {
+    if sdesc.is_null() || fi < 0 || fi >= sdesc.read_i64(RT_DESC_NFIELDS) { return false }
+    let fbase = rtti_blob_addr(state, sdesc.read_i64(RT_DESC_FIELDS))
+    if fbase == 0 { return false }
+    let fp = fbase.wrapping_add(fi.wrapping_mul(RT_FLD_BYTES))
+    if rt_read_i64(fp, RT_FLD_OFFSET) != want_off { return false }
+    let fdp = rt_rtti_lookup(state, rt_read_i64(fp, RT_FLD_TYPE_TAG))
+    !fdp.is_null() && fdp.read_i64(RT_DESC_KIND) == want_kind
+}
+
 /// Null-safe `os.IsNotExist` (`want_kind == 1`) & `os.IsExist` (`want_kind == 2`).
-/// Unwraps `os.PathError`, `fmt.wrapError`, `errors.errorString`, and `runtime.errorString`.
+/// Inspects ONLY exact verified stdlib RTTI error types (`syscall.Errno`, `io/fs.PathError`,
+/// `os.PathError`, `fmt.wrapError`, `runtime.errorString`, `errors.errorString`) AND verifies
+/// target field RTTI kinds — NEVER duck-types arbitrary structs by size/field count!
 pub fn rt_os_err_is(state RtStateHandle, err_iface Int, want_kind Int) Int {
     if err_iface == 0 { return 0 }
     let rterr_tag = if !state.is_null() { state.read_i64(RT_OFF_RTERR_TAG) } else { 0 }
     var cur = err_iface
     var depth = 0
-    while depth < 4 && cur != 0
-        invariant 0 <= depth && depth <= 4
+    while depth < 6 && cur != 0
+        invariant 0 <= depth && depth <= 6
     {
         let etag = rt_read_i64(cur, 0)
         let edata = rt_read_i64(cur, 8)
-        if etag == 0 || edata == 0 { return 0 }
-        if etag == rterr_tag {
-            return rt_os_str_matches_kind(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind)
+        if etag == 0 { return 0 }
+        if etag == rterr_tag && edata != 0 {
+            return rt_os_canonical_str_matches(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind, true)
         }
-        var desc = rt_rtti_lookup(state, etag)
-        if !desc.is_null() && desc.read_i64(RT_DESC_KIND) == RK_PTR {
-            desc = rt_rtti_lookup(state, desc.read_i64(RT_DESC_ELEM_TAG))
-        }
+        let desc = rt_rtti_lookup(state, etag)
         if desc.is_null() { return 0 }
         let dk = desc.read_i64(RT_DESC_KIND)
-        if dk == RK_STRING {
-            return rt_os_str_matches_kind(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind)
+        // 1. Exact `syscall.Errno` (`type Errno uintptr`: `ENOENT == 2`, `EEXIST == 17`)
+        if (dk == RK_UINTPTR || dk == RK_INT || dk == RK_INT64 || dk == RK_UINT64)
+            && (rt_desc_name_eq(state, desc, c"Errno" as Int, 5)
+            || rt_desc_name_eq(state, desc, c"syscall.Errno" as Int, 13))
+        {
+            if want_kind == 1 { return if edata == 2 { 1 } else { 0 } }
+            if want_kind == 2 { return if edata == 17 { 1 } else { 0 } }
+            return 0
         }
-        if dk == RK_STRUCT {
-            let nf = desc.read_i64(RT_DESC_NFIELDS)
-            let dsz = desc.read_i64(RT_DESC_SIZE)
-            if nf == 3 && dsz == 48 {
+        if edata == 0 { return 0 }
+        // 2. Exact `runtime.errorString`
+        if dk == RK_STRING && rt_desc_name_eq(state, desc, c"runtime.errorString" as Int, 19) {
+            return rt_os_canonical_str_matches(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind, true)
+        }
+        // 3. Exact stdlib wrapper structs (`io/fs.PathError`/`os.PathError`, `fmt.wrapError`, `errors.errorString`)
+        let sdesc = if dk == RK_PTR {
+            rt_rtti_lookup(state, desc.read_i64(RT_DESC_ELEM_TAG))
+        } else {
+            desc
+        }
+        if sdesc.is_null() || sdesc.read_i64(RT_DESC_KIND) != RK_STRUCT { return 0 }
+        if rt_desc_name_eq(state, sdesc, c"PathError" as Int, 9)
+            || rt_desc_name_eq(state, sdesc, c"os.PathError" as Int, 12)
+        {
+            if sdesc.read_i64(RT_DESC_NFIELDS) == 3 && sdesc.read_i64(RT_DESC_SIZE) == 48
+                && rt_struct_field_kind_at(state, sdesc, 0, 0, RK_STRING)
+                && rt_struct_field_kind_at(state, sdesc, 1, 16, RK_STRING)
+                && rt_struct_field_kind_at(state, sdesc, 2, 32, RK_INTERFACE)
+            {
                 cur = edata.wrapping_add(32)
                 depth += 1
                 continue
             }
-            if nf == 2 && dsz == 32 {
-                if rt_os_str_matches_kind(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind) != 0 {
-                    return 1
-                }
+            return 0
+        }
+        if rt_desc_name_eq(state, sdesc, c"wrapError" as Int, 9)
+            || rt_desc_name_eq(state, sdesc, c"fmt.wrapError" as Int, 13)
+        {
+            if sdesc.read_i64(RT_DESC_NFIELDS) == 2 && sdesc.read_i64(RT_DESC_SIZE) == 32
+                && rt_struct_field_kind_at(state, sdesc, 0, 0, RK_STRING)
+                && rt_struct_field_kind_at(state, sdesc, 1, 16, RK_INTERFACE)
+            {
                 cur = edata.wrapping_add(16)
                 depth += 1
                 continue
             }
-            if nf == 1 && dsz == 16 {
-                return rt_os_str_matches_kind(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind)
+            return 0
+        }
+        if rt_desc_name_eq(state, sdesc, c"errorString" as Int, 11)
+            || rt_desc_name_eq(state, sdesc, c"errors.errorString" as Int, 18)
+        {
+            if sdesc.read_i64(RT_DESC_NFIELDS) == 1 && sdesc.read_i64(RT_DESC_SIZE) == 16
+                && rt_struct_field_kind_at(state, sdesc, 0, 0, RK_STRING)
+            {
+                return rt_os_canonical_str_matches(rt_read_i64(edata, 0), rt_read_i64(edata, 8), want_kind, false)
             }
+            return 0
         }
         return 0
     }
     0
 }
 
-/// Thread-safe SplitMix64 PRNG (atomic CAS loop) for Go `//go:linkname runtime_rand runtime.rand`.
+/// Wait-free O(1) SplitMix64 PRNG (`atomic_fetch_add`) for Go `//go:linkname runtime_rand runtime.rand`.
 pub fn rt_rand_u64(state RtStateHandle) Int {
     if state.is_null() {
         return 0x2545F4914F6CDD1D
     }
     let addr = state.raw().wrapping_add(RT_OFF_RAND_STATE)
-    var s = 0x9e3779b97f4a7c15u64
-    var tries = 0
-    while tries < 64
-        invariant 0 <= tries && tries <= 64
-    {
-        let cur = unsafe { gantry_hw_atomic_load_i64(addr) }
-        var base = cur as UInt64
-        if base == 0u64 {
-            let seed = (rt_time_now_ns() as UInt64) ^ 0x9e3779b97f4a7c15u64
-            base = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
-        }
-        s = base.wrapping_add(0x9e3779b97f4a7c15u64)
-        if unsafe { gantry_hw_atomic_cas_i64(addr, cur, s as Int) } == cur {
-            break
-        }
-        tries += 1
+    if unsafe { gantry_hw_atomic_load_i64(addr) } == 0 {
+        let seed = (rt_time_now_ns() as UInt64) ^ 0x9e3779b97f4a7c15u64
+        let init_v = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+        discard unsafe { gantry_hw_atomic_cas_i64(addr, 0, init_v as Int) }
     }
-    var z = s
+    let step = 0x9e3779b97f4a7c15u64 as Int
+    let prev = unsafe { gantry_hw_atomic_add_i64(addr, step) } as UInt64
+    var z = prev.wrapping_add(0x9e3779b97f4a7c15u64)
     z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
     z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
     z = z ^ (z >> 31u64)

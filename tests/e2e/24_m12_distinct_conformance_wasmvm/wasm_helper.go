@@ -14,6 +14,11 @@ func helperUnsafePtrSize(x *int64) uintptr {
 	return v.Sizeof(*x)
 }
 
+// R3 #13: Local parameter named `unsafe` must NOT shadow aliased `v "unsafe"`.
+func helperShadowedUnsafe(unsafe int64) uintptr {
+	return v.Sizeof(unsafe)
+}
+
 // File B imports `m12e2e/internal/binary` under the SAME short package name `binary`
 // as File A's stdlib `encoding/binary`, exercising Go Spec per-file import scoping!
 func decodeAndEvalMiniWasm(code []byte) uint32 {
