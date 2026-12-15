@@ -1217,3 +1217,155 @@ pub pure fn kill_dead_gc_roots_before_calls(inout f MirFunc) Int {
     }
     kills
 }
+
+/// Soundly widens non-address-taken unsigned narrow scalar `Alloca`s (`1`/`2`/`4` bytes,
+/// `SetJmp`-free) whose stored values are provably zero-extended in `[0, 2^(8*w)-1]` to 8-byte
+/// `Alloca`s (`Load(8)`/`Store(8)`). Lets Kova `mem2reg` promote `uint32`/`uint16`/`byte` loop
+/// variables (e.g. SHA-256 `a..hh` & Wasm `i32` slots) straight to 64-bit registers with zero
+/// per-iteration `zext.i64`/`trunc.i32` (`mov w, w`) overhead!
+pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
+    let n = len(f.insts)
+    if n == 0 { return 0 }
+    var cand_w = collections.Map[MirVReg, Int].new()
+    var disq = collections.Set[MirVReg].new()
+    var i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == MirOp.SetJmp
+            || (ins.op == MirOp.Call
+            && (ins.sym_name == "_setjmp" || ins.sym_name == "setjmp"
+                || ins.sym_name == "gantry_rt_panic_push_jmp")) {
+            return 0
+        }
+        if ins.op == MirOp.Alloca && (ins.int_val == 1 || ins.int_val == 2 || ins.int_val == 4) {
+            cand_w.set(ins.id, ins.int_val)
+        }
+        i += 1
+    }
+    if cand_w.len() == 0 { return 0 }
+
+    // Disqualify any slot that is address-taken, accessed with mismatched width, or sign-extended.
+    i = 0
+    while i < n {
+        let ins = f.insts[i]
+        match ins.op {
+            MirOp.Load => {
+                if ins.a0.is_valid() {
+                    match cand_w.get(ins.a0) {
+                        Some(sw) if ins.aux != sw || ins.int_val != 0 => { disq.insert(ins.a0) }
+                        _ => {}
+                    }
+                }
+            }
+            MirOp.Store => {
+                if ins.a1.is_valid() { disq.insert(ins.a1) }
+                if ins.a0.is_valid() {
+                    match cand_w.get(ins.a0) {
+                        Some(sw) if ins.aux != sw => { disq.insert(ins.a0) }
+                        _ => {}
+                    }
+                }
+            }
+            MirOp.Nop | MirOp.Alloca | MirOp.Jump | MirOp.Unreachable => {}
+            _ => {
+                if ins.a0.is_valid() { disq.insert(ins.a0) }
+                if ins.a1.is_valid() { disq.insert(ins.a1) }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai].is_valid() { disq.insert(ins.args[ai]) }
+                    ai += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Fixpoint: verify every value stored into each surviving candidate slot is provably
+    // zero-extended within `[0, (1 << (8*w)) - 1]`.
+    var valid = collections.Set[MirVReg].new()
+    i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Alloca && cand_w.has(ins.id) && !disq.contains(ins.id) {
+            valid.insert(ins.id)
+        }
+        i += 1
+    }
+    if valid.len() == 0 { return 0 }
+
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 12 {
+        changed = false
+        rounds += 1
+        i = 0
+        while i < n {
+            let ins = f.insts[i]
+            if ins.op == MirOp.Store && ins.a0.is_valid() && valid.contains(ins.a0) {
+                let sw = cand_w.get(ins.a0).unwrap_or(0)
+                let max_v = if sw == 1 { 255 } else if sw == 2 { 65535 } else { 4294967295 }
+                let min_shr = 64 - sw * 8
+                var zext_ok = false
+                if ins.a1.is_valid() && ins.a1.idx() < n {
+                    let src = f.insts[ins.a1.idx()]
+                    match src.op {
+                        MirOp.ConstInt => {
+                            zext_ok = src.int_val >= 0 && src.int_val <= max_v
+                        }
+                        MirOp.Load => {
+                            if src.int_val == 0 && src.aux > 0 && src.aux <= sw {
+                                zext_ok = true
+                            } else if src.a0.is_valid() && valid.contains(src.a0)
+                                && cand_w.get(src.a0).unwrap_or(8) <= sw {
+                                zext_ok = true
+                            }
+                        }
+                        MirOp.BitAnd => {
+                            let c0 = src.a0.is_valid() && src.a0.idx() < n
+                                && f.insts[src.a0.idx()].op == MirOp.ConstInt
+                                && f.insts[src.a0.idx()].int_val >= 0 && f.insts[src.a0.idx()].int_val <= max_v
+                            let c1 = src.a1.is_valid() && src.a1.idx() < n
+                                && f.insts[src.a1.idx()].op == MirOp.ConstInt
+                                && f.insts[src.a1.idx()].int_val >= 0 && f.insts[src.a1.idx()].int_val <= max_v
+                            zext_ok = c0 || c1
+                        }
+                        MirOp.LShr => {
+                            zext_ok = src.a1.is_valid() && src.a1.idx() < n
+                                && f.insts[src.a1.idx()].op == MirOp.ConstInt
+                                && f.insts[src.a1.idx()].int_val >= min_shr
+                        }
+                        MirOp.CmpEq | MirOp.CmpNe | MirOp.CmpSlt | MirOp.CmpSle
+                            | MirOp.CmpSgt | MirOp.CmpSge | MirOp.CmpUlt | MirOp.CmpUle
+                            | MirOp.CmpUgt | MirOp.CmpUge | MirOp.LogicNot => {
+                            zext_ok = true
+                        }
+                        _ => {}
+                    }
+                }
+                if !zext_ok {
+                    valid.remove(ins.a0)
+                    changed = true
+                }
+            }
+            i += 1
+        }
+    }
+    if valid.len() == 0 { return 0 }
+
+    // Rewrite every surviving slot & its loads/stores to 64-bit (`w = 8`)!
+    var widened = 0
+    i = 0
+    while i < n {
+        var ins = f.insts[i]
+        if ins.op == MirOp.Alloca && valid.contains(ins.id) {
+            ins.int_val = 8
+            f.insts[i] = ins
+            widened += 1
+        } else if (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.a0.is_valid() && valid.contains(ins.a0) {
+            ins.aux = 8
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+    widened
+}

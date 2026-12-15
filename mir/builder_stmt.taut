@@ -62,10 +62,19 @@ impl MirBuilder {
                         var ni = 0
                         while ni < len(vd.names) {
                             if ni < len(active_vals) {
-                                let (val, vty) = self.lower_expr_with_hint(active_vals[ni], decl_ty)?
-                                eval_vals.push(val)
-                                eval_tys.push(if decl_ty.is_valid() { decl_ty } else { vty })
-                                eval_untyped.push(decl_ty.is_none())
+                                match self.try_lower_local_const_big(active_vals[ni], decl_ty) {
+                                    Some((cv, cty)) => {
+                                        eval_vals.push(cv)
+                                        eval_tys.push(cty)
+                                        eval_untyped.push(decl_ty.is_none())
+                                    }
+                                    None => {
+                                        let (val, vty) = self.lower_expr_with_hint(active_vals[ni], decl_ty)?
+                                        eval_vals.push(val)
+                                        eval_tys.push(if decl_ty.is_valid() { decl_ty } else { vty })
+                                        eval_untyped.push(decl_ty.is_none())
+                                    }
+                                }
                             } else {
                                 eval_vals.push(self.emit_const(0))
                                 eval_tys.push(if decl_ty.is_valid() { decl_ty } else { front.TY_INT })
@@ -111,9 +120,23 @@ impl MirBuilder {
                 while ni < len(vd.names) {
                     let nm = vd.names[ni]
                     if ni < len(vd.values) {
-                        // For local `const` (e.g. `const m = 1<<64 - 1` in `math/bits`), fold constant ints first!
+                        // For local `const` (e.g. `const m = 1<<64 - 1` or `Two129 = 1<<129`), fold arbitrary-precision first!
                         var folded_const = false
-                        if s.kind == StmtKind.ConstDecl
+                        if s.kind == StmtKind.ConstDecl {
+                            match self.try_lower_local_const_big(vd.values[ni], decl_ty) {
+                                Some((cv, cty)) => {
+                                    if nm != "_" {
+                                        self.define_or_assign_var(nm, cty, cv, cty, true)
+                                        if decl_ty.is_none() {
+                                            self.local_untyped_consts.insert(nm)
+                                        }
+                                    }
+                                    folded_const = true
+                                }
+                                None => {}
+                            }
+                        }
+                        if !folded_const && s.kind == StmtKind.ConstDecl
                             && !(decl_ty.is_valid() && (is_float_type(self.prog, decl_ty) || is_complex_type(self.prog, decl_ty))) {
                             match eval_const_int_expr(self.prog, vd.values[ni]) {
                                 Some(cv) => {
@@ -576,6 +599,47 @@ impl MirBuilder {
         Ok(true)
     }
 
+    pub pure fn lower_multi_rhs(
+        inout self,
+        rhs_eid front.ExprId,
+        n_lhs Int
+    ) Result[(List[MirVReg], List[front.GoTypeId]), Text] {
+        let rhs_e = self.prog.file.exprs[rhs_eid.idx()]
+        if n_lhs == 2 {
+            if rhs_e.kind == ExprKind.TypeAssert {
+                let (vval, okval, vty) = self.lower_type_assert_comma_ok(rhs_e)?
+                return Ok(([vval, okval], [vty, front.TY_BOOL]))
+            }
+            if rhs_e.kind == ExprKind.Index {
+                let (mval, mty) = self.lower_expr(rhs_e.lhs)?
+                if self.prog.sem_types[mty.idx()].kind == layout.GoKind.Map {
+                    let (vval, okval, vty) = self.lower_map_get_comma_ok(mval, mty, rhs_e.rhs)?
+                    return Ok(([vval, okval], [vty, front.TY_BOOL]))
+                }
+            }
+            if rhs_e.kind == ExprKind.Unary && rhs_e.op == TokKind.Arrow {
+                let (vval, okval, vty) = self.lower_chan_recv_comma_ok(rhs_e.lhs)?
+                return Ok(([vval, okval], [vty, front.TY_BOOL]))
+            }
+        }
+        if rhs_e.kind == ExprKind.Call {
+            let (tup, res_tys) = self.lower_multi_ret_call(rhs_e)?
+            var mvals List[MirVReg] = []
+            var mtys List[front.GoTypeId] = []
+            var i = 0
+            while i < n_lhs {
+                let rt = if i < len(res_tys) { res_tys[i] } else { front.TY_INT }
+                let wv = self.emit_load_w(self.emit_ptr_add_imm(tup, i * 8), 8, 0)
+                mvals.push(wv)
+                mtys.push(rt)
+                i += 1
+            }
+            return Ok((mvals, mtys))
+        }
+        let (v0, t0) = self.lower_expr(rhs_eid)?
+        Ok(([v0], [t0]))
+    }
+
     pure fn assign_lhs_expr(
         inout self,
         lhs_id front.ExprId,
@@ -584,6 +648,9 @@ impl MirBuilder {
         is_define Bool
     ) Result[Bool, Text] {
         let le = self.prog.file.exprs[lhs_id.idx()]
+        if le.kind == ExprKind.Paren {
+            return self.assign_lhs_expr(le.lhs, val, val_ty, is_define)
+        }
         if le.kind == ExprKind.Ident {
             if le.text == "_" { return Ok(true) }
             if is_define || !self.locals.has(le.text) && !self.globals_map.has(le.text) {
@@ -639,6 +706,7 @@ impl MirBuilder {
         let src_st = self.prog.sem_types[src_ty.idx()]
         // Boxing concrete value into Go interface `{type_id, data_word}`!
         if dst_st.kind == layout.GoKind.Interface && src_st.kind != layout.GoKind.Interface {
+            self.boxed_iface_tags.insert(src_st.type_id_tag.raw())
             let c_tag = self.emit_const(src_st.type_id_tag.raw())
             let data_word = if is_agg_type(self.prog, src_ty) {
                 let sz = type_byte_size(self.prog, src_ty)
@@ -864,7 +932,44 @@ impl MirBuilder {
         let saved_locals = self.locals
         let saved_depth = self.cur_scope_depth
         self.cur_scope_depth = self.cur_scope_depth.enter()
-        let (rx_val, rx_ty) = self.lower_expr(s.cond_expr)?
+        // Zero-alloc Go spec optimization: `for [i[, c]] := range []byte(s)` iterates `s`'s
+        // immutable bytes in place without allocating or copying a `[]byte` backing buffer!
+        var rx_val = VNONE
+        var rx_ty = front.TY_INT
+        var zero_alloc_bytes_range = false
+        if s.cond_expr.is_valid() && s.cond_expr.idx() < len(self.prog.file.exprs) {
+            let re_n = self.prog.file.exprs[s.cond_expr.idx()]
+            if re_n.kind == ExprKind.Call && len(re_n.args) == 1 && re_n.lhs.is_valid() {
+                let cal = self.prog.file.exprs[re_n.lhs.idx()]
+                if cal.kind == ExprKind.TypeExpr {
+                    let cty = self.resolve_ast_type(cal.type_id)
+                    if cty.is_valid() && cty.idx() < len(self.prog.sem_types) {
+                        let cst = self.prog.sem_types[cty.idx()]
+                        if cst.kind == layout.GoKind.Slice && cst.elem_ty == front.TY_UINT8 {
+                            let arg_ty_peek = self.infer_expr_sem_type_no_emit(re_n.args[0])
+                            if arg_ty_peek.is_valid() && arg_ty_peek.idx() < len(self.prog.sem_types)
+                                && self.prog.sem_types[arg_ty_peek.idx()].kind == layout.GoKind.String {
+                                let (sv, _) = self.lower_expr(re_n.args[0])?
+                                let sp = self.emit_load_w(sv, 8, 0)
+                                let sl = self.emit_load_w(self.emit_ptr_add_imm(sv, 8), 8, 1)
+                                let shdr = self.emit_alloca(24, 8)
+                                self.emit_store_w(shdr, sp, 8)
+                                self.emit_store_w(self.emit_ptr_add_imm(shdr, 8), sl, 8)
+                                self.emit_store_w(self.emit_ptr_add_imm(shdr, 16), sl, 8)
+                                rx_val = shdr
+                                rx_ty = cty
+                                zero_alloc_bytes_range = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !zero_alloc_bytes_range {
+            let (rv0, rt0) = self.lower_expr(s.cond_expr)?
+            rx_val = rv0
+            rx_ty = rt0
+        }
         let r_sem0 = self.prog.sem_types[rx_ty.idx()]
         let r_sem = if r_sem0.kind == layout.GoKind.Pointer && r_sem0.elem_ty.is_valid()
             && r_sem0.elem_ty.idx() < len(self.prog.sem_types)
