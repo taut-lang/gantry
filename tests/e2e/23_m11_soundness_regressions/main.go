@@ -753,6 +753,209 @@ func testP1Regressions() {
 	fmt.Println("P1 OK")
 }
 
+// =========================================================================
+// R3 Regressions (#6–#12): >512B Map Keys, Shadowed Builtins, Range-Func Defer,
+// ForRange LHS Side-Effect, Shadowed Loop Defer, Type-Level `iota`, Shadowed Global Dep
+// =========================================================================
+
+// #6 (`05-gantry P0-14`): >512B composite & >256B interface map keys MUST NOT truncate!
+type BigCompositeKey struct {
+	S [32]string
+	P *int
+}
+
+//go:noinline
+func makeBigCompositeMaps() (map[BigCompositeKey]int, map[any]int, *int, *int) {
+	p1 := makeIntPtr(111)
+	p2 := makeIntPtr(222)
+	var k1, k2 BigCompositeKey
+	for i := 0; i < 32; i++ {
+		k1.S[i] = "x"
+		k2.S[i] = "x"
+	}
+	k1.P = p1
+	k2.P = p2
+	mStruct := maps.Clone(map[BigCompositeKey]int{k1: 1001, k2: 2002})
+	mAny := maps.Clone(map[any]int{k1: 3003, k2: 4004})
+	return mStruct, mAny, p1, p2
+}
+
+// #7 (P0.2): Package-level shadowed builtin `cap` AND callee-local shadowed `len`
+var savedShadowCap []int
+var savedShadowCalleeLen []int
+
+//go:noinline
+func cap(p []int) int {
+	savedShadowCap = p
+	return 1
+}
+
+//go:noinline
+func escapeViaPkgShadowedCap() {
+	a := [1]int{73}
+	_ = cap(a[:])
+}
+
+//go:noinline
+func calleeShadowsLen(p []int) int {
+	len := func(s []int) int {
+		savedShadowCalleeLen = s
+		return 1
+	}
+	return len(p)
+}
+
+//go:noinline
+func escapeViaCalleeShadowedLen() {
+	a := [1]int{85}
+	_ = calleeShadowsLen(a[:])
+}
+
+// #8 (P0.3): ForRange LHS side-effect (`for dst[bumpIdx(&i)] = range xs {}`)
+//go:noinline
+func bumpIdx(p *int) int {
+	*p = 1
+	return 0
+}
+
+func triggerForRangeLHSSideEffectOOB() (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	var a [1]int
+	var dst [2]int
+	xs := []int{7}
+	for i := 0; i < 1; i++ {
+		for dst[bumpIdx(&i)] = range xs {
+		}
+		a[i] = 42
+	}
+	_ = dst[0]
+	return false
+}
+
+// #9 (P0.4): `defer use(new(int), forceGC())` inside range-over-func yield function
+func oneShotSeq(yield func(int) bool) {
+	if !yield(1) {
+		return
+	}
+}
+
+//go:noinline
+func runRangeFuncDeferPackRooting() (got int) {
+	for range oneShotSeq {
+		defer func(p *int, _ int) {
+			got = *p
+		}(makeIntPtr(91), forceGCAndChurn())
+	}
+	return got
+}
+
+// #10 (Loop defer): Shadowed builtin `println` in loop `defer (println)()`
+func runShadowedLoopDeferPrintln() int {
+	hit := 0
+	println := func() {
+		hit++
+	}
+	func() {
+		for i := 0; i < 2; i++ {
+			defer (println)()
+		}
+	}()
+	return hit
+}
+
+// #11 (Constants): `const iota = 7; type IotaArr [iota]int` + float/complex const eval
+type IotaArr [iota]int
+
+const iotaFloat float64 = iota
+const iotaComplex complex128 = iota + 1i
+
+// #12 (Global ordering): Transitive helper dep when intermediate param shadows target
+var shadX = shadCaller(0)
+var shadA = initShadA()
+
+func shadCaller(shadA int) int {
+	_ = shadA
+	return readShadA()
+}
+
+func readShadA() int {
+	return shadA
+}
+
+func initShadA() int {
+	return 314
+}
+
+func testR3Regressions() {
+	// #6: >512B composite & >256B interface keys survive GC and stay distinct on `P`
+	mStruct, mAny, p1, p2 := makeBigCompositeMaps()
+	runtime.GC()
+	churnHeap(50000)
+	runtime.GC()
+	if len(mStruct) != 2 || len(mAny) != 2 {
+		panic(fmt.Sprintf("R3#6 FAIL: truncated map len struct=%d any=%d", len(mStruct), len(mAny)))
+	}
+	var lk1, lk2 BigCompositeKey
+	for i := 0; i < 32; i++ {
+		lk1.S[i] = "x"
+		lk2.S[i] = "x"
+	}
+	lk1.P = p1
+	lk2.P = p2
+	if mStruct[lk1] != 1001 || mStruct[lk2] != 2002 || mAny[lk1] != 3003 || mAny[lk2] != 4004 {
+		panic(fmt.Sprintf("R3#6 FAIL: lookup mismatch %d %d %d %d", mStruct[lk1], mStruct[lk2], mAny[lk1], mAny[lk2]))
+	}
+	sumP := 0
+	for k := range mStruct {
+		if k.P == nil {
+			panic("R3#6 FAIL: nil P after deserialization")
+		}
+		sumP += *k.P
+	}
+	if sumP != 333 {
+		panic(fmt.Sprintf("R3#6 FAIL: deserialized *P sum=%d want 333", sumP))
+	}
+
+	// #7: Shadowed builtins must not permit stack-backed slice escape
+	escapeViaPkgShadowedCap()
+	escapeViaCalleeShadowedLen()
+	clobberStack(64)
+	if savedShadowCap[0] != 73 || savedShadowCalleeLen[0] != 85 {
+		panic(fmt.Sprintf("R3#7 FAIL: shadowed builtin escape cap=%d len=%d", savedShadowCap[0], savedShadowCalleeLen[0]))
+	}
+
+	// #8: ForRange LHS side-effect must invalidate BCE and panic recoverably
+	if !triggerForRangeLHSSideEffectOOB() {
+		panic("R3#8 FAIL: ForRange LHS side-effect OOB did not panic")
+	}
+
+	// #9: Range-over-func defer pack must stay GC-rooted across explicit `runtime.GC()`
+	if got := runRangeFuncDeferPackRooting(); got != 91 {
+		panic(fmt.Sprintf("R3#9 FAIL: range-over-func defer arg=%d want 91", got))
+	}
+
+	// #10: Loop `defer (println)()` must invoke local shadowed `println`
+	if hits := runShadowedLoopDeferPrintln(); hits != 2 {
+		panic(fmt.Sprintf("R3#10 FAIL: shadowed loop defer println hits=%d want 2", hits))
+	}
+
+	// #11: Package `const iota = 7` applies to array length, float, and complex consts
+	var ia IotaArr
+	if len(ia) != 7 || iotaFloat != 7.0 || real(iotaComplex) != 7.0 || imag(iotaComplex) != 1.0 {
+		panic(fmt.Sprintf("R3#11 FAIL: len=%d f=%v c=%v", len(ia), iotaFloat, iotaComplex))
+	}
+
+	// #12: Parameter shadowing must not hide transitive package-global init dep
+	if shadX != 314 || shadA != 314 {
+		panic(fmt.Sprintf("R3#12 FAIL: shadX=%d shadA=%d want 314", shadX, shadA))
+	}
+	fmt.Println("R3 OK")
+}
+
 func main() {
 	testP01InteriorPtrs()
 	testP02SliceEscape()
@@ -760,5 +963,6 @@ func main() {
 	testP04DeferAndPanicRoots()
 	testP05PtrKeyMap()
 	testP1Regressions()
+	testR3Regressions()
 	fmt.Println("ALL M11 SOUNDNESS REGRESSIONS PASSED")
 }
