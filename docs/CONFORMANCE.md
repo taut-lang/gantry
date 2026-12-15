@@ -1,12 +1,12 @@
-# Gantry Go 1.24–1.27 Conformance, Benchmark & Proof-Pin Report (M10)
+# Gantry Go 1.24–1.27 Conformance, Benchmark & Proof-Pin Report (M11)
 
-This document records Gantry's **measured, reproducible, zero-fudging** compatibility against real external Go standard library test suites (all 181 `llgo2/test/std` packages + 28 in-repo CI suites), the full official `$GOROOT/test` compiler specification suite (with explicit `notapplicable.yaml` / `xfail.yaml` governance), frozen 6-compiler benchmarks against **Stock Go 1.27.4**, **`llgo`**, **`llgo2`**, **`tinygo 0.39.0`**, and **`marmot v0.1.0`** ([`docs/BENCHMARKS.md`](BENCHMARKS.md)), direct-production Lean 4 export verification, Marmot-style source token-hash proof pins, and ecosystem ABI alignment with **Carve (`CL-05`)** and **`taut-kit/coro_kit`**.
+This document records Gantry's **measured, reproducible, zero-fudging** compatibility against real external Go standard library test suites (all 182 `llgo/test/std` / 181 `llgo2/test/std` packages + 28 in-repo CI suites), the full official `$GOROOT/test` compiler specification suite (with explicit `notapplicable.yaml` / `xfail.yaml` governance), frozen 6-compiler benchmarks against **Stock Go 1.27.4**, **`llgo`**, **`llgo2`**, **`tinygo 0.39.0`**, and **`marmot v0.1.0`** including `/usr/bin/time -l` peak compiler RSS ([`docs/BENCHMARKS.md`](BENCHMARKS.md)), direct-production Lean 4 export verification, Marmot-style source token-hash proof pins, and ecosystem ABI alignment with **Carve (`CL-05`)** and **`taut-kit/coro_kit`**.
 
 All harnesses (`tools/run_std_compat`, `tools/run_goroot_spec`, `tools/bench`, `tools/bench_suite`, `tools/check_pins`, `tools/verify_lean4`) are **100% Pure Taut** (`0 .c`, `0 .py`, `0` local `go` compiler invocations inside Gantry).
 
 ---
 
-## 1. Go Stdlib Compatibility Scoreboard (`tests/std_compat` 28/28 · External `llgo2/test/std` 13/13 Core · 22/28 Extended · 64/179 All-181)
+## 1. Go Stdlib Compatibility Scoreboard (`tests/std_compat` 28/28 · External `llgo/test/std` 28/28 Extended · 77/179 All-181)
 
 Measured natively via `./gantry test` (embedded pure-Go `testing` package + untouched GOROOT stdlib sources, per-package timeout 20s, tested across **both Go 1.24.13 and Go 1.27.4**):
 
@@ -28,11 +28,11 @@ Measured natively via `./gantry test` (embedded pure-Go `testing` package + unto
 | `fmt` | Untouched GOROOT | **PASS** (26) | **PASS** (26) | 1,385 ms | Full untouched GOROOT `fmt` (`Print*`, `Sprint*`, `Fprint*`, `Errorf("%w")`, `Scan*`/`Sscan*`/`Sscanf`, `Formatter`/`Stringer`) |
 | `encoding/json` | Gantry native json | **PASS** (40) | **PASS** (38) | 1,026 ms | Full `Marshal`/`MarshalIndent`/`Unmarshal`/`Encoder`/`Decoder`/`RawMessage`/`Number`/`Marshaler`/`Unmarshaler`/embedded structs/tags/HTMLEscape/Compact/Indent/Valid + `encoding/json/jsontext` support |
 
-- **External `llgo2/test/std` Summary**:
-  - **Core 13 Gate (Go 1.27.4)**: **`13 / 13` packages PASS (`100.0%` · `234` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
+- **External `llgo/test/std` & `llgo2/test/std` Summary**:
+  - **Core 13 Gate (Go 1.27.4)**: **`13 / 13` packages PASS (`100.0%` · `233` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
   - **Core 13 Gate (Go 1.24.13)**: **`13 / 13` packages PASS (`100.0%` · `227` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
-  - **Extended 28 Audit (`GANTRY_STD_SCOPE=all`)**: **`22 / 28` packages PASS** on BOTH Go 1.27.4 and Go 1.24.13 (adding untouched GOROOT `unicode/utf8`, `unicode`, `path`, `crypto/sha256`, `crypto/sha512`, `crypto/md5`, `crypto/subtle`, `math/big`, and `html` on top of the 13 core packages).
-  - **Full 181-Package External Sweep (`GANTRY_STD_SCOPE=all181` on Go 1.27.4)**: **`64 / 179` (`35.8%`) packages PASS**, **`2` `NOT_APPLICABLE`** (`runtime/cgo`, `simd` — governed in [`tests/conformance/std_notapplicable.yaml`](../tests/conformance/std_notapplicable.yaml)), and **`115` tracked XFAILs** in [`tests/conformance/std_xfail.yaml`](../tests/conformance/std_xfail.yaml).
+  - **Extended 28 Audit (`GANTRY_STD_SCOPE=all` on Go 1.27.4)**: **`28 / 28` packages PASS (`100.0%` · `354` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)** — upgraded from `22 / 28` in M10 by unlocking unmodified `slices`, `maps`, `context`, `math`, `encoding/hex`, and `encoding/base64`.
+  - **Full External Sweep (`GANTRY_STD_SCOPE=all181` on `/Users/lijie/source/goplus/llgo/test/std`, Go 1.27.4)**: **`77 / 179` (`43.0%`) packages PASS** (**+13 new full packages over M10's 64/179**: `cmp`, `compress/flate`, `compress/gzip`, `compress/zlib`, `context`, `encoding/base64`, `encoding/hex`, `hash/crc32`, `image`, `image/png`, `maps`, `math`, `slices`), **`2` `NOT_APPLICABLE`** (`runtime/cgo`, `simd` — governed in [`tests/conformance/std_notapplicable.yaml`](../tests/conformance/std_notapplicable.yaml)), **`1` `SKIP`** (`runtime/abicall` in `llgo/test/std` — no `*_test.go` files), and **`102` tracked XFAILs** in [`tests/conformance/std_xfail.yaml`](../tests/conformance/std_xfail.yaml) (`0` unexpected failures, `0` stale XFAILs).
 - **In-Repo CI Gate (`tests/std_compat` — 28 / 28 Packages PASS)**: **`28 / 28` packages PASS (`100.0%`)** identically on **both Go 1.24.13 and Go 1.27.4** — verified on every CI push via `tools/run_std_compat/main.taut` (`GANTRY_STD_MIN_PASS=28`), covering all 13 core packages plus 15 untouched GOROOT additions: `slices`, `maps`, `context`, `unicode/utf8`, `unicode`, `math`, `encoding/hex`, `encoding/base64`, `path`, `crypto/sha256`, `crypto/sha512`, `crypto/md5`, `crypto/subtle`, `math/big`, and `html`.
 
 Reproduce locally:
@@ -63,14 +63,14 @@ Measured by pure-Taut `tools/run_goroot_spec/main.taut` across all top-level `$G
 | **`// compile` / `// build` PASS** | **16 / 16** (**100.0%**) | **16 / 16** (**100.0%**) | 100% of standalone compile/build spec tests |
 | **Total PASS (all / applicable)** | **154 / 161** (**95.7%** total · **100.0%** applicable) | **147 / 154** (**95.5%** total · **100.0%** applicable) | **ZERO compiler failures · ZERO runtime failures · ZERO timeouts!** |
 | **Cross-Version / Cross-OS CI Regression Baseline (`tests/goroot_baseline.txt`)** | **354 / 354** (**100%**) | **354 / 354** (**100%**) | Deterministic Go 1.24–1.27 macOS/Linux x86_64 & AArch64 gate (`296` `// run` + `58` `// compile`; `147` top-level + `37/40` `ken/` + `12/12` `interface/` + `14/17` `chan/` + `144/184` `typeparam/`) |
-| **Full-Tree 12-Subdir `$GOROOT/test` Sweep (`GANTRY_GOROOT_SUBDIRS=FULL`)** | **1,407 / 1,616** (**87.1%**) | — | `868/1,047` `// run` + **`539/560` (`96.25%`) `// compile`** across `.`, `fixedbugs`, `typeparam`, `ken`, `interface`, `chan`, `abi`, `syntax`, `simd`, `dwarf`, `arenas`, `codegen` (`12` `NA` in [`notapplicable.yaml`](../tests/conformance/notapplicable.yaml), `209` `XFAIL` in [`xfail.yaml`](../tests/conformance/xfail.yaml)) |
+| **Full-Tree 12-Subdir `$GOROOT/test` Sweep (`GANTRY_GOROOT_SUBDIRS=FULL`)** | **1,426 / 1,616** (**88.2%**) | — | `886/1,056` `// run` + **`540/560` (`96.4%`) `// compile`** across `.`, `fixedbugs`, `typeparam`, `ken`, `interface`, `chan`, `abi`, `syntax`, `simd`, `dwarf`, `arenas`, `codegen` (**+19 new passes over M10's 1,407**, `12` `NA` in [`notapplicable.yaml`](../tests/conformance/notapplicable.yaml), `190` `XFAIL` in [`xfail.yaml`](../tests/conformance/xfail.yaml), `0` unexpected failures, `0` timeouts) |
 
 Reproduce locally:
 ```bash
 taut build tools/run_goroot_spec/main.taut --backend kova --opt O2 -o build/run_goroot_spec
 # Fail-closed cross-version baseline regression gate (354 tests across top-level + ken/interface/chan/typeparam):
 GANTRY_GOROOT_MODE=baseline GANTRY_GOROOT_TIMEOUT=20 ./build/run_goroot_spec
-# Full 12-subdir tree audit (`1,407 / 1,616` PASS on Go 1.27.4):
+# Full 12-subdir tree audit (`1,426 / 1,616` PASS on Go 1.27.4):
 GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL \
   GANTRY_GOROOT_NA=tests/conformance/notapplicable.yaml \
   GANTRY_GOROOT_XFAIL=tests/conformance/xfail.yaml ./build/run_goroot_spec
@@ -78,13 +78,13 @@ GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL \
 
 ---
 
-## 3. Frozen 6-Compiler Comprehensive Benchmarks (Gantry M10 vs Go 1.27.4 · LLGo · LLGo2 · TinyGo 0.39 · Marmot v0.1)
+## 3. Frozen 6-Compiler Comprehensive Benchmarks (Gantry M11 vs Go 1.27.4 · LLGo · LLGo2 · TinyGo 0.39 · Marmot v0.1)
 
-The complete 19-workload + Cold/Warm/Incremental multi-package benchmark matrix (runtime latency, unstripped/stripped binary sizes, peak RSS, compile speed, and honest unsupported contender diagnostics) is frozen in **[`docs/BENCHMARKS.md`](BENCHMARKS.md)** with its machine-readable JSON snapshot at [`benchmarks/results/darwin_arm64_m10.json`](../benchmarks/results/darwin_arm64_m10.json) (generated by pure-Taut `tools/bench_suite/main.taut`):
+The complete 19-workload + Cold/Warm/Incremental multi-package benchmark matrix (runtime latency, unstripped/stripped binary sizes, peak runtime RSS, compile speed, and `/usr/bin/time -l` peak **compiler RSS**, plus honest unsupported contender diagnostics) is frozen in **[`docs/BENCHMARKS.md`](BENCHMARKS.md)** with its machine-readable JSON snapshot at [`benchmarks/results/darwin_arm64_m11.json`](../benchmarks/results/darwin_arm64_m11.json) (generated by pure-Taut `tools/bench_suite/main.taut`):
 
-- **Runtime**: Beats **Stock Go 1.27.4 on 14/19 workloads** (including **6/6 clean sweep across concurrency & TCP HTTP loopback**: `fanout_fanin` **2.72×**, `mutex_contention` **2.15×**, `chan_pingpong_buf` **1.91×**, `chan_pingpong_unbuf` **1.71×**, `goroutine_chan_ring` **1.50×**, `http_loopback` **1.29×**; plus `c_callback_qsort` **5.71×**, `fib_rec` **1.42×**, `defer_recover` **1.38×**), beats **LLGo on 14/19** (up to **37.51×**), and beats **LLGo2 on 10/18** (up to **10.17×**).
-- **Real-World App (`cpunion/wasmvm`)**: Compiles and executes untouched `github.com/cpunion/wasmvm` with exact checksum parity (`17976504292948862973`) at **608.4 ms / 4.8 MiB peak RSS** (lower than Go's 6.1 MiB RSS; 6.4× speedup & 390× RSS reduction from M10 pre-opt `3,870 ms / 1,876 MiB`; both TinyGo and Marmot fail to compile it).
-- **Compile Speed & Size (`benchmarks/inc_multipkg`)**: **#1 Fastest Cold build (`51.8 ms`, 18.8× faster than Go)**, **#1 Fastest Incremental 1-line edit (`50.3 ms`)**, and **#1 Smallest Binary (`36–69 KB`, 25×–49× smaller than Stock Go)**.
+- **Runtime**: Beats **Stock Go 1.27.4 on 14/19 workloads** (plus dead-even `1.00×` on `iface_dispatch` after 2-level binary-split guarded devirtualization: **21.64 ms → 15.88 ms (-26.6%)**; `closure_generics` **11.11 ms → 10.44 ms**, beating Go `10.50 ms`; `sha256_pure_go` **87.66 ms → 81.79 ms** via zero-cost unsigned narrow-alloca widening; `string_parse_alloc` **44.6 → 14.3 MiB RSS (-68.0%)** and **28.84 → 25.30 ms (-12.3%)**; plus 5/5 clean sweep across concurrency: `mutex_contention` **1.94×**, `fanout_fanin` **1.93×**, `chan_pingpong_buf` **1.84×**, `chan_pingpong_unbuf` **1.58×**, `goroutine_chan_ring` **1.36×**, and `c_callback_qsort` **5.87×**), beats **LLGo on 14/19** (up to **36.52×**), and beats **LLGo2 on 10/18** (up to **10.39×**).
+- **Real-World App (`cpunion/wasmvm`)**: Compiles and executes untouched `github.com/cpunion/wasmvm` with exact checksum parity (`17976504292948862973`) at **609.2 ms / 4.7 MiB peak runtime RSS** (lower than Go's 5.5 MiB RSS; both TinyGo and Marmot fail to compile it).
+- **Compile Efficiency, Peak Compiler RSS & Binary Size (`benchmarks/inc_multipkg`)**: **#1 Fastest Cold build (`85.6 ms`, 18.1× faster than Go `1,552.0 ms`)**, **#1 Lowest Cold Compiler RSS (`14.7 MiB`, 18.7× lower than Go `274.8 MiB`, 6.2× lower than LLGo2 `91.5 MiB`, 10.3× lower than TinyGo `151.7 MiB`, 3.9× lower than Marmot `56.8 MiB`)**, **#1 Lowest Incremental 1-line RSS (`15.4 MiB`)**, and **#1 Smallest Binary (`36–69 KB`, 26×–49× smaller than Stock Go)**.
 
 ---
 

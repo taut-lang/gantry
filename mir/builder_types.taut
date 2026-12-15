@@ -52,6 +52,7 @@ pure fn make_generic_struct_sem(
         fields = sfields,
         iface_meths = [],
         iface_meth_rets = [],
+        iface_meth_sigs = [],
         type_arg_tids = [],
         type_layout = slay,
         type_id_tag = tag,
@@ -259,6 +260,7 @@ impl MirBuilder {
                 fields = [],
                 iface_meths = [],
                 iface_meth_rets = [],
+                iface_meth_sigs = [],
                 type_arg_tids = [],
                 type_layout = layout.TypeLayout.empty(),
                 type_id_tag = layout.TypeTag.from(600 + ph_raw),
@@ -588,4 +590,851 @@ impl MirBuilder {
         }
         Ok(out)
     }
+
+    pure fn expr_refs_any_local_depth(self, eid front.ExprId, depth Int) Bool {
+        if depth > 40 || eid.is_none() || eid.idx() >= len(self.prog.file.exprs) {
+            return false
+        }
+        let e = self.prog.file.exprs[eid.idx()]
+        match e.kind {
+            front.ExprKind.Ident => self.locals.has(e.text) && !self.local_const_bigs.has(e.text)
+            front.ExprKind.Paren | front.ExprKind.Unary => self.expr_refs_any_local_depth(e.lhs, depth + 1)
+            front.ExprKind.Binary => self.expr_refs_any_local_depth(e.lhs, depth + 1)
+                || self.expr_refs_any_local_depth(e.rhs, depth + 1)
+            front.ExprKind.Call => {
+                if self.expr_refs_any_local_depth(e.lhs, depth + 1) { return true }
+                var i = 0
+                while i < len(e.args) {
+                    if self.expr_refs_any_local_depth(e.args[i], depth + 1) { return true }
+                    i += 1
+                }
+                false
+            }
+            _ => false
+        }
+    }
+
+    /// Evaluates a local `const` initializer in arbitrary-precision Go constant arithmetic
+    /// (preserving `1 << 129`, typed conversions like `uint8(1)`, and chained local big constants).
+    pure fn try_lower_local_const_big(
+        inout self,
+        eid front.ExprId,
+        decl_ty front.GoTypeId
+    ) Option[(MirVReg, front.GoTypeId, Bool, front.BigNum)] {
+        if eid.is_none() || self.expr_refs_any_local_depth(eid, 0) {
+            return None
+        }
+        let eff_decl = if decl_ty.is_valid() {
+            decl_ty
+        } else {
+            front.const_expr_explicit_type(
+                self.prog,
+                eid,
+                self.local_const_bigs,
+                self.local_const_types,
+                0,
+            ).unwrap_or(front.GoTypeId.none())
+        }
+        if eff_decl.is_valid() && is_complex_type(self.prog, eff_decl) {
+            return None
+        }
+        let iota_v = if self.cur_local_iota >= 0 { self.cur_local_iota } else { 0 }
+        let bn = front.eval_const_big_expr_with_locals(
+            self.prog,
+            eid,
+            iota_v,
+            self.local_const_bigs,
+            self.local_const_types,
+        )?
+        let is_untyped = eff_decl.is_none()
+        if eff_decl.is_valid() && is_float_type(self.prog, eff_decl) {
+            let bits = if self.prog.sem_types[eff_decl.idx()].kind == layout.GoKind.Float32 {
+                front.bn_to_f32_bits(bn)
+            } else {
+                front.bn_to_f64_bits(bn)
+            }
+            return Some((self.emit_const(bits), eff_decl, false, bn))
+        }
+        if !bn.is_float && bn.prec_bits == 0 {
+            match front.bn_to_int64_bits(bn) {
+                Some(iv) => {
+                    let eff_ty = if eff_decl.is_valid() { eff_decl } else { front.TY_INT }
+                    return Some((self.emit_const(iv), eff_ty, is_untyped, bn))
+                }
+                None => {
+                    // Untyped integer > 2^64-1 (e.g. `Two129 = 1 << 129` in `math/j0.go`): represent as float64!
+                    return Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64, is_untyped, bn))
+                }
+            }
+        }
+        Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64, is_untyped, bn))
+    }
+
+    /// Infers the concrete return `GoTypeId` of a generic function call (e.g. `maps.Keys(m)`,
+    /// `slices.Chunk(s, 2)`, or explicit `f[T](x)`) without emitting MIR instructions.
+    pure fn infer_generic_call_ret_type(inout self, e front.ExprNode) Option[front.GoTypeId] {
+        if e.lhs.is_none() || e.lhs.idx() >= len(self.prog.file.exprs) {
+            return None
+        }
+        let cn = self.prog.file.exprs[e.lhs.idx()]
+        var g_idx = front.DeclId.none()
+        var targs List[front.GoTypeId] = []
+        if cn.kind == front.ExprKind.Ident {
+            match self.find_generic_func_decl(cn.text) {
+                Some(idx) => {
+                    g_idx = idx
+                    match self.infer_generic_args_full(idx, e.args, e.has_dots) {
+                        Ok(xs) => { targs = xs }
+                        Err(_) => { return None }
+                    }
+                }
+                None => { return None }
+            }
+        } else if cn.kind == front.ExprKind.Index && cn.lhs.is_valid() {
+            let ib = self.prog.file.exprs[cn.lhs.idx()]
+            if ib.kind == front.ExprKind.Ident {
+                match self.find_generic_func_decl(ib.text) {
+                    Some(idx) => {
+                        g_idx = idx
+                        if len(cn.type_args) > 0 {
+                            var ti = 0
+                            while ti < len(cn.type_args) {
+                                targs.push(self.resolve_ast_type(cn.type_args[ti]))
+                                ti += 1
+                            }
+                        } else if len(cn.args) > 0 {
+                            var ti = 0
+                            while ti < len(cn.args) {
+                                targs.push(self.resolve_expr_as_type(cn.args[ti]))
+                                ti += 1
+                            }
+                        } else {
+                            targs.push(self.resolve_expr_as_type(cn.rhs))
+                        }
+                    }
+                    None => { return None }
+                }
+            } else {
+                return None
+            }
+        } else {
+            return None
+        }
+        let fd = self.prog.file.func_decls[g_idx.idx()]
+        if len(fd.results) == 0 {
+            return Some(front.TY_VOID)
+        }
+        let saved = self.tparam_env
+        var pi = 0
+        while pi < len(fd.type_params) && pi < len(targs) {
+            self.tparam_env.set(fd.type_params[pi].name, targs[pi])
+            pi += 1
+        }
+        let rty = self.resolve_ast_type(fd.results[0].type_id)
+        self.tparam_env = saved
+        Some(rty)
+    }
+
+    /// Guarded monomorphic/polymorphic devirtualization (`1 <= N <= 4` concrete implementors):
+    /// dispatches matching `dyn_tag` values via direct `MirOp.Call` (unlocking inlining &
+    /// eliminating itab hash/probe overhead!) while preserving `emit_itab_lookup_fast` +
+    /// `CallIndirect` in the cold fallback branch for 100% Go soundness.
+    pure fn try_emit_guarded_devirt_iface_call(
+        inout self,
+        st_ptr MirVReg,
+        dyn_tag MirVReg,
+        c_mh MirVReg,
+        mh layout.MethodHash,
+        mname Text,
+        cargs List[MirVReg],
+        cw List[Int],
+        rw Int,
+        res_count Int
+    ) Option[MirVReg] {
+        var cand_tags List[Int] = []
+        var cand_ptags List[Int] = []
+        var cand_syms List[Text] = []
+        var seen_tags = collections.Set[Int].new()
+        var mi = 0
+        while mi < len(self.prog.methods) {
+            let m = self.prog.methods[mi]
+            if m.name == mname && !m.recv_name.is_empty() {
+                let mfd = self.prog.file.func_decls[m.fn_idx.idx()]
+                let want_ret = rw > 0
+                let has_ret = len(mfd.results) > 0
+                if mfd.body_stmt.is_valid()
+                    && len(mfd.type_params) == 0
+                    && len(mfd.params) + 1 == len(cargs)
+                    && len(mfd.results) == res_count
+                    && has_ret == want_ret {
+                    let (m_ptys, m_rtys, m_var) = self.resolve_func_decl_sig(mfd)
+                    if iface_method_sig_hash(self.prog, m.name, m_ptys, m_rtys, m_var) == mh {
+                        match self.prog.named_types.get(m.recv_name) {
+                            Some(tid) if tid.is_valid() && tid.idx() < len(self.prog.sem_types) => {
+                                let st = self.prog.sem_types[tid.idx()]
+                                let tag = st.type_id_tag.raw()
+                                let ptag = 100000 + tag
+                                if !seen_tags.contains(tag) {
+                                    seen_tags.insert(tag)
+                                    let primary_tag = if m.ptr_recv { ptag } else { tag }
+                                    cand_tags.push(primary_tag)
+                                    cand_ptags.push(-1)
+                                    cand_syms.push(go_method_symbol(m.recv_name, m.name))
+                                    if len(cand_syms) > 4 {
+                                        return None
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            mi += 1
+        }
+        let nc = len(cand_syms)
+        if nc == 0 || nc > 4 {
+            return None
+        }
+        // Sort candidates by `cand_tags` so `nc >= 3` emits a balanced 2-level binary split
+        // (max 2 `cmp; br` instead of 4 linear branches, and 2 instructions per tag check!).
+        var si = 0
+        while si < nc {
+            var sj = si + 1
+            while sj < nc {
+                if cand_tags[sj] < cand_tags[si] {
+                    let tt = cand_tags[si]
+                    cand_tags[si] = cand_tags[sj]
+                    cand_tags[sj] = tt
+                    let ts = cand_syms[si]
+                    cand_syms[si] = cand_syms[sj]
+                    cand_syms[sj] = ts
+                }
+                sj += 1
+            }
+            si += 1
+        }
+        let res_slot = if rw > 0 { self.emit_alloca(8, 8) } else { VNONE }
+        let done_bb = self.cur_fn.add_block("devirt_done")
+        let fb_bb = self.cur_fn.add_block("devirt_fb")
+        var hit_bbs List[MirBlockId] = []
+        var ci = 0
+        while ci < nc {
+            hit_bbs.push(self.cur_fn.add_block(f"devirt_hit_{ci}"))
+            ci += 1
+        }
+        if nc <= 2 {
+            ci = 0
+            while ci < nc {
+                let hit = self.emit(make_inst(MirOp.CmpEq, dyn_tag, self.emit_const(cand_tags[ci]), 0, 0, ""))
+                let nxt_bb = if ci + 1 < nc { self.cur_fn.add_block(f"devirt_miss_{ci}") } else { fb_bb }
+                discard self.emit(make_branch(hit, hit_bbs[ci], nxt_bb))
+                self.cur_bb = nxt_bb
+                ci += 1
+            }
+        } else {
+            let mid = nc / 2
+            let lo_bb = self.cur_fn.add_block("devirt_lo")
+            let hi_bb = self.cur_fn.add_block("devirt_hi")
+            let is_lo = self.emit(make_inst(MirOp.CmpSle, dyn_tag, self.emit_const(cand_tags[mid - 1]), 0, 0, ""))
+            discard self.emit(make_branch(is_lo, lo_bb, hi_bb))
+            self.cur_bb = lo_bb
+            ci = 0
+            while ci < mid {
+                let hit = self.emit(make_inst(MirOp.CmpEq, dyn_tag, self.emit_const(cand_tags[ci]), 0, 0, ""))
+                let nxt_bb = if ci + 1 < mid { self.cur_fn.add_block(f"devirt_lom_{ci}") } else { fb_bb }
+                discard self.emit(make_branch(hit, hit_bbs[ci], nxt_bb))
+                self.cur_bb = nxt_bb
+                ci += 1
+            }
+            self.cur_bb = hi_bb
+            ci = mid
+            while ci < nc {
+                let hit = self.emit(make_inst(MirOp.CmpEq, dyn_tag, self.emit_const(cand_tags[ci]), 0, 0, ""))
+                let nxt_bb = if ci + 1 < nc { self.cur_fn.add_block(f"devirt_him_{ci}") } else { fb_bb }
+                discard self.emit(make_branch(hit, hit_bbs[ci], nxt_bb))
+                self.cur_bb = nxt_bb
+                ci += 1
+            }
+        }
+        ci = 0
+        while ci < nc {
+            self.cur_bb = hit_bbs[ci]
+            var call_i = make_inst(MirOp.Call, VNONE, VNONE, rw, 0, cand_syms[ci])
+            call_i.args = cargs
+            call_i.arg_w = cw
+            let rv = self.emit(call_i)
+            if rw > 0 {
+                self.emit_store_w(res_slot, rv, 8)
+            }
+            discard self.emit(make_jump(done_bb))
+            ci += 1
+        }
+        // Cold fallback: dynamic itab lookup + indirect call (100% sound for promoted/embedded/`*T` types!)
+        self.cur_bb = fb_bb
+        let fn_ptr = self.emit_itab_lookup_fast(st_ptr, dyn_tag, c_mh)
+        var fb = make_inst(MirOp.CallIndirect, fn_ptr, VNONE, rw, 0, "")
+        fb.args = cargs
+        fb.arg_w = cw
+        let fb_rv = self.emit(fb)
+        if rw > 0 {
+            self.emit_store_w(res_slot, fb_rv, 8)
+        }
+        discard self.emit(make_jump(done_bb))
+        self.cur_bb = done_bb
+        Some(if rw > 0 { self.emit_load_w(res_slot, 8, 0) } else { VNONE })
+    }
+
+    pub pure fn has_pkg_func_named(self, name Text) Bool {
+        if self.prog.fn_sigs.has(name) {
+            return true
+        }
+        var fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
+            if fd.recv.is_none() && fd.name == name {
+                return true
+            }
+            fi += 1
+        }
+        false
+    }
+
+    pub pure fn is_pkg_builtin_shadowed(self, name Text) Bool {
+        if self.globals_map.has(name) || self.has_pkg_func_named(name) {
+            return true
+        }
+        var vi = 0
+        while vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            if vd.is_top_level {
+                var ni = 0
+                while ni < len(vd.names) {
+                    if vd.names[ni] == name { return true }
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+        var ti = 0
+        while ti < len(self.prog.file.type_decls) {
+            let td = self.prog.file.type_decls[ti]
+            if td.is_top_level && td.name == name { return true }
+            ti += 1
+        }
+        false
+    }
+
+    /// Fail-closed check: returns `true` ONLY when passing a slice `a[lo:hi]` as argument
+    /// `arg_idx` of synchronous `call_e` cannot possibly retain or escape the backing pointer of `a`.
+    pure fn is_nonesc_slice_call_arg(
+        self,
+        call_e front.ExprNode,
+        arg_idx Int,
+        fn_local_names collections.Set[Text]
+    ) Bool {
+        if call_e.lhs.is_none() || call_e.lhs.idx() >= len(self.prog.file.exprs) {
+            return false
+        }
+        let cn = self.prog.file.exprs[call_e.lhs.idx()]
+        if cn.kind != front.ExprKind.Ident {
+            return false
+        }
+        // Fail closed if callee name is shadowed by a local parameter/variable or package global!
+        if self.locals.has(cn.text) || fn_local_names.contains(cn.text) || self.globals_map.has(cn.text) {
+            return false
+        }
+        // Grant predeclared builtin exemptions ONLY when NOT shadowed by any package decl!
+        if !self.is_pkg_builtin_shadowed(cn.text) {
+            if cn.text == "string" && arg_idx == 0 { return true }
+            if cn.text == "copy" && (arg_idx == 0 || arg_idx == 1) { return true }
+            if (cn.text == "len" || cn.text == "cap") && arg_idx == 0 { return true }
+        }
+        self.callee_param_only_indexed(cn.text, arg_idx, len(call_e.args))
+    }
+
+    pure fn expr_subtree_refs_ident(
+        exprs List[front.ExprNode],
+        root front.ExprId,
+        target Text
+    ) Bool {
+        if root.is_none() || root.idx() >= len(exprs) { return false }
+        var st List[front.ExprId] = [root]
+        var steps = 0
+        while len(st) > 0 {
+            steps += 1
+            if steps > 256 { return true } // fail closed on deep expressions
+            let id = st[len(st) - 1]
+            discard st.pop()
+            if id.is_none() || id.idx() >= len(exprs) { continue }
+            let n = exprs[id.idx()]
+            if n.kind == front.ExprKind.Ident && n.text == target {
+                return true
+            }
+            if n.lhs.is_valid() { st.push(n.lhs) }
+            if n.rhs.is_valid() { st.push(n.rhs) }
+            if n.extra.is_valid() { st.push(n.extra) }
+            if n.max_expr.is_valid() { st.push(n.max_expr) }
+            var ai = 0
+            while ai < len(n.args) {
+                if n.args[ai].is_valid() { st.push(n.args[ai]) }
+                ai += 1
+            }
+            ai = 0
+            while ai < len(n.kv_keys) {
+                if n.kv_keys[ai].is_valid() { st.push(n.kv_keys[ai]) }
+                ai += 1
+            }
+        }
+        false
+    }
+
+    /// Fail-closed AST check: proves parameter `arg_idx` of top-level function `fname` is ONLY
+    /// ever read/written via direct `len(p)`, `cap(p)`, or non-addressed `p[idx]` (NEVER `&p[idx]`,
+    /// never returned, stored, sliced, addressed, captured, or forwarded to any call).
+    pure fn callee_param_only_indexed(self, fname Text, arg_idx Int, call_argc Int) Bool {
+        var found = -1
+        var match_count = 0
+        var fi = 0
+        while fi < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[fi]
+            if fd.name == fname && fd.recv.is_none() && len(fd.type_params) == 0 {
+                found = fi
+                match_count += 1
+            }
+            fi += 1
+        }
+        if found < 0 || match_count != 1 { return false }
+        let fd = self.prog.file.func_decls[found]
+        if fd.body_stmt.is_none() || !fd.has_body || arg_idx < 0 || arg_idx >= len(fd.params)
+            || len(fd.params) != call_argc {
+            return false
+        }
+        // Reject variadic declarations as a whole!
+        var pi_v = 0
+        while pi_v < len(fd.params) {
+            let ptid = fd.params[pi_v].type_id
+            if ptid.is_valid() && ptid.idx() < len(self.prog.file.types)
+                && self.prog.file.types[ptid.idx()].kind == front.TypeNodeKind.Ellipsis {
+                return false
+            }
+            pi_v += 1
+        }
+        let pname = fd.params[arg_idx].name
+        if pname.is_empty() || pname == "_" { return true }
+        let stmts = self.prog.file.stmts
+        let exprs = self.prog.file.exprs
+        // Collect all local bindings inside `fd` so shadowed `len`/`cap` locals cannot bypass checks!
+        var callee_locals = collections.Set[Text].new()
+        var ci_l = 0
+        while ci_l < len(fd.params) {
+            if !fd.params[ci_l].name.is_empty() && fd.params[ci_l].name != "_" {
+                callee_locals.insert(fd.params[ci_l].name)
+            }
+            ci_l += 1
+        }
+        ci_l = 0
+        while ci_l < len(fd.results) {
+            if !fd.results[ci_l].name.is_empty() && fd.results[ci_l].name != "_" {
+                callee_locals.insert(fd.results[ci_l].name)
+            }
+            ci_l += 1
+        }
+        var bstack List[front.StmtId] = [fd.body_stmt]
+        var bsteps = 0
+        while len(bstack) > 0 {
+            bsteps += 1
+            if bsteps > 512 { return false }
+            let bsid = bstack[len(bstack) - 1]
+            discard bstack.pop()
+            if bsid.is_none() || bsid.idx() >= len(stmts) { continue }
+            let bs = stmts[bsid.idx()]
+            if (bs.kind == front.StmtKind.VarDecl || bs.kind == front.StmtKind.ConstDecl)
+                && bs.decl_idx.is_valid() && bs.decl_idx.idx() < len(self.prog.file.val_decls) {
+                let vd = self.prog.file.val_decls[bs.decl_idx.idx()]
+                var ni = 0
+                while ni < len(vd.names) {
+                    if !vd.names[ni].is_empty() && vd.names[ni] != "_" { callee_locals.insert(vd.names[ni]) }
+                    ni += 1
+                }
+            }
+            if (bs.kind == front.StmtKind.Assign || bs.kind == front.StmtKind.ForRange)
+                && (bs.op == front.TokKind.Define || bs.is_define) {
+                var li = 0
+                while li < len(bs.lhs_list) {
+                    let lid = bs.lhs_list[li]
+                    if lid.is_valid() && lid.idx() < len(exprs) && exprs[lid.idx()].kind == front.ExprKind.Ident {
+                        let lnm = exprs[lid.idx()].text
+                        if !lnm.is_empty() && lnm != "_" { callee_locals.insert(lnm) }
+                    }
+                    li += 1
+                }
+            }
+            if bs.kind == front.StmtKind.TypeSwitch && !bs.text.is_empty() && bs.text != "_" {
+                callee_locals.insert(bs.text)
+            }
+            if bs.init_stmt.is_valid() { bstack.push(bs.init_stmt) }
+            if bs.post_stmt.is_valid() { bstack.push(bs.post_stmt) }
+            if bs.body_stmt.is_valid() { bstack.push(bs.body_stmt) }
+            if bs.else_stmt.is_valid() { bstack.push(bs.else_stmt) }
+            var si = 0
+            while si < len(bs.stmts) {
+                if bs.stmts[si].is_valid() { bstack.push(bs.stmts[si]) }
+                si += 1
+            }
+        }
+        var sstack List[front.StmtId] = [fd.body_stmt]
+        var estack List[front.ExprId] = []
+        var steps = 0
+        while len(sstack) > 0 || len(estack) > 0 {
+            steps += 1
+            if steps > 512 { return false }
+            if len(sstack) > 0 {
+                let sid = sstack[len(sstack) - 1]
+                discard sstack.pop()
+                if sid.is_none() || sid.idx() >= len(stmts) { continue }
+                let s = stmts[sid.idx()]
+                if s.kind == front.StmtKind.GoStmt
+                    || s.kind == front.StmtKind.Defer
+                    || s.kind == front.StmtKind.Switch
+                    || s.kind == front.StmtKind.TypeSwitch
+                    || s.kind == front.StmtKind.Select {
+                    return false
+                }
+                if (s.kind == front.StmtKind.VarDecl || s.kind == front.StmtKind.ConstDecl)
+                    && s.decl_idx.is_valid() && s.decl_idx.idx() < len(self.prog.file.val_decls) {
+                    let vd = self.prog.file.val_decls[s.decl_idx.idx()]
+                    var vi = 0
+                    while vi < len(vd.values) {
+                        if vd.values[vi].is_valid() { estack.push(vd.values[vi]) }
+                        vi += 1
+                    }
+                }
+                if s.expr.is_valid() { estack.push(s.expr) }
+                if s.cond_expr.is_valid() { estack.push(s.cond_expr) }
+                if s.init_stmt.is_valid() { sstack.push(s.init_stmt) }
+                if s.post_stmt.is_valid() { sstack.push(s.post_stmt) }
+                if s.body_stmt.is_valid() { sstack.push(s.body_stmt) }
+                if s.else_stmt.is_valid() { sstack.push(s.else_stmt) }
+                var i = 0
+                while i < len(s.lhs_list) {
+                    if s.lhs_list[i].is_valid() { estack.push(s.lhs_list[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.rhs_list) {
+                    if s.rhs_list[i].is_valid() { estack.push(s.rhs_list[i]) }
+                    i += 1
+                }
+                i = 0
+                while i < len(s.stmts) {
+                    if s.stmts[i].is_valid() { sstack.push(s.stmts[i]) }
+                    i += 1
+                }
+                continue
+            }
+            let eid = estack[len(estack) - 1]
+            discard estack.pop()
+            if eid.is_none() || eid.idx() >= len(exprs) { continue }
+            let e = exprs[eid.idx()]
+            if e.kind == front.ExprKind.FuncLit {
+                return false
+            }
+            // P0.2: Reject ANY address-taking (`&p[0]`, `&p[i].field`, `&(p[0])`, `&p`), derived slice,
+            // OR selector (`p[0].Keep()`, method value `p[0].Keep`, embedded method) which can implicitly
+            // take `&p[0]` for a pointer receiver!
+            if (e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp)
+                || e.kind == front.ExprKind.Slice
+                || e.kind == front.ExprKind.Selector {
+                if Self.expr_subtree_refs_ident(exprs, e.lhs, pname) {
+                    return false
+                }
+            }
+            if e.kind == front.ExprKind.Ident && e.text == pname {
+                return false
+            }
+            // Allow non-addressed `p[idx]` (push only `idx`, skip `lhs` when `lhs == pname`)
+            if e.kind == front.ExprKind.Index && e.lhs.is_valid()
+                && exprs[e.lhs.idx()].kind == front.ExprKind.Ident
+                && exprs[e.lhs.idx()].text == pname {
+                if e.rhs.is_valid() { estack.push(e.rhs) }
+                continue
+            }
+            // Allow `len(p)` / `cap(p)` ONLY when neither package-shadowed nor locally shadowed!
+            if e.kind == front.ExprKind.Call && len(e.args) == 1 && e.lhs.is_valid()
+                && exprs[e.lhs.idx()].kind == front.ExprKind.Ident
+                && (exprs[e.lhs.idx()].text == "len" || exprs[e.lhs.idx()].text == "cap")
+                && !callee_locals.contains(exprs[e.lhs.idx()].text)
+                && !self.is_pkg_builtin_shadowed(exprs[e.lhs.idx()].text)
+                && e.args[0].is_valid()
+                && exprs[e.args[0].idx()].kind == front.ExprKind.Ident
+                && exprs[e.args[0].idx()].text == pname {
+                continue
+            }
+            if e.lhs.is_valid() { estack.push(e.lhs) }
+            if e.rhs.is_valid() { estack.push(e.rhs) }
+            if e.extra.is_valid() { estack.push(e.extra) }
+            if e.max_expr.is_valid() { estack.push(e.max_expr) }
+            var ai = 0
+            while ai < len(e.args) {
+                if e.args[ai].is_valid() { estack.push(e.args[ai]) }
+                ai += 1
+            }
+            ai = 0
+            while ai < len(e.kv_keys) {
+                if e.kv_keys[ai].is_valid() { estack.push(e.kv_keys[ai]) }
+                ai += 1
+            }
+        }
+        true
+    }
+
+    pub pure fn resolve_func_decl_sig(inout self, fd front.FuncDeclItem) (List[front.GoTypeId], List[front.GoTypeId], Bool) {
+        var ptys List[front.GoTypeId] = []
+        var is_var = false
+        var pi = 0
+        while pi < len(fd.params) {
+            let pid = fd.params[pi].type_id
+            if pid.is_valid() && pid.idx() < len(self.prog.file.types)
+                && self.prog.file.types[pid.idx()].kind == front.TypeNodeKind.Ellipsis {
+                is_var = true
+            }
+            ptys.push(self.resolve_ast_type(pid))
+            pi += 1
+        }
+        var rtys List[front.GoTypeId] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rtys.push(self.resolve_ast_type(fd.results[ri].type_id))
+            ri += 1
+        }
+        (ptys, rtys, is_var)
+    }
+
+    pub pure fn lookup_iface_method_sig(
+        self,
+        iface_ty front.GoTypeId,
+        mname Text
+    ) Option[(List[front.GoTypeId], List[front.GoTypeId], Bool)] {
+        if iface_ty.is_none() || iface_ty.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        let st = self.prog.sem_types[iface_ty.idx()]
+        var imi = 0
+        while imi < len(st.iface_meths) {
+            if st.iface_meths[imi] == mname {
+                if imi < len(st.iface_meth_sigs) {
+                    let stid = st.iface_meth_sigs[imi]
+                    if stid.is_valid() && stid.idx() < len(self.prog.sem_types) {
+                        let fst = self.prog.sem_types[stid.idx()]
+                        return Some((fst.param_tys, fst.result_tys, fst.array_len != 0))
+                    }
+                }
+                break
+            }
+            imi += 1
+        }
+        None
+    }
+
+    pub pure fn iface_method_hash_for_iface(inout self, iface_ty front.GoTypeId, mname Text) layout.MethodHash {
+        match self.lookup_iface_method_sig(iface_ty, mname) {
+            Some((ptys, rtys, is_var)) => return iface_method_sig_hash(self.prog, mname, ptys, rtys, is_var)
+            None => {}
+        }
+        var mi = 0
+        while mi < len(self.prog.methods) {
+            if self.prog.methods[mi].name == mname {
+                let mfd = self.prog.file.func_decls[self.prog.methods[mi].fn_idx.idx()]
+                let (ptys, rtys, is_var) = self.resolve_func_decl_sig(mfd)
+                return iface_method_sig_hash(self.prog, mname, ptys, rtys, is_var)
+            }
+            mi += 1
+        }
+        method_name_hash(mname)
+    }
+}
+
+pure fn is_builtin_prim_name(nm Text) Bool {
+    nm.is_empty() || nm == "bool" || nm == "int" || nm == "int8" || nm == "int16"
+        || nm == "int32" || nm == "int64" || nm == "uint" || nm == "uint8" || nm == "uint16"
+        || nm == "uint32" || nm == "uint64" || nm == "uintptr" || nm == "float32" || nm == "float64"
+        || nm == "complex64" || nm == "complex128" || nm == "string" || nm == "unsafe.Pointer"
+        || nm == "void" || nm == "byte" || nm == "rune"
+}
+
+pub pure fn func_sig_key(
+    prog front.CheckedProgram,
+    ptys List[front.GoTypeId],
+    rtys List[front.GoTypeId],
+    is_var Bool,
+    anc List[Int],
+    depth Int
+) Text {
+    var out = "F("
+    var pi = 0
+    while pi < len(ptys) {
+        if pi > 0 { out = f"{out}," }
+        out = f"{out}{go_type_sig_key_rec(prog, ptys[pi], anc, depth)}"
+        pi += 1
+    }
+    if is_var { out = f"{out}..." }
+    out = f"{out})->("
+    var first_r = true
+    var ri = 0
+    while ri < len(rtys) {
+        let rt = rtys[ri]
+        if rt.is_valid() && rt != front.TY_VOID {
+            if !first_r { out = f"{out}," }
+            out = f"{out}{go_type_sig_key_rec(prog, rt, anc, depth)}"
+            first_r = false
+        }
+        ri += 1
+    }
+    f"{out})"
+}
+
+pub pure fn go_type_sig_key(prog front.CheckedProgram, tid front.GoTypeId, depth Int) Text {
+    go_type_sig_key_rec(prog, tid, [], depth)
+}
+
+pure fn go_type_sig_key_rec(prog front.CheckedProgram, tid front.GoTypeId, anc List[Int], depth Int) Text {
+    if tid.is_none() || tid.idx() >= len(prog.sem_types) {
+        return "?"
+    }
+    // Cycle-aware exact identity: never collapses deep non-recursive chains like `****int` vs `****string`!
+    if depth >= 256 {
+        return f"D({tid.raw()})"
+    }
+    let st = prog.sem_types[tid.idx()]
+    match st.kind {
+        layout.GoKind.Invalid => "v"
+        layout.GoKind.Bool => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "b" }
+        layout.GoKind.Int => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i" }
+        layout.GoKind.Int8 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i8" }
+        layout.GoKind.Int16 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i16" }
+        layout.GoKind.Int32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i32" }
+        layout.GoKind.Int64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i64" }
+        layout.GoKind.Uint => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u" }
+        layout.GoKind.Uint8 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u8" }
+        layout.GoKind.Uint16 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u16" }
+        layout.GoKind.Uint32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u32" }
+        layout.GoKind.Uint64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u64" }
+        layout.GoKind.Uintptr => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "up" }
+        layout.GoKind.Float32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "f32" }
+        layout.GoKind.Float64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "f64" }
+        layout.GoKind.Complex64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "c64" }
+        layout.GoKind.Complex128 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "c128" }
+        layout.GoKind.String => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "s" }
+        layout.GoKind.UnsafePointer => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "uptr" }
+        layout.GoKind.Pointer => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"*{go_type_sig_key_rec(prog, st.elem_ty, anc, depth + 1)}"
+        }
+        layout.GoKind.Slice => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"[]{go_type_sig_key_rec(prog, st.elem_ty, anc, depth + 1)}"
+        }
+        layout.GoKind.Array => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"[{st.array_len}]{go_type_sig_key_rec(prog, st.elem_ty, anc, depth + 1)}"
+        }
+        layout.GoKind.Map => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"M[{go_type_sig_key_rec(prog, st.key_ty, anc, depth + 1)}]{go_type_sig_key_rec(prog, st.elem_ty, anc, depth + 1)}"
+        }
+        layout.GoKind.Chan => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"C({go_type_sig_key_rec(prog, st.elem_ty, anc, depth + 1)})"
+        }
+        layout.GoKind.Func => {
+            if !st.name.is_empty() && !st.name.starts_with("func(") { return f"N({st.name})" }
+            func_sig_key(prog, st.param_tys, st.result_tys, st.array_len != 0, anc, depth + 1)
+        }
+        layout.GoKind.Struct => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            var out = "S<"
+            var fi = 0
+            while fi < len(st.fields) {
+                let fld = st.fields[fi]
+                out = f"{out}{fld.name}:{go_type_sig_key_rec(prog, fld.type_id, anc, depth + 1)};"
+                fi += 1
+            }
+            f"{out}>"
+        }
+        layout.GoKind.Interface => {
+            // Go Spec ("Type identity"): a defined named interface (`type T interface{...}`,
+            // including predeclared `error`) is nominally distinct from every other type, and
+            // avoids recursive unrolling drift across duplicate placeholder SemType entries.
+            // Predeclared `any` is an alias for unnamed `interface{}`.
+            if !st.name.is_empty() && st.name != "any" && st.name != "interface{}" {
+                return f"N({st.name})"
+            }
+            if len(st.iface_meths) == 0 {
+                return "any"
+            }
+            var ai = len(anc) - 1
+            while ai >= 0 {
+                if anc[ai] == tid.idx() {
+                    return f"R({len(anc) - 1 - ai})"
+                }
+                ai -= 1
+            }
+            var next_anc List[Int] = []
+            var ci = 0
+            while ci < len(anc) {
+                next_anc.push(anc[ci])
+                ci += 1
+            }
+            next_anc.push(tid.idx())
+            var idxs List[Int] = []
+            var ii = 0
+            while ii < len(st.iface_meths) {
+                idxs.push(ii)
+                ii += 1
+            }
+            var a = 0
+            while a < len(idxs) {
+                var b = a + 1
+                while b < len(idxs) {
+                    if st.iface_meths[idxs[b]] < st.iface_meths[idxs[a]] {
+                        let tmp = idxs[a]
+                        idxs[a] = idxs[b]
+                        idxs[b] = tmp
+                    }
+                    b += 1
+                }
+                a += 1
+            }
+            var out = "I<"
+            ii = 0
+            while ii < len(idxs) {
+                let k = idxs[ii]
+                let mn = st.iface_meths[k]
+                let ms = if k < len(st.iface_meth_sigs) && st.iface_meth_sigs[k].is_valid() {
+                    go_type_sig_key_rec(prog, st.iface_meth_sigs[k], next_anc, depth + 1)
+                } else if k < len(st.iface_meth_rets) && st.iface_meth_rets[k].is_valid()
+                    && st.iface_meth_rets[k] != front.TY_VOID {
+                    f"F()->({go_type_sig_key_rec(prog, st.iface_meth_rets[k], next_anc, depth + 1)})"
+                } else {
+                    "F()->()"
+                }
+                out = f"{out}{mn}:{ms};"
+                ii += 1
+            }
+            f"{out}>"
+        }
+        _ => "?"
+    }
+}
+
+pub pure fn iface_method_sig_hash(
+    prog front.CheckedProgram,
+    mname Text,
+    ptys List[front.GoTypeId],
+    rtys List[front.GoTypeId],
+    is_var Bool
+) layout.MethodHash {
+    let sk = func_sig_key(prog, ptys, rtys, is_var, [], 0)
+    method_name_hash(f"{mname}|{sk}")
 }

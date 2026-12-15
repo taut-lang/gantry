@@ -28,6 +28,7 @@ pure fn sem_type_has_gc_ptrs_depth(prog front.CheckedProgram, tid front.GoTypeId
     let st = prog.sem_types[tid.idx()]
     match st.kind {
         layout.GoKind.Pointer
+            | layout.GoKind.UnsafePointer
             | layout.GoKind.Slice
             | layout.GoKind.String
             | layout.GoKind.Map
@@ -324,6 +325,7 @@ impl MirBuilder {
         if !self.stmt_has_call_or_gc(fd.body_stmt) { return false }
         if recv_ty.is_valid() && sem_type_has_gc_ptrs(self.prog, recv_ty) { return true }
         self.fields_have_gc_ptrs(fd.params) || self.fields_have_gc_ptrs(fd.results)
+            || self.stmt_has_defer(fd.body_stmt)
             || self.stmt_may_bind_gc_local(fd.body_stmt)
     }
 
@@ -331,6 +333,7 @@ impl MirBuilder {
     pub pure fn closure_needs_gc_frame(self, e front.ExprNode, n_cap Int) Bool {
         if !self.stmt_has_call_or_gc(e.body_stmt) { return false }
         n_cap > 0 || self.fields_have_gc_ptrs(e.params) || self.fields_have_gc_ptrs(e.results)
+            || self.stmt_has_defer(e.body_stmt)
             || self.stmt_may_bind_gc_local(e.body_stmt)
     }
 
@@ -347,7 +350,7 @@ impl MirBuilder {
         is_boxed Bool,
         scope_depth ScopeId
     ) {
-        if self.gc_frame_slot.is_none() || self.gc_frame_next_idx >= MIR_GC_FRAME_MAX_SLOTS {
+        if self.gc_frame_slot.is_none() {
             return
         }
         if !is_boxed && !sem_type_has_gc_ptrs(self.prog, sem_ty) {
@@ -436,16 +439,20 @@ impl MirBuilder {
         init_ids.push(c_cnt)
         init_ids.push(s_cnt)
         self.insert_bb0_after_gc_push(init_ids)
+        let frame_bytes = (((24 + self.gc_frame_next_idx * 16) + 15) / 16) * 16
+        if gcf.idx() < len(self.cur_fn.insts) && self.cur_fn.insts[gcf.idx()].op == MirOp.Alloca {
+            self.cur_fn.insts[gcf.idx()].int_val = frame_bytes
+        }
         var offs List[Int] = []
         var i = 0
         while i < self.gc_frame_next_idx {
             let off = 24 + i * 16
-            if kernels.ksm0_slot_in_bounds(off, MIR_GC_FRAME_BYTES) {
+            if kernels.ksm0_slot_in_bounds(off, frame_bytes) {
                 offs.push(off)
             }
             i += 1
         }
-        self.ksm0_entries.push((MIR_GC_FRAME_BYTES, offs))
+        self.ksm0_entries.push((frame_bytes, offs))
     }
 
     /// Emits static `.rodata` Kova `KSM0` v1 stackmap metadata table `@__gantry_ksm0_table`.
@@ -679,7 +686,17 @@ impl MirBuilder {
         var sti = 0
         while sti < len(self.prog.sem_types) {
             let st = self.prog.sem_types[sti]
-            if st.kind == layout.GoKind.Struct && !st.name.is_empty() {
+            if st.kind == layout.GoKind.Struct {
+                if !st.name.is_empty() {
+                    match self.prog.named_types.get(st.name) {
+                        Some(canon_tid) if canon_tid.idx() != sti => {
+                            sti += 1
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+                let oname = if st.name.is_empty() { f"anon_{sti}" } else { st.name }
                 var fi = 0
                 while fi < len(st.fields) {
                     let fld = st.fields[fi]
@@ -689,59 +706,73 @@ impl MirBuilder {
                             var imi = 0
                             while imi < len(fst.iface_meths) {
                                 let mname = fst.iface_meths[imi]
-                                let mret = if imi < len(fst.iface_meth_rets) { fst.iface_meth_rets[imi] } else { front.GoTypeId.none() }
-                                let mh = iface_method_hash(self.prog, mname, mret)
+                                let mh = self.iface_method_hash_for_iface(fld.type_id, mname)
                                 let key = f"{st.type_id_tag.raw()}:{mname}"
                                 if self.used_iface_mhashes.contains(mh) && !self.itab_seen.contains(key) {
                                     self.itab_seen.insert(key)
-                                    // Determine parameter count & return width from any concrete implementation
+                                    // Determine parameter count & return width directly from interface signature (fallback to method decls)
                                     var argc = 0
-                                    var rw = if mret.is_valid() && mret != front.TY_VOID { 8 } else { 0 }
-                                    var mi = 0
-                                    while mi < len(self.prog.methods) {
-                                        let mm = self.prog.methods[mi]
-                                        if mm.name == mname {
-                                            let mfd = self.prog.file.func_decls[mm.fn_idx.idx()]
-                                            argc = len(mfd.params)
-                                            rw = if len(mfd.results) > 0 { 8 } else { 0 }
-                                            break
+                                    var rw = 0
+                                    match self.lookup_iface_method_sig(fld.type_id, mname) {
+                                        Some((iptys, irtys, _)) => {
+                                            argc = len(iptys)
+                                            rw = if len(irtys) > 0
+                                                && !(len(irtys) == 1 && irtys[0] == front.TY_VOID) { 8 } else { 0 }
                                         }
-                                        mi += 1
+                                        None => {
+                                            let mret = if imi < len(fst.iface_meth_rets) { fst.iface_meth_rets[imi] } else { front.GoTypeId.none() }
+                                            rw = if mret.is_valid() && mret != front.TY_VOID { 8 } else { 0 }
+                                            var mi = 0
+                                            while mi < len(self.prog.methods) {
+                                                let mm = self.prog.methods[mi]
+                                                if mm.name == mname {
+                                                    let mfd = self.prog.file.func_decls[mm.fn_idx.idx()]
+                                                    let (mm_ptys, mm_rtys, mm_var) = self.resolve_func_decl_sig(mfd)
+                                                    if iface_method_sig_hash(self.prog, mm.name, mm_ptys, mm_rtys, mm_var) == mh {
+                                                        argc = len(mfd.params)
+                                                        rw = if len(mfd.results) > 0 { 8 } else { 0 }
+                                                        break
+                                                    }
+                                                }
+                                                mi += 1
+                                            }
+                                        }
                                     }
-                                    let wsym = f"__gantry_ifemb_{st.name}_{mname}"
+                                    let wsym = f"__gantry_ifemb_{oname}_{mname}"
+                                    let saved_fn = self.cur_fn
+                                    let saved_bb = self.cur_bb
+                                    let saved_gcf = self.gc_frame_slot
+                                    self.gc_frame_slot = VNONE
                                     var wf = MirFunc.new(wsym, layout.CallConv.Go, 1 + argc, rw)
                                     let wb = wf.add_block("entry")
-                                    let recv_p = wf.emit(wb, make_inst(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+                                    self.cur_fn = wf
+                                    self.cur_bb = wb
+                                    let recv_p = self.emit(make_inst(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+                                    self.emit_nil_panic_guard(
+                                        recv_p,
+                                        "runtime error: invalid memory address or nil pointer dereference"
+                                    )
                                     var pas List[MirVReg] = []
                                     var pw List[Int] = []
                                     var pi = 0
                                     while pi < argc {
-                                        pas.push(wf.emit(wb, make_inst(MirOp.Param, VNONE, VNONE, 8, 1 + pi, "")))
+                                        pas.push(self.emit(make_inst(MirOp.Param, VNONE, VNONE, 8, 1 + pi, "")))
                                         pw.push(8)
                                         pi += 1
                                     }
                                     let if_ptr = if fld.offset.raw() > 0 {
-                                        wf.emit(wb, make_inst(MirOp.PtrAddImm, recv_p, VNONE, 0, fld.offset.raw(), ""))
+                                        self.emit_ptr_add_imm(recv_p, fld.offset.raw())
                                     } else {
                                         recv_p
                                     }
-                                    let dtag = wf.emit(wb, make_inst(MirOp.Load, if_ptr, VNONE, 8, 0, ""))
-                                    let ddat_p = wf.emit(wb, make_inst(MirOp.PtrAddImm, if_ptr, VNONE, 0, 8, ""))
-                                    let ddat = wf.emit(wb, make_inst(MirOp.Load, ddat_p, VNONE, 8, 0, ""))
-                                    let st_ptr = wf.emit(wb, make_inst(MirOp.SymAddr, VNONE, VNONE, 0, 0, RT_STATE_SYM))
-                                    let c_mh = wf.emit(wb, make_inst(MirOp.ConstInt, VNONE, VNONE, 0, mh.raw(), ""))
-                                    self.mod.ensure_extern(MirExternFn {
-                                            name = "gantry_rt_itab_lookup",
-                                            cc = layout.CallConv.C,
-                                            param_w = [8, 8, 8],
-                                            ret_w = 8,
-                                            ret_twice = false,
-                                            fixed_param_count = -1,
-                                    })
-                                    var lu = make_inst(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_itab_lookup")
-                                    lu.args = [st_ptr, dtag, c_mh]
-                                    lu.arg_w = [8, 8, 8]
-                                    let fptr = wf.emit(wb, lu)
+                                    let dtag = self.emit_load_w(if_ptr, 8, 0)
+                                    self.emit_nil_panic_guard(dtag, "runtime error: invalid memory address or nil pointer dereference")
+                                    let ddat_p = self.emit_ptr_add_imm(if_ptr, 8)
+                                    let ddat = self.emit_load_w(ddat_p, 8, 0)
+                                    let st_ptr = self.emit_rt_state_ptr()
+                                    let c_mh = self.emit_const(mh.raw())
+                                    let fptr = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, dtag, c_mh], 8)
+                                    self.emit_nil_panic_guard(fptr, "runtime error: invalid memory address or nil pointer dereference")
                                     var ci = make_inst(MirOp.CallIndirect, fptr, VNONE, rw, 0, "")
                                     var cargs List[MirVReg] = [ddat]
                                     var cw List[Int] = [8]
@@ -753,13 +784,16 @@ impl MirBuilder {
                                     }
                                     ci.args = cargs
                                     ci.arg_w = cw
-                                    let rv = wf.emit(wb, ci)
+                                    let rv = self.emit(ci)
                                     if rw > 0 {
-                                        discard wf.emit(wb, make_inst(MirOp.Ret, rv, VNONE, rw, 0, ""))
+                                        discard self.emit(make_inst(MirOp.Ret, rv, VNONE, rw, 0, ""))
                                     } else {
-                                        discard wf.emit(wb, make_inst(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+                                        discard self.emit(make_inst(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
                                     }
-                                    self.pending_funcs.push(wf)
+                                    self.pending_funcs.push(self.cur_fn)
+                                    self.cur_fn = saved_fn
+                                    self.cur_bb = saved_bb
+                                    self.gc_frame_slot = saved_gcf
                                     self.itab_regs.push(ItabRegItem {
                                             type_tag = st.type_id_tag,
                                             method_hash = mh,
@@ -784,6 +818,105 @@ impl MirBuilder {
         self.register_rtti_methods()
     }
 
+    /// Monomorphizes and registers itabs for concrete instantiations of generic named types
+    /// (e.g. `IteratorFunc[int]` -> `IteratorFunc__int`, `Stream[int]` -> `Stream__int`)
+    /// whenever a method on their base generic type matches a reachable interface dispatch.
+    pub pure fn register_generic_type_itabs(inout self) {
+        var sti = 0
+        while sti < len(self.prog.sem_types) {
+            let st = self.prog.sem_types[sti]
+            let tag_v = st.type_id_tag.raw()
+            if len(st.type_arg_tids) > 0 && !st.name.is_empty()
+                && (self.boxed_iface_tags.contains(tag_v) || self.boxed_iface_tags.contains(100000 + tag_v)) {
+                var is_canon = true
+                match self.prog.named_types.get(st.name) {
+                    Some(canon_tid) if canon_tid.idx() != sti => { is_canon = false }
+                    _ => {}
+                }
+                if is_canon {
+                    let st_tid = front.GoTypeId.from(sti)
+                    var mi = 0
+                    while mi < len(self.prog.methods) {
+                        let m = self.prog.methods[mi]
+                        if !m.recv_name.is_empty() && st.name.starts_with(f"{m.recv_name}__") {
+                            let mfd = self.prog.file.func_decls[m.fn_idx.idx()]
+                            if len(mfd.type_params) == 0 {
+                                // Build receiver type-parameter binding map without speculatively queuing
+                                var tmap = self.extract_generic_struct_tmap(m.recv_name, st_tid)
+                                match mfd.recv {
+                                    Some(rv) => {
+                                        var r_tn_id = rv.type_id
+                                        if r_tn_id.is_valid() && r_tn_id.idx() < len(self.prog.file.types)
+                                            && self.prog.file.types[r_tn_id.idx()].kind == front.TypeNodeKind.Pointer {
+                                            r_tn_id = self.prog.file.types[r_tn_id.idx()].elem_ty
+                                        }
+                                        if r_tn_id.is_valid() && r_tn_id.idx() < len(self.prog.file.types) {
+                                            let rtn = self.prog.file.types[r_tn_id.idx()]
+                                            var ri = 0
+                                            while ri < len(rtn.type_args) && ri < len(st.type_arg_tids) {
+                                                let atn = self.prog.file.types[rtn.type_args[ri].idx()]
+                                                if atn.kind == front.TypeNodeKind.Ident && !atn.name.is_empty() {
+                                                    tmap.set(atn.name, st.type_arg_tids[ri])
+                                                }
+                                                ri += 1
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                let saved_tm = self.tparam_env
+                                self.tparam_env = tmap
+                                let (m_ptys, m_rtys, m_var) = self.resolve_func_decl_sig(mfd)
+                                self.tparam_env = saved_tm
+                                let mh = iface_method_sig_hash(self.prog, m.name, m_ptys, m_rtys, m_var)
+                                let key = f"{st.type_id_tag.raw()}:{m.name}"
+                                if self.used_iface_mhashes.contains(mh) && !self.itab_seen.contains(key) {
+                                    self.itab_seen.insert(key)
+                                    let mangled = go_method_symbol(st.name, m.name)
+                                    if !self.generic_seen.contains(mangled) {
+                                        self.generic_seen.insert(mangled)
+                                        self.generic_queue.push(GenericSpecWork {
+                                                fn_idx = m.fn_idx,
+                                                mangled_name = mangled,
+                                                recv_ty_name = st.name,
+                                                tparam_map = tmap,
+                                        })
+                                    }
+                                    let synth_m = front.SemMethod {
+                                        name = m.name,
+                                        recv_name = st.name,
+                                        ptr_recv = m.ptr_recv,
+                                        fn_idx = m.fn_idx,
+                                    }
+                                    let wsym = self.emit_itab_wrapper(synth_m)
+                                    let p_wsym = if !m.ptr_recv && !is_agg_type(self.prog, st_tid) {
+                                        self.emit_ptr_deref_itab_wrapper(synth_m, st_tid)
+                                    } else {
+                                        wsym
+                                    }
+                                    if !m.ptr_recv {
+                                        self.itab_regs.push(ItabRegItem {
+                                                type_tag = st.type_id_tag,
+                                                method_hash = mh,
+                                                wrapper_sym = wsym,
+                                        })
+                                    }
+                                    self.itab_regs.push(ItabRegItem {
+                                            type_tag = layout.TypeTag.from(100000 + st.type_id_tag.raw()),
+                                            method_hash = mh,
+                                            wrapper_sym = p_wsym,
+                                    })
+                                }
+                            }
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            sti += 1
+        }
+    }
+
     /// Resolves an inline anonymous interface type (`interface{ Is(error) bool }`, `interface{ Unwrap() error }`)
     /// preserving all method names & return types so `emit_iface_satisfies` checks exact method signatures!
     pub pure fn resolve_inline_interface_type(inout self, tn front.TypeNode) front.GoTypeId {
@@ -792,6 +925,7 @@ impl MirBuilder {
         }
         var mnames List[Text] = []
         var mrets List[front.GoTypeId] = []
+        var msigs List[front.GoTypeId] = []
         var mseen = collections.Set[Text].new()
         var mi = 0
         while mi < len(tn.methods) {
@@ -799,11 +933,30 @@ impl MirBuilder {
             if !mseen.contains(meth.name) {
                 mseen.insert(meth.name)
                 mnames.push(meth.name)
-                if len(meth.results) > 0 {
-                    mrets.push(self.resolve_ast_type(meth.results[0].type_id))
+                var mptys List[front.GoTypeId] = []
+                var m_var = false
+                var pi = 0
+                while pi < len(meth.params) {
+                    let ptn_id = meth.params[pi].type_id
+                    if ptn_id.is_valid() && ptn_id.idx() < len(self.prog.file.types)
+                        && self.prog.file.types[ptn_id.idx()].kind == front.TypeNodeKind.Ellipsis {
+                        m_var = true
+                    }
+                    mptys.push(self.resolve_ast_type(ptn_id))
+                    pi += 1
+                }
+                var mrtys List[front.GoTypeId] = []
+                var ri = 0
+                while ri < len(meth.results) {
+                    mrtys.push(self.resolve_ast_type(meth.results[ri].type_id))
+                    ri += 1
+                }
+                if len(mrtys) > 0 {
+                    mrets.push(mrtys[0])
                 } else {
                     mrets.push(front.TY_VOID)
                 }
+                msigs.push(self.prog.intern_func_type(mptys, mrtys, layout.CallConv.Go, m_var))
             }
             mi += 1
         }
@@ -823,6 +976,11 @@ impl MirBuilder {
                                 mrets.push(est.iface_meth_rets[emi])
                             } else {
                                 mrets.push(front.TY_VOID)
+                            }
+                            if emi < len(est.iface_meth_sigs) {
+                                msigs.push(est.iface_meth_sigs[emi])
+                            } else {
+                                msigs.push(front.GoTypeId.none())
                             }
                         }
                         emi += 1
@@ -847,6 +1005,7 @@ impl MirBuilder {
                 fields = [],
                 iface_meths = mnames,
                 iface_meth_rets = mrets,
+                iface_meth_sigs = msigs,
                 type_arg_tids = [],
                 type_layout = layout.TypeLayout.go_interface(self.prog.target),
                 type_id_tag = layout.TypeTag.from(800 + id),
