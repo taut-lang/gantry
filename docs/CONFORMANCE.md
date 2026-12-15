@@ -1,12 +1,12 @@
-# Gantry Go 1.24–1.27 Conformance, Benchmark & Proof-Pin Report (M11)
+# Gantry Go 1.24–1.27 Conformance, `@distinct ... where`, Real-World `wasmvm` & Proof-Pin Report (M12)
 
-This document records Gantry's **measured, reproducible, zero-fudging** compatibility against real external Go standard library test suites (all 182 `llgo/test/std` / 181 `llgo2/test/std` packages + 28 in-repo CI suites), the full official `$GOROOT/test` compiler specification suite (with explicit `notapplicable.yaml` / `xfail.yaml` governance), frozen 6-compiler benchmarks against **Stock Go 1.27.4**, **`llgo`**, **`llgo2`**, **`tinygo 0.39.0`**, and **`marmot v0.1.0`** including `/usr/bin/time -l` peak compiler RSS ([`docs/BENCHMARKS.md`](BENCHMARKS.md)), direct-production Lean 4 export verification, Marmot-style source token-hash proof pins, and ecosystem ABI alignment with **Carve (`CL-05`)** and **`taut-kit/coro_kit`**.
+This document records Gantry's **measured, reproducible, zero-fudging** compatibility against real external Go standard library test suites (all 181 `llgo2/test/std` packages + **44** in-repo CI suites), the full official `$GOROOT/test` compiler specification suite (**500/500** CI baseline + **1,447/1,616** full-tree with explicit `notapplicable.yaml` / `xfail.yaml` governance), untouched real-world multi-package **`cpunion/wasmvm`** core/component/compiler/platform packages (**20 packages / 643 tests 100% PASS** + `execute` 56/57 incl. all 64,902 Core 3.0 spec commands + `pkg/vm` 98/101 + `wasmvm_exec` checksum parity), upgraded **`@distinct ... where`** domain invariants (**24/24** bounded domains = **100%**), frozen 6-compiler benchmarks against **Stock Go 1.27.4**, **`llgo`**, **`llgo2`**, **`tinygo 0.39.0`**, and **`marmot v0.1.0`** including `/usr/bin/time -l` peak compiler RSS ([`docs/BENCHMARKS.md`](BENCHMARKS.md)), direct-production Lean 4 export verification, Marmot-style source token-hash proof pins, and ecosystem ABI alignment with **Carve (`CL-05`)** and **`taut-kit/coro_kit`**.
 
 All harnesses (`tools/run_std_compat`, `tools/run_goroot_spec`, `tools/bench`, `tools/bench_suite`, `tools/check_pins`, `tools/verify_lean4`) are **100% Pure Taut** (`0 .c`, `0 .py`, `0` local `go` compiler invocations inside Gantry).
 
 ---
 
-## 1. Go Stdlib Compatibility Scoreboard (`tests/std_compat` 28/28 · External `llgo/test/std` 28/28 Extended · 77/179 All-181)
+## 1. Go Stdlib Compatibility Scoreboard (`tests/std_compat` 44/44 · External `llgo2/test/std` 84/179 All-181)
 
 Measured natively via `./gantry test` (embedded pure-Go `testing` package + untouched GOROOT stdlib sources, per-package timeout 20s, tested across **both Go 1.24.13 and Go 1.27.4**):
 
@@ -32,13 +32,13 @@ Measured natively via `./gantry test` (embedded pure-Go `testing` package + unto
   - **Core 13 Gate (Go 1.27.4)**: **`13 / 13` packages PASS (`100.0%` · `233` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
   - **Core 13 Gate (Go 1.24.13)**: **`13 / 13` packages PASS (`100.0%` · `227` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)**.
   - **Extended 28 Audit (`GANTRY_STD_SCOPE=all` on Go 1.27.4)**: **`28 / 28` packages PASS (`100.0%` · `354` Go tests · `0` FAIL · `0` COMPILE_ERR · `0` TIMEOUT)** — upgraded from `22 / 28` in M10 by unlocking unmodified `slices`, `maps`, `context`, `math`, `encoding/hex`, and `encoding/base64`.
-  - **Full External Sweep (`GANTRY_STD_SCOPE=all181` on `/Users/lijie/source/goplus/llgo/test/std`, Go 1.27.4)**: **`77 / 179` (`43.0%`) packages PASS** (**+13 new full packages over M10's 64/179**: `cmp`, `compress/flate`, `compress/gzip`, `compress/zlib`, `context`, `encoding/base64`, `encoding/hex`, `hash/crc32`, `image`, `image/png`, `maps`, `math`, `slices`), **`2` `NOT_APPLICABLE`** (`runtime/cgo`, `simd` — governed in [`tests/conformance/std_notapplicable.yaml`](../tests/conformance/std_notapplicable.yaml)), **`1` `SKIP`** (`runtime/abicall` in `llgo/test/std` — no `*_test.go` files), and **`102` tracked XFAILs** in [`tests/conformance/std_xfail.yaml`](../tests/conformance/std_xfail.yaml) (`0` unexpected failures, `0` stale XFAILs).
-- **In-Repo CI Gate (`tests/std_compat` — 28 / 28 Packages PASS)**: **`28 / 28` packages PASS (`100.0%`)** identically on **both Go 1.24.13 and Go 1.27.4** — verified on every CI push via `tools/run_std_compat/main.taut` (`GANTRY_STD_MIN_PASS=28`), covering all 13 core packages plus 15 untouched GOROOT additions: `slices`, `maps`, `context`, `unicode/utf8`, `unicode`, `math`, `encoding/hex`, `encoding/base64`, `path`, `crypto/sha256`, `crypto/sha512`, `crypto/md5`, `crypto/subtle`, `math/big`, and `html`.
+  - **Full External Sweep (`GANTRY_STD_SCOPE=all181` on `/Users/lijie/source/goplus/llgo2/test/std`, Go 1.27.4)**: **`84 / 179` (`46.9%`) packages PASS** (**+7 new full packages over M11's 77/179**: `crypto/hmac`, `debug/plan9obj`, `log`, `math/cmplx`, `math/rand`, `mime`, `net/textproto`), **`2` `NOT_APPLICABLE`** (`runtime/cgo`, `simd` — governed in [`tests/conformance/std_notapplicable.yaml`](../tests/conformance/std_notapplicable.yaml)), and **`95` tracked XFAILs** in [`tests/conformance/std_xfail.yaml`](../tests/conformance/std_xfail.yaml) (`0` unexpected failures, `0` stale XFAILs, `0` timeouts).
+- **In-Repo CI Gate (`tests/std_compat` — 44 / 44 Packages PASS)**: **`44 / 44` packages PASS (`100.0%`)** across **Go 1.24–1.27** — verified on every CI push via `tools/run_std_compat/main.taut` (`GANTRY_STD_MIN_PASS=44`), covering all 13 core packages plus 31 untouched GOROOT additions: `slices`, `maps`, `context`, `unicode/utf8`, `unicode`, `math`, `encoding/hex`, `encoding/base64`, `path`, `crypto/sha256`, `crypto/sha512`, `crypto/md5`, `crypto/subtle`, `math/big`, `html`, **`cmp`, `container/heap`, `container/list`, `container/ring`, `compress/gzip`, `compress/zlib`, `crypto/hmac`, `crypto/sha1`, `encoding/base32`, `encoding/csv`, `encoding/pem`, `hash/crc32`, `hash/fnv`, `math/cmplx`, `math/rand`, and `log`**.
 
 Reproduce locally:
 ```bash
 taut build tools/run_std_compat/main.taut --backend kova --opt O2 -o build/run_std_compat
-GANTRY_STD_DIR=tests/std_compat GANTRY_STD_MIN_PASS=28 ./build/run_std_compat
+GANTRY_STD_DIR=tests/std_compat GANTRY_STD_MIN_PASS=44 ./build/run_std_compat
 # External audit (if llgo2 is checked out locally):
 GANTRY_STD_DIR=/path/to/llgo2/test/std GANTRY_STD_SCOPE=all181 \
   GANTRY_STD_NA=tests/conformance/std_notapplicable.yaml \
@@ -62,19 +62,36 @@ Measured by pure-Taut `tools/run_goroot_spec/main.taut` across all top-level `$G
 | **`// run` PASS (compile + native execute + exit 0)** | **138 / 138** (**100.0%** applicable) | **131 / 131** (**100.0%** applicable) | **+14 newly passing `// run` tests in M8**: `peano.go`, `stack.go`, `chanlinear.go`, `gcgort.go`, `winbatch.go`, `recover4.go`, `stackobj.go`, `stackobj3.go`, `float_lit2.go`, `const.go`, `inline_literal.go`, `devirtualization_nil_panics.go`, `finprofiled.go`, `heapsampling.go` |
 | **`// compile` / `// build` PASS** | **16 / 16** (**100.0%**) | **16 / 16** (**100.0%**) | 100% of standalone compile/build spec tests |
 | **Total PASS (all / applicable)** | **154 / 161** (**95.7%** total · **100.0%** applicable) | **147 / 154** (**95.5%** total · **100.0%** applicable) | **ZERO compiler failures · ZERO runtime failures · ZERO timeouts!** |
-| **Cross-Version / Cross-OS CI Regression Baseline (`tests/goroot_baseline.txt`)** | **354 / 354** (**100%**) | **354 / 354** (**100%**) | Deterministic Go 1.24–1.27 macOS/Linux x86_64 & AArch64 gate (`296` `// run` + `58` `// compile`; `147` top-level + `37/40` `ken/` + `12/12` `interface/` + `14/17` `chan/` + `144/184` `typeparam/`) |
-| **Full-Tree 12-Subdir `$GOROOT/test` Sweep (`GANTRY_GOROOT_SUBDIRS=FULL`)** | **1,426 / 1,616** (**88.2%**) | — | `886/1,056` `// run` + **`540/560` (`96.4%`) `// compile`** across `.`, `fixedbugs`, `typeparam`, `ken`, `interface`, `chan`, `abi`, `syntax`, `simd`, `dwarf`, `arenas`, `codegen` (**+19 new passes over M10's 1,407**, `12` `NA` in [`notapplicable.yaml`](../tests/conformance/notapplicable.yaml), `190` `XFAIL` in [`xfail.yaml`](../tests/conformance/xfail.yaml), `0` unexpected failures, `0` timeouts) |
+| **Cross-Version / Cross-OS CI Regression Baseline (`tests/goroot_baseline.txt`)** | **500 / 500** (**100%**) | **500 / 500** (**100%**) | Deterministic Go 1.24–1.27 macOS/Linux x86_64 & AArch64 gate with byte-exact Go 1.27.4 parity (`388` `// run` + `112` `// compile`; `147` top-level + `37` `ken/` + `12` `interface/` + `14` `chan/` + `144` `typeparam/` + **`146` `fixedbugs/`**) |
+| **Full-Tree 12-Subdir `$GOROOT/test` Sweep (`GANTRY_GOROOT_SUBDIRS=FULL`)** | **1,447 / 1,616** (**89.5%**) | — | `904/1,056` `// run` + **`543/560` (`97.0%`) `// compile`** across `.`, `fixedbugs`, `typeparam`, `ken`, `interface`, `chan`, `abi`, `syntax`, `simd`, `dwarf`, `arenas`, `codegen` (**+21 new passes over M11's 1,426**, `12` `NA` in [`notapplicable.yaml`](../tests/conformance/notapplicable.yaml), `169` `XFAIL` in [`xfail.yaml`](../tests/conformance/xfail.yaml), `0` unexpected failures, `0` timeouts) |
 
 Reproduce locally:
 ```bash
 taut build tools/run_goroot_spec/main.taut --backend kova --opt O2 -o build/run_goroot_spec
-# Fail-closed cross-version baseline regression gate (354 tests across top-level + ken/interface/chan/typeparam):
+# Fail-closed cross-version baseline regression gate (500 tests across top-level + ken/interface/chan/typeparam/fixedbugs):
 GANTRY_GOROOT_MODE=baseline GANTRY_GOROOT_TIMEOUT=20 ./build/run_goroot_spec
-# Full 12-subdir tree audit (`1,426 / 1,616` PASS on Go 1.27.4):
-GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL \
+# Full 12-subdir tree audit (`1,447 / 1,616` PASS on Go 1.27.4):
+GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL GANTRY_GOROOT_TIMEOUT=20 \
   GANTRY_GOROOT_NA=tests/conformance/notapplicable.yaml \
   GANTRY_GOROOT_XFAIL=tests/conformance/xfail.yaml ./build/run_goroot_spec
 ```
+
+---
+
+## 2b. Real-World Multi-Package `cpunion/wasmvm` Load Audit & `@distinct ... where` Proof Metrics (M12)
+
+- **Untouched Multi-Package `cpunion/wasmvm` Test Audit (`./gantry test`, strictly read-only)**:
+  - **20 / 20 core, component, compiler & platform packages PASS `100%` (`643` real Go tests!)**:
+    - Core & Binary: `pkg/wasm` (`8`), `internal/binary` (`7`), `internal/core/constant` (`1`), `internal/core/module` (`4`), **`internal/core/decode` (`15`, incl. all `4,581` Wasm Core 2.0 binaries across 148 scripts)**, **`internal/core/validate` (`18`, incl. all `4,581` Core 2.0 validation suites)**.
+    - Execution Engine & Component Model: `internal/engine/memory` (`19`), `internal/engine/state` (`46`), `internal/engine/numeric` (`3`), `internal/engine/simd` (`5`, 1,515+ SIMD assertions), `internal/component/decode` (`3`), **`internal/component/validate` (`59`)**, **`internal/component/canonical` (`64`)**.
+    - Wasm Compiler & Native Platform: `internal/compiler/ir` (`7`), `internal/compiler/slots` (`19`), `internal/compiler/opt` (`9`), `internal/compiler/lower` (`8`), `internal/compiler/nativeabi` (`5`), **`internal/compiler/codegen` (`305`)**, **`internal/platform/native` (`38`)**.
+  - **Near-Complete Suites & Remaining Blockers**:
+    - `internal/engine/execute`: **`56 / 57` tests PASS** (including **ALL `64,902` Wasm Core 3.0 spec commands across `60,954` binaries** and **ALL `12` Wasm proposals**; 1 remaining failure: `TestForwardedReturnFuelAndValues`).
+    - `pkg/vm`: **`98 / 101` tests PASS** (3 remaining concurrent-host-panic / scalar-host interrupt tests: `TestHostPanicDrainsConcurrentCapability`, `TestScalarHostInvalidSignaturesFailuresAndContinuation`, `TestScalarLeafPreservesLinkedContinuationAndCancellation`).
+    - `benchmarks/wasmvm_exec`: **100% exact checksum parity (`17976504292948862973`)**.
+- **`@distinct ... where` Domain Invariants (User Directive #80)**:
+  - Upgraded from **`8 / 40`** to **`24 / 51`** `@distinct ... where` types (**`24 / 24 = 100%`** of bounded non-sentinel/non-VA domains: 5 bare upgraded `TypeTag`, `MethodHash`, `DeclId`, `DeferSlotId`, `TcpFd` + 11 new bounded domains `RodataBlobId`, `GcRootSlotId`, `CoroStateId`, `TcpPort`, `GcSizeClass`, `ItabBucketIdx`, `JmpSlotIdx`, `PanicSlotIdx`, `DeferStackIdx`, `RetRingSlot`, `SyncStripeIdx`; remaining 21 64-bit VA pointers + 6 `-1`-sentinel arena IDs intentionally preserved bare without vacuous loosening).
+  - Formal proof & codegen impact: `runtime --strict-overflow` **`663 -> 761` proofs (`+98`), `294 -> 376` `.nsw` ops / `0 .ovf` ops (`+82 .nsw`)** (incl. wiring SWAR `match_full` into `map_rehash` and `grow_target_cap` into slice growth for **`32 / 32` `--strict-wired` / `0 unwired` pins**), `layout --strict-overflow` **`452 -> 462` (`+10` L0-fast)**, `cmd/gantry` **`8,898 -> 9,263` (`+365` L0-fast)**, redundant runtime `DeferSlotId` range check eliminated from `mir/cert.taut:verify_opendefer_cert`, and `0` `kova_taut_` runtime symbol leaks in `build/gantry_rt.kir`.
 
 ---
 
