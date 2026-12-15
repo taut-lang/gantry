@@ -38,6 +38,9 @@ pub pure fn run_mir_passes(inout m MirModule, verify_certs Bool) Result[PassSumm
         m.funcs[fi] = f
         fi += 1
     }
+    if verify_certs {
+        discard verify_module_certs(m)?
+    }
     let inlined = inline_small_funcs(m, may_gc)
     if inlined > 0 {
         prune_unreachable_funcs(m)
@@ -222,13 +225,14 @@ pure fn resolve_ssa_rep(rep collections.Map[MirVReg, MirVReg], id MirVReg) MirVR
     cur
 }
 
-/// Runtime helpers that provably NEVER trigger garbage collection (safe to keep outside GC shadow frames).
+/// Strictly audited zero-GC-allocation & zero-GC-triggering runtime helpers (`0` calls to
+/// `rt_gc_alloc` AND `0` calls to `rt_gc_alloc_nogc`!). Allocating helpers (`gantry_rt_ret_buf`,
+/// `gantry_rt_panic_rterr`, `gantry_rt_sync_pool_put`, `gantry_rt_sync_map_{store,load_or_store,swap,cas,snapshot}`,
+/// `gantry_rt_gc_alloc_nogc`) are deliberately EXCLUDED so this allowlist is 100% zero-GC-allocation.
 pure fn is_non_gc_rt_helper(sym Text) Bool {
     sym == "gantry_rt_gc_pop_frame"
         || sym == "gantry_rt_call_enter"
         || sym == "gantry_rt_call_leave"
-        || sym == "gantry_rt_gc_alloc_nogc"
-        || sym == "gantry_rt_ret_buf"
         || sym == "gantry_rt_copy_bytes"
         || sym == "gantry_rt_slice_copy"
         || sym == "gantry_rt_zero_bytes"
@@ -244,9 +248,6 @@ pure fn is_non_gc_rt_helper(sym Text) Bool {
         || sym == "gantry_rt_panic_reraise"
         || sym == "gantry_rt_panic_recover"
         || sym == "gantry_rt_panic_is_active"
-        || sym == "gantry_rt_panic_rterr"
-        || sym == "gantry_rt_panic_str"
-        || sym == "gantry_rt_panic_val"
         || sym == "gantry_rt_set_rterr_tag"
         || sym == "_setjmp"
         || sym == "setjmp"
@@ -264,8 +265,6 @@ pure fn is_non_gc_rt_helper(sym Text) Bool {
         || sym == "gantry_rt_frame_push"
         || sym == "gantry_rt_frame_pop"
         || sym == "gantry_rt_set_cur_line"
-    // Explicit audited allowlist (ZERO wildcard prefixes! Notably excludes `gantry_rt_sync_map_snapshot`
-    // which calls `rt_gc_alloc` at `runtime/sync_ext.taut:1335`!)
         || sym == "gantry_rt_print_i64"
         || sym == "gantry_rt_print_u64"
         || sym == "gantry_rt_print_bool"
@@ -289,31 +288,34 @@ pure fn is_non_gc_rt_helper(sym Text) Bool {
         || sym == "gantry_rt_sync_cond_finish_wait"
         || sym == "gantry_rt_sync_cond_signal"
         || sym == "gantry_rt_sync_cond_broadcast"
-        || sym == "gantry_rt_sync_pool_put"
         || sym == "gantry_rt_sync_pool_get"
         || sym == "gantry_rt_sync_map_load"
-        || sym == "gantry_rt_sync_map_store"
         || sym == "gantry_rt_sync_map_delete"
         || sym == "gantry_rt_sync_map_clear"
-        || sym == "gantry_rt_sync_map_load_or_store"
         || sym == "gantry_rt_sync_map_load_and_delete"
-        || sym == "gantry_rt_sync_map_swap"
-        || sym == "gantry_rt_sync_map_cas"
         || sym == "gantry_rt_sync_map_cad"
 }
 
 /// Interprocedural call-graph fixpoint: computes the conservative superset of Go functions that can
-/// transitively reach a GC safepoint (`CallIndirect` or any GC-capable extern call).
-/// Fail-closed: empty indirect signature buckets, external relocations, or unresolved targets
-/// conservatively mark the caller as `may_gc`, and fixed-point propagation runs to full convergence.
+/// transitively reach a GC safepoint (`CallIndirect` or any GC-capable / allocating extern call).
+/// Fail-closed: `CallIndirect` requires either direct local `SymAddr` provenance OR a proven
+/// closed-world pure-Go module (`main` entrypoint, zero C/stdcall exports, zero foreign extern calls,
+/// zero external function relocations); otherwise every indirect call is marked `may_gc = true`.
 pub pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
     var defined = collections.Set[Text].new()
     var fn_arity = collections.Map[Text, Int].new()
+    var has_main = false
+    var any_c_export = false
     var fi = 0
     while fi < len(m.funcs) {
         let f = m.funcs[fi]
         defined.insert(f.name)
         fn_arity.set(f.name, f.param_count)
+        if f.name == "main" {
+            has_main = true
+        } else if f.cc != layout.CallConv.Go {
+            any_c_export = true
+        }
         fi += 1
     }
     var known_data_syms = collections.Set[Text].new()
@@ -332,6 +334,7 @@ pub pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
     var addr_taken_by_arity = collections.Map[Int, List[Text]].new()
     var addr_taken_seen = collections.Set[Text].new()
     var any_extern_addr_taken = false
+    var any_foreign_extern_call = false
     di = 0
     while di < len(m.rodata) {
         let blob = m.rodata[di]
@@ -372,11 +375,16 @@ pub pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
                 } else if !known_data_syms.contains(sym) && !is_non_gc_rt_helper(sym) {
                     any_extern_addr_taken = true
                 }
+            } else if ins.op == MirOp.Call && !ins.sym_name.is_empty() && !defined.contains(ins.sym_name) {
+                if !ins.sym_name.starts_with("gantry_rt_") && ins.sym_name != "_setjmp" && ins.sym_name != "setjmp" {
+                    any_foreign_extern_call = true
+                }
             }
             i += 1
         }
         fi += 1
     }
+    let closed_world_pure_go = has_main && !any_c_export && !any_extern_addr_taken && !any_foreign_extern_call
     var may_gc = collections.Set[Text].new()
     var edges = collections.Map[Text, List[Text]].new()
     fi = 0
@@ -388,9 +396,12 @@ pub pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
         while i < len(f.insts) {
             let ins = f.insts[i]
             if ins.op == MirOp.CallIndirect {
-                if any_extern_addr_taken {
-                    local_gc = true
-                } else {
+                // Direct local `SymAddr` provenance always resolves to the single known callee.
+                if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                    && f.insts[ins.a0.idx()].op == MirOp.SymAddr
+                    && defined.contains(f.insts[ins.a0.idx()].sym_name) {
+                    callees.push(f.insts[ins.a0.idx()].sym_name)
+                } else if closed_world_pure_go {
                     match addr_taken_by_arity.get(len(ins.args)) {
                         Some(tgts) if len(tgts) > 0 => {
                             var ti = 0
@@ -402,6 +413,9 @@ pub pure fn compute_may_gc_funcs(m MirModule) collections.Set[Text] {
                         // Fail closed: empty/unresolved indirect call signature bucket!
                         _ => { local_gc = true }
                     }
+                } else {
+                    // Fail closed: externally supplied callback / open-world module!
+                    local_gc = true
                 }
             } else if ins.op == MirOp.Call {
                 let s = ins.sym_name
@@ -1360,7 +1374,7 @@ pure fn fold_constants_in_func(inout f MirFunc) Int {
 }
 
 pure fn analyze_escape_in_func(inout f MirFunc) {
-    let (_, escaped) = build_escape_index(f)
+    let escaped = build_escape_index(f)
     var i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]

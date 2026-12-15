@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"maps"
 	"runtime"
+	"unsafe"
 )
+
+// P1/R2: Package-level `const iota = 7` shadows predeclared `iota`!
+const iota = 7
 
 var sink any
 
@@ -63,7 +67,8 @@ func testP01InteriorPtrs() {
 }
 
 // =========================================================================
-// P0.2 — Non-Escaping Slice Optimization Soundness (`&p[0]` & `go` async)
+// P0.2 — Non-Escaping Slice Optimization Soundness (`&p[0]`, `go`, param
+//        shadowing, and implicit pointer-receiver method `p[0].Keep()`)
 // =========================================================================
 //go:noinline
 func firstElemPtr(p []int) *int {
@@ -99,6 +104,43 @@ func launchAsyncSlice(ch chan int) {
 	go asyncSum(a[:], ch)
 }
 
+// R2 P0.2a: Package-level `useSlice` only indexes `p[0]`, but parameter `useSlice` retains `&p[0]`!
+//go:noinline
+func useSlice(p []int) {
+	_ = p[0]
+}
+
+var savedShadowPtr *int
+
+//go:noinline
+func callShadowedUseSlice(useSlice func([]int)) {
+	a := [1]int{88}
+	useSlice(a[:])
+}
+
+// R2 P0.2b: Implicit pointer-receiver method call `p[0].Keep()`!
+type Keeper struct {
+	v int
+}
+
+var savedKeeper *Keeper
+
+//go:noinline
+func (k *Keeper) Keep() {
+	savedKeeper = k
+}
+
+//go:noinline
+func invokeKeeperOnSlice(p []Keeper) {
+	p[0].Keep()
+}
+
+//go:noinline
+func makeEscapedKeeper() {
+	a := [1]Keeper{{v: 77}}
+	invokeKeeperOnSlice(a[:])
+}
+
 func testP02SliceEscape() {
 	p := makeFromLocalArray()
 	_ = clobberStack(16)
@@ -112,11 +154,21 @@ func testP02SliceEscape() {
 	if got != 33 {
 		panic(fmt.Sprintf("P0.2 FAIL: asyncSum=%d want 33", got))
 	}
+	callShadowedUseSlice(func(xs []int) { savedShadowPtr = &xs[0] })
+	_ = clobberStack(16)
+	if savedShadowPtr == nil || *savedShadowPtr != 88 {
+		panic("P0.2a FAIL: shadowed parameter slice dangled")
+	}
+	makeEscapedKeeper()
+	_ = clobberStack(16)
+	if savedKeeper == nil || savedKeeper.v != 77 {
+		panic("P0.2b FAIL: pointer-receiver p[0].Keep() dangled")
+	}
 	fmt.Println("P0.2 OK")
 }
 
 // =========================================================================
-// P0.3 — Parenthesized Induction Variable Mutation Must Not Elide BCE
+// P0.3 — Parenthesized & `select`-Assigned IV Must Not Elide BCE
 // =========================================================================
 func triggerParenAssignOOB() (panicked bool) {
 	defer func() {
@@ -146,6 +198,28 @@ func triggerParenIncOOB() (panicked bool) {
 	return false
 }
 
+// R2 Blocker #1: `select { case (i) = <-ch: }; if i < 1 { continue }; a[i] = 42`!
+func triggerSelectAssignOOB() (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	var a [1]int
+	ch := make(chan int, 1)
+	ch <- 1
+	for i := 0; i < 1; i++ {
+		select {
+		case (i) = <-ch:
+		}
+		if i < 1 {
+			continue
+		}
+		a[i] = 42
+	}
+	return false
+}
+
 func testP03ParenBCE() {
 	if !triggerParenAssignOOB() {
 		panic("P0.3 FAIL: (i) = 1 did not panic on a[i]")
@@ -153,11 +227,15 @@ func testP03ParenBCE() {
 	if !triggerParenIncOOB() {
 		panic("P0.3 FAIL: ((i))++ did not panic on a[i]")
 	}
+	if !triggerSelectAssignOOB() {
+		panic("P0.3/R2 FAIL: select { case (i) = <-ch: } bypassed BCE!")
+	}
 	fmt.Println("P0.3 OK")
 }
 
 // =========================================================================
-// P0.4 — Rooted Open-Coded Defer Args, Loop Defer Packs & Panic Payloads
+// P0.4 — Rooted Open/Loop Defer Args, Construction-Time Pack Root,
+//        Panic Payloads & >48 Shadow-Frame Roots
 // =========================================================================
 //go:noinline
 func openDeferCopyGC(dst []byte) {
@@ -184,6 +262,102 @@ func loopDeferArgGC(out *byte) {
 	runtime.GC()
 	churnHeap(10000)
 	runtime.GC()
+}
+
+//go:noinline
+func makeIntPtr(v int) *int {
+	p := new(int)
+	*p = v
+	return p
+}
+
+//go:noinline
+func forceGCAndChurn() int {
+	runtime.GC()
+	churnHeap(20000)
+	runtime.GC()
+	return 1
+}
+
+// R2 P0.4a: Explicit `runtime.GC()` during loop-defer argument evaluation!
+//go:noinline
+func loopDeferMidConstructionGC(out *int) {
+	for i := 0; i < 1; i++ {
+		defer func(p *int, tag int) {
+			*out = *p + tag
+		}(makeIntPtr(55), forceGCAndChurn())
+	}
+}
+
+// R2 P0.4b: 56 distinct live local pointer roots in ONE function (>48 old shadow-frame cap!)
+//go:noinline
+func testOver48ShadowRoots() int {
+	p00 := makeIntPtr(1)
+	p01 := makeIntPtr(2)
+	p02 := makeIntPtr(3)
+	p03 := makeIntPtr(4)
+	p04 := makeIntPtr(5)
+	p05 := makeIntPtr(6)
+	p06 := makeIntPtr(7)
+	p07 := makeIntPtr(8)
+	p08 := makeIntPtr(9)
+	p09 := makeIntPtr(10)
+	p10 := makeIntPtr(11)
+	p11 := makeIntPtr(12)
+	p12 := makeIntPtr(13)
+	p13 := makeIntPtr(14)
+	p14 := makeIntPtr(15)
+	p15 := makeIntPtr(16)
+	p16 := makeIntPtr(17)
+	p17 := makeIntPtr(18)
+	p18 := makeIntPtr(19)
+	p19 := makeIntPtr(20)
+	p20 := makeIntPtr(21)
+	p21 := makeIntPtr(22)
+	p22 := makeIntPtr(23)
+	p23 := makeIntPtr(24)
+	p24 := makeIntPtr(25)
+	p25 := makeIntPtr(26)
+	p26 := makeIntPtr(27)
+	p27 := makeIntPtr(28)
+	p28 := makeIntPtr(29)
+	p29 := makeIntPtr(30)
+	p30 := makeIntPtr(31)
+	p31 := makeIntPtr(32)
+	p32 := makeIntPtr(33)
+	p33 := makeIntPtr(34)
+	p34 := makeIntPtr(35)
+	p35 := makeIntPtr(36)
+	p36 := makeIntPtr(37)
+	p37 := makeIntPtr(38)
+	p38 := makeIntPtr(39)
+	p39 := makeIntPtr(40)
+	p40 := makeIntPtr(41)
+	p41 := makeIntPtr(42)
+	p42 := makeIntPtr(43)
+	p43 := makeIntPtr(44)
+	p44 := makeIntPtr(45)
+	p45 := makeIntPtr(46)
+	p46 := makeIntPtr(47)
+	p47 := makeIntPtr(48)
+	p48 := makeIntPtr(49)
+	p49 := makeIntPtr(50)
+	p50 := makeIntPtr(51)
+	p51 := makeIntPtr(52)
+	p52 := makeIntPtr(53)
+	p53 := makeIntPtr(54)
+	p54 := makeIntPtr(55)
+	p55 := makeIntPtr(56)
+	runtime.GC()
+	churnHeap(30000)
+	runtime.GC()
+	return *p00 + *p01 + *p02 + *p03 + *p04 + *p05 + *p06 + *p07 +
+		*p08 + *p09 + *p10 + *p11 + *p12 + *p13 + *p14 + *p15 +
+		*p16 + *p17 + *p18 + *p19 + *p20 + *p21 + *p22 + *p23 +
+		*p24 + *p25 + *p26 + *p27 + *p28 + *p29 + *p30 + *p31 +
+		*p32 + *p33 + *p34 + *p35 + *p36 + *p37 + *p38 + *p39 +
+		*p40 + *p41 + *p42 + *p43 + *p44 + *p45 + *p46 + *p47 +
+		*p48 + *p49 + *p50 + *p51 + *p52 + *p53 + *p54 + *p55
 }
 
 type panicBox struct {
@@ -219,6 +393,14 @@ func testP04DeferAndPanicRoots() {
 	if out != 'Z' {
 		panic(fmt.Sprintf("P0.4 FAIL: loop defer out=%d want Z", out))
 	}
+	midOut := 0
+	loopDeferMidConstructionGC(&midOut)
+	if midOut != 56 {
+		panic(fmt.Sprintf("P0.4a FAIL: mid-construction defer GC out=%d want 56", midOut))
+	}
+	if sum56 := testOver48ShadowRoots(); sum56 != 56*57/2 {
+		panic(fmt.Sprintf("P0.4b FAIL: >48 roots sum=%d want %d", sum56, 56*57/2))
+	}
 	ptag, pmsg := panicPayloadSurvivesGC()
 	if ptag != 777 || pmsg != "boom-payload" {
 		panic(fmt.Sprintf("P0.4 FAIL: panic payload=(%d,%q)", ptag, pmsg))
@@ -227,39 +409,74 @@ func testP04DeferAndPanicRoots() {
 }
 
 // =========================================================================
-// P0.5 — Pointer-Keyed Maps & `maps.Clone` Reachability
+// P0.5 — Pointer-Keyed, `unsafe.Pointer`-Keyed & Struct-Ptr-Keyed Maps + Clone
 // =========================================================================
 //go:noinline
 func makeClonedPtrKeyMap() map[*int]int {
-	p := new(int)
-	*p = 42
+	p := makeIntPtr(42)
 	m := map[*int]int{p: 99}
 	return maps.Clone(m)
 }
 
+//go:noinline
+func makeClonedUnsafePtrKeyMap() map[unsafe.Pointer]int {
+	p := makeIntPtr(63)
+	m := map[unsafe.Pointer]int{unsafe.Pointer(p): 101}
+	return maps.Clone(m)
+}
+
+type PtrStructKey struct {
+	Tag string
+	P   *int
+}
+
+//go:noinline
+func makeClonedStructPtrKeyMap() map[PtrStructKey]int {
+	p := makeIntPtr(84)
+	// Odd-length string "abc" exercises 8-byte alignment padding before pointer field `P`!
+	m := map[PtrStructKey]int{{Tag: "abc", P: p}: 202}
+	return maps.Clone(m)
+}
+
 func testP05PtrKeyMap() {
-	m := makeClonedPtrKeyMap()
+	m1 := makeClonedPtrKeyMap()
+	m2 := makeClonedUnsafePtrKeyMap()
+	m3 := makeClonedStructPtrKeyMap()
 	runtime.GC()
 	churnHeap(50000)
 	runtime.GC()
-	count := 0
-	for k, v := range m {
+	c1 := 0
+	for k, v := range m1 {
 		if *k != 42 || v != 99 {
 			panic(fmt.Sprintf("P0.5 FAIL: *k=%d v=%d", *k, v))
 		}
-		count++
+		c1++
 	}
-	if count != 1 {
-		panic(fmt.Sprintf("P0.5 FAIL: count=%d", count))
+	c2 := 0
+	for k, v := range m2 {
+		if *(*int)(k) != 63 || v != 101 {
+			panic(fmt.Sprintf("P0.5/unsafe FAIL: *k=%d v=%d", *(*int)(k), v))
+		}
+		c2++
+	}
+	c3 := 0
+	for k, v := range m3 {
+		if k.Tag != "abc" || k.P == nil || *k.P != 84 || v != 202 {
+			panic(fmt.Sprintf("P0.5/struct FAIL: tag=%q *P=%d v=%d", k.Tag, *k.P, v))
+		}
+		c3++
+	}
+	if c1 != 1 || c2 != 1 || c3 != 1 {
+		panic(fmt.Sprintf("P0.5 FAIL: counts=%d,%d,%d", c1, c2, c3))
 	}
 	fmt.Println("P0.5 OK")
 }
 
 // =========================================================================
-// P1 Regressions
+// P1 & R2 Residual Regressions
 // =========================================================================
 
-// P1a: Nil promoted embedded interface panics recoverably
+// P1a: Nil promoted embedded interface & nil outer receiver `(*P1Embed)(nil)` panic recoverably
 type P1Iface interface {
 	M() int
 }
@@ -279,7 +496,18 @@ func triggerNilEmbedIface() (panicked bool) {
 	return false
 }
 
-// P1b: Loop-deferred nil func & `defer close(nilChan)` panic recoverably
+func triggerNilOuterEmbedIface() (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	var x P1Iface = (*P1Embed)(nil)
+	_ = x.M()
+	return false
+}
+
+// P1b: Loop-deferred nil func, parenthesized `defer (fn)()`, & `defer close(nilChan)`
 func triggerLoopDeferNilFunc() (panicked bool) {
 	defer func() {
 		if recover() != nil {
@@ -291,6 +519,27 @@ func triggerLoopDeferNilFunc() (panicked bool) {
 		defer fn()
 	}
 	return false
+}
+
+func triggerLoopDeferParenNilFunc() (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	for i := 0; i < 1; i++ {
+		var fn func()
+		defer (fn)()
+	}
+	return false
+}
+
+func runLoopDeferParenFunc() (ran int) {
+	for i := 0; i < 1; i++ {
+		fn := func() { ran = 99 }
+		defer (fn)()
+	}
+	return
 }
 
 func triggerDeferCloseNilChan() (panicked bool) {
@@ -317,7 +566,7 @@ func triggerLoopDeferCloseNilChan() (panicked bool) {
 	return false
 }
 
-// P1c: Full interface method signature matching (param + return types)
+// P1c: Full interface method signature matching (including deep `****int` vs `****string`!)
 type GenBox[T any] struct {
 	v T
 }
@@ -326,7 +575,30 @@ func (b GenBox[T]) M(x T) int {
 	return 7
 }
 
-// P1d: Multi-result package `var` init dependency ordering
+type DeepInt struct{}
+
+func (DeepInt) M(p ****int) int {
+	return 19
+}
+
+type RecIfaceType interface {
+	Underlying() RecIfaceType
+	String() string
+}
+type RecIfaceAlias = RecIfaceType
+type RecIfaceObj interface {
+	Type() RecIfaceType
+}
+type recIfaceBase struct{ t RecIfaceType }
+
+func (b *recIfaceBase) Type() RecIfaceAlias { return b.t }
+
+type recIfaceNode struct{ recIfaceBase }
+
+func (n *recIfaceNode) Underlying() RecIfaceType { return n }
+func (n *recIfaceNode) String() string           { return "rec-node" }
+
+// P1d: Direct & transitive multi-result package `var` init dependency ordering
 var pkgSum = pkgA + pkgB
 var pkgA, pkgB = initPkgPair()
 
@@ -334,7 +606,18 @@ func initPkgPair() (int, int) {
 	return 10, 20
 }
 
-// P1e: Variadic method-expression forwarding
+var transX = readTransA()
+var transA, transB = initTransPair()
+
+func readTransA() int {
+	return transA + 1
+}
+
+func initTransPair() (int, int) {
+	return 110, 220
+}
+
+// P1e: Variadic concrete & interface method-expression forwarding
 type VariadicAcc struct {
 	base int
 }
@@ -351,12 +634,28 @@ func makeAccArgs() (VariadicAcc, int, int) {
 	return VariadicAcc{base: 100}, 20, 3
 }
 
-// P1f: Collision-free non-ASCII generic identifiers
+type VariadicIface interface {
+	Sum(xs ...int) int
+}
+
+func makeIfaceAccArgs() (VariadicIface, int, int) {
+	return VariadicAcc{base: 200}, 30, 4
+}
+
+// P1f: Collision-free non-ASCII & escape-delimiter generic identifiers
 type 甲 struct {
 	v int
 }
 
 type 乙 struct {
+	v int
+}
+
+type é struct {
+	v int
+}
+
+type _uc3__ua9_ struct {
 	v int
 }
 
@@ -368,8 +667,17 @@ func testP1Regressions() {
 	if !triggerNilEmbedIface() {
 		panic("P1a FAIL: nil embedded iface did not panic")
 	}
+	if !triggerNilOuterEmbedIface() {
+		panic("P1a/R2 FAIL: (*P1Embed)(nil) did not panic")
+	}
 	if !triggerLoopDeferNilFunc() {
 		panic("P1b FAIL: loop defer nil func did not panic")
+	}
+	if !triggerLoopDeferParenNilFunc() {
+		panic("P1b/R2 FAIL: loop defer (nilFn)() did not panic")
+	}
+	if runLoopDeferParenFunc() != 99 {
+		panic("P1b/R2 FAIL: loop defer (fn)() produced empty thunk")
 	}
 	if !triggerDeferCloseNilChan() {
 		panic("P1b FAIL: open defer close(nil) did not panic")
@@ -385,10 +693,35 @@ func testP1Regressions() {
 	if g, okGood := boxed.(interface{ M(int) int }); !okGood || g.M(5) != 7 {
 		panic("P1c FAIL: GenBox[int].M(int) int did not match interface{ M(int) int }")
 	}
+	var deep any = DeepInt{}
+	if _, okBad := deep.(interface{ M(****string) int }); okBad {
+		panic("P1c/R2 FAIL: M(****int) collapsed with M(****string)")
+	}
+	if d, okGood := deep.(interface{ M(****int) int }); !okGood || d.M(nil) != 19 {
+		panic("P1c/R2 FAIL: M(****int) did not match")
+	}
+	rn := &recIfaceNode{}
+	rn.t = rn
+	var robj RecIfaceObj = rn
+	if robj.Type() == nil || robj.Type().Underlying().String() != "rec-node" {
+		panic("P1c/R2 FAIL: recursive interface itab dispatch failed")
+	}
+	var anyObj any = rn
+	if _, okUnnamed := anyObj.(interface{ Type() interface{ Underlying() RecIfaceType; String() string } }); okUnnamed {
+		panic("P1c/R2 FAIL: named interface RecIfaceType matched unnamed interface")
+	}
 
 	const u8 = uint8(1)
 	if ^u8 != 254 {
 		panic(fmt.Sprintf("P1 const FAIL: ^uint8(1)=%d want 254", ^u8))
+	}
+	const u8Plus0 = ^(u8 + 0)
+	if u8Plus0 != 254 {
+		panic(fmt.Sprintf("P1/R2 const FAIL: ^(u8+0)=%d want 254", u8Plus0))
+	}
+	const pkgIotaLocal = iota
+	if iota != 7 || pkgIotaLocal != 7 {
+		panic(fmt.Sprintf("P1/R2 iota FAIL: iota=%d local=%d want 7", iota, pkgIotaLocal))
 	}
 	const big = 1 << 100
 	const sm = big >> 90
@@ -399,15 +732,23 @@ func testP1Regressions() {
 	if pkgSum != 30 || pkgA != 10 || pkgB != 20 {
 		panic(fmt.Sprintf("P1d FAIL: pkgSum=%d pkgA=%d pkgB=%d", pkgSum, pkgA, pkgB))
 	}
+	if transX != 111 || transA != 110 || transB != 220 {
+		panic(fmt.Sprintf("P1d/R2 FAIL: transX=%d transA=%d transB=%d", transX, transA, transB))
+	}
 
 	if got := VariadicAcc.Sum(makeAccArgs()); got != 123 {
 		panic(fmt.Sprintf("P1e FAIL: VariadicAcc.Sum=%d want 123", got))
 	}
+	if got := VariadicIface.Sum(makeIfaceAccArgs()); got != 234 {
+		panic(fmt.Sprintf("P1e/R2 FAIL: VariadicIface.Sum=%d want 234", got))
+	}
 
 	a := genericId(甲{v: 11})
 	b := genericId(乙{v: 22})
-	if a.v != 11 || b.v != 22 {
-		panic(fmt.Sprintf("P1f FAIL: a=%d b=%d", a.v, b.v))
+	c := genericId(é{v: 33})
+	d := genericId(_uc3__ua9_{v: 44})
+	if a.v != 11 || b.v != 22 || c.v != 33 || d.v != 44 {
+		panic(fmt.Sprintf("P1f FAIL: %d %d %d %d", a.v, b.v, c.v, d.v))
 	}
 	fmt.Println("P1 OK")
 }
