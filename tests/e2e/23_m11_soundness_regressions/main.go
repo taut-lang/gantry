@@ -805,10 +805,26 @@ func calleeShadowsLen(p []int) int {
 	return len(p)
 }
 
+var savedShortDefLen []int
+
+//go:noinline
+func retainSliceForLen(s []int) int {
+	savedShortDefLen = s
+	return 1
+}
+
+//go:noinline
+func calleeShortDefineLen(p []int) int {
+	len := retainSliceForLen
+	return len(p)
+}
+
 //go:noinline
 func escapeViaCalleeShadowedLen() {
 	a := [1]int{85}
 	_ = calleeShadowsLen(a[:])
+	b := [1]int{97}
+	_ = calleeShortDefineLen(b[:])
 }
 
 // #8 (P0.3): ForRange LHS side-effect (`for dst[bumpIdx(&i)] = range xs {}`)
@@ -867,13 +883,17 @@ func runShadowedLoopDeferPrintln() int {
 	return hit
 }
 
-// #11 (Constants): `const iota = 7; type IotaArr [iota]int` + float/complex const eval
+// #11 (Constants): `const iota = 7; type IotaArr [iota]int` + float/complex/big const eval
 type IotaArr [iota]int
 
 const iotaFloat float64 = iota
 const iotaComplex complex128 = iota + 1i
+const bigShiftConst = 1 << 70
+const bigShiftFloat float64 = bigShiftConst
+const bigShiftComplex complex128 = bigShiftConst + 1i
 
 // #12 (Global ordering): Transitive helper dep when intermediate param shadows target
+// AND non-cyclic init when param shadows another package helper name (`readCycleY`)!
 var shadX = shadCaller(0)
 var shadA = initShadA()
 
@@ -888,6 +908,21 @@ func readShadA() int {
 
 func initShadA() int {
 	return 314
+}
+
+var cycleY = readCycleX()
+var cycleX = callShadowedHelper(func() int { return 77 })
+
+func callShadowedHelper(readCycleY func() int) int {
+	return readCycleY()
+}
+
+func readCycleX() int {
+	return cycleX
+}
+
+func readCycleY() int {
+	return cycleY
 }
 
 func testR3Regressions() {
@@ -924,8 +959,8 @@ func testR3Regressions() {
 	escapeViaPkgShadowedCap()
 	escapeViaCalleeShadowedLen()
 	clobberStack(64)
-	if savedShadowCap[0] != 73 || savedShadowCalleeLen[0] != 85 {
-		panic(fmt.Sprintf("R3#7 FAIL: shadowed builtin escape cap=%d len=%d", savedShadowCap[0], savedShadowCalleeLen[0]))
+	if savedShadowCap[0] != 73 || savedShadowCalleeLen[0] != 85 || savedShortDefLen[0] != 97 {
+		panic(fmt.Sprintf("R3#7 FAIL: shadowed builtin escape cap=%d len=%d short=%d", savedShadowCap[0], savedShadowCalleeLen[0], savedShortDefLen[0]))
 	}
 
 	// #8: ForRange LHS side-effect must invalidate BCE and panic recoverably
@@ -933,9 +968,19 @@ func testR3Regressions() {
 		panic("R3#8 FAIL: ForRange LHS side-effect OOB did not panic")
 	}
 
-	// #9: Range-over-func defer pack must stay GC-rooted across explicit `runtime.GC()`
+	// #9 & R4#5: Range-over-func defer pack rooting + distinct iteration scope (`for x := range seq`)
 	if got := runRangeFuncDeferPackRooting(); got != 91 {
 		panic(fmt.Sprintf("R3#9 FAIL: range-over-func defer arg=%d want 91", got))
+	}
+	outerX := 42
+	for outerX := range oneShotSeq {
+		if outerX != 1 {
+			panic(fmt.Sprintf("R4#5 FAIL: inner outerX=%d want 1", outerX))
+		}
+		outerX = 999
+	}
+	if outerX != 42 {
+		panic(fmt.Sprintf("R4#5 FAIL: outer captured x overwritten to %d want 42", outerX))
 	}
 
 	// #10: Loop `defer (println)()` must invoke local shadowed `println`
@@ -943,15 +988,18 @@ func testR3Regressions() {
 		panic(fmt.Sprintf("R3#10 FAIL: shadowed loop defer println hits=%d want 2", hits))
 	}
 
-	// #11: Package `const iota = 7` applies to array length, float, and complex consts
+	// #11 & R4#6: Package `const iota = 7` + big-int (`1 << 70`) float/complex const eval
 	var ia IotaArr
 	if len(ia) != 7 || iotaFloat != 7.0 || real(iotaComplex) != 7.0 || imag(iotaComplex) != 1.0 {
 		panic(fmt.Sprintf("R3#11 FAIL: len=%d f=%v c=%v", len(ia), iotaFloat, iotaComplex))
 	}
+	if bigShiftFloat < 1e20 || real(bigShiftComplex) != bigShiftFloat || imag(bigShiftComplex) != 1.0 {
+		panic(fmt.Sprintf("R4#6 FAIL: bigShiftFloat=%v bigShiftComplex=%v", bigShiftFloat, bigShiftComplex))
+	}
 
-	// #12: Parameter shadowing must not hide transitive package-global init dep
-	if shadX != 314 || shadA != 314 {
-		panic(fmt.Sprintf("R3#12 FAIL: shadX=%d shadA=%d want 314", shadX, shadA))
+	// #12 & R4#7: Parameter shadowing must preserve transitive global dep AND avoid false helper cycles
+	if shadX != 314 || shadA != 314 || cycleX != 77 || cycleY != 77 || readCycleY() != 77 {
+		panic(fmt.Sprintf("R3#12 FAIL: shadX=%d shadA=%d cycleX=%d cycleY=%d", shadX, shadA, cycleX, cycleY))
 	}
 	fmt.Println("R3 OK")
 }
