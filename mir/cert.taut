@@ -10,6 +10,7 @@
 // Core decision predicates are verified under `--strict-overflow` and exportable via `--export-lean4`.
 
 import std.verify
+import std.collections
 import kernels
 
 pub const MAX_OPEN_DEFER_SLOTS Int = 8
@@ -19,6 +20,8 @@ pub const MAX_OPEN_DEFER_SLOTS Int = 8
 // =========================================================================
 pub record BceCert {
     pub inst_id   MirVReg
+    pub idx_vreg  MirVReg
+    pub elem_size Int
     pub idx_lo    Int
     pub idx_hi    Int
     pub len_bound Int
@@ -89,12 +92,68 @@ pub pure fn escape_stack_size_valid(byte_size Int) Bool
 // 3. Independent MIR Function & Module Certificate Auditor (Fail-Closed!)
 // =========================================================================
 
-/// Independently verifies that `alloca_id` does NOT escape in `f`:
-///   - Must refer to a real `MirOp.Alloca` instruction
-///   - Must not be returned (`MirOp.Ret`)
-///   - Must not be stored as a value into another address (`MirOp.Store` with `a1 == derived_ptr`)
-///   - Must not be passed to an escaping indirect call
-pub pure fn verify_escape_cert(f MirFunc, cert EscapeCert) Result[Bool, Text] {
+/// O(I) single-pass escape index for a MIR function:
+///   - Maps every `Alloca` and every pointer derived from it (`PtrAdd`, `PtrAddImm`, `Add`, `Sub`)
+///     to its root `Alloca` `MirVReg`.
+///   - Marks a root `Alloca` escaped whenever it or ANY derived pointer is returned (`MirOp.Ret`)
+///     or stored as a value (`MirOp.Store` `a1`).
+pub pure fn build_escape_index(f MirFunc) (collections.Map[MirVReg, MirVReg], collections.Set[MirVReg]) {
+    var origin = collections.Map[MirVReg, MirVReg].new()
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        match ins.op {
+            MirOp.Alloca => { origin.set(ins.id, ins.id) }
+            MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Sub => {
+                match origin.get(ins.a0) {
+                    Some(root) => { origin.set(ins.id, root) }
+                    None => {}
+                }
+            }
+            MirOp.Add => {
+                match origin.get(ins.a0) {
+                    Some(root) => { origin.set(ins.id, root) }
+                    None => {
+                        match origin.get(ins.a1) {
+                            Some(root) => { origin.set(ins.id, root) }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    var escaped = collections.Set[MirVReg].new()
+    i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        match ins.op {
+            MirOp.Ret => {
+                match origin.get(ins.a0) {
+                    Some(root) => { escaped.insert(root) }
+                    None => {}
+                }
+            }
+            MirOp.Store => {
+                match origin.get(ins.a1) {
+                    Some(root) => { escaped.insert(root) }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    (origin, escaped)
+}
+
+pure fn verify_escape_cert_with_index(
+    f MirFunc,
+    cert EscapeCert,
+    escaped collections.Set[MirVReg]
+) Result[Bool, Text] {
     if !cert.stack_safe {
         return Ok(true)
     }
@@ -108,29 +167,382 @@ pub pure fn verify_escape_cert(f MirFunc, cert EscapeCert) Result[Bool, Text] {
     if !escape_stack_size_valid(cert.byte_size) {
         return Err(f"E_CERT_ESCAPE: stack allocation {cert.byte_size}B exceeds stack bound in @{f.name}")
     }
-    // Check all instructions for direct pointer escape of `alloca_inst_id`
+    if escaped.contains(cert.alloca_inst_id) {
+        return Err(
+            f"E_CERT_ESCAPE: stack slot %v{cert.alloca_inst_id.raw()} (or derived pointer) escapes in @{f.name}"
+        )
+    }
+    Ok(true)
+}
+
+/// Independently verifies that `alloca_id` (and every derived pointer via `PtrAdd`/`PtrAddImm`/`Add`/`Sub`)
+/// does NOT escape in `f` via `MirOp.Ret` or `MirOp.Store` value operand.
+pub pure fn verify_escape_cert(f MirFunc, cert EscapeCert) Result[Bool, Text] {
+    let (_, escaped) = build_escape_index(f)
+    verify_escape_cert_with_index(f, cert, escaped)
+}
+
+pure fn bce_slot_is_addr_taken(f MirFunc, slot MirVReg) Bool {
     var i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
         match ins.op {
             MirOp.Ret => {
-                if ins.a0 == cert.alloca_inst_id {
-                    return Err(f"E_CERT_ESCAPE: stack slot %v{cert.alloca_inst_id.raw()} escapes via Ret in @{f.name}")
-                }
+                if ins.a0 == slot { return true }
             }
             MirOp.Store => {
-                if ins.a1 == cert.alloca_inst_id {
-                    return Err(f"E_CERT_ESCAPE: stack slot %v{cert.alloca_inst_id.raw()} escapes as stored pointer in @{f.name}")
+                if ins.a1 == slot { return true }
+            }
+            MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Add | MirOp.Sub => {
+                if ins.a0 == slot || ins.a1 == slot { return true }
+            }
+            MirOp.Call | MirOp.CallIndirect => {
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai] == slot { return true }
+                    ai += 1
                 }
             }
             _ => {}
         }
         i += 1
     }
-    Ok(true)
+    false
 }
 
-pub pure fn verify_bce_cert(f MirFunc, cert BceCert) Result[Bool, Text] {
+/// Returns `Some(true)` if `bb` ends with a loop-header guard `Br(CmpSlt/CmpSle/CmpUlt/CmpUle(Load(slot), ConstInt(b)))`
+/// and returns the upper bound `hi` on the true branch (`b - 1` for strict `<`, `b` for `<=`).
+pure fn bce_block_loop_guard_hi(f MirFunc, bb_idx Int, slot MirVReg) Option[Int] {
+    if bb_idx < 0 || bb_idx >= len(f.blocks) { return None }
+    let b = f.blocks[bb_idx]
+    if len(b.insts) == 0 { return None }
+    let term_id = b.insts[len(b.insts) - 1]
+    if term_id.is_none() || term_id.idx() >= len(f.insts) { return None }
+    let term = f.insts[term_id.idx()]
+    if term.op != MirOp.Branch || term.a0.is_none() || term.a0.idx() >= len(f.insts) {
+        return None
+    }
+    var cond = f.insts[term.a0.idx()]
+    // Unwrap `CmpNe(cmp_inst, 0)` emitted by generic condition lowering
+    if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a1.is_valid()
+        && cond.a0.idx() < len(f.insts) && cond.a1.idx() < len(f.insts)
+        && f.insts[cond.a1.idx()].op == MirOp.ConstInt && f.insts[cond.a1.idx()].int_val == 0 {
+        cond = f.insts[cond.a0.idx()]
+    }
+    let is_lt = cond.op == MirOp.CmpSlt || cond.op == MirOp.CmpUlt
+    let is_le = cond.op == MirOp.CmpSle || cond.op == MirOp.CmpUle
+    if !is_lt && !is_le { return None }
+    if cond.a0.is_none() || cond.a1.is_none()
+        || cond.a0.idx() >= len(f.insts) || cond.a1.idx() >= len(f.insts) {
+        return None
+    }
+    let lhs = f.insts[cond.a0.idx()]
+    let rhs = f.insts[cond.a1.idx()]
+    if lhs.op != MirOp.Load || lhs.a0 != slot || rhs.op != MirOp.ConstInt {
+        return None
+    }
+    if is_lt { Some(rhs.int_val - 1) } else { Some(rhs.int_val) }
+}
+
+/// Independently verifies that induction slot `slot` has ZERO intervening `Store(slot, ...)`
+/// on any CFG path from its loop-header guard to `use_inst` (preventing `(i) = 1; a[i] = 42`
+/// or `if cond { (i) = 1 }; a[i] = 42` from ever passing a BCE certificate!).
+/// Checks whether `store_ins` at index `k` in `blk` (block `blk_idx`) is a pure slot-to-slot copy
+/// `Store(cur_slot, v)` where `v = Load(src_slot)` was emitted either earlier in `blk` or in the
+/// sole predecessor block of `blk` (the `for i := range arr` header `cond_bb` -> `body_bb` pattern)
+/// with ZERO intervening `Store(src_slot, ...)` and `src_slot` is a distinct non-address-taken `Alloca`.
+/// Returns `Some(src_slot)` if provenance transfers cleanly to `src_slot`, else `None`.
+pure fn bce_slot_copy_transfer(
+    f MirFunc,
+    blk_idx Int,
+    store_k Int,
+    cur_slot MirVReg,
+    store_ins MirInst,
+    inst_bb collections.Map[MirVReg, Int],
+    preds List[List[Int]]
+) Option[MirVReg] {
+    let val_v = store_ins.a1
+    if val_v.is_none() || val_v.idx() >= len(f.insts) {
+        return None
+    }
+    let vins = f.insts[val_v.idx()]
+    if vins.op != MirOp.Load {
+        return None
+    }
+    let src_slot = vins.a0
+    if src_slot == cur_slot || src_slot.is_none() || src_slot.idx() >= len(f.insts)
+        || f.insts[src_slot.idx()].op != MirOp.Alloca || bce_slot_is_addr_taken(f, src_slot) {
+        return None
+    }
+    let blk = f.blocks[blk_idx]
+    // Case A: `val_v` defined earlier in `blk` with no intervening `Store(src_slot, ...)`
+    var j = store_k - 1
+    while j >= 0 {
+        let jid = blk.insts[j]
+        if jid == val_v {
+            return Some(src_slot)
+        }
+        if jid.is_valid() && jid.idx() < len(f.insts) {
+            let jins = f.insts[jid.idx()]
+            if jins.op == MirOp.Store && jins.a0 == src_slot {
+                return None
+            }
+        }
+        j -= 1
+    }
+    // Case B: `val_v` defined in the sole predecessor `pbb` of `blk` (e.g. `range_cond` -> `range_body`),
+    // with ZERO `Store(src_slot, ...)` after `val_v` in `pbb` (and ZERO before `store_k` in `blk`, checked above).
+    if blk_idx >= 0 && blk_idx < len(preds) && len(preds[blk_idx]) == 1 {
+        let pbb = preds[blk_idx][0]
+        match inst_bb.get(val_v) {
+            Some(def_bb) if def_bb == pbb => {
+                let pb = f.blocks[pbb]
+                var pj = len(pb.insts) - 1
+                while pj >= 0 {
+                    let pid = pb.insts[pj]
+                    if pid == val_v {
+                        return Some(src_slot)
+                    }
+                    if pid.is_valid() && pid.idx() < len(f.insts) {
+                        let pins = f.insts[pid.idx()]
+                        if pins.op == MirOp.Store && pins.a0 == src_slot {
+                            return None
+                        }
+                    }
+                    pj -= 1
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Verifies that every CFG path from function entry to `use_inst` (in `use_bb_idx`) passes through
+/// a loop-header guard on `slot` (or a pure slot-copy source such as a range loop's internal index)
+/// with ZERO intervening mutations to the tracked slot and that `slot` is never address-taken.
+/// Returns `Ok(guard_hi)` (or `Err` if modified, address-taken, or unguarded).
+pure fn bce_verify_iv_slot_unguarded(
+    f MirFunc,
+    slot MirVReg,
+    use_inst MirVReg,
+    use_bb_idx Int,
+    inst_bb collections.Map[MirVReg, Int],
+    preds List[List[Int]]
+) Result[Option[Int], Text] {
+    if slot.is_none() || slot.idx() >= len(f.insts) || f.insts[slot.idx()].op != MirOp.Alloca {
+        return Err(f"E_CERT_BCE: index slot %v{slot.raw()} is not a local Alloca in @{f.name}")
+    }
+    if bce_slot_is_addr_taken(f, slot) {
+        return Err(f"E_CERT_BCE: induction slot %v{slot.raw()} is address-taken in @{f.name}")
+    }
+    // 1. Scan `use_bb_idx` backwards from `use_inst` for any `Store` to the tracked slot
+    let ublk = f.blocks[use_bb_idx]
+    var use_pos = len(ublk.insts)
+    var bi = 0
+    while bi < len(ublk.insts) {
+        if ublk.insts[bi] == use_inst {
+            use_pos = bi
+            break
+        }
+        bi += 1
+    }
+    var cur_slot = slot
+    var bk = use_pos - 1
+    while bk >= 0 {
+        let iid = ublk.insts[bk]
+        if iid.is_valid() && iid.idx() < len(f.insts) {
+            let ins = f.insts[iid.idx()]
+            if ins.op == MirOp.Store && ins.a0 == cur_slot {
+                match bce_slot_copy_transfer(f, use_bb_idx, bk, cur_slot, ins, inst_bb, preds) {
+                    Some(src_slot) => { cur_slot = src_slot }
+                    None => {
+                        return Err(
+                            f"E_CERT_BCE: intervening Store %v{iid.raw()} to induction slot %v{cur_slot.raw()} before %v{use_inst.raw()} in @{f.name}"
+                        )
+                    }
+                }
+            }
+        }
+        bk -= 1
+    }
+    // 2. Reverse CFG walk from `use_bb_idx` stopping at loop-header guards for the tracked slot
+    var visited = collections.Set[Int].new()
+    visited.insert(use_bb_idx * 1048576 + cur_slot.raw())
+    var work_bb List[Int] = []
+    var work_slot List[MirVReg] = []
+    var pi = 0
+    while pi < len(preds[use_bb_idx]) {
+        work_bb.push(preds[use_bb_idx][pi])
+        work_slot.push(cur_slot)
+        pi += 1
+    }
+    var found_guard = false
+    var max_guard_hi = -1
+    var reached_entry_without_guard = false
+    var steps = 0
+    while len(work_bb) > 0 {
+        steps += 1
+        if steps > 4096 {
+            return Err(f"E_CERT_BCE: CFG audit budget exceeded for slot %v{slot.raw()} in @{f.name}")
+        }
+        let last_i = len(work_bb) - 1
+        let pbb = work_bb[last_i]
+        var cslot = work_slot[last_i]
+        discard work_bb.pop()
+        discard work_slot.pop()
+        let vkey = pbb * 1048576 + cslot.raw()
+        if visited.contains(vkey) { continue }
+        visited.insert(vkey)
+        // Did we reach a loop-header guard for `cslot`?
+        match bce_block_loop_guard_hi(f, pbb, cslot) {
+            Some(ghi) => {
+                found_guard = true
+                if ghi > max_guard_hi { max_guard_hi = ghi }
+                continue
+            }
+            None => {}
+        }
+        // Scan `pbb` backwards: reject any non-copy `Store` to `cslot`; allow pure range-index copy transfer!
+        let pb = f.blocks[pbb]
+        var k = len(pb.insts) - 1
+        while k >= 0 {
+            let iid = pb.insts[k]
+            if iid.is_valid() && iid.idx() < len(f.insts) {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.Store && ins.a0 == cslot {
+                    match bce_slot_copy_transfer(f, pbb, k, cslot, ins, inst_bb, preds) {
+                        Some(src_slot) => { cslot = src_slot }
+                        None => {
+                            return Err(
+                                f"E_CERT_BCE: intervening Store %v{iid.raw()} to induction slot %v{cslot.raw()} in predecessor bb{pbb} of @{f.name}"
+                            )
+                        }
+                    }
+                }
+            }
+            k -= 1
+        }
+        if pbb == 0 {
+            reached_entry_without_guard = true
+            continue
+        }
+        var j = 0
+        while j < len(preds[pbb]) {
+            let nbb = preds[pbb][j]
+            if !visited.contains(nbb * 1048576 + cslot.raw()) {
+                work_bb.push(nbb)
+                work_slot.push(cslot)
+            }
+            j += 1
+        }
+    }
+    if reached_entry_without_guard || !found_guard {
+        return Err(
+            f"E_CERT_BCE: induction slot %v{slot.raw()} reaches entry without loop-header guard in @{f.name}"
+        )
+    }
+    Ok(Some(max_guard_hi))
+}
+
+pure fn bce_collect_idx_slots(
+    f MirFunc,
+    vid MirVReg,
+    len_bound Int,
+    depth Int,
+    inout slots List[MirVReg]
+) Result[Bool, Text] {
+    if depth > 24 || vid.is_none() || vid.idx() >= len(f.insts) {
+        return Err(f"E_CERT_BCE: invalid index SSA provenance %v{vid.raw()} in @{f.name}")
+    }
+    let ins = f.insts[vid.idx()]
+    match ins.op {
+        MirOp.ConstInt => Ok(true)
+        MirOp.Load => {
+            slots.push(ins.a0)
+            Ok(true)
+        }
+        MirOp.BitAnd => {
+            // `x & mask` with `0 <= mask < len_bound` is unconditionally bounded in `[0, mask]`!
+            if ins.a1.is_valid() && ins.a1.idx() < len(f.insts)
+                && f.insts[ins.a1.idx()].op == MirOp.ConstInt
+                && f.insts[ins.a1.idx()].int_val >= 0
+                && f.insts[ins.a1.idx()].int_val < len_bound {
+                return Ok(true)
+            }
+            if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                && f.insts[ins.a0.idx()].op == MirOp.ConstInt
+                && f.insts[ins.a0.idx()].int_val >= 0
+                && f.insts[ins.a0.idx()].int_val < len_bound {
+                return Ok(true)
+            }
+            discard bce_collect_idx_slots(f, ins.a0, len_bound, depth + 1, slots)?
+            bce_collect_idx_slots(f, ins.a1, len_bound, depth + 1, slots)
+        }
+        MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.LShr | MirOp.AShr => {
+            discard bce_collect_idx_slots(f, ins.a0, len_bound, depth + 1, slots)?
+            bce_collect_idx_slots(f, ins.a1, len_bound, depth + 1, slots)
+        }
+        _ => Err(f"E_CERT_BCE: unverified index SSA op on %v{vid.raw()} in @{f.name}")
+    }
+}
+
+pure fn build_func_cfg_preds(f MirFunc) (collections.Map[MirVReg, Int], List[List[Int]]) {
+    let nb = len(f.blocks)
+    var inst_bb = collections.Map[MirVReg, Int].new()
+    var preds List[List[Int]] = []
+    var b = 0
+    while b < nb {
+        preds.push([])
+        b += 1
+    }
+    b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        var k = 0
+        while k < len(blk.insts) {
+            inst_bb.set(blk.insts[k], b)
+            k += 1
+        }
+        if len(blk.insts) > 0 {
+            let tid = blk.insts[len(blk.insts) - 1]
+            if tid.is_valid() && tid.idx() < len(f.insts) {
+                let term = f.insts[tid.idx()]
+                if term.op == MirOp.Jump && term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                    preds[term.target_bb.idx()].push(b)
+                } else if term.op == MirOp.Branch {
+                    if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                        preds[term.target_bb.idx()].push(b)
+                    }
+                    if term.false_bb.is_valid() && term.false_bb.idx() < nb {
+                        preds[term.false_bb.idx()].push(b)
+                    }
+                } else if term.op == MirOp.Switch {
+                    if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                        preds[term.target_bb.idx()].push(b)
+                    }
+                    var si = 0
+                    while si + 1 < len(term.arg_w) {
+                        let tb = term.arg_w[si + 1]
+                        if tb >= 0 && tb < nb {
+                            preds[tb].push(b)
+                        }
+                        si += 2
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    (inst_bb, preds)
+}
+
+pure fn verify_bce_cert_with_cfg(
+    f MirFunc,
+    cert BceCert,
+    inst_bb collections.Map[MirVReg, Int],
+    preds List[List[Int]]
+) Result[Bool, Text] {
     if cert.inst_id.is_none() || cert.inst_id.idx() >= len(f.insts) {
         return Err(f"E_CERT_BCE: invalid inst id {cert.inst_id.raw()} in @{f.name}")
     }
@@ -139,7 +551,101 @@ pub pure fn verify_bce_cert(f MirFunc, cert BceCert) Result[Bool, Text] {
             f"E_CERT_BCE: unsafe range [{cert.idx_lo}, {cert.idx_hi}] for len {cert.len_bound} in @{f.name}"
         )
     }
+    let ptr_ins = f.insts[cert.inst_id.idx()]
+    // Dead/pruned instruction (unreachable block removed during optimization) cannot execute
+    if ptr_ins.op == MirOp.Nop {
+        return Ok(true)
+    }
+    if ptr_ins.op != MirOp.PtrAdd && ptr_ins.op != MirOp.PtrAddImm {
+        return Err(f"E_CERT_BCE: inst %v{cert.inst_id.raw()} is not PtrAdd in @{f.name}")
+    }
+    let use_bb_idx = match inst_bb.get(cert.inst_id) {
+        Some(bi) => bi
+        None => { return Ok(true) } // instruction no longer in any reachable block
+    }
+    // Derive the live index SSA vreg directly from `PtrAdd(base, off)` so optimization rewrites
+    // (`promote_entry_ssa_locals`, `forward_local_alloca_loads`, `fold_constants_in_func`) never
+    // desync the audited value from the actual emitted pointer offset!
+    var live_idx = cert.idx_vreg
+    if ptr_ins.op == MirOp.PtrAdd && ptr_ins.a1.is_valid() && ptr_ins.a1.idx() < len(f.insts) {
+        let off_ins = f.insts[ptr_ins.a1.idx()]
+        if off_ins.op == MirOp.ConstInt {
+            let esz = if cert.elem_size > 0 { cert.elem_size } else { 1 }
+            if off_ins.int_val < 0 || (off_ins.int_val % esz) != 0 {
+                return Err(
+                    f"E_CERT_BCE: constant byte offset {off_ins.int_val} misaligned for elem_size={esz} in @{f.name}"
+                )
+            }
+            let iv = off_ins.int_val / esz
+            if iv < cert.idx_lo || iv > cert.idx_hi || !bce_range_is_safe(iv, iv, cert.len_bound) {
+                return Err(
+                    f"E_CERT_BCE: constant index {iv} outside certified [{cert.idx_lo}, {cert.idx_hi}] / len {cert.len_bound} in @{f.name}"
+                )
+            }
+            return Ok(true)
+        } else if off_ins.op == MirOp.Shl && off_ins.a0.is_valid() && off_ins.a1.is_valid()
+            && off_ins.a1.idx() < len(f.insts) && f.insts[off_ins.a1.idx()].op == MirOp.ConstInt {
+            live_idx = off_ins.a0
+        } else if off_ins.op == MirOp.Mul && off_ins.a0.is_valid() && off_ins.a1.is_valid()
+            && off_ins.a1.idx() < len(f.insts) && f.insts[off_ins.a1.idx()].op == MirOp.ConstInt {
+            live_idx = off_ins.a0
+        } else {
+            live_idx = ptr_ins.a1
+        }
+    } else if ptr_ins.op == MirOp.PtrAddImm {
+        let esz = if cert.elem_size > 0 { cert.elem_size } else { 1 }
+        if ptr_ins.int_val < 0 || (ptr_ins.int_val % esz) != 0 {
+            return Err(
+                f"E_CERT_BCE: immediate byte offset {ptr_ins.int_val} misaligned for elem_size={esz} in @{f.name}"
+            )
+        }
+        let iv = ptr_ins.int_val / esz
+        if iv < cert.idx_lo || iv > cert.idx_hi || !bce_range_is_safe(iv, iv, cert.len_bound) {
+            return Err(
+                f"E_CERT_BCE: immediate index {iv} outside certified [{cert.idx_lo}, {cert.idx_hi}] / len {cert.len_bound} in @{f.name}"
+            )
+        }
+        return Ok(true)
+    }
+    if live_idx.is_none() || live_idx.idx() >= len(f.insts) {
+        return Err(f"E_CERT_BCE: missing index SSA vreg on %v{cert.inst_id.raw()} in @{f.name}")
+    }
+    let idx_ins = f.insts[live_idx.idx()]
+    // Case 1: Constant-folded index (or forwarded induction store!) -> verify exact value in bounds!
+    if idx_ins.op == MirOp.ConstInt {
+        if idx_ins.int_val < cert.idx_lo || idx_ins.int_val > cert.idx_hi
+            || !bce_range_is_safe(idx_ins.int_val, idx_ins.int_val, cert.len_bound) {
+            return Err(
+                f"E_CERT_BCE: constant index {idx_ins.int_val} outside certified [{cert.idx_lo}, {cert.idx_hi}] / len {cert.len_bound} in @{f.name}"
+            )
+        }
+        return Ok(true)
+    }
+    // Case 2: SSA expression / induction variable -> validate provenance & zero intervening writes!
+    var slots List[MirVReg] = []
+    discard bce_collect_idx_slots(f, live_idx, cert.len_bound, 0, slots)?
+    var si = 0
+    while si < len(slots) {
+        let guard_hi = bce_verify_iv_slot_unguarded(f, slots[si], cert.inst_id, use_bb_idx, inst_bb, preds)?
+        // For direct `a[i]` indexing, also independently verify loop-header bound `<= cert.idx_hi`!
+        if idx_ins.op == MirOp.Load && idx_ins.a0 == slots[si] {
+            match guard_hi {
+                Some(ghi) if ghi > cert.idx_hi || ghi >= cert.len_bound => {
+                    return Err(
+                        f"E_CERT_BCE: loop guard hi={ghi} exceeds certified [{cert.idx_lo}, {cert.idx_hi}] / len {cert.len_bound} in @{f.name}"
+                    )
+                }
+                _ => {}
+            }
+        }
+        si += 1
+    }
     Ok(true)
+}
+
+pub pure fn verify_bce_cert(f MirFunc, cert BceCert) Result[Bool, Text] {
+    let (inst_bb, preds) = build_func_cfg_preds(f)
+    verify_bce_cert_with_cfg(f, cert, inst_bb, preds)
 }
 
 pub pure fn verify_opendefer_cert(f MirFunc, cert OpenDeferCert) Result[Bool, Text] {
@@ -180,17 +686,23 @@ pub pure fn verify_module_certs(m MirModule) Result[CertReport, Text] {
     var fi = 0
     while fi < len(m.funcs) {
         let f = m.funcs[fi]
-        var bi = 0
-        while bi < len(f.bce_certs) {
-            discard verify_bce_cert(f, f.bce_certs[bi])?
-            n_bce += 1
-            bi += 1
+        if len(f.bce_certs) > 0 {
+            let (inst_bb, preds) = build_func_cfg_preds(f)
+            var bi = 0
+            while bi < len(f.bce_certs) {
+                discard verify_bce_cert_with_cfg(f, f.bce_certs[bi], inst_bb, preds)?
+                n_bce += 1
+                bi += 1
+            }
         }
-        var ei = 0
-        while ei < len(f.esc_certs) {
-            discard verify_escape_cert(f, f.esc_certs[ei])?
-            n_esc += 1
-            ei += 1
+        if len(f.esc_certs) > 0 {
+            let (_, escaped) = build_escape_index(f)
+            var ei = 0
+            while ei < len(f.esc_certs) {
+                discard verify_escape_cert_with_index(f, f.esc_certs[ei], escaped)?
+                n_esc += 1
+                ei += 1
+            }
         }
         match f.defer_cert {
             Some(dc) => {

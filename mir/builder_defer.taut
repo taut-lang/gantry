@@ -309,6 +309,8 @@ impl MirBuilder {
             } else {
                 self.emit_store_w(aslot, av, scalar_mem_width(self.prog, aty))
             }
+            // P0.4: Root pointer-bearing deferred argument slots for the full function lifetime!
+            self.register_gc_root_slot(aslot, aty, false, ScopeId.from(0))
             arg_slots.push(aslot)
             arg_tys.push(aty)
             ai += 1
@@ -327,6 +329,7 @@ impl MirBuilder {
             callee_slot = self.emit_alloca(16, 8)
             self.emit_copy_agg(callee_slot, cv, 16)
             callee_ty = ct
+            self.register_gc_root_slot(callee_slot, ct, false, ScopeId.from(0))
         } else if cn.kind == ExprKind.Selector {
             let (rv, rt) = self.lower_expr(cn.lhs)?
             let rst = self.prog.sem_types[rt.idx()]
@@ -347,6 +350,7 @@ impl MirBuilder {
                 callee_slot = self.emit_alloca(8, 8)
                 self.emit_store_w(callee_slot, addr, 8)
                 callee_ty = self.make_ptr_sem_ty(rt)
+                self.register_gc_root_slot(callee_slot, callee_ty, false, ScopeId.from(0))
             } else {
                 let rsz = type_byte_size(self.prog, rt)
                 callee_slot = self.emit_alloca(rsz, 8)
@@ -356,6 +360,7 @@ impl MirBuilder {
                     self.emit_store_w(callee_slot, rv, scalar_mem_width(self.prog, rt))
                 }
                 callee_ty = rt
+                self.register_gc_root_slot(callee_slot, rt, false, ScopeId.from(0))
             }
         }
         self.open_defers.push(OpenDeferEntry {
@@ -397,6 +402,19 @@ impl MirBuilder {
             let ep = tf.emit(bb, make_inst(MirOp.PtrAddImm, pack, VNONE, 0, (n_args + 1) * 8, ""))
             let cptr = tf.emit(bb, make_inst(MirOp.Load, cp, VNONE, 8, 0, ""))
             let eptr = tf.emit(bb, make_inst(MirOp.Load, ep, VNONE, 8, 0, ""))
+            // P1: Nil guard on loop-deferred function value (recoverable Go runtime panic!)
+            let saved_fn = self.cur_fn
+            let saved_bb = self.cur_bb
+            let saved_gcf = self.gc_frame_slot
+            self.cur_fn = tf
+            self.cur_bb = bb
+            self.gc_frame_slot = VNONE
+            self.emit_nil_panic_guard(cptr, "runtime error: invalid memory address or nil pointer dereference")
+            tf = self.cur_fn
+            bb = self.cur_bb
+            self.cur_fn = saved_fn
+            self.cur_bb = saved_bb
+            self.gc_frame_slot = saved_gcf
             var fa List[MirVReg] = [eptr]
             var fw List[Int] = [8]
             i = 0
@@ -405,7 +423,16 @@ impl MirBuilder {
                 fw.push(8)
                 i += 1
             }
-            var ci = make_inst(MirOp.CallIndirect, cptr, VNONE, 0, 0, "")
+            // Match actual closure return width so indirect-call signature buckets stay accurate!
+            var clos_rw = 0
+            let cty = self.infer_expr_sem_type_no_emit(ce.lhs)
+            if cty.is_valid() && cty.idx() < len(self.prog.sem_types)
+                && len(self.prog.sem_types[cty.idx()].result_tys) > 0 {
+                clos_rw = 8
+            } else if cn.kind == ExprKind.FuncLit && len(cn.results) > 0 {
+                clos_rw = 8
+            }
+            var ci = make_inst(MirOp.CallIndirect, cptr, VNONE, clos_rw, 0, "")
             ci.args = fa
             ci.arg_w = fw
             discard tf.emit(bb, ci)
@@ -494,11 +521,20 @@ impl MirBuilder {
                 ci.arg_w = [8, 8, 8, 8, 8]
                 discard tf.emit(bb, ci)
             } else if cn.text == "close" && len(unpacked) >= 1 {
-                self.mod.ensure_extern(MirExternFn { name = "gantry_rt_chan_close", cc = layout.CallConv.C, param_w = [8], ret_w = 0, ret_twice = false, fixed_param_count = -1 })
-                var ci = make_inst(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_chan_close")
-                ci.args = [unpacked[0]]
-                ci.arg_w = [8]
-                discard tf.emit(bb, ci)
+                // P1: `defer close(nilChan)` MUST panic with "close of nil channel" per Go spec!
+                let saved_fn = self.cur_fn
+                let saved_bb = self.cur_bb
+                let saved_gcf = self.gc_frame_slot
+                self.cur_fn = tf
+                self.cur_bb = bb
+                self.gc_frame_slot = VNONE
+                self.emit_nil_panic_guard(unpacked[0], "close of nil channel")
+                discard self.emit_rt_call("gantry_rt_chan_close", [unpacked[0]], 0)
+                tf = self.cur_fn
+                bb = self.cur_bb
+                self.cur_fn = saved_fn
+                self.cur_bb = saved_bb
+                self.gc_frame_slot = saved_gcf
             } else if cn.text != "close" && cn.text != "recover" {
                 let saved_fn = self.cur_fn
                 let saved_bb = self.cur_bb
@@ -531,18 +567,28 @@ impl MirBuilder {
         let dyn_data = self.emit_load_w(self.emit_ptr_add_imm(rval, 8), 8, 0)
         self.emit_nil_panic_guard(dyn_tag, "runtime error: invalid memory address or nil pointer dereference")
         var found_ret = front.GoTypeId.none()
-        var imi = 0
-        while imi < len(rst.iface_meths) && imi < len(rst.iface_meth_rets) {
-            if rst.iface_meths[imi] == mname {
-                found_ret = rst.iface_meth_rets[imi]
-                break
+        match self.lookup_iface_method_sig(rty, mname) {
+            Some((_, irtys, _)) => {
+                if len(irtys) > 0 {
+                    found_ret = irtys[0]
+                }
             }
-            imi += 1
+            None => {
+                var imi = 0
+                while imi < len(rst.iface_meths) && imi < len(rst.iface_meth_rets) {
+                    if rst.iface_meths[imi] == mname {
+                        found_ret = rst.iface_meth_rets[imi]
+                        break
+                    }
+                    imi += 1
+                }
+            }
         }
-        let mh = iface_method_hash(self.prog, mname, found_ret)
+        let mh = self.iface_method_hash_for_iface(rty, mname)
         self.used_iface_mhashes.insert(mh)
         let st_ptr = self.emit_rt_state_ptr()
         let fn_ptr = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, dyn_tag, self.emit_const(mh.raw())], 8)
+        self.emit_nil_panic_guard(fn_ptr, "runtime error: invalid memory address or nil pointer dereference")
         var cargs List[MirVReg] = [dyn_data]
         var cw List[Int] = [8]
         var i = 0
@@ -938,6 +984,7 @@ impl MirBuilder {
                 return Ok(true)
             }
             if cn.text == "close" && len(eval_args) >= 1 {
+                self.emit_nil_panic_guard(eval_args[0], "close of nil channel")
                 discard self.emit_rt_call("gantry_rt_chan_close", [eval_args[0]], 0)
                 return Ok(true)
             }

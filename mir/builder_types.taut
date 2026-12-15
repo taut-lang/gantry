@@ -52,6 +52,7 @@ pure fn make_generic_struct_sem(
         fields = sfields,
         iface_meths = [],
         iface_meth_rets = [],
+        iface_meth_sigs = [],
         type_arg_tids = [],
         type_layout = slay,
         type_id_tag = tag,
@@ -259,6 +260,7 @@ impl MirBuilder {
                 fields = [],
                 iface_meths = [],
                 iface_meth_rets = [],
+                iface_meth_sigs = [],
                 type_arg_tids = [],
                 type_layout = layout.TypeLayout.empty(),
                 type_id_tag = layout.TypeTag.from(600 + ph_raw),
@@ -595,7 +597,7 @@ impl MirBuilder {
         }
         let e = self.prog.file.exprs[eid.idx()]
         match e.kind {
-            front.ExprKind.Ident => self.locals.has(e.text)
+            front.ExprKind.Ident => self.locals.has(e.text) && !self.local_const_bigs.has(e.text)
             front.ExprKind.Paren | front.ExprKind.Unary => self.expr_refs_any_local_depth(e.lhs, depth + 1)
             front.ExprKind.Binary => self.expr_refs_any_local_depth(e.lhs, depth + 1)
                 || self.expr_refs_any_local_depth(e.rhs, depth + 1)
@@ -613,41 +615,59 @@ impl MirBuilder {
     }
 
     /// Evaluates a local `const` initializer in arbitrary-precision Go constant arithmetic
-    /// (preserving `1 << 129` as exact `float64` `0x4800000000000000` and `1<<64 - 1` as `-1`).
+    /// (preserving `1 << 129`, typed conversions like `uint8(1)`, and chained local big constants).
     pure fn try_lower_local_const_big(
         inout self,
         eid front.ExprId,
         decl_ty front.GoTypeId
-    ) Option[(MirVReg, front.GoTypeId)] {
+    ) Option[(MirVReg, front.GoTypeId, Bool, front.BigNum)] {
         if eid.is_none() || self.expr_refs_any_local_depth(eid, 0) {
             return None
         }
-        if decl_ty.is_valid() && is_complex_type(self.prog, decl_ty) {
+        let eff_decl = if decl_ty.is_valid() {
+            decl_ty
+        } else {
+            front.const_expr_explicit_type(
+                self.prog,
+                eid,
+                self.local_const_bigs,
+                self.local_const_types,
+                0,
+            ).unwrap_or(front.GoTypeId.none())
+        }
+        if eff_decl.is_valid() && is_complex_type(self.prog, eff_decl) {
             return None
         }
         let iota_v = if self.cur_local_iota >= 0 { self.cur_local_iota } else { 0 }
-        let bn = front.eval_const_big_expr(self.prog, eid, iota_v)?
-        if decl_ty.is_valid() && is_float_type(self.prog, decl_ty) {
-            let bits = if self.prog.sem_types[decl_ty.idx()].kind == layout.GoKind.Float32 {
+        let bn = front.eval_const_big_expr_with_locals(
+            self.prog,
+            eid,
+            iota_v,
+            self.local_const_bigs,
+            self.local_const_types,
+        )?
+        let is_untyped = eff_decl.is_none()
+        if eff_decl.is_valid() && is_float_type(self.prog, eff_decl) {
+            let bits = if self.prog.sem_types[eff_decl.idx()].kind == layout.GoKind.Float32 {
                 front.bn_to_f32_bits(bn)
             } else {
                 front.bn_to_f64_bits(bn)
             }
-            return Some((self.emit_const(bits), decl_ty))
+            return Some((self.emit_const(bits), eff_decl, false, bn))
         }
         if !bn.is_float && bn.prec_bits == 0 {
             match front.bn_to_int64_bits(bn) {
                 Some(iv) => {
-                    let eff_ty = if decl_ty.is_valid() { decl_ty } else { front.TY_INT }
-                    return Some((self.emit_const(iv), eff_ty))
+                    let eff_ty = if eff_decl.is_valid() { eff_decl } else { front.TY_INT }
+                    return Some((self.emit_const(iv), eff_ty, is_untyped, bn))
                 }
                 None => {
                     // Untyped integer > 2^64-1 (e.g. `Two129 = 1 << 129` in `math/j0.go`): represent as float64!
-                    return Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64))
+                    return Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64, is_untyped, bn))
                 }
             }
         }
-        Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64))
+        Some((self.emit_const(front.bn_to_f64_bits(bn)), front.TY_FLOAT64, is_untyped, bn))
     }
 
     /// Infers the concrete return `GoTypeId` of a generic function call (e.g. `maps.Keys(m)`,
@@ -747,8 +767,8 @@ impl MirBuilder {
                     && len(mfd.params) + 1 == len(cargs)
                     && len(mfd.results) == res_count
                     && has_ret == want_ret {
-                    let mret_tid = if has_ret { self.resolve_ast_type(mfd.results[0].type_id) } else { front.GoTypeId.none() }
-                    if iface_method_hash(self.prog, m.name, mret_tid) == mh {
+                    let (m_ptys, m_rtys, m_var) = self.resolve_func_decl_sig(mfd)
+                    if iface_method_sig_hash(self.prog, m.name, m_ptys, m_rtys, m_var) == mh {
                         match self.prog.named_types.get(m.recv_name) {
                             Some(tid) if tid.is_valid() && tid.idx() < len(self.prog.sem_types) => {
                                 let st = self.prog.sem_types[tid.idx()]
@@ -866,8 +886,13 @@ impl MirBuilder {
     }
 
     /// Fail-closed check: returns `true` ONLY when passing a slice `a[lo:hi]` as argument
-    /// `arg_idx` of `call_e` cannot possibly retain or escape the backing pointer of `a`.
-    pure fn is_nonesc_slice_call_arg(self, call_e front.ExprNode, arg_idx Int) Bool {
+    /// `arg_idx` of synchronous `call_e` cannot possibly retain or escape the backing pointer of `a`.
+    pure fn is_nonesc_slice_call_arg(
+        self,
+        call_e front.ExprNode,
+        arg_idx Int,
+        fn_local_names collections.Set[Text]
+    ) Bool {
         if call_e.lhs.is_none() || call_e.lhs.idx() >= len(self.prog.file.exprs) {
             return false
         }
@@ -875,29 +900,76 @@ impl MirBuilder {
         if cn.kind != front.ExprKind.Ident {
             return false
         }
+        // Fail closed if callee name is shadowed by a local parameter/variable or package global!
+        if self.locals.has(cn.text) || fn_local_names.contains(cn.text) || self.globals_map.has(cn.text) {
+            return false
+        }
         if cn.text == "string" && arg_idx == 0 { return true }
         if cn.text == "copy" && (arg_idx == 0 || arg_idx == 1) { return true }
         if (cn.text == "len" || cn.text == "cap") && arg_idx == 0 { return true }
-        self.callee_param_only_indexed(cn.text, arg_idx)
+        self.callee_param_only_indexed(cn.text, arg_idx, len(call_e.args))
+    }
+
+    pure fn expr_subtree_refs_ident(
+        exprs List[front.ExprNode],
+        root front.ExprId,
+        target Text
+    ) Bool {
+        if root.is_none() || root.idx() >= len(exprs) { return false }
+        var st List[front.ExprId] = [root]
+        var steps = 0
+        while len(st) > 0 {
+            steps += 1
+            if steps > 256 { return true } // fail closed on deep expressions
+            let id = st[len(st) - 1]
+            discard st.pop()
+            if id.is_none() || id.idx() >= len(exprs) { continue }
+            let n = exprs[id.idx()]
+            if n.kind == front.ExprKind.Ident && n.text == target {
+                return true
+            }
+            if n.lhs.is_valid() { st.push(n.lhs) }
+            if n.rhs.is_valid() { st.push(n.rhs) }
+            if n.extra.is_valid() { st.push(n.extra) }
+            if n.max_expr.is_valid() { st.push(n.max_expr) }
+            var ai = 0
+            while ai < len(n.args) {
+                if n.args[ai].is_valid() { st.push(n.args[ai]) }
+                ai += 1
+            }
+            ai = 0
+            while ai < len(n.kv_keys) {
+                if n.kv_keys[ai].is_valid() { st.push(n.kv_keys[ai]) }
+                ai += 1
+            }
+        }
+        false
     }
 
     /// Fail-closed AST check: proves parameter `arg_idx` of top-level function `fname` is ONLY
-    /// ever read via `len(p)`, `cap(p)`, or indexed via `p[idx]` (never returned, stored,
-    /// sliced, addressed, captured, or forwarded to any call).
-    pure fn callee_param_only_indexed(self, fname Text, arg_idx Int) Bool {
+    /// ever read/written via direct `len(p)`, `cap(p)`, or non-addressed `p[idx]` (NEVER `&p[idx]`,
+    /// never returned, stored, sliced, addressed, captured, or forwarded to any call).
+    pure fn callee_param_only_indexed(self, fname Text, arg_idx Int, call_argc Int) Bool {
         var found = -1
+        var match_count = 0
         var fi = 0
         while fi < len(self.prog.file.func_decls) {
             let fd = self.prog.file.func_decls[fi]
             if fd.name == fname && fd.recv.is_none() && len(fd.type_params) == 0 {
                 found = fi
-                break
+                match_count += 1
             }
             fi += 1
         }
-        if found < 0 { return false }
+        if found < 0 || match_count != 1 { return false }
         let fd = self.prog.file.func_decls[found]
-        if fd.body_stmt.is_none() || arg_idx < 0 || arg_idx >= len(fd.params) {
+        if fd.body_stmt.is_none() || !fd.has_body || arg_idx < 0 || arg_idx >= len(fd.params)
+            || len(fd.params) != call_argc {
+            return false
+        }
+        let ptid = fd.params[arg_idx].type_id
+        if ptid.is_valid() && ptid.idx() < len(self.prog.file.types)
+            && self.prog.file.types[ptid.idx()].kind == front.TypeNodeKind.Ellipsis {
             return false
         }
         let pname = fd.params[arg_idx].name
@@ -961,10 +1033,17 @@ impl MirBuilder {
             if e.kind == front.ExprKind.FuncLit {
                 return false
             }
+            // P0.2: Reject ANY address-taking (`&p[0]`, `&p[i].field`, `&(p[0])`, `&p`) or derived slice!
+            if (e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp)
+                || e.kind == front.ExprKind.Slice {
+                if Self.expr_subtree_refs_ident(exprs, e.lhs, pname) {
+                    return false
+                }
+            }
             if e.kind == front.ExprKind.Ident && e.text == pname {
                 return false
             }
-            // Allow `p[idx]` (push only `idx`, skip `lhs` when `lhs == pname`)
+            // Allow non-addressed `p[idx]` (push only `idx`, skip `lhs` when `lhs == pname`)
             if e.kind == front.ExprKind.Index && e.lhs.is_valid()
                 && exprs[e.lhs.idx()].kind == front.ExprKind.Ident
                 && exprs[e.lhs.idx()].text == pname {
@@ -997,4 +1076,226 @@ impl MirBuilder {
         }
         true
     }
+
+    pub pure fn resolve_func_decl_sig(inout self, fd front.FuncDeclItem) (List[front.GoTypeId], List[front.GoTypeId], Bool) {
+        var ptys List[front.GoTypeId] = []
+        var is_var = false
+        var pi = 0
+        while pi < len(fd.params) {
+            let pid = fd.params[pi].type_id
+            if pid.is_valid() && pid.idx() < len(self.prog.file.types)
+                && self.prog.file.types[pid.idx()].kind == front.TypeNodeKind.Ellipsis {
+                is_var = true
+            }
+            ptys.push(self.resolve_ast_type(pid))
+            pi += 1
+        }
+        var rtys List[front.GoTypeId] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rtys.push(self.resolve_ast_type(fd.results[ri].type_id))
+            ri += 1
+        }
+        (ptys, rtys, is_var)
+    }
+
+    pub pure fn lookup_iface_method_sig(
+        self,
+        iface_ty front.GoTypeId,
+        mname Text
+    ) Option[(List[front.GoTypeId], List[front.GoTypeId], Bool)] {
+        if iface_ty.is_none() || iface_ty.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        let st = self.prog.sem_types[iface_ty.idx()]
+        var imi = 0
+        while imi < len(st.iface_meths) {
+            if st.iface_meths[imi] == mname {
+                if imi < len(st.iface_meth_sigs) {
+                    let stid = st.iface_meth_sigs[imi]
+                    if stid.is_valid() && stid.idx() < len(self.prog.sem_types) {
+                        let fst = self.prog.sem_types[stid.idx()]
+                        return Some((fst.param_tys, fst.result_tys, fst.array_len != 0))
+                    }
+                }
+                break
+            }
+            imi += 1
+        }
+        None
+    }
+
+    pub pure fn iface_method_hash_for_iface(inout self, iface_ty front.GoTypeId, mname Text) layout.MethodHash {
+        match self.lookup_iface_method_sig(iface_ty, mname) {
+            Some((ptys, rtys, is_var)) => return iface_method_sig_hash(self.prog, mname, ptys, rtys, is_var)
+            None => {}
+        }
+        var mi = 0
+        while mi < len(self.prog.methods) {
+            if self.prog.methods[mi].name == mname {
+                let mfd = self.prog.file.func_decls[self.prog.methods[mi].fn_idx.idx()]
+                let (ptys, rtys, is_var) = self.resolve_func_decl_sig(mfd)
+                return iface_method_sig_hash(self.prog, mname, ptys, rtys, is_var)
+            }
+            mi += 1
+        }
+        method_name_hash(mname)
+    }
+}
+
+pure fn is_builtin_prim_name(nm Text) Bool {
+    nm.is_empty() || nm == "bool" || nm == "int" || nm == "int8" || nm == "int16"
+        || nm == "int32" || nm == "int64" || nm == "uint" || nm == "uint8" || nm == "uint16"
+        || nm == "uint32" || nm == "uint64" || nm == "uintptr" || nm == "float32" || nm == "float64"
+        || nm == "complex64" || nm == "complex128" || nm == "string" || nm == "unsafe.Pointer"
+        || nm == "void" || nm == "byte" || nm == "rune"
+}
+
+pub pure fn func_sig_key(
+    prog front.CheckedProgram,
+    ptys List[front.GoTypeId],
+    rtys List[front.GoTypeId],
+    is_var Bool,
+    depth Int
+) Text {
+    var out = "F("
+    var pi = 0
+    while pi < len(ptys) {
+        if pi > 0 { out = f"{out}," }
+        out = f"{out}{go_type_sig_key(prog, ptys[pi], depth)}"
+        pi += 1
+    }
+    if is_var { out = f"{out}..." }
+    out = f"{out})->("
+    var first_r = true
+    var ri = 0
+    while ri < len(rtys) {
+        let rt = rtys[ri]
+        if rt.is_valid() && rt != front.TY_VOID {
+            if !first_r { out = f"{out}," }
+            out = f"{out}{go_type_sig_key(prog, rt, depth)}"
+            first_r = false
+        }
+        ri += 1
+    }
+    f"{out})"
+}
+
+pub pure fn go_type_sig_key(prog front.CheckedProgram, tid front.GoTypeId, depth Int) Text {
+    if tid.is_none() || tid.idx() >= len(prog.sem_types) {
+        return "?"
+    }
+    if depth >= 4 {
+        return "R"
+    }
+    let st = prog.sem_types[tid.idx()]
+    match st.kind {
+        layout.GoKind.Invalid => "v"
+        layout.GoKind.Bool => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "b" }
+        layout.GoKind.Int => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i" }
+        layout.GoKind.Int8 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i8" }
+        layout.GoKind.Int16 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i16" }
+        layout.GoKind.Int32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i32" }
+        layout.GoKind.Int64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "i64" }
+        layout.GoKind.Uint => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u" }
+        layout.GoKind.Uint8 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u8" }
+        layout.GoKind.Uint16 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u16" }
+        layout.GoKind.Uint32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u32" }
+        layout.GoKind.Uint64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "u64" }
+        layout.GoKind.Uintptr => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "up" }
+        layout.GoKind.Float32 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "f32" }
+        layout.GoKind.Float64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "f64" }
+        layout.GoKind.Complex64 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "c64" }
+        layout.GoKind.Complex128 => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "c128" }
+        layout.GoKind.String => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "s" }
+        layout.GoKind.UnsafePointer => if !is_builtin_prim_name(st.name) { f"N({st.name})" } else { "uptr" }
+        layout.GoKind.Pointer => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"*{go_type_sig_key(prog, st.elem_ty, depth + 1)}"
+        }
+        layout.GoKind.Slice => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"[]{go_type_sig_key(prog, st.elem_ty, depth + 1)}"
+        }
+        layout.GoKind.Array => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"[{st.array_len}]{go_type_sig_key(prog, st.elem_ty, depth + 1)}"
+        }
+        layout.GoKind.Map => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"M[{go_type_sig_key(prog, st.key_ty, depth + 1)}]{go_type_sig_key(prog, st.elem_ty, depth + 1)}"
+        }
+        layout.GoKind.Chan => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            f"C({go_type_sig_key(prog, st.elem_ty, depth + 1)})"
+        }
+        layout.GoKind.Func => {
+            if !st.name.is_empty() && !st.name.starts_with("func(") { return f"N({st.name})" }
+            func_sig_key(prog, st.param_tys, st.result_tys, st.array_len != 0, depth + 1)
+        }
+        layout.GoKind.Struct => {
+            if !st.name.is_empty() { return f"N({st.name})" }
+            var out = "S<"
+            var fi = 0
+            while fi < len(st.fields) {
+                let fld = st.fields[fi]
+                out = f"{out}{fld.name}:{go_type_sig_key(prog, fld.type_id, depth + 1)};"
+                fi += 1
+            }
+            f"{out}>"
+        }
+        layout.GoKind.Interface => {
+            if len(st.iface_meths) == 0 {
+                return "any"
+            }
+            var idxs List[Int] = []
+            var ii = 0
+            while ii < len(st.iface_meths) {
+                idxs.push(ii)
+                ii += 1
+            }
+            var a = 0
+            while a < len(idxs) {
+                var b = a + 1
+                while b < len(idxs) {
+                    if st.iface_meths[idxs[b]] < st.iface_meths[idxs[a]] {
+                        let tmp = idxs[a]
+                        idxs[a] = idxs[b]
+                        idxs[b] = tmp
+                    }
+                    b += 1
+                }
+                a += 1
+            }
+            var out = "I<"
+            ii = 0
+            while ii < len(idxs) {
+                let k = idxs[ii]
+                let mn = st.iface_meths[k]
+                let ms = if k < len(st.iface_meth_sigs) && st.iface_meth_sigs[k].is_valid() {
+                    go_type_sig_key(prog, st.iface_meth_sigs[k], depth + 1)
+                } else if k < len(st.iface_meth_rets) && st.iface_meth_rets[k].is_valid()
+                    && st.iface_meth_rets[k] != front.TY_VOID {
+                    f"F()->({go_type_sig_key(prog, st.iface_meth_rets[k], depth + 1)})"
+                } else {
+                    "F()->()"
+                }
+                out = f"{out}{mn}:{ms};"
+                ii += 1
+            }
+            f"{out}>"
+        }
+        _ => "?"
+    }
+}
+
+pub pure fn iface_method_sig_hash(
+    prog front.CheckedProgram,
+    mname Text,
+    ptys List[front.GoTypeId],
+    rtys List[front.GoTypeId],
+    is_var Bool
+) layout.MethodHash {
+    let sk = func_sig_key(prog, ptys, rtys, is_var, 0)
+    method_name_hash(f"{mname}|{sk}")
 }
