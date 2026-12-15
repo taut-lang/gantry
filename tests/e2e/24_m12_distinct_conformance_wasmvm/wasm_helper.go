@@ -2,7 +2,17 @@ package main
 
 import (
 	"m12e2e/internal/binary"
+	v "unsafe"
 )
+
+// Helper exercising per-file builtin `unsafe` alias `v` alongside main.go's alias `u` (Fix #10).
+func helperUnsafePtrSize(x *int64) uintptr {
+	p := v.Pointer(x)
+	if p == nil {
+		return 0
+	}
+	return v.Sizeof(*x)
+}
 
 // File B imports `m12e2e/internal/binary` under the SAME short package name `binary`
 // as File A's stdlib `encoding/binary`, exercising Go Spec per-file import scoping!

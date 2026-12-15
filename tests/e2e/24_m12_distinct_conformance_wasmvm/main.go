@@ -4,14 +4,18 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
+	u "unsafe"
 )
 
 // File A imports stdlib `encoding/binary` while File B (`wasm_helper.go`) imports
@@ -49,6 +53,56 @@ type runnerIface interface {
 	Run() int
 }
 
+// Fix #8: `S { Deep { A }; B }` must pick B.M (depth 1) over Deep.A.M (depth 2),
+// and `Outer { Mid { TagA }; TagA }` must dispatch through Outer.TagA (depth 1), NOT Outer.Mid.TagA (depth 2)!
+type depthA struct{ tag int }
+
+func (a *depthA) M() int    { return 200 }
+func (a *depthA) Tag() int  { return a.tag }
+
+type depthDeep struct{ depthA }
+
+type depthB struct{}
+
+func (b *depthB) M() int { return 100 }
+
+type depthS struct {
+	depthDeep
+	depthB
+}
+
+type depthMid struct{ depthA }
+
+type depthOuter struct {
+	depthMid
+	depthA
+}
+
+type mCaller interface{ M() int }
+type tagCaller interface{ Tag() int }
+
+// Fix #9: Recursive generic array layout (`A[T]` instantiated before `B[T]`)
+type recArr[T any] [1]*recNode[T]
+type recNode[T any] struct {
+	X recArr[T]
+	Y int64
+}
+
+func mustPanic(name string, fn func()) {
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		fn()
+	}()
+	if !panicked {
+		panic("expected panic in " + name)
+	}
+}
+
 func testThreeIndexSlice() {
 	base := []int{10, 20, 30, 40, 50}
 	sub := base[1:3:3]
@@ -71,6 +125,74 @@ func testSingleEvalIndexAssign() {
 	getArr()[1] = 77
 	if calls != 1 || arr[1] != 77 {
 		panic(fmt.Sprintf("index lhs evaluated %d times, val=%d", calls, arr[1]))
+	}
+	// Fix #12: single evaluation on slice/array ++/--/+= AND map ++/+=
+	sl := []int{10, 20, 30}
+	sCalls, iCalls := 0, 0
+	getSl := func() []int {
+		sCalls++
+		return sl
+	}
+	getIdx := func() int {
+		iCalls++
+		return 1
+	}
+	getSl()[getIdx()]++
+	if sCalls != 1 || iCalls != 1 || sl[1] != 21 {
+		panic(fmt.Sprintf("slice++ evals=(%d,%d) val=%d", sCalls, iCalls, sl[1]))
+	}
+	getSl()[getIdx()] += 5
+	if sCalls != 2 || iCalls != 2 || sl[1] != 26 {
+		panic(fmt.Sprintf("slice+= evals=(%d,%d) val=%d", sCalls, iCalls, sl[1]))
+	}
+	mp := map[string]int{"k": 10}
+	mCalls, kCalls := 0, 0
+	getMp := func() map[string]int {
+		mCalls++
+		return mp
+	}
+	getKey := func() string {
+		kCalls++
+		return "k"
+	}
+	getMp()[getKey()]++
+	if mCalls != 1 || kCalls != 1 || mp["k"] != 11 {
+		panic(fmt.Sprintf("map++ evals=(%d,%d) val=%d", mCalls, kCalls, mp["k"]))
+	}
+	getMp()[getKey()] += 7
+	if mCalls != 2 || kCalls != 2 || mp["k"] != 18 {
+		panic(fmt.Sprintf("map+= evals=(%d,%d) val=%d", mCalls, kCalls, mp["k"]))
+	}
+}
+
+func testThreeIndexSliceGcRooting() {
+	forceGC := func() int {
+		for k := 0; k < 200; k++ {
+			junk := make([]byte, 64)
+			junk[0] = byte(k)
+			_ = junk
+		}
+		runtime.GC()
+		for k := 0; k < 200; k++ {
+			junk := make([]byte, 64)
+			junk[0] = 0xAA
+			_ = junk
+		}
+		return 8
+	}
+	mkBuf := func() []byte {
+		b := make([]byte, 8)
+		for i := range b {
+			b[i] = byte(i + 1)
+		}
+		return b
+	}
+	sum := 0
+	for _, v := range mkBuf()[:8:forceGC()] {
+		sum += int(v)
+	}
+	if sum != 36 {
+		panic(fmt.Sprintf("3-index slice GC UAF: sum=%d want 36", sum))
 	}
 }
 
@@ -103,6 +225,15 @@ func testUnsignedConstFoldAndDivMagic() {
 	if (xa*m)>>(32+s) != xa/uint64(d) {
 		panic("uint64(1)<<32 typed constant lost unsignedness")
 	}
+	// Fix #13: parenthesized unsigned constant shifts stay uint64
+	u64Hi := (1 + uint64(0)) << 63
+	if u64Hi>>63 != 1 {
+		panic(fmt.Sprintf("parenthesized uint64 shift lost unsignedness: %d", u64Hi>>63))
+	}
+	u64Hi2 := (uint64(1) + 0) << 63
+	if u64Hi2>>63 != 1 {
+		panic(fmt.Sprintf("parenthesized uint64 shift2 failed: %d", u64Hi2>>63))
+	}
 }
 
 func testReflectAndJsonAndLargeFile() {
@@ -114,7 +245,14 @@ func testReflectAndJsonAndLargeFile() {
 		panic("array %x mismatch: " + gotHex)
 	}
 
-	// 2. reflect.Value.{SetZero, UnsafeAddr, Clear, SetMapIndex}
+	// 2. reflect.Value.{SetZero, UnsafeAddr, Clear, SetMapIndex} + P0 safety checks (#1, #2)
+	mustPanic("SetZero(scalar)", func() {
+		reflect.ValueOf(42).SetZero()
+	})
+	mustPanic("SetZero(struct)", func() {
+		type pair struct{ a, b int }
+		reflect.ValueOf(pair{1, 2}).SetZero()
+	})
 	v := 42
 	rv := reflect.ValueOf(&v).Elem()
 	if rv.UnsafeAddr() == 0 {
@@ -129,6 +267,36 @@ func testReflectAndJsonAndLargeFile() {
 	rm.SetMapIndex(reflect.ValueOf("c"), reflect.ValueOf(3))
 	if mp["c"] != 3 {
 		panic("SetMapIndex insert failed")
+	}
+	// Fix #2a: mismatched value type (int into map[int][32]byte) MUST panic cleanly (no OOB read!)
+	bigMap := map[int][32]byte{}
+	mustPanic("SetMapIndex(type-mismatch)", func() {
+		reflect.ValueOf(bigMap).SetMapIndex(reflect.ValueOf(1), reflect.ValueOf(99))
+	})
+	// Fix #2b: boxing concrete scalar into map[string]any
+	anyMap := map[string]any{}
+	reflect.ValueOf(anyMap).SetMapIndex(reflect.ValueOf("answer"), reflect.ValueOf(42))
+	if got, ok := anyMap["answer"].(int); !ok || got != 42 {
+		panic(fmt.Sprintf("SetMapIndex interface boxing failed: %v (%T)", anyMap["answer"], anyMap["answer"]))
+	}
+	// Fix #2c: composite struct keys & interface keys without 0-len key collision
+	type compKey struct {
+		A int
+		B string
+	}
+	ckMap := map[compKey]int{}
+	rck := reflect.ValueOf(ckMap)
+	rck.SetMapIndex(reflect.ValueOf(compKey{1, "x"}), reflect.ValueOf(101))
+	rck.SetMapIndex(reflect.ValueOf(compKey{2, "y"}), reflect.ValueOf(202))
+	if len(ckMap) != 2 || ckMap[compKey{1, "x"}] != 101 || ckMap[compKey{2, "y"}] != 202 {
+		panic(fmt.Sprintf("SetMapIndex composite key collision: len=%d", len(ckMap)))
+	}
+	ikMap := map[any]int{}
+	rik := reflect.ValueOf(ikMap)
+	rik.SetMapIndex(reflect.ValueOf(10), reflect.ValueOf(1000))
+	rik.SetMapIndex(reflect.ValueOf("ten"), reflect.ValueOf(2000))
+	if len(ikMap) != 2 || ikMap[10] != 1000 || ikMap["ten"] != 2000 {
+		panic(fmt.Sprintf("SetMapIndex interface key collision: len=%d", len(ikMap)))
 	}
 	rm.Clear()
 	if len(mp) != 0 {
@@ -175,17 +343,96 @@ func testReflectAndJsonAndLargeFile() {
 	if err != nil || len(readBack) != len(big) || readBack[99999] != big[99999] {
 		panic(fmt.Sprintf("os.ReadFile >64KiB failed: len=%d", len(readBack)))
 	}
+	// Fix #4: spare capacity b[len:cap] MUST be zero-initialized (no stale heap leakage!)
+	if cap(readBack) > len(readBack) {
+		spare := readBack[len(readBack):cap(readBack)]
+		for i := 0; i < len(spare) && i < 256; i++ {
+			if spare[i] != 0 {
+				panic(fmt.Sprintf("os.ReadFile spare byte[%d]=%d != 0", i, spare[i]))
+			}
+		}
+	}
+	// Fix #5: File.ReadAt MUST NOT clobber sequential Read offset!
 	f, err := os.Open(bigPath)
 	if err != nil {
 		panic(err.Error())
 	}
-	var chunk [4]byte
+	var head1, chunk, head2 [4]byte
+	if n, err := f.Read(head1[:]); err != nil || n != 4 || head1[0] != big[0] || head1[3] != big[3] {
+		panic("File.Read head1 mismatch")
+	}
 	if n, err := f.ReadAt(chunk[:], 70000); err != nil || n != 4 || chunk[0] != big[70000] {
 		panic("File.ReadAt mismatch")
 	}
+	if n, err := f.Read(head2[:]); err != nil || n != 4 || head2[0] != big[4] || head2[3] != big[7] {
+		panic(fmt.Sprintf("File.ReadAt clobbered Read offset: got %v want %v", head2, big[4:8]))
+	}
 	_ = f.Close()
-	if _, err := os.Stat(filepath.Join(dir, "missing.bin")); err == nil || !os.IsNotExist(err) || len(err.Error()) == 0 {
+	// Fix #5: os.IsNotExist / os.IsExist null-safety + real error classification
+	if os.IsNotExist(nil) || os.IsExist(nil) {
+		panic("IsNotExist/IsExist(nil) must be false")
+	}
+	if os.IsNotExist(errors.New("unrelated error")) || os.IsExist(errors.New("unrelated error")) {
+		panic("IsNotExist/IsExist(unrelated) must be false")
+	}
+	if err := os.Mkdir(dir, 0o755); err == nil || !os.IsExist(err) || os.IsNotExist(err) {
+		panic("os.Mkdir(existing) must satisfy os.IsExist(err)")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "missing.bin")); err == nil || !os.IsNotExist(err) || os.IsExist(err) || len(err.Error()) == 0 {
 		panic("missing os.Stat error mismatch")
+	}
+	if fiDir, err := os.Stat(dir); err != nil || !fiDir.IsDir() {
+		panic("os.Stat(dir) IsDir mismatch")
+	}
+	if fiL, err := os.Lstat(bigPath); err != nil || fiL.IsDir() || fiL.Size() != int64(len(big)) {
+		panic("os.Lstat(file) mismatch")
+	}
+}
+
+func testConcurrentRandAndM12R2() {
+	// Fix #6: Concurrent `math/rand` (`runtime.rand` atomic CAS)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			acc := 0
+			for i := 0; i < 64; i++ {
+				acc += rand.Intn(100)
+			}
+			_ = acc
+		}()
+	}
+	wg.Wait()
+
+	// Fix #8: Shallowest-depth promoted method dispatch (`S { Deep { A }; B }` and `Outer { Mid { A }; A }`)
+	s := &depthS{}
+	var mc mCaller = s
+	if s.M() != 100 || mc.M() != 100 {
+		panic(fmt.Sprintf("depth-1 B.M failed to beat depth-2 Deep.A.M: direct=%d iface=%d", s.M(), mc.M()))
+	}
+	out := &depthOuter{
+		depthMid: depthMid{depthA: depthA{tag: 11}},
+		depthA:   depthA{tag: 22},
+	}
+	var tc tagCaller = out
+	if out.Tag() != 22 || tc.Tag() != 22 {
+		panic(fmt.Sprintf("Outer.Tag dispatched through Mid.A instead of Outer.A: direct=%d iface=%d", out.Tag(), tc.Tag()))
+	}
+
+	// Fix #9: Recursive generic array layout (`recArr[int]` instantiated before `recNode[int]`)
+	var root recArr[int]
+	node := recNode[int]{Y: 0x12345678}
+	node.X[0] = &node
+	root[0] = &node
+	if u.Offsetof(node.Y) != 8 || root[0].Y != 0x12345678 || root[0].X[0] != &node {
+		panic(fmt.Sprintf("recursive generic array layout corrupted: off=%d Y=%x", u.Offsetof(node.Y), root[0].Y))
+	}
+
+	// Fix #10: Per-file builtin `unsafe` aliases (`u` in main.go, `v` in wasm_helper.go)
+	val64 := int64(7)
+	if u.Sizeof(val64) != 8 || helperUnsafePtrSize(&val64) != 8 {
+		panic("per-file unsafe aliases failed")
 	}
 }
 
@@ -202,11 +449,13 @@ func testComplexSmithDiv() {
 
 func main() {
 	testThreeIndexSlice()
+	testThreeIndexSliceGcRooting()
 	testSingleEvalIndexAssign()
 	testRangeGcRooting()
 	testUnsignedConstFoldAndDivMagic()
 	testReflectAndJsonAndLargeFile()
 	testComplexSmithDiv()
+	testConcurrentRandAndM12R2()
 
 	// Promoted-method depth-1 priority over depth-2
 	ob := &outerBackend{}
