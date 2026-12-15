@@ -974,6 +974,130 @@ func testM12R3Regressions() {
 	}
 }
 
+// R5 regression types & constants
+type r5RecA struct {
+	*r5RecA
+	*r5RecB
+	Tag int
+}
+type r5RecB struct {
+	*r5RecA
+	*r5RecB
+}
+type r5FnHolder struct {
+	Pad int
+	cb  func(int) int
+}
+type r5PtrEmbFn struct {
+	Head int
+	*r5FnHolder
+}
+type r5RecFnF func(r5RecFnG) int
+type r5RecFnG r5RecFnF
+type r5EmbedSlice []int
+type r5WrapSlice struct {
+	r5EmbedSlice
+}
+type r5EmbedIface interface{ Ping() int }
+type r5PingVal struct{ X int }
+
+func (p r5PingVal) Ping() int { return p.X }
+
+type r5WrapIface struct {
+	r5EmbedIface
+}
+type r5DeferIface interface{ Record() }
+type r5DeferImpl struct {
+	dst *[]int
+	v   int
+}
+
+func (d r5DeferImpl) Record() { *d.dst = append(*d.dst, d.v) }
+
+type r5DeferWrap struct {
+	r5DeferIface
+}
+
+const r5ConstA, r5ConstB = int(1), uint64(1) << 63
+
+func testM12R5Regressions() {
+	// 1. Legal pointer-recursive embed compiles in O(V+E)
+	ra := &r5RecA{Tag: 7}
+	ra.r5RecA = ra
+	if ra.Tag != 7 {
+		panic("r5RecA broken")
+	}
+
+	// 2. Map lookup with string concatenation key + GC pressure
+	mkMapR5 := func() map[string]int { return map[string]int{"alpha": 33} }
+	k1, k2 := "al", "pha"
+	if v, ok := mkMapR5()[k1+k2]; !ok || v != 33 {
+		panic(fmt.Sprintf("map concat lookup failed: v=%d ok=%v", v, ok))
+	}
+
+	// 3. Temporary stack-backed struct containing pointer-bearing array field across GC
+	gotPtr := (struct {
+		Pad int
+		A   [1]*int
+	}{0, [1]*int{freshHeapInt(55)}}).A[forceGCInt(0)]
+	if *gotPtr != 55 {
+		panic(fmt.Sprintf("temp stack struct array field UAF: got=%d", *gotPtr))
+	}
+
+	// 7. reflect RO: EMBED_RO -> STICKY_RO on Index and interface Elem
+	ws := &r5WrapSlice{r5EmbedSlice: r5EmbedSlice{11, 22}}
+	rvWsElem := reflect.ValueOf(ws).Elem().Field(0).Index(0)
+	if rvWsElem.CanSet() {
+		panic("Index of embedded unexported slice must become STICKY_RO (not settable)")
+	}
+	mustPanic("SetZero(embed-ro-slice-elem)", func() {
+		rvWsElem.SetZero()
+	})
+	wi := &r5WrapIface{r5EmbedIface: &r5PingVal{X: 7}}
+	rvWiField := reflect.ValueOf(wi).Elem().Field(0).Elem().Elem().Field(0)
+	if rvWiField.CanSet() {
+		panic("Elem of embedded unexported interface must become STICKY_RO (exported field via ptr not settable)")
+	}
+	mustPanic("SetZero(embed-ro-iface-elem-ptr-field)", func() {
+		rvWiField.SetZero()
+	})
+
+	// 8. Pointer-embedded func field dereferences *r5FnHolder
+	pef := r5PtrEmbFn{Head: 99, r5FnHolder: &r5FnHolder{Pad: 123, cb: func(x int) int { return x + 7 }}}
+	if got := pef.cb(35); got != 42 {
+		panic(fmt.Sprintf("ptr-embedded func field = %d, want 42", got))
+	}
+
+	// 9. Multi-name const per-value type inference (`r5ConstB` is `uint64`)
+	sh := uint(63)
+	if r5ConstA != 1 || r5ConstB>>sh != 1 {
+		panic(fmt.Sprintf("multi-name const failed: A=%d B>>63=%d", r5ConstA, r5ConstB>>sh))
+	}
+
+	// 10. Recursive func placeholder convergence (`type F func(G) int; type G F`)
+	var rf r5RecFnF = func(g r5RecFnG) int {
+		if g == nil {
+			return 19
+		}
+		return g(nil) + 1
+	}
+	var rg r5RecFnG = r5RecFnG(rf)
+	if rf(rg) != 20 {
+		panic("recursive func type broken")
+	}
+
+	// 12. `defer p.M()` snapshots embedded interface at registration time
+	var deferLog []int
+	func() {
+		p := &r5DeferWrap{r5DeferIface: r5DeferImpl{dst: &deferLog, v: 10}}
+		defer p.Record()
+		p.r5DeferIface = r5DeferImpl{dst: &deferLog, v: 99}
+	}()
+	if len(deferLog) != 1 || deferLog[0] != 10 {
+		panic(fmt.Sprintf("defer embedded iface did not snapshot at registration: %v", deferLog))
+	}
+}
+
 func main() {
 	testThreeIndexSlice()
 	testThreeIndexSliceGcRooting()
@@ -984,6 +1108,7 @@ func main() {
 	testComplexSmithDiv()
 	testConcurrentRandAndM12R2()
 	testM12R3Regressions()
+	testM12R5Regressions()
 
 	// Promoted-method depth-1 priority over depth-2
 	ob := &outerBackend{}

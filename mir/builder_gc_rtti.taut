@@ -100,15 +100,59 @@ impl MirBuilder {
     // =========================================================================
     // 2. Per-Function Shadow-Stack Root Frame & Lexical Scope Lifetime Tracking
     // =========================================================================
-    /// Returns true if an index/slice bound expression may call a function, allocate, or receive on a channel.
-    /// Unlike `expr_has_call_or_gc`, integer arithmetic (`i + 1`) and array indexing (`w[i-16]`) return false
-    /// so hot unrolled loops (e.g. `sha256.blockGeneric`) never emit redundant GC root slots.
+    /// Returns true if an expression is provably a numeric (non-string) value so `+` cannot call
+    /// `gantry_rt_gc_str_concat`. Unrecognized expressions return false (fail-safe: may allocate).
+    pure fn expr_is_provably_numeric(self, eid front.ExprId, depth Int) Bool {
+        if depth > 16 || eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return false }
+        let e = self.prog.file.exprs[eid.idx()]
+        match e.kind {
+            ExprKind.IntLit | ExprKind.FloatLit | ExprKind.RuneLit => true
+            ExprKind.Paren => self.expr_is_provably_numeric(e.lhs, depth + 1)
+            ExprKind.Unary if e.op == front.TokKind.Plus || e.op == front.TokKind.Minus
+                || e.op == front.TokKind.Caret => self.expr_is_provably_numeric(e.lhs, depth + 1)
+            ExprKind.Binary if e.op == front.TokKind.Plus =>
+            self.expr_is_provably_numeric(e.lhs, depth + 1) && self.expr_is_provably_numeric(e.rhs, depth + 1)
+            ExprKind.Binary if e.op == front.TokKind.Minus || e.op == front.TokKind.Star
+                || e.op == front.TokKind.Slash || e.op == front.TokKind.Percent
+                || e.op == front.TokKind.Amp || e.op == front.TokKind.Pipe
+                || e.op == front.TokKind.Caret || e.op == front.TokKind.Shl
+                || e.op == front.TokKind.Shr || e.op == front.TokKind.AmpCaret => true
+            ExprKind.Ident => {
+                if self.prog.const_ints.has(e.text) || self.prog.const_floats.has(e.text) {
+                    return true
+                }
+                let tid = match self.locals.get(e.text) {
+                    Some(lv) => lv.sem_ty
+                    None => self.globals_map.get(e.text).unwrap_or(front.GoTypeId.none())
+                }
+                if tid.is_valid() && tid.idx() < len(self.prog.sem_types) {
+                    let k = self.prog.sem_types[tid.idx()].kind
+                    return k == layout.GoKind.Int || k == layout.GoKind.Int8 || k == layout.GoKind.Int16
+                        || k == layout.GoKind.Int32 || k == layout.GoKind.Int64 || k == layout.GoKind.Uint
+                        || k == layout.GoKind.Uint8 || k == layout.GoKind.Uint16 || k == layout.GoKind.Uint32
+                        || k == layout.GoKind.Uint64 || k == layout.GoKind.Uintptr
+                        || k == layout.GoKind.Float32 || k == layout.GoKind.Float64
+                        || k == layout.GoKind.Complex64 || k == layout.GoKind.Complex128
+                }
+                false
+            }
+            _ => false
+        }
+    }
+
+    /// Returns true if an index/slice bound expression may call a function, allocate (incl. string `+`),
+    /// or receive on a channel. Unlike `expr_has_call_or_gc`, provably numeric arithmetic (`i + 1`) and
+    /// array indexing (`w[i-16]`) return false so hot loops (`sha256.blockGeneric`) stay zero-overhead.
     pub pure fn expr_index_may_gc(self, eid front.ExprId) Bool {
         if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return false }
         let e = self.prog.file.exprs[eid.idx()]
         match e.kind {
             ExprKind.Call | ExprKind.CompositeLit | ExprKind.FuncLit => return true
             ExprKind.Unary if e.op == front.TokKind.Amp || e.op == front.TokKind.Arrow => return true
+            ExprKind.Binary if e.op == front.TokKind.Plus
+                && !(self.expr_is_provably_numeric(e.lhs, 0) && self.expr_is_provably_numeric(e.rhs, 0)) => {
+                return true
+            }
             _ => {}
         }
         if self.expr_index_may_gc(e.lhs) || self.expr_index_may_gc(e.rhs)
@@ -813,34 +857,48 @@ impl MirBuilder {
         n_types
     }
 
+    /// BFS collection of promoted embedded-interface methods in O(V+E) time (immune to exponential
+    /// recursion on legal pointer-recursive embeds like `type A struct { *A; *B }; type B struct { *A; *B }`).
     pure fn collect_embedded_iface_meths(
         self,
         struct_ty front.GoTypeId,
-        depth Int,
+        start_depth Int,
         inout out List[(Int, front.GoTypeId, Text)]
     ) {
-        if depth >= 32 || struct_ty.is_none() || struct_ty.idx() >= len(self.prog.sem_types) { return }
-        var st = self.prog.sem_types[struct_ty.idx()]
-        if st.kind == layout.GoKind.Pointer && st.elem_ty.is_valid() && st.elem_ty.idx() < len(self.prog.sem_types) {
-            st = self.prog.sem_types[st.elem_ty.idx()]
-        }
-        if st.kind != layout.GoKind.Struct { return }
-        var fi = 0
-        while fi < len(st.fields) {
-            let fld = st.fields[fi]
-            if fld.embedded && fld.type_id.is_valid() && fld.type_id.idx() < len(self.prog.sem_types) {
-                let fst = self.prog.sem_types[fld.type_id.idx()]
-                if fst.kind == layout.GoKind.Interface {
-                    var imi = 0
-                    while imi < len(fst.iface_meths) {
-                        out.push((depth + 1, fld.type_id, fst.iface_meths[imi]))
-                        imi += 1
-                    }
-                } else {
-                    self.collect_embedded_iface_meths(fld.type_id, depth + 1, out)
-                }
+        if start_depth >= 32 || struct_ty.is_none() || struct_ty.idx() >= len(self.prog.sem_types) { return }
+        var seen = collections.Set[Int].new()
+        var q List[(Int, Int)] = [(struct_ty.idx(), start_depth)]
+        var qi = 0
+        while qi < len(q) {
+            let (raw_idx, d) = q[qi]
+            qi += 1
+            if d >= 32 || raw_idx < 0 || raw_idx >= len(self.prog.sem_types) { continue }
+            var st_idx = raw_idx
+            var st = self.prog.sem_types[st_idx]
+            if st.kind == layout.GoKind.Pointer && st.elem_ty.is_valid()
+                && st.elem_ty.idx() < len(self.prog.sem_types) {
+                st_idx = st.elem_ty.idx()
+                st = self.prog.sem_types[st_idx]
             }
-            fi += 1
+            if st.kind != layout.GoKind.Struct || seen.contains(st_idx) { continue }
+            seen.insert(st_idx)
+            var fi = 0
+            while fi < len(st.fields) {
+                let fld = st.fields[fi]
+                if fld.embedded && fld.type_id.is_valid() && fld.type_id.idx() < len(self.prog.sem_types) {
+                    let fst = self.prog.sem_types[fld.type_id.idx()]
+                    if fst.kind == layout.GoKind.Interface {
+                        var imi = 0
+                        while imi < len(fst.iface_meths) {
+                            out.push((d + 1, fld.type_id, fst.iface_meths[imi]))
+                            imi += 1
+                        }
+                    } else if d + 1 < 32 {
+                        q.push((fld.type_id.idx(), d + 1))
+                    }
+                }
+                fi += 1
+            }
         }
     }
 
