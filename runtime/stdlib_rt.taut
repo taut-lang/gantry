@@ -14,6 +14,7 @@ extern "C" fn fread(ptr MutPtr[UInt8], size USize, nmemb USize, stream MutPtr[UI
 extern "C" fn fwrite(ptr Ptr[UInt8], size USize, nmemb USize, stream MutPtr[UInt8]) USize
 extern "C" fn fclose(stream MutPtr[UInt8]) Int32
 extern "C" fn fflush(stream MutPtr[UInt8]) Int32
+extern "C" fn ferror(stream MutPtr[UInt8]) Int32
 extern "C" fn getenv(name Ptr[UInt8]) Ptr[UInt8]
 extern "C" fn remove(path Ptr[UInt8]) Int32
 @target(os = "macos")
@@ -65,6 +66,88 @@ pub fn rt_os_read(fp Int, dst_ptr Int, max_len Int) Int {
     n as Int
 }
 
+/// Reads an entire file into a dynamically grown, zero-initialized GC byte slice
+/// (`out_slice_hdr = {ptr, len, cap}`), checking EOF before doubling capacity and
+/// propagating `ferror` I/O errors instead of silent EOF.
+/// Returns `0` on success, or non-zero OS error code (`1`=ENOENT, `3`=EACCES, `4`=EIO).
+pub fn rt_os_read_file(state RtStateHandle, path_ptr Int, path_len Int, out_slice_hdr Int) Int {
+    if out_slice_hdr != 0 {
+        rt_write_i64(out_slice_hdr, 0, 0)
+        rt_write_i64(out_slice_hdr, 8, 0)
+        rt_write_i64(out_slice_hdr, 16, 0)
+    }
+    let fp = rt_os_open(path_ptr, path_len)
+    if fp == 0 {
+        return rt_os_last_err_code()
+    }
+    let max_file_bytes = RT_MAX_SINGLE_ALLOC - 64
+    var cap = 8192
+    var total = 0
+    // `alloc_mode = 1` (noscan, zero-initialized) so `b[len:cap]` never exposes stale heap bytes!
+    var buf = rt_gc_alloc_nogc(state, cap, 0, 1)
+    let peek_buf = rt_alloc_zero(8)
+    var io_err = false
+    while true {
+        if total >= cap {
+            // Probe EOF via 1-byte read BEFORE doubling `cap` so an exact 256 MiB file
+            // at EOF never attempts a 512 MiB (+32B header) allocation past `RT_MAX_SINGLE_ALLOC`!
+            let got1 = rt_os_read(fp, peek_buf, 1)
+            if got1 <= 0 {
+                if unsafe { ferror(fp as MutPtr[UInt8]) } != 0i32 {
+                    io_err = true
+                }
+                break
+            }
+            if total >= max_file_bytes {
+                io_err = true
+                break
+            }
+            let dbl = cap.wrapping_mul(2)
+            let ncap = if dbl > cap && dbl <= max_file_bytes { dbl } else { max_file_bytes }
+            if ncap <= cap {
+                io_err = true
+                break
+            }
+            let nbuf = rt_gc_alloc_nogc(state, ncap, 0, 1)
+            if total > 0 {
+                discard rt_copy_bytes(nbuf, buf, total)
+            }
+            rt_write_u8(nbuf, total, rt_read_u8(peek_buf, 0))
+            buf = nbuf
+            cap = ncap
+            total = total.wrapping_add(1)
+            continue
+        }
+        let avail = cap.wrapping_sub(total)
+        let got = rt_os_read(fp, buf.wrapping_add(total), avail)
+        if got <= 0 {
+            if unsafe { ferror(fp as MutPtr[UInt8]) } != 0i32 {
+                io_err = true
+            }
+            break
+        }
+        total = total.wrapping_add(got)
+        if got < avail {
+            if unsafe { ferror(fp as MutPtr[UInt8]) } != 0i32 {
+                io_err = true
+            }
+            break
+        }
+    }
+    rt_free_raw(peek_buf)
+    discard rt_os_close(fp)
+    // Populate `out_slice_hdr` even on I/O error so callers observe partial bytes read (Go `os.ReadFile` parity).
+    if out_slice_hdr != 0 {
+        rt_write_i64(out_slice_hdr, 0, buf)
+        rt_write_i64(out_slice_hdr, 8, total)
+        rt_write_i64(out_slice_hdr, 16, cap)
+    }
+    if io_err {
+        return 4
+    }
+    0
+}
+
 pub fn rt_os_close(fp Int) Int {
     if fp == 0 || fp == -1 || fp == -2 || fp == -3 {
         return 0
@@ -98,7 +181,7 @@ fn rt_read_i32_le(addr Int, off Int) Int32 {
     let b1 = rt_read_u8(addr, off.wrapping_add(1)) & 255
     let b2 = rt_read_u8(addr, off.wrapping_add(2)) & 255
     let b3 = rt_read_u8(addr, off.wrapping_add(3)) & 255
-    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as Int32
+    wrapping { (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as Int32 }
 }
 
 @target(os = "macos")
@@ -239,7 +322,7 @@ pub fn rt_os_create_temp(dir_ptr Int, dir_len Int, out_hdr Int) Int {
     let pfx = b"gf_"
     discard rt_copy_bytes(wrapping { buf + pos }, pfx.as_ptr() as Int, pfx.len())
     pos = wrapping { pos + pfx.len() }
-    var x = (ns_base ^ (buf & 0xFFFFF)) as UInt64
+    var x = wrapping { (ns_base ^ (buf & 0xFFFFF)) as UInt64 }
     var digs = 0
     if x == 0u64 {
         rt_write_u8(tmpd, 0, 48)
@@ -304,14 +387,15 @@ fn rt_os_rmdir_cstr(cpath Int) Int {
 
 pub fn rt_os_mkdir(path_ptr Int, path_len Int) Int {
     if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return -1
+        return 1
     }
     let cpath = rt_alloc_uninit(path_len + 1)
     discard rt_copy_bytes(cpath, path_ptr, path_len)
     rt_write_u8(cpath, path_len, 0)
     let rc = rt_os_mkdir_cstr(cpath)
+    let code = if rc == 0 { 0 } else { rt_os_last_err_code() }
     rt_free_raw(cpath)
-    if rc == 0 { 0 } else { -1 }
+    code
 }
 
 pub fn rt_os_remove(path_ptr Int, path_len Int) Int {
@@ -705,10 +789,10 @@ fn fmt_push_dec_i64(inout buf Int, inout blen Int, inout cap Int, val Int, is_un
     let tmp = rt_alloc_uninit(32)
     var n = 0
     var neg = false
-    var u UInt64 = val as UInt64
+    var u UInt64 = wrapping { val as UInt64 }
     if !is_unsigned && val < 0 {
         neg = true
-        u = (0.wrapping_sub(val)) as UInt64
+        u = 0u64.wrapping_sub(u)
     }
     if u == 0u64 {
         rt_write_u8(tmp, 0, 48)
@@ -744,7 +828,7 @@ fn fmt_push_dec_i64(inout buf Int, inout blen Int, inout cap Int, val Int, is_un
 
 fn fmt_push_hex(inout buf Int, inout blen Int, inout cap Int, val Int, upper Bool, width Int, zero_pad Bool) {
     let tmp = rt_alloc_uninit(24)
-    var u UInt64 = val as UInt64
+    var u UInt64 = wrapping { val as UInt64 }
     var n = 0
     let a_base = if upper { 65 } else { 97 }
     if u == 0u64 {
@@ -774,7 +858,7 @@ fn fmt_push_hex(inout buf Int, inout blen Int, inout cap Int, val Int, upper Boo
 }
 
 fn fmt_push_f64(inout buf Int, inout blen Int, inout cap Int, bits Int) {
-    let u = bits as UInt64
+    let u = wrapping { bits as UInt64 }
     let sign = (u >> 63u64) & 1u64
     let exp = ((u >> 52u64) & 0x7FFu64) as Int
     let frac = u & 0x000FFFFFFFFFFFFFu64

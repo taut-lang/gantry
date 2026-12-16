@@ -598,8 +598,10 @@ pub fn load_and_check_test_suite(
     let go_minor = detect_goroot_go_minor(stdlib_src_dir)
     let bctx = toolchain.BuildContext.new(target.goos, target.goarch, go_minor, false)
 
-    // 1. Parse and merge all root Go files in this test suite
-    var cur_pkg = GoFile.new(plan.label)
+    // 1. Parse each root Go file separately (preserving Go-spec file-scoped import aliases!)
+    var pkg_files List[GoFile] = []
+    var test_names List[Text] = []
+    var has_test_main = false
     var fi = 0
     while fi < len(plan.go_files) {
         let fpath = plan.go_files[fi]
@@ -607,48 +609,27 @@ pub fn load_and_check_test_suite(
             Ok(s) => s
             Err(e) => { return Err(f"cannot read `{fpath}`: {e.message()}") }
         }
-        let gf = parse_go_source(fpath, src)?
-        if fi == 0 {
-            cur_pkg = gf
-        } else {
-            merge_go_file_into(cur_pkg, gf)
+        var gf = parse_go_source(fpath, src)?
+        var fdi = 0
+        while fdi < len(gf.func_decls) {
+            var fd = gf.func_decls[fdi]
+            if fd.recv.is_none() {
+                if fd.name == "main" {
+                    fd.name = "__gantry_orig_main"
+                    gf.func_decls[fdi] = fd
+                } else if fd.name == "TestMain" && len(fd.params) == 1 {
+                    has_test_main = true
+                } else if is_go_test_func_name(fd.name) && len(fd.params) == 1 && len(fd.results) == 0 {
+                    test_names.push(fd.name)
+                }
+            }
+            fdi += 1
         }
+        pkg_files.push(gf)
         fi += 1
     }
-    var ai = 0
-    while ai < len(plan.asm_files) {
-        let apath = plan.asm_files[ai]
-        let asrc = fs.read(apath).unwrap_or("")
-        cur_pkg.asm_files.push(AsmSourceFile {
-                filename = apath,
-                go_prefix = "",
-                p9_prefix = "p9_main",
-                source = asrc,
-        })
-        ai += 1
-    }
 
-    // 2. Discover `TestXxx(t *testing.T)` and optional `TestMain(m *testing.M)`;
-    //    rename any pre-existing `func main()` so synthesized test runner owns `main`.
-    var test_names List[Text] = []
-    var has_test_main = false
-    var fdi = 0
-    while fdi < len(cur_pkg.func_decls) {
-        var fd = cur_pkg.func_decls[fdi]
-        if fd.recv.is_none() {
-            if fd.name == "main" {
-                fd.name = "__gantry_orig_main"
-                cur_pkg.func_decls[fdi] = fd
-            } else if fd.name == "TestMain" && len(fd.params) == 1 {
-                has_test_main = true
-            } else if is_go_test_func_name(fd.name) && len(fd.params) == 1 && len(fd.results) == 0 {
-                test_names.push(fd.name)
-            }
-        }
-        fdi += 1
-    }
-
-    // 3. Synthesize Go test runner `main()` using our pure-Go `testing` package
+    // 2. Synthesize Go test runner `main()` using our pure-Go `testing` package
     let mtb = text.TextBuilder.new()
     mtb.push("package ")
     mtb.push(plan.pkg_name)
@@ -672,9 +653,10 @@ pub fn load_and_check_test_suite(
     }
     mtb.push("}\n")
     let main_gf = parse_go_source(f"{plan.dir}/__gantry_testmain.go", mtb.finish())?
-    merge_go_file_into(cur_pkg, main_gf)
+    pkg_files.push(main_gf)
 
-    // 4. Resolve all imports (including virtual `"testing"`, local module packages, and GOROOT stdlib!)
+    // 3. Resolve imports per file (so e.g. `decode_test.go` importing `encoding/binary` and
+    //    `fragment_test.go` importing `mod/internal/binary` keep independent alias maps!)
     var visiting = collections.Set[Text].new()
     var visited = collections.Set[Text].new()
     let root_key = f"__test_root__:{plan.label}"
@@ -689,136 +671,60 @@ pub fn load_and_check_test_suite(
     var total_files = 0
     var total_pkgs = 0
 
-    var imported_prefixes = collections.Map[Text, Text].new()
-    var dot_prefixes List[Text] = []
-    var ii = 0
-    while ii < len(cur_pkg.imports) {
-        let imp = cur_pkg.imports[ii]
-        if imp.path == "testing" {
-            let vkey = "__gantry_virtual_testing__"
-            let dep_dag_id = register_dag_node(vkey, dag_nodes, dag_idx)
-            dag_from.push(my_dag_id)
-            dag_to.push(dep_dag_id)
-            let sub_pfx = canonical_pkg_prefix("testing")
-            if imp.alias == "." {
-                dot_prefixes.push(sub_pfx)
-            } else if imp.alias != "_" {
-                imported_prefixes.set(imp.alias, sub_pfx)
-            }
-            if !visited.contains(vkey) {
-                visited.insert(vkey)
-                load_virtual_testing_package(init_seq, combined, total_files, total_pkgs)?
-            }
-            ii += 1
-            continue
+    let (own_types, own_vals_fns) = collect_own_pkg_decls_files(pkg_files)
+    var cur_pkg = GoFile.new(plan.label)
+    fi = 0
+    while fi < len(pkg_files) {
+        var gf = pkg_files[fi]
+        let (imported_prefixes, dot_prefixes) = resolve_file_imports(
+            gf.imports,
+            my_dag_id,
+            mod_root,
+            mod_path,
+            mod_replaces,
+            stdlib_src_dir,
+            bctx,
+            visiting,
+            visited,
+            dag_nodes,
+            dag_idx,
+            dag_from,
+            dag_to,
+            init_seq,
+            combined,
+            total_files,
+            total_pkgs,
+        )?
+        let (dot_type_map, dot_val_map) = collect_dot_imports(dot_prefixes, combined)
+        rewrite_file_symbols(
+            gf,
+            "",
+            own_types,
+            own_vals_fns,
+            imported_prefixes,
+            dot_type_map,
+            dot_val_map,
+            init_seq
+        )
+        if fi == 0 {
+            cur_pkg = gf
+        } else {
+            merge_go_file_into(cur_pkg, gf)
         }
-        if is_virtual_json_pkg(imp.path) {
-            let vkey = f"__gantry_virtual_{imp.path}__"
-            let dep_dag_id = register_dag_node(vkey, dag_nodes, dag_idx)
-            dag_from.push(my_dag_id)
-            dag_to.push(dep_dag_id)
-            let sub_pfx = canonical_pkg_prefix(imp.path)
-            if imp.alias == "." {
-                dot_prefixes.push(sub_pfx)
-            } else if imp.alias != "_" {
-                imported_prefixes.set(imp.alias, sub_pfx)
-            }
-            load_virtual_json_package(
-                imp.path,
-                stdlib_src_dir,
-                mod_root,
-                mod_path,
-                bctx,
-                visiting,
-                visited,
-                dag_nodes,
-                dag_idx,
-                dag_from,
-                dag_to,
-                init_seq,
-                combined,
-                total_files,
-                total_pkgs,
-            )?
-            ii += 1
-            continue
-        }
-        var sub_dir = ""
-        var sub_is_stdlib = false
-        if !is_gantry_builtin_pkg(imp.path) {
-            let rep_dir = resolve_replace_dir(imp.path, mod_root, mod_replaces)
-            if !rep_dir.is_empty() {
-                sub_dir = rep_dir
-            } else if !mod_path.is_empty() && imp.path.starts_with(f"{mod_path}/") {
-                let mod_pfx = f"{mod_path}/"
-                let rel = imp.path[mod_pfx.len()..]
-                let cand = f"{mod_root}/{rel}"
-                if fs.is_dir(cand) {
-                    sub_dir = cand
-                }
-            } else if !stdlib_src_dir.is_empty() && is_stdlib_import_path(imp.path) {
-                let cand = f"{stdlib_src_dir}/{imp.path}"
-                if fs.is_dir(cand) {
-                    sub_dir = cand
-                    sub_is_stdlib = true
-                }
-            }
-        }
-        if !sub_dir.is_empty() {
-            let dep_dag_id = register_dag_node(sub_dir, dag_nodes, dag_idx)
-            dag_from.push(my_dag_id)
-            dag_to.push(dep_dag_id)
-            if visiting.contains(sub_dir) {
-                return Err(f"E_IMPORT_CYCLE: circular package import involving `{imp.path}` (`{sub_dir}`)")
-            }
-            let sub_pfx = canonical_pkg_prefix(imp.path)
-            if imp.alias == "." {
-                dot_prefixes.push(sub_pfx)
-            } else if imp.alias != "_" {
-                imported_prefixes.set(imp.alias, sub_pfx)
-            }
-            if !visited.contains(sub_dir) {
-                visiting.insert(sub_dir)
-                load_package_recursive(
-                    sub_dir,
-                    false,
-                    sub_is_stdlib,
-                    sub_pfx,
-                    mod_root,
-                    mod_path,
-                    mod_replaces,
-                    stdlib_src_dir,
-                    bctx,
-                    visiting,
-                    visited,
-                    dag_nodes,
-                    dag_idx,
-                    dag_from,
-                    dag_to,
-                    init_seq,
-                    combined,
-                    total_files,
-                    total_pkgs,
-                )?
-                visiting.remove(sub_dir)
-                visited.insert(sub_dir)
-            }
-        }
-        ii += 1
+        fi += 1
     }
-
-    let (dot_type_map, dot_val_map) = collect_dot_imports(dot_prefixes, combined)
-    let (own_types, own_vals_fns) = collect_own_pkg_decls(cur_pkg)
-    rewrite_file_symbols(
-        cur_pkg,
-        "",
-        own_types,
-        own_vals_fns,
-        imported_prefixes,
-        dot_type_map,
-        dot_val_map,
-        init_seq
-    )
+    var ai = 0
+    while ai < len(plan.asm_files) {
+        let apath = plan.asm_files[ai]
+        let asrc = fs.read(apath).unwrap_or("")
+        cur_pkg.asm_files.push(AsmSourceFile {
+                filename = apath,
+                go_prefix = "",
+                p9_prefix = "p9_main",
+                source = asrc,
+        })
+        ai += 1
+    }
     sort_pkg_val_decls_by_dep(cur_pkg)
     merge_go_file_into(combined, cur_pkg)
     total_files += len(plan.go_files)
