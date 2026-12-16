@@ -24,7 +24,7 @@ Gantry compiles standard Go 1.24–1.28 packages directly into compact **36–24
 | **Runtime Implementation** | **100% Pure Taut** (`0 .c` files, Tricolor GC + Goroutines/Chan/Select + Reflect/JSON) | Go + Plan 9 asm | Go + C | Go + C overlays | Go + C |
 | **Native Binary Size (Core / JSON)** | **36–246 KB** (signed Mach-O / ELF / PE) | 1,789–3,695 KB raw / 1,167–2,436 KB `-s -w` | ~229–1,590 KB | 51–2,947 KB | ~96–433 KB |
 | **C / `stdcall` Interop** | Zero-cgo `gantry.CFunc[F]` / `StdcallFunc[F]` (**5.71× faster** runtime, **7.9× faster** build than cgo, `go vet` clean) | `cgo` | C FFI | `//llgo:link` + `cdecl` | `cgo` |
-| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (`--strict-overflow`), **22/22** `@verify.model_check`, per-compile cert auditor, **60/60 SHA-256 + 32/32 `@verify.pin` source pins**, **direct-production Lean 4 export (89 theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
+| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (unified D-08 checked arithmetic), **22/22** `@verify.model_check`, per-compile cert auditor, **60/60 SHA-256 + 32/32 `@verify.pin` source pins**, **direct-production Lean 4 export (89 theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
 
 ---
 
@@ -145,7 +145,7 @@ Gantry covers the complete 20-item formal verification taxonomy pioneered by `Ga
 
 | Tier | Engine | Scope & Verified Coverage |
 |---|---|---|
-| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`--strict-overflow`, `@verify.checkfree`, `@mem.no_cow`) | **`kernels`** (`--strict-overflow`): **39** zero-dep production kernels directly imported across `layout/`, `runtime/`, `mir/`, `tools/` · **`cmd/gantry`** (incl. `p9ir @ a184b67`): **7,205+ proofs** · **`layout`** (`--strict-overflow`): `TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI · **`runtime`** (`--strict-overflow`): **643 proofs (`247 .nsw / 0 .ovf` ops across all 4 OS/arch targets)** covering Phase-2 stackless coroutines & M:N deque, 3-state atomic mutexes, 64 KiB TLAB Tricolor GC, Poisson heap profiler, two-pass finalizers, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers, RTTI equality |
+| **Tier 1 · Static Contracts** | Taut L0Fast + L1-Z3 (`@verify.checkfree`, `@mem.no_cow`) | **`kernels`** (unified D-08 checked arithmetic): **39** zero-dep production kernels directly imported across `layout/`, `runtime/`, `mir/`, `tools/` · **`cmd/gantry`** (incl. `p9ir @ a184b67`): **7,205+ proofs** · **`layout`** (unified D-08 checked arithmetic): `TypeLayout` alignment, `CFunc` 1-word `PtrBytes=0`, multi-arch C-ABI · **`runtime`** (unified D-08 checked arithmetic): **643 proofs (`247 .nsw / 0 .ovf` ops across all 4 OS/arch targets)** covering Phase-2 stackless coroutines & M:N deque, 3-state atomic mutexes, 64 KiB TLAB Tricolor GC, Poisson heap profiler, two-pass finalizers, `SliceGrow`, SwissTable SWAR `MapMatch`, RFC 3629 UTF-8, `pack_bits` headers, RTTI equality |
 | **Tier 2 · Model Checking & Per-Compile Certs** | Taut `@verify.model_check` (Shared-MIR BFS + Source-DPOR) + `mir/cert.taut` | **22/22 protocol checks PASS** (`ChanRingState`, `ChanWakeState`, `RunqState`, `GcStwState`, `ChanWgState`, `TricolorGcState`, `MtCoroLockState`, `GcMultiAllocState`, `JmpShadowUnwindState` [`DEF-62`], and `Mutex3State` [`deadlock_free = true`] — 10 exhaustive safety proofs + 12 fault negative controls) + independent fail-closed per-compile verifier auditing every BCE, Escape, and OpenDefer LIFO certificate |
 | **Tier 3 · Direct-Production Lean 4 Kernel & Source Pins** | Lean 4 (`tools/verify_lean4/main.taut`) + SHA-256 & Native Pins (`tools/check_pins`, `taut verify-proofs --pins`) | **47/47** `--export-lean4` certificates exported **directly from production `kernels/kernels.taut`** proved unsat + **42/42** metatheory theorems in [`proofs/lean4/GantryMetatheory.lean`](proofs/lean4/GantryMetatheory.lean) = **89 Lean 4 theorems · 0 `sorry`** + **60/60 Marmot-style canonical SHA-256 source token-hash pins** (`--self-test` verified in [`verify/pins.txt`](verify/pins.txt)) + **32/32 native Taut `@verify.pin` proofs** ([`verify/taut_pins.txt`](verify/taut_pins.txt)) |
 
@@ -249,9 +249,9 @@ taut build cmd/gantry/main.taut --backend kova --opt O2 -o gantry
 # Formatting check
 taut fmt --check kernels toolchain layout runtime front mir backend cmd proofs tests tools
 
-# Tier 1: Static L0Fast + L1-Z3 + --strict-overflow proofs
-taut check kernels --strict-overflow && taut check toolchain
-taut check layout --strict-overflow && taut check runtime --strict-overflow
+# Tier 1: Static L0Fast + L1-Z3 + proofs
+taut check kernels && taut check toolchain
+taut check layout && taut check runtime
 taut check front && taut check mir && taut check backend/kova && taut check cmd/gantry
 
 # Tier 2: Exhaustive concurrency & GC model checking (22/22 = 10 protocols + 12 fault controls)

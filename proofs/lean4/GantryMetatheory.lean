@@ -1062,7 +1062,7 @@ def coroEffectJoin (a b : Nat) : Nat :=
   if a ≥ b then a else b
 
 theorem coro_effect_lattice_laws (a b c : Nat)
-    (ha : a ≤ 2) (hb : b ≤ 2) (hc : c ≤ 2) :
+    (ha : a ≤ 2) (_hb : b ≤ 2) (_hc : c ≤ 2) :
     coroEffectJoin a a = a ∧
     coroEffectJoin a b = coroEffectJoin b a ∧
     coroEffectJoin (coroEffectJoin a b) c = coroEffectJoin a (coroEffectJoin b c) ∧
@@ -1084,7 +1084,7 @@ def coroPtrPrefixAdvance (cursor sz : Nat) : Nat :=
   if rem = 0 then nxt else nxt + (8 - rem)
 
 theorem coro_ptr_prefix_advance_aligned_and_disjoint
-    (cursor sz sz2 : Nat) (hsz : 1 ≤ sz) (hsz2 : 1 ≤ sz2) :
+    (cursor sz sz2 : Nat) (_hsz : 1 ≤ sz) (hsz2 : 1 ≤ sz2) :
     let nxt := coroPtrPrefixAdvance cursor sz
     nxt % 8 = 0 ∧
     cursor + sz ≤ nxt ∧
@@ -1098,7 +1098,7 @@ theorem coro_ptr_prefix_advance_aligned_and_disjoint
     when two spilled locals have disjoint live-state bitmasks (`mA &&& mB = 0`),
     no single resume state `s` can have BOTH bit `s` in `mA` and bit `s` in `mB`,
     so sharing one frame slot between them never aliases live values. -/
-theorem coro_disjoint_state_union_sound (mA mB : BitVec 64) (s : Nat) (hs : s < 64)
+theorem coro_disjoint_state_union_sound (mA mB : BitVec 64) (s : Nat) (_hs : s < 64)
     (hdisj : (mA &&& mB) = 0#64) :
     ¬(mA.getLsbD s = true ∧ mB.getLsbD s = true) := by
   intro ⟨ha, hb⟩
@@ -1133,7 +1133,7 @@ theorem coro_frame_fusion_aligned_fits
     pushing when `tail - head < cap` increments occupancy by 1 within `[1, cap]`,
     and popping when `head < tail` decrements occupancy by 1 within `[0, cap - 1]`. -/
 theorem coro_deque_push_pop_bounded (head tail cap : Nat)
-    (hcap : 1 ≤ cap) (hle : head ≤ tail) (hlt : tail - head < cap) :
+    (_hcap : 1 ≤ cap) (hle : head ≤ tail) (hlt : tail - head < cap) :
     let tail' := tail + 1
     head ≤ tail' ∧ tail' - head ≤ cap ∧ tail' - head = (tail - head) + 1 ∧
     (head + 1 ≤ tail' ∧ tail' - (head + 1) = tail - head) := by

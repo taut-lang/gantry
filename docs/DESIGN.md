@@ -123,7 +123,7 @@ Gantry leverages Taut's compile-time metaprogramming primitives extensively to e
 
 Gantry systematically covers the 20-item formal verification taxonomy established by `Gaurav-Gosain/marmot`, replacing ad-hoc simulation scripts with compiler-checked proofs across three complementary tiers:
 
-| # | Verification Target (Marmot Taxonomy) | Tier 1: Taut L0Fast / L1-Z3 (`--strict-overflow`) | Tier 2: `@verify.model_check` / Per-Compile Cert | Tier 3: Lean 4 (`0 sorry`) |
+| # | Verification Target (Marmot Taxonomy) | Tier 1: Taut L0Fast / L1-Z3 (unified D-08 checked arithmetic) | Tier 2: `@verify.model_check` / Per-Compile Cert | Tier 3: Lean 4 (`0 sorry`) |
 |---|---|---|---|---|
 | 1 | `SliceGrow` (`nextslicecap_ge`) | `runtime/slice_grow.taut` (`@verify.checkfree`) | — | `gantry_lean_core` + `GantryMetatheory.slice_nextslicecap_ge` |
 | 2 | `SliceGrow` (`grow_fits` & alloc bytes) | `runtime/slice_grow.taut` (`slice_alloc_bytes`, `grow_target_cap`) | — | `GantryMetatheory.slice_grow_fits` |

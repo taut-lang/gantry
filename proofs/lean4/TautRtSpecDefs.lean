@@ -424,7 +424,7 @@ def pack_gc_header (color : Int) (noscan : Int) (size_class : Int) (obj_size : I
 theorem taut_obl_pack_gc_header_ensures_0 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand result 3) = color)) := by
   dsimp only [pack_gc_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 10 2 (by omega) (by omega), taut_bv_disjoint_hi0 _ 3 2 (by omega) (by omega), taut_bv_disjoint_hi0 _ 2 2 (by omega) (by omega), taut_bv_extract_self0 color 2 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -432,7 +432,7 @@ theorem taut_obl_pack_gc_header_ensures_0 (color : Int) (noscan : Int) (size_cla
 theorem taut_obl_pack_gc_header_ensures_1 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 2) 1) = noscan)) := by
   dsimp only [pack_gc_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 10 2 1 (by omega) (by omega), taut_bv_disjoint_hi _ 3 2 1 (by omega) (by omega), taut_bv_extract_masked_self noscan 2 1 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 2 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -440,7 +440,7 @@ theorem taut_obl_pack_gc_header_ensures_1 (color : Int) (noscan : Int) (size_cla
 theorem taut_obl_pack_gc_header_ensures_2 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 3) 127) = size_class)) := by
   dsimp only [pack_gc_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 10 3 7 (by omega) (by omega), taut_bv_extract_masked_self size_class 3 7 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 2 3 7 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 3 7 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -448,7 +448,7 @@ theorem taut_obl_pack_gc_header_ensures_2 (color : Int) (noscan : Int) (size_cla
 theorem taut_obl_pack_gc_header_ensures_3 (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 3))) (h_ref_noscan : ((0 ≤ noscan) ∧ (noscan ≤ 1))) (h_ref_size_class : ((0 ≤ size_class) ∧ (size_class ≤ 127))) (h_ref_obj_size : ((0 ≤ obj_size) ∧ (obj_size ≤ 4194303))) : (let result := (pack_gc_header color noscan size_class obj_size); ((tautBand (tautShr result 10) 4194303) = obj_size)) := by
   dsimp only [pack_gc_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((2 : Int)).toNat = 2 from rfl, show ((3 : Int)).toNat = 3 from rfl, show ((10 : Int)).toNat = 10 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (3 : Int) = ((2^2 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, show (4194303 : Int) = ((2^22 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self obj_size 10 22 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 3 10 22 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 2 10 22 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 2 10 22 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 

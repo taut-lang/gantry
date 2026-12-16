@@ -423,7 +423,7 @@ def pack_rtti_header (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : I
 theorem taut_obl_pack_rtti_header_ensures_0 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand result 63) = kind)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 20 6 (by omega) (by omega), taut_bv_disjoint_hi0 _ 19 6 (by omega) (by omega), taut_bv_disjoint_hi0 _ 18 6 (by omega) (by omega), taut_bv_disjoint_hi0 _ 14 6 (by omega) (by omega), taut_bv_disjoint_hi0 _ 6 6 (by omega) (by omega), taut_bv_extract_self0 kind 6 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -431,7 +431,7 @@ theorem taut_obl_pack_rtti_header_ensures_0 (kind : Int) (tflag : Int) (align_lo
 theorem taut_obl_pack_rtti_header_ensures_1 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand (tautShr result 6) 255) = tflag)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 6 8 (by omega) (by omega), taut_bv_disjoint_hi _ 19 6 8 (by omega) (by omega), taut_bv_disjoint_hi _ 18 6 8 (by omega) (by omega), taut_bv_disjoint_hi _ 14 6 8 (by omega) (by omega), taut_bv_extract_masked_self tflag 6 8 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 6 8 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -439,7 +439,7 @@ theorem taut_obl_pack_rtti_header_ensures_1 (kind : Int) (tflag : Int) (align_lo
 theorem taut_obl_pack_rtti_header_ensures_2 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand (tautShr result 14) 15) = align_log2)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 14 4 (by omega) (by omega), taut_bv_disjoint_hi _ 19 14 4 (by omega) (by omega), taut_bv_disjoint_hi _ 18 14 4 (by omega) (by omega), taut_bv_extract_masked_self align_log2 14 4 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 6 14 4 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 14 4 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -447,7 +447,7 @@ theorem taut_obl_pack_rtti_header_ensures_2 (kind : Int) (tflag : Int) (align_lo
 theorem taut_obl_pack_rtti_header_ensures_3 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand (tautShr result 18) 1) = has_ptrs)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 18 1 (by omega) (by omega), taut_bv_disjoint_hi _ 19 18 1 (by omega) (by omega), taut_bv_extract_masked_self has_ptrs 18 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 18 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 6 18 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 18 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -455,7 +455,7 @@ theorem taut_obl_pack_rtti_header_ensures_3 (kind : Int) (tflag : Int) (align_lo
 theorem taut_obl_pack_rtti_header_ensures_4 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand (tautShr result 19) 1) = is_cfunc)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 19 1 (by omega) (by omega), taut_bv_extract_masked_self is_cfunc 19 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 18 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 6 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 19 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -463,7 +463,7 @@ theorem taut_obl_pack_rtti_header_ensures_4 (kind : Int) (tflag : Int) (align_lo
 theorem taut_obl_pack_rtti_header_ensures_5 (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 63))) (h_ref_tflag : ((0 ≤ tflag) ∧ (tflag ≤ 255))) (h_ref_align_log2 : ((0 ≤ align_log2) ∧ (align_log2 ≤ 15))) (h_ref_has_ptrs : ((0 ≤ has_ptrs) ∧ (has_ptrs ≤ 1))) (h_ref_is_cfunc : ((0 ≤ is_cfunc) ∧ (is_cfunc ≤ 1))) (h_ref_is_host_layout : ((0 ≤ is_host_layout) ∧ (is_host_layout ≤ 1))) : (let result := (pack_rtti_header kind tflag align_log2 has_ptrs is_cfunc is_host_layout); ((tautBand (tautShr result 20) 1) = is_host_layout)) := by
   dsimp only [pack_rtti_header]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((6 : Int)).toNat = 6 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self is_host_layout 20 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 19 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 18 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 6 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 6 20 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -542,7 +542,7 @@ def pack_ieee754_f32 (sign : Int) (exp : Int) (frac : Int) : Int :=
 theorem taut_obl_pack_ieee754_f32_ensures_0 (sign : Int) (exp : Int) (frac : Int) (h_ref_sign : ((0 ≤ sign) ∧ (sign ≤ 1))) (h_ref_exp : ((0 ≤ exp) ∧ (exp ≤ 255))) (h_ref_frac : ((0 ≤ frac) ∧ (frac ≤ 8388607))) : (let result := (pack_ieee754_f32 sign exp frac); ((tautBand result 8388607) = frac)) := by
   dsimp only [pack_ieee754_f32]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((23 : Int)).toNat = 23 from rfl, show ((31 : Int)).toNat = 31 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, show (8388607 : Int) = ((2^23 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 31 23 (by omega) (by omega), taut_bv_disjoint_hi0 _ 23 23 (by omega) (by omega), taut_bv_extract_self0 frac 23 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -550,7 +550,7 @@ theorem taut_obl_pack_ieee754_f32_ensures_0 (sign : Int) (exp : Int) (frac : Int
 theorem taut_obl_pack_ieee754_f32_ensures_1 (sign : Int) (exp : Int) (frac : Int) (h_ref_sign : ((0 ≤ sign) ∧ (sign ≤ 1))) (h_ref_exp : ((0 ≤ exp) ∧ (exp ≤ 255))) (h_ref_frac : ((0 ≤ frac) ∧ (frac ≤ 8388607))) : (let result := (pack_ieee754_f32 sign exp frac); ((tautBand (tautShr result 23) 255) = exp)) := by
   dsimp only [pack_ieee754_f32]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((23 : Int)).toNat = 23 from rfl, show ((31 : Int)).toNat = 31 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, show (8388607 : Int) = ((2^23 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 31 23 8 (by omega) (by omega), taut_bv_extract_masked_self exp 23 8 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 23 23 8 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -558,7 +558,7 @@ theorem taut_obl_pack_ieee754_f32_ensures_1 (sign : Int) (exp : Int) (frac : Int
 theorem taut_obl_pack_ieee754_f32_ensures_2 (sign : Int) (exp : Int) (frac : Int) (h_ref_sign : ((0 ≤ sign) ∧ (sign ≤ 1))) (h_ref_exp : ((0 ≤ exp) ∧ (exp ≤ 255))) (h_ref_frac : ((0 ≤ frac) ∧ (frac ≤ 8388607))) : (let result := (pack_ieee754_f32 sign exp frac); ((tautBand (tautShr result 31) 1) = sign)) := by
   dsimp only [pack_ieee754_f32]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((23 : Int)).toNat = 23 from rfl, show ((31 : Int)).toNat = 31 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, show (8388607 : Int) = ((2^23 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self sign 31 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 23 31 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 23 31 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
