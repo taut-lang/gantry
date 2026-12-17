@@ -2,10 +2,11 @@
 //
 // Evaluates Gantry directly against official Go compiler specification tests in `$GOROOT/test/*.go`.
 // Parses standard Go test headers (`// run`, `// compile`, `// build`, `// errorcheck`, `// skip`,
-// `// cmpout`, `// rundir`, `// runoutput`), enforces a strict per-test wall-clock timeout
-// (`timeout -k 2 <sec>`, default 8s), supports bounded multi-worker parallel execution (`GANTRY_JOBS`,
-// default `min(hw_concurrency, 4)`, `GANTRY_JOBS=1` for serial) via isolated single-threaded
-// self-worker processes with per-worker `TMPDIR` and atomic `fs.rename` dynamic work-claiming,
+// `// cmpout`, `// rundir`, `// runoutput`), enforces a strict per-test process-group wall-clock
+// timeout (`timeout -k 2 <sec>` or `/usr/bin/perl` process-group watchdog on stock macOS, default 8s),
+// supports bounded multi-worker parallel execution (`GANTRY_JOBS`, default `min(hw_concurrency, 4)`,
+// `GANTRY_JOBS=1` for serial) via isolated single-threaded self-worker processes with per-worker
+// `TMPDIR`, atomic `fs.rename` dynamic work-claiming, and live stderr progress heartbeats,
 // prints a 100% deterministic tally, and supports:
 //   - Full top-level `$GOROOT/test/*.go` audit (`GANTRY_GOROOT_MODE=all`)
 //   - Fast fail-closed CI regression gate (`GANTRY_GOROOT_MODE=baseline`, reading `tests/goroot_baseline.txt`)
@@ -177,14 +178,54 @@ pure fn single_line(s Text) Text {
     tb.finish()
 }
 
-fn find_timeout_bin() Text {
-    let candidates = ["/opt/homebrew/bin/timeout", "/usr/bin/timeout", "/usr/local/bin/timeout"]
-    for _, c in candidates {
-        if fs.is_file(c) {
-            return c
+const PERL_PGID_TIMEOUT_SCRIPT Text = "my $t=shift @ARGV; my $p=fork(); die unless defined $p; if($p==0){ setpgrp(0,0); exec(@ARGV) or exit(127); } my $to=0; $SIG{ALRM}=sub{ $to=1; kill('TERM',-$p); select(undef,undef,undef,0.5); kill('KILL',-$p); }; alarm($t); my $w=waitpid($p,0); my $st=$?; alarm(0); if($to){ kill('KILL',-$p); waitpid($p,0) if $w<=0; exit(124); } exit(1) if $w<=0; exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));"
+
+fn resolve_timeout_runner() (Text, Text) {
+    let force_mode = env_get_tool("GANTRY_TIMEOUT_MODE", "PLUMB_TIMEOUT_MODE", "")
+    if force_mode != "perl-pgid" {
+        let candidates = [
+            "/opt/homebrew/bin/timeout",
+            "/opt/homebrew/bin/gtimeout",
+            "/usr/bin/timeout",
+            "/usr/local/bin/timeout",
+        ]
+        for _, c in candidates {
+            if fs.is_file(c) {
+                return ("timeout", c)
+            }
         }
     }
-    ""
+    let perl_cands = ["/usr/bin/perl", "/opt/homebrew/bin/perl", "/usr/local/bin/perl"]
+    for _, p in perl_cands {
+        if fs.is_file(p) {
+            return ("perl-pgid", p)
+        }
+    }
+    ("none", "")
+}
+
+fn spawn_with_timeout(
+    timeout_mode Text,
+    timeout_bin Text,
+    timeout_s Int,
+    cmd Text,
+    cmd_args List[Text]
+) process.CommandOutput {
+    if timeout_mode == "timeout" && !timeout_bin.is_empty() {
+        var full_args List[Text] = ["-k", "2", f"{timeout_s}", cmd]
+        for _, a in cmd_args {
+            full_args.push(a)
+        }
+        return process.Process.spawn_capture(timeout_bin, full_args)
+    }
+    if timeout_mode == "perl-pgid" && !timeout_bin.is_empty() {
+        var full_args List[Text] = ["-e", PERL_PGID_TIMEOUT_SCRIPT, f"{timeout_s}", cmd]
+        for _, a in cmd_args {
+            full_args.push(a)
+        }
+        return process.Process.spawn_capture(timeout_bin, full_args)
+    }
+    process.Process.spawn_capture(cmd, cmd_args)
 }
 
 fn resolve_goroot_test_dir() Text {
@@ -300,17 +341,14 @@ fn strip_gantry_built_line(stdout Text) Text {
 
 fn eval_one_spec(
     gantry_bin Text,
+    timeout_mode Text,
     timeout_bin Text,
     timeout_s Int,
     task SpecTask
 ) SpecOutcome {
     let want_run = task.kind == HDR_RUN || task.kind == HDR_CMPOUT
     let subcmd = if want_run { "run" } else { "check" }
-    let out = if !timeout_bin.is_empty() {
-        process.Process.spawn_capture(timeout_bin, ["-k", "2", f"{timeout_s}", gantry_bin, subcmd, task.full])
-    } else {
-        process.Process.spawn_capture(gantry_bin, [subcmd, task.full])
-    }
+    let out = spawn_with_timeout(timeout_mode, timeout_bin, timeout_s, gantry_bin, [subcmd, task.full])
     if out.exit_code == 124 || out.exit_code == 137 {
         return SpecOutcome { status = "TIMEOUT", detail = f"TIMEOUT [{subcmd}] {task.name}" }
     }
@@ -427,7 +465,7 @@ fn load_tasks_from_file(path Text) List[SpecTask] {
 fn run_worker(run_dir Text, wid_str Text) Int {
     let gantry_bin = env_get_tool("GANTRY_BIN", "PLUMB_BIN", "./gantry")
     let timeout_s = parse_pos_int(env_get_tool("GANTRY_GOROOT_TIMEOUT", "PLUMB_GOROOT_TIMEOUT", "8"), 8)
-    let timeout_bin = find_timeout_bin()
+    let (timeout_mode, timeout_bin) = resolve_timeout_runner()
     let wid = parse_pos_int(wid_str, 0)
 
     let worker_tmp = f"{run_dir}/tmp_{wid_str}"
@@ -461,7 +499,7 @@ fn run_worker(run_dir Text, wid_str Text) Int {
         let src_tok = f"{todo_dir}/{idx}"
         let dst_tok = f"{claimed_dir}/{idx}"
         if fs.rename(src_tok, dst_tok) {
-            let oc = eval_one_spec(gantry_bin, timeout_bin, timeout_s, tasks[idx])
+            let oc = eval_one_spec(gantry_bin, timeout_mode, timeout_bin, timeout_s, tasks[idx])
             write_spec_outcome(res_dir, idx, oc)
         }
         idx += 1
@@ -503,7 +541,7 @@ pub fn main() Int {
         io.eprintln("ERROR: could not locate `$GOROOT/test` (set GANTRY_GOROOT)")
         return 1
     }
-    let timeout_bin = find_timeout_bin()
+    let (timeout_mode, timeout_bin) = resolve_timeout_runner()
 
     var targets List[Text] = []
     if mode == "baseline" {
@@ -586,6 +624,9 @@ pub fn main() Int {
         1
     }
 
+    io.eprintln(
+        f"[goroot_spec] running {n_total} tests (mode={mode}, jobs={eff_jobs}, timeout={timeout_s}s via {timeout_mode})"
+    )
     var outcomes List[SpecOutcome] = []
     if use_parallel {
         let run_dir = f"{base_tmp_dir()}/gantry_goroot_par_{t_start}"
@@ -615,10 +656,47 @@ pub fn main() Int {
                         sync.sleep_ms(wid * 15)
                     }
                     let wout = process.Process.spawn_capture(exe, ["--worker", rdir, f"{wid}"])
+                    discard fs.write(f"{rdir}/done_{wid}", "1")
                     wout.exit_code
             })
             threads.push(th)
             w += 1
+        }
+        var reported List[Bool] = []
+        var rep_i = 0
+        while rep_i < n_total {
+            reported.push(false)
+            rep_i += 1
+        }
+        var done_cnt = 0
+        while true {
+            var si = 0
+            while si < n_total {
+                if !reported[si] && fs.is_file(f"{res_dir}/{si}.txt") {
+                    reported[si] = true
+                    done_cnt += 1
+                    let oc = read_spec_outcome(res_dir, si, tasks[si])
+                    if oc.status == "TIMEOUT" || (oc.status != "PASS" && !xf_map.has(tasks[si].name)) {
+                        io.eprintln(f"  [{done_cnt}/{n_total}] {oc.detail}")
+                    } else if done_cnt % 50 == 0 || done_cnt == n_total {
+                        let el_s = ((time.monotonic_ns() - t_start).as(Float)) / 1000000000.0
+                        io.eprintln(f"  [goroot_spec] progress: {done_cnt}/{n_total} ({el_s:.1f}s)")
+                    }
+                }
+                si += 1
+            }
+            var done_w = 0
+            var dw = 0
+            while dw < eff_jobs {
+                if fs.is_file(f"{run_dir}/done_{dw}") {
+                    done_w += 1
+                }
+                dw += 1
+            }
+            if done_w >= eff_jobs {
+                break
+            }
+            sync.sleep_ms(150)
         }
         var wi = 0
         while wi < len(threads) {
@@ -634,7 +712,15 @@ pub fn main() Int {
     } else {
         var ti = 0
         while ti < n_total {
-            outcomes.push(eval_one_spec(gantry_bin, timeout_bin, timeout_s, tasks[ti]))
+            let oc = eval_one_spec(gantry_bin, timeout_mode, timeout_bin, timeout_s, tasks[ti])
+            let dc = ti + 1
+            if oc.status == "TIMEOUT" || (oc.status != "PASS" && !xf_map.has(tasks[ti].name)) {
+                io.eprintln(f"  [{dc}/{n_total}] {oc.detail}")
+            } else if dc % 50 == 0 || dc == n_total {
+                let el_s = ((time.monotonic_ns() - t_start).as(Float)) / 1000000000.0
+                io.eprintln(f"  [goroot_spec] progress: {dc}/{n_total} ({el_s:.1f}s)")
+            }
+            outcomes.push(oc)
             ti += 1
         }
     }
