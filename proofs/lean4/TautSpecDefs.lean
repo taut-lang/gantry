@@ -505,10 +505,10 @@ theorem taut_obl_rodata_reloc_in_bounds_ensures_0 (byte_off : Int) (blob_len : I
   first | rfl | (dsimp only [rodata_reloc_in_bounds]; rfl)
 
 def rodata_align_valid (align : Int) : Bool :=
-  (((((((align == 1) || (align == 2)) || (align == 4)) || (align == 8)) || (align == 16)) || (align == 32)) || (align == 64))
+  (if ((align = 1) ∨ (align = 2) ∨ (align = 4) ∨ (align = 8) ∨ (align = 16) ∨ (align = 32) ∨ (align = 64)) then true else false)
 
--- Taut Obligation: rodata_align_valid::ensures_0 [ensures] sha256=f058cde654058bcd
-theorem taut_obl_rodata_align_valid_ensures_0 (align : Int) : (let result := (rodata_align_valid align); (result = (((((((align == 1) || (align == 2)) || (align == 4)) || (align == 8)) || (align == 16)) || (align == 32)) || (align == 64)))) := by
+-- Taut Obligation: rodata_align_valid::ensures_0 [ensures] sha256=8e0c648c2bfc4686
+theorem taut_obl_rodata_align_valid_ensures_0 (align : Int) : (let result := (rodata_align_valid align); (result = (if ((align = 1) ∨ (align = 2) ∨ (align = 4) ∨ (align = 8) ∨ (align = 16) ∨ (align = 32) ∨ (align = 64)) then true else false))) := by
   first | rfl | (dsimp only [rodata_align_valid]; rfl)
 
 def dag_edge_order_valid (importer_rank : Int) (dep_rank : Int) (n_nodes : Int) : Bool :=
