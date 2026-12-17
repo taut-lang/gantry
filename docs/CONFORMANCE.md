@@ -92,7 +92,7 @@ GANTRY_GOROOT_MODE=all GANTRY_GOROOT_SUBDIRS=FULL GANTRY_GOROOT_TIMEOUT=20 \
     - `benchmarks/wasmvm_exec`: **100% exact checksum parity (`17976504292948862973`)**.
 - **Nominal `type ... where` Domain Invariants & Zero-Cost `@layout.niche(...)` (`D-78`)**:
   - **24 / 24 (`100%`)** bounded non-sentinel/non-VA compiler & runtime nominal `Int where self >= 0 ...` domains carry proved **`@layout.niche(-1)`** (`layout`: `TypeTag`, `MethodHash`, `FieldIdx`, `FieldOffset`; `runtime`: `GcSizeClass`, `ItabBucketIdx`, `JmpSlotIdx`, `PanicSlotIdx`, `DeferStackIdx`, `RetRingSlot`, `SyncStripeIdx`, `TcpFd`, `TcpPort`; `front`: `DeclId`, `ClosureId`, `PkgNodeId`; `mir`: `MirFuncId`, `DeferSlotId`, `RodataBlobId`, `GcRootSlotId`, `CoroStateId`, `ScopeId`; `backend/kova`: `KirTempId`, `KirBlockId`), plus **4** `@ffi.repr(UInt8)` unit enums carrying **`@layout.niche(255u8)`** (`KirWidth`, `ReflectKind`, `CoroPollStatus`, `ChanSelectDir`) = **28 proved zero-cost niche types**.
-  - Verified at `L0Fast` (`Option[DeclId]`/`Option[Id]` shrinks `16B -> 8B`, `Option[KirWidth]`/`Option[ReflectKind]` shrinks `2B -> 1B`; `runtime/net_rt.taut` replaces manual `-1` sentinel checks with zero-cost `TcpFd.try_from(...) ?? return -1`), achieving `runtime` **`725` proofs (`628 .nsw / 0 .ovf` ops)**, `cmd/gantry` **`22,761` proofs**, `32/32` `--strict-wired` `@verify.pin` + `60/60` SHA-256 pins, and `0` `kova_taut_` runtime symbol leaks.
+  - Verified at `L0Fast` (`Option[DeclId]`/`Option[Id]` shrinks `16B -> 8B`, `Option[KirWidth]`/`Option[ReflectKind]` shrinks `2B -> 1B`; `runtime/net_rt.taut` replaces manual `-1` sentinel checks with zero-cost `TcpFd.try_from(...) ?? return -1`), achieving `runtime` **`725` proofs (`628 .nsw / 0 .ovf` ops)**, `cmd/gantry` **`22,761` proofs**, `32/32` `--strict-wired` `@verify.lean` + `60/60` SHA-256 pins, and `0` `kova_taut_` runtime symbol leaks.
 
 ---
 
@@ -115,8 +115,8 @@ The complete 19-workload + Cold/Warm/Incremental multi-package benchmark matrix 
   - **42 / 42** audited `#print axioms` theorems + **48 / 48** exported `TautSpec.lean` obligations = **90 machine-checked Lean 4 theorems · `0 sorry` · `0` custom axioms**.
 - **Tier-2 Concurrency & GC Protocol Model Checking (`runtime/protocols.taut`)**:
   - **22 / 22** `@verify.model_check` protocol checks PASS (10 safety proofs + 12 negative fault controls, including `DEF-62` `JmpShadowUnwindState` proving `GcShadowFrame` unwind before `_longjmp` and `Mutex3State` [`deadlock_free = true`] proving 3-thread 3-state atomic futex-style mutex mutual exclusion & zero lost wakeups).
-- **Source Token-Hash Pins & Native `@verify.pin` (`verify/pins.txt`, `verify/taut_pins.txt`)**:
-  - **60 / 60** verified production `.taut` functions pinned by whitespace- and comment-insensitive canonical SHA-256 token hashes (`tools/check_pins --self-test` PASS) + **32 / 32** native Taut `@verify.pin` proofs audited via `taut verify-proofs --pins verify/taut_pins.txt`.
+- **Source Token-Hash Pins & Native `@verify.lean` (`verify/pins.txt`, `verify/taut_pins.txt`)**:
+  - **60 / 60** verified production `.taut` functions pinned by whitespace- and comment-insensitive canonical SHA-256 token hashes (`tools/check_pins --self-test` PASS) + **32 / 32** native Taut `@verify.lean` proofs audited via `taut verify-proofs --pins verify/taut_pins.txt`.
 
 ---
 
