@@ -409,13 +409,27 @@ impl MirBuilder {
         }
         let is_shift_op = e.op == front.TokKind.Shl || e.op == front.TokKind.Shr
         let le = self.prog.file.exprs[e.lhs.idx()]
+        let re_node = self.prog.file.exprs[e.rhs.idx()]
         let lhs_is_untyped = self.is_untyped_const_expr(le)
+        let rhs_is_untyped = self.is_untyped_const_expr(re_node)
         var lhs_hint = if !is_cmp_op && hint_ty.is_valid() && hint_ty.idx() < len(self.prog.sem_types)
             && hint_ty != front.TY_BOOL && lhs_is_untyped {
             if !is_agg_type(self.prog, hint_ty)
                 || is_complex_type(self.prog, hint_ty) { hint_ty } else { front.GoTypeId.none() }
         } else {
             front.GoTypeId.none()
+        }
+        // Go spec: in `untyped_lhs OP typed_rhs` (e.g. `(1<<63) % uint64(n)` inside `int64(...)`),
+        // the explicitly typed RHS ALWAYS governs the untyped LHS type over any outer `hint_ty`!
+        if !is_shift_op && lhs_is_untyped && !rhs_is_untyped {
+            let rpeek = self.infer_expr_sem_type_no_emit(e.rhs)
+            if rpeek.is_valid() && rpeek.idx() < len(self.prog.sem_types)
+                && rpeek != front.TY_BOOL
+                && (is_float_type(self.prog, rpeek) || is_complex_type(self.prog, rpeek)
+                || !is_agg_type(self.prog, rpeek))
+            {
+                lhs_hint = rpeek
+            }
         }
         if is_shift_op && lhs_hint.is_none() && lhs_is_untyped {
             lhs_hint = front.TY_INT
@@ -427,6 +441,47 @@ impl MirBuilder {
                 || !is_agg_type(self.prog, rpeek))
             {
                 lhs_hint = rpeek
+            }
+        }
+        // Zero-copy Go peephole: `string(byteSlice) == string(byteSlice)` / `string(byteSlice) == s`
+        // compares the underlying slice/string buffers directly without allocating temporary strings!
+        if e.op.match(front.TokKind.Eq | front.TokKind.Ne | front.TokKind.Lt | front.TokKind.Le | front.TokKind.Gt |
+            front.TokKind.Ge) {
+            let l_bs = self.match_string_of_bytes_conv(e.lhs)
+            let r_bs = self.match_string_of_bytes_conv(e.rhs)
+            if l_bs.is_valid() || r_bs.is_valid() {
+                let l_ok = l_bs.is_valid() || self.is_string_expr_no_emit(e.lhs)
+                let r_ok = r_bs.is_valid() || self.is_string_expr_no_emit(e.rhs)
+                if l_ok && r_ok {
+                    let (lh, _) = if l_bs.is_valid() { self.lower_expr(l_bs)? } else { self.lower_expr(e.lhs)? }
+                    let (rh, _) = if r_bs.is_valid() { self.lower_expr(r_bs)? } else { self.lower_expr(e.rhs)? }
+                    let p1 = self.emit_load_w(lh, 8, 0)
+                    let l1 = self.emit_load_off_w(lh, 8, 8, 0)
+                    let p2 = self.emit_load_w(rh, 8, 0)
+                    let l2 = self.emit_load_off_w(rh, 8, 8, 0)
+                    if e.op == front.TokKind.Eq || e.op == front.TokKind.Ne {
+                        let eq = self.emit_rt_call("gantry_rt_str_eq", [p1, l1, p2, l2], 8)
+                        let z = self.emit_const(0)
+                        let cmp = self.emit(MirInst.new(
+                                if e.op == front.TokKind.Eq { MirOp.CmpNe } else { MirOp.CmpEq },
+                                eq,
+                                z,
+                                0,
+                                0,
+                                "",
+                        ))
+                        return Ok((cmp, front.TY_BOOL))
+                    }
+                    let c = self.emit_rt_call("gantry_rt_str_cmp", [p1, l1, p2, l2], 8)
+                    let z = self.emit_const(0)
+                    let cop = match e.op {
+                        front.TokKind.Lt => MirOp.CmpSlt
+                        front.TokKind.Le => MirOp.CmpSle
+                        front.TokKind.Gt => MirOp.CmpSgt
+                        _ => MirOp.CmpSge
+                    }
+                    return Ok((self.emit(MirInst.new(cop, c, z, 0, 0, "")), front.TY_BOOL))
+                }
             }
         }
         let (lv, lty) = self.lower_expr_with_hint(e.lhs, lhs_hint)?
@@ -503,7 +558,10 @@ impl MirBuilder {
             None => {}
         }
 
-        let named_arith_ty = if !is_shift_op && lhs_is_untyped && rty.is_valid()
+        let named_arith_ty = if !is_shift_op && lhs_is_untyped && !rhs_is_untyped && rty.is_valid()
+            && rty != front.TY_BOOL && (!is_agg_type(self.prog, rty) || is_complex_type(self.prog, rty)) {
+            rty
+        } else if !is_shift_op && lhs_is_untyped && rty.is_valid()
             && rty != front.TY_INT && rty != front.TY_BOOL
             && (!is_agg_type(self.prog, rty) || is_complex_type(self.prog, rty))
             && lty == front.TY_INT { rty } else if !is_shift_op && lhs_is_untyped
@@ -1298,5 +1356,34 @@ impl MirBuilder {
             }
             _ => Ok((self.emit_const(0), ty))
         }
+    }
+
+    pure fn match_string_of_bytes_conv(inout self, eid front.ExprId) front.ExprId {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return front.ExprId.none() }
+        let e = self.prog.file.exprs[eid.idx()]
+        if e.kind == front.ExprKind.Call && len(e.args) == 1 && e.lhs.is_valid()
+            && e.lhs.idx() < len(self.prog.file.exprs)
+        {
+            let cal = self.prog.file.exprs[e.lhs.idx()]
+            if cal.kind == front.ExprKind.Ident && cal.text == "string" && !self.locals.has("string") {
+                let ity = self.infer_expr_sem_type_no_emit(e.args[0])
+                if ity.is_valid() && ity.idx() < len(self.prog.sem_types) {
+                    let ist = self.prog.sem_types[ity.idx()]
+                    if ist.kind == layout.GoKind.Slice && ist.elem_ty.is_valid()
+                        && ist.elem_ty.idx() < len(self.prog.sem_types)
+                        && self.prog.sem_types[ist.elem_ty.idx()].kind == layout.GoKind.Uint8
+                    {
+                        return e.args[0]
+                    }
+                }
+            }
+        }
+        front.ExprId.none()
+    }
+
+    pure fn is_string_expr_no_emit(inout self, eid front.ExprId) Bool {
+        let ty = self.infer_expr_sem_type_no_emit(eid)
+        ty.is_valid() && ty.idx() < len(self.prog.sem_types)
+            && self.prog.sem_types[ty.idx()].kind == layout.GoKind.String
     }
 }
