@@ -472,9 +472,8 @@ def clamp_align (a : Int) (max_align : Int) : Int :=
 
 -- Taut Obligation: clamp_align::ensures_0 [ensures] sha256=64ee4d54bb1ee2e9
 theorem taut_obl_clamp_align_ensures_0 (a : Int) (max_align : Int) (h_alias_a : (((1 ≤ a) ∧ (a ≤ 16)) ∧ (((((a = 1) ∨ (a = 2)) ∨ (a = 4)) ∨ (a = 8)) ∨ (a = 16)))) (h_alias_max_align : (((1 ≤ max_align) ∧ (max_align ≤ 16)) ∧ (((((max_align = 1) ∨ (max_align = 2)) ∨ (max_align = 4)) ∨ (max_align = 8)) ∨ (max_align = 16)))) : (let result := (clamp_align a max_align); (((result ≥ 1) ∧ (result ≤ max_align)) ∧ (result ≤ a))) := by
-  dsimp only [clamp_align]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [clamp_align] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def bce_range_is_safe (idx_lo : Int) (idx_hi : Int) (len_bound : Int) : Bool :=
   (((decide (0 ≤ idx_lo)) && (decide (idx_lo ≤ idx_hi))) && (decide (idx_hi < len_bound)))
@@ -531,9 +530,8 @@ def abi0_ret_area_offset (param_end : Int) : Int :=
 
 -- Taut Obligation: abi0_ret_area_offset::ensures_0 [ensures] sha256=e657f46ece5be8df
 theorem taut_obl_abi0_ret_area_offset_ensures_0 (param_end : Int) (h_ref_param_end : ((0 ≤ param_end) ∧ (param_end ≤ 65536))) : (let result := (abi0_ret_area_offset param_end); (((result ≥ param_end) ∧ (result < (param_end + 8))) ∧ ((result % 8) = 0))) := by
-  dsimp only [abi0_ret_area_offset]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [abi0_ret_area_offset] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def pack_ieee754_f32 (sign : Int) (exp : Int) (frac : Int) : Int :=
   (tautBor (tautBor (tautShl (tautBand sign 1) 31) (tautShl (tautBand exp 255) 23)) (tautBand frac 8388607))
@@ -567,9 +565,8 @@ def f64_exp_to_f32_exp (exp64 : Int) : Int :=
 
 -- Taut Obligation: f64_exp_to_f32_exp::ensures_0 [ensures] sha256=178944e1139319be
 theorem taut_obl_f64_exp_to_f32_exp_ensures_0 (exp64 : Int) (h_ref_exp64 : ((0 ≤ exp64) ∧ (exp64 ≤ 2047))) : (let result := (f64_exp_to_f32_exp exp64); ((0 ≤ result) ∧ (result ≤ 255))) := by
-  dsimp only [f64_exp_to_f32_exp]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [f64_exp_to_f32_exp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def ksm0_slot_in_bounds (slot_off : Int) (frame_sz : Int) : Bool :=
   ((((decide (slot_off ≥ 0)) && (decide (frame_sz ≥ 16))) && ((frame_sz % 16) == 0)) && (decide (slot_off ≤ (frame_sz - 8))))
@@ -583,18 +580,16 @@ def coro_frame_align_size (raw_bytes : Int) : Int :=
 
 -- Taut Obligation: coro_frame_align_size::ensures_0 [ensures] sha256=6565b1ffd52bbd7e
 theorem taut_obl_coro_frame_align_size_ensures_0 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ 65536))) : (let result := (coro_frame_align_size raw_bytes); ((((result ≥ 32) ∧ (result ≥ raw_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 65552))) := by
-  dsimp only [coro_frame_align_size]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def coro_effect_join (a : Int) (b : Int) : Int :=
   (if (a ≥ b) then a else b)
 
 -- Taut Obligation: coro_effect_join::ensures_0 [ensures] sha256=acbb74b2b2cde2d2
 theorem taut_obl_coro_effect_join_ensures_0 (a : Int) (b : Int) (h_ref_a : ((0 ≤ a) ∧ (a ≤ 2))) (h_ref_b : ((0 ≤ b) ∧ (b ≤ 2))) : (let result := (coro_effect_join a b); ((((result ≥ a) ∧ (result ≥ b)) ∧ (0 ≤ result)) ∧ (result ≤ 2))) := by
-  dsimp only [coro_effect_join]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [coro_effect_join] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def coro_ptr_prefix_valid (ptrdata_bytes : Int) (total_bytes : Int) : Bool :=
   ((((decide (ptrdata_bytes ≥ 0)) && (decide (total_bytes ≥ 0))) && (decide (ptrdata_bytes ≤ total_bytes))) && ((ptrdata_bytes % 8) == 0))
@@ -615,9 +610,8 @@ def coro_ptr_prefix_advance (cursor : Int) (slot_size : Int) : Int :=
 
 -- Taut Obligation: coro_ptr_prefix_advance::ensures_0 [ensures] sha256=e74b62820a979333
 theorem taut_obl_coro_ptr_prefix_advance_ensures_0 (cursor : Int) (slot_size : Int) (h_ref_cursor : ((0 ≤ cursor) ∧ (cursor ≤ 65536))) (h_ref_slot_size : ((1 ≤ slot_size) ∧ (slot_size ≤ 4096))) : (let result := (coro_ptr_prefix_advance cursor slot_size); (((result ≥ (cursor + slot_size)) ∧ (result < ((cursor + slot_size) + 8))) ∧ ((result % 8) = 0))) := by
-  dsimp only [coro_ptr_prefix_advance]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [coro_ptr_prefix_advance] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def coro_state_masks_disjoint (m_a : Int) (m_b : Int) : Bool :=
   ((tautBand m_a m_b) == 0)
@@ -627,17 +621,15 @@ def coro_fused_frame_bytes (parent_bytes : Int) (child_bytes : Int) : Int :=
 
 -- Taut Obligation: coro_fused_frame_bytes::ensures_0 [ensures] sha256=29a19b6594ab5744
 theorem taut_obl_coro_fused_frame_bytes_ensures_0 (parent_bytes : Int) (child_bytes : Int) (h_ref_parent_bytes : ((48 ≤ parent_bytes) ∧ (parent_bytes ≤ 65536))) (h_ref_child_bytes : ((0 ≤ child_bytes) ∧ (child_bytes ≤ 65536))) : (let result := (coro_fused_frame_bytes parent_bytes child_bytes); (((result ≥ (parent_bytes + child_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 131088))) := by
-  dsimp only [coro_fused_frame_bytes]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [coro_fused_frame_bytes] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def rwdata_pad_to_align (rw_bytes : Int) : Int :=
   (let rem := (rw_bytes % 16); (if (rem = 0) then 0 else (16 - rem)))
 
 -- Taut Obligation: rwdata_pad_to_align::ensures_0 [ensures] sha256=fc0024c3646c333d
 theorem taut_obl_rwdata_pad_to_align_ensures_0 (rw_bytes : Int) (h_ref_rw_bytes : ((0 ≤ rw_bytes) ∧ (rw_bytes ≤ 268435456))) : (let result := (rwdata_pad_to_align rw_bytes); (((0 ≤ result) ∧ (result < 16)) ∧ (((rw_bytes + result) % 16) = 0))) := by
-  dsimp only [rwdata_pad_to_align]
-  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
-  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+  dsimp only [rwdata_pad_to_align] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 end kernels
