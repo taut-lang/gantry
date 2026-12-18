@@ -413,8 +413,178 @@ theorem tautPack_shr_hi_lo (tag payload : Int) (s w : Nat)
     rw [hp_msb, ht_msb, Bool.or_false]
     exact (taut_bv_getLsbD_ofInt_zero tag w i (by omega) (by omega) (by omega)).symm
 
+def CF_OFF_RESUME_FN : Int := 0
+def CF_OFF_META : Int := 8
+def CF_OFF_WAIT_HEAD : Int := 16
+def CF_OFF_ENV_PTR : Int := 24
+def CF_HDR_BYTES : Int := 32
+def SC_OFF_DIR : Int := 0
+def SC_OFF_CH : Int := 8
+def SC_OFF_VAL_PTR : Int := 16
+def SC_OFF_OK_PTR : Int := 24
+def SC_STRIDE : Int := 32
+def CORO_FRAME_ALIGN : Int := 16
+def CORO_MAX_FRAME_BYTES : Int := 65536
+def CORO_SCRATCH_SINGLE : Int := 16
+def CORO_SCRATCH_SELECT : Int := 40
+def CORO_SCRATCH_ARG0_OFF : Int := 0
+def CORO_SCRATCH_ARG1_OFF : Int := 8
+def CORO_SCRATCH_SELECT_OUT : Int := 32
+def CORO_POLL_DONE : Int := 0
+def CORO_POLL_PARKED : Int := 1
+def CORO_POLL_YIELD : Int := 2
+def CORO_SELECT_DIR_RECV : Int := 0
+def CORO_SELECT_DIR_SEND : Int := 1
+def CORO_SELECT_PACK_SHIFT : Int := 1
+def CORO_SELECT_DEFAULT_MASK : Int := 1
+def CORO_SELECT_RET_DEFAULT : Int := (-1)
+def CORO_SELECT_RET_PARKED : Int := (-2)
+def CORO_META_STATE_SHIFT : Int := 0
+def CORO_META_STATE_MASK : Int := 65535
+def CORO_META_QUEUED_SHIFT : Int := 16
+def CORO_META_QUEUED_MASK : Int := 1
+def CORO_META_FRAME_SZ_SHIFT : Int := 32
+def CORO_META_FRAME_SZ_MASK : Int := 131071
+def CORO_META_CLEAR_STATE_MASK : Int := (-65536)
+def CORO_META_CLEAR_QUEUED_MASK : Int := (-65537)
 def KernelPow2Align := { value : Int // (((1 ≤ value) ∧ (value ≤ 16)) ∧ (((((value = 1) ∨ (value = 2)) ∨ (value = 4)) ∨ (value = 8)) ∨ (value = 16))) }
 def KernelLayoutSize := { value : Int // ((0 ≤ value) ∧ (value ≤ 1073741824)) }
+
+structure CoroFrameHeader where
+  resume_fn : Int
+  «meta» : Int
+  wait_head : Int
+  env_ptr : Int
+  deriving Inhabited
+
+structure SelectCaseLayout where
+  dir : Int
+  ch : Int
+  val_ptr : Int
+  ok_ptr : Int
+  deriving Inhabited
+
+def coro_frame_align_size (raw_bytes : Int) : Int :=
+  (let base := (if (raw_bytes < CF_HDR_BYTES) then CF_HDR_BYTES else raw_bytes); let rem := (base % 16); (if (rem = 0) then base else (base + (16 - rem))))
+
+-- Taut Obligation: coro_frame_align_size::ensures_0 [ensures] sha256=552a38ac366d52a6
+theorem taut_obl_coro_frame_align_size_ensures_0 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_frame_align_size raw_bytes); (result ≥ CF_HDR_BYTES)) := by
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
+
+-- Taut Obligation: coro_frame_align_size::ensures_1 [ensures] sha256=9f4ae2283c6df927
+theorem taut_obl_coro_frame_align_size_ensures_1 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_frame_align_size raw_bytes); (result ≥ raw_bytes)) := by
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
+
+-- Taut Obligation: coro_frame_align_size::ensures_2 [ensures] sha256=4851974c207b0615
+theorem taut_obl_coro_frame_align_size_ensures_2 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_frame_align_size raw_bytes); ((result % 16) = 0)) := by
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
+
+-- Taut Obligation: coro_frame_align_size::ensures_3 [ensures] sha256=1c7b6b36ec6edc99
+theorem taut_obl_coro_frame_align_size_ensures_3 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_frame_align_size raw_bytes); (result ≤ CORO_MAX_FRAME_BYTES)) := by
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
+
+-- Taut Obligation: coro_frame_align_size::ensures_4 [ensures] sha256=03c3bcd0ee7d139a
+theorem taut_obl_coro_frame_align_size_ensures_4 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_frame_align_size raw_bytes); (result < ((if (raw_bytes < CF_HDR_BYTES) then CF_HDR_BYTES else raw_bytes) + 16))) := by
+  dsimp only [coro_frame_align_size] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
+
+def coro_frame_bytes_valid (frame_bytes : Int) : Bool :=
+  (((decide (CF_HDR_BYTES ≤ frame_bytes)) && (decide (frame_bytes ≤ CORO_MAX_FRAME_BYTES))) && ((frame_bytes % CORO_FRAME_ALIGN) == 0))
+
+-- Taut Obligation: coro_frame_bytes_valid::ensures_0 [ensures] sha256=2eedd8d7d8fdafea
+theorem taut_obl_coro_frame_bytes_valid_ensures_0 (frame_bytes : Int) : (let result := (coro_frame_bytes_valid frame_bytes); (result = (((decide (CF_HDR_BYTES ≤ frame_bytes)) && (decide (frame_bytes ≤ CORO_MAX_FRAME_BYTES))) && ((frame_bytes % CORO_FRAME_ALIGN) == 0)))) := by
+  first | rfl | (dsimp only [coro_frame_bytes_valid]; rfl)
+
+def coro_slot_in_frame_bounds (slot_off : Int) (slot_sz : Int) (frame_bytes : Int) : Bool :=
+  (((((coro_frame_bytes_valid frame_bytes) && (decide (slot_off ≥ CF_HDR_BYTES))) && (decide (slot_sz > 0))) && (decide (slot_off < frame_bytes))) && (decide (slot_sz ≤ (frame_bytes - slot_off))))
+
+-- Taut Obligation: coro_slot_in_frame_bounds::ensures_0 [ensures] sha256=db1e8e02052ee588
+theorem taut_obl_coro_slot_in_frame_bounds_ensures_0 (slot_off : Int) (slot_sz : Int) (frame_bytes : Int) : (let result := (coro_slot_in_frame_bounds slot_off slot_sz frame_bytes); (result = (((((coro_frame_bytes_valid frame_bytes) && (decide (slot_off ≥ CF_HDR_BYTES))) && (decide (slot_sz > 0))) && (decide (slot_off < frame_bytes))) && (decide (slot_sz ≤ (frame_bytes - slot_off)))))) := by
+  first | rfl | (dsimp only [coro_slot_in_frame_bounds]; rfl)
+
+def rt_coro_pack_meta (state_id : Int) (queued : Int) (frame_sz : Int) : Int :=
+  (tautBor (tautBor (tautShl frame_sz 32) (tautShl queued 16)) state_id)
+
+-- Taut Obligation: rt_coro_pack_meta::ensures_0 [ensures] sha256=92f84935df878230
+theorem taut_obl_rt_coro_pack_meta_ensures_0 (state_id : Int) (queued : Int) (frame_sz : Int) (h_ref_state_id : ((0 ≤ state_id) ∧ (state_id ≤ 65535))) (h_ref_queued : ((0 ≤ queued) ∧ (queued ≤ 1))) (h_ref_frame_sz : ((0 ≤ frame_sz) ∧ (frame_sz ≤ 65536))) : (let result := (rt_coro_pack_meta state_id queued frame_sz); ((tautBand result 65535) = state_id)) := by
+  dsimp only [rt_coro_pack_meta]
+  apply taut_bv_band_eq_int _ _ _ (by omega)
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  rw [show ((16 : Int)).toNat = 16 from rfl, show ((32 : Int)).toNat = 32 from rfl, show (65535 : Int) = ((2^16 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 32 16 (by omega) (by omega), taut_bv_disjoint_hi0 _ 16 16 (by omega) (by omega), taut_bv_extract_self0 state_id 16 (by omega) (by omega)]
+  simp only [BitVec.zero_or, BitVec.or_zero]
+
+-- Taut Obligation: rt_coro_pack_meta::ensures_1 [ensures] sha256=7aed048bf0b1c058
+theorem taut_obl_rt_coro_pack_meta_ensures_1 (state_id : Int) (queued : Int) (frame_sz : Int) (h_ref_state_id : ((0 ≤ state_id) ∧ (state_id ≤ 65535))) (h_ref_queued : ((0 ≤ queued) ∧ (queued ≤ 1))) (h_ref_frame_sz : ((0 ≤ frame_sz) ∧ (frame_sz ≤ 65536))) : (let result := (rt_coro_pack_meta state_id queued frame_sz); ((tautBand (tautShr result 16) 1) = queued)) := by
+  dsimp only [rt_coro_pack_meta]
+  apply taut_bv_band_eq_int _ _ _ (by omega)
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  rw [show ((16 : Int)).toNat = 16 from rfl, show ((32 : Int)).toNat = 32 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 32 16 1 (by omega) (by omega), taut_bv_extract_self queued 16 1 (by omega) (by omega), taut_bv_disjoint_lo0 state_id 16 16 1 (by omega) (by omega) (by omega) (by omega)]
+  simp only [BitVec.zero_or, BitVec.or_zero]
+
+-- Taut Obligation: rt_coro_pack_meta::ensures_2 [ensures] sha256=7a5ef3dae039d236
+theorem taut_obl_rt_coro_pack_meta_ensures_2 (state_id : Int) (queued : Int) (frame_sz : Int) (h_ref_state_id : ((0 ≤ state_id) ∧ (state_id ≤ 65535))) (h_ref_queued : ((0 ≤ queued) ∧ (queued ≤ 1))) (h_ref_frame_sz : ((0 ≤ frame_sz) ∧ (frame_sz ≤ 65536))) : (let result := (rt_coro_pack_meta state_id queued frame_sz); ((tautBand (tautShr result 32) 131071) = frame_sz)) := by
+  dsimp only [rt_coro_pack_meta]
+  apply taut_bv_band_eq_int _ _ _ (by omega)
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  rw [show ((16 : Int)).toNat = 16 from rfl, show ((32 : Int)).toNat = 32 from rfl, show (131071 : Int) = ((2^17 - 1 : Nat) : Int) from rfl, taut_bv_extract_self frame_sz 32 17 (by omega) (by omega), taut_bv_disjoint_lo queued 1 16 32 17 (by omega) (by omega) (by omega) (by omega), taut_bv_disjoint_lo0 state_id 16 32 17 (by omega) (by omega) (by omega) (by omega)]
+  simp only [BitVec.zero_or, BitVec.or_zero]
+
+-- Taut Obligation: rt_coro_pack_meta::ensures_3 [ensures] sha256=b8da8d649b311117
+theorem taut_obl_rt_coro_pack_meta_ensures_3 (state_id : Int) (queued : Int) (frame_sz : Int) (h_ref_state_id : ((0 ≤ state_id) ∧ (state_id ≤ 65535))) (h_ref_queued : ((0 ≤ queued) ∧ (queued ≤ 1))) (h_ref_frame_sz : ((0 ≤ frame_sz) ∧ (frame_sz ≤ 65536))) : (let result := (rt_coro_pack_meta state_id queued frame_sz); (result = (tautBor (tautBor (tautShl frame_sz 32) (tautShl queued 16)) state_id))) := by
+  first | rfl | (dsimp only [rt_coro_pack_meta]; rfl)
+
+def rt_coro_unpack_state_id («meta» : Int) : Int :=
+  (tautBand (tautShr «meta» CORO_META_STATE_SHIFT) CORO_META_STATE_MASK)
+
+-- Taut Obligation: rt_coro_unpack_state_id::ensures_0 [ensures] sha256=c45a7fe5a5922bc5
+theorem taut_obl_rt_coro_unpack_state_id_ensures_0 («meta» : Int) : (let result := (rt_coro_unpack_state_id «meta»); (result = (tautBand (tautShr «meta» CORO_META_STATE_SHIFT) CORO_META_STATE_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_state_id]; rfl)
+
+def rt_coro_unpack_queued («meta» : Int) : Int :=
+  (tautBand (tautShr «meta» CORO_META_QUEUED_SHIFT) CORO_META_QUEUED_MASK)
+
+-- Taut Obligation: rt_coro_unpack_queued::ensures_0 [ensures] sha256=bec34057a81f7bc6
+theorem taut_obl_rt_coro_unpack_queued_ensures_0 («meta» : Int) : (let result := (rt_coro_unpack_queued «meta»); (result = (tautBand (tautShr «meta» CORO_META_QUEUED_SHIFT) CORO_META_QUEUED_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_queued]; rfl)
+
+def rt_coro_unpack_frame_size («meta» : Int) : Int :=
+  (tautBand (tautShr «meta» CORO_META_FRAME_SZ_SHIFT) CORO_META_FRAME_SZ_MASK)
+
+-- Taut Obligation: rt_coro_unpack_frame_size::ensures_0 [ensures] sha256=9c1267eaa4949089
+theorem taut_obl_rt_coro_unpack_frame_size_ensures_0 («meta» : Int) : (let result := (rt_coro_unpack_frame_size «meta»); (result = (tautBand (tautShr «meta» CORO_META_FRAME_SZ_SHIFT) CORO_META_FRAME_SZ_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_frame_size]; rfl)
+
+def rt_coro_meta_with_state_id («meta» : Int) (state_id : Int) : Int :=
+  (tautBor (tautBand «meta» CORO_META_CLEAR_STATE_MASK) (tautShl state_id CORO_META_STATE_SHIFT))
+
+-- Taut Obligation: rt_coro_meta_with_state_id::ensures_0 [ensures] sha256=461a0c8f91c47f1f
+theorem taut_obl_rt_coro_meta_with_state_id_ensures_0 («meta» : Int) (state_id : Int) (h_ref_state_id : ((0 ≤ state_id) ∧ (state_id ≤ CORO_META_STATE_MASK))) : (let result := (rt_coro_meta_with_state_id «meta» state_id); (result = (tautBor (tautBand «meta» CORO_META_CLEAR_STATE_MASK) (tautShl state_id CORO_META_STATE_SHIFT)))) := by
+  first | rfl | (dsimp only [rt_coro_meta_with_state_id]; rfl)
+
+def rt_coro_meta_with_queued («meta» : Int) (queued : Int) : Int :=
+  (tautBor (tautBand «meta» CORO_META_CLEAR_QUEUED_MASK) (tautShl queued CORO_META_QUEUED_SHIFT))
+
+-- Taut Obligation: rt_coro_meta_with_queued::ensures_0 [ensures] sha256=acadb4b6336f27e2
+theorem taut_obl_rt_coro_meta_with_queued_ensures_0 («meta» : Int) (queued : Int) (h_ref_queued : ((0 ≤ queued) ∧ (queued ≤ CORO_META_QUEUED_MASK))) : (let result := (rt_coro_meta_with_queued «meta» queued); (result = (tautBor (tautBand «meta» CORO_META_CLEAR_QUEUED_MASK) (tautShl queued CORO_META_QUEUED_SHIFT)))) := by
+  first | rfl | (dsimp only [rt_coro_meta_with_queued]; rfl)
+
+def rt_coro_unpack_select_n_cases (packed_n_def : Int) : Int :=
+  (tautShr packed_n_def CORO_SELECT_PACK_SHIFT)
+
+-- Taut Obligation: rt_coro_unpack_select_n_cases::ensures_0 [ensures] sha256=8297099985e8e465
+theorem taut_obl_rt_coro_unpack_select_n_cases_ensures_0 (packed_n_def : Int) : (let result := (rt_coro_unpack_select_n_cases packed_n_def); (result = (tautShr packed_n_def CORO_SELECT_PACK_SHIFT))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_select_n_cases]; rfl)
+
+def rt_coro_unpack_select_has_default (packed_n_def : Int) : Int :=
+  (tautBand packed_n_def CORO_SELECT_DEFAULT_MASK)
+
+-- Taut Obligation: rt_coro_unpack_select_has_default::ensures_0 [ensures] sha256=c347f1caecefd88a
+theorem taut_obl_rt_coro_unpack_select_has_default_ensures_0 (packed_n_def : Int) : (let result := (rt_coro_unpack_select_has_default packed_n_def); (result = (tautBand packed_n_def CORO_SELECT_DEFAULT_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_select_has_default]; rfl)
 
 def pack_rtti_header (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) : Int :=
   (tautBor (tautBor (tautBor (tautBor (tautBor (tautShl (tautBand is_host_layout 1) 20) (tautShl (tautBand is_cfunc 1) 19)) (tautShl (tautBand has_ptrs 1) 18)) (tautShl (tautBand align_log2 15) 14)) (tautShl (tautBand tflag 255) 6)) (tautBand kind 63))
@@ -575,14 +745,6 @@ def ksm0_slot_in_bounds (slot_off : Int) (frame_sz : Int) : Bool :=
 theorem taut_obl_ksm0_slot_in_bounds_ensures_0 (slot_off : Int) (frame_sz : Int) : (let result := (ksm0_slot_in_bounds slot_off frame_sz); (result = ((((decide (slot_off ≥ 0)) && (decide (frame_sz ≥ 16))) && ((frame_sz % 16) == 0)) && (decide (slot_off ≤ (frame_sz - 8)))))) := by
   first | rfl | (dsimp only [ksm0_slot_in_bounds]; rfl)
 
-def coro_frame_align_size (raw_bytes : Int) : Int :=
-  (let base := (if (raw_bytes < 32) then 32 else raw_bytes); let rem := (base % 16); (if (rem = 0) then base else (base + (16 - rem))))
-
--- Taut Obligation: coro_frame_align_size::ensures_0 [ensures] sha256=6565b1ffd52bbd7e
-theorem taut_obl_coro_frame_align_size_ensures_0 (raw_bytes : Int) (h_ref_raw_bytes : ((0 ≤ raw_bytes) ∧ (raw_bytes ≤ 65536))) : (let result := (coro_frame_align_size raw_bytes); ((((result ≥ 32) ∧ (result ≥ raw_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 65552))) := by
-  dsimp only [coro_frame_align_size] at *
-  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
-
 def coro_effect_join (a : Int) (b : Int) : Int :=
   (if (a ≥ b) then a else b)
 
@@ -619,10 +781,10 @@ def coro_state_masks_disjoint (m_a : Int) (m_b : Int) : Bool :=
 def coro_fused_frame_bytes (parent_bytes : Int) (child_bytes : Int) : Int :=
   (let raw := (parent_bytes + child_bytes); let rem := (raw % 16); (if (rem = 0) then raw else (raw + (16 - rem))))
 
--- Taut Obligation: coro_fused_frame_bytes::ensures_0 [ensures] sha256=29a19b6594ab5744
-theorem taut_obl_coro_fused_frame_bytes_ensures_0 (parent_bytes : Int) (child_bytes : Int) (h_ref_parent_bytes : ((48 ≤ parent_bytes) ∧ (parent_bytes ≤ 65536))) (h_ref_child_bytes : ((0 ≤ child_bytes) ∧ (child_bytes ≤ 65536))) : (let result := (coro_fused_frame_bytes parent_bytes child_bytes); (((result ≥ (parent_bytes + child_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 131088))) := by
+-- Taut Obligation: coro_fused_frame_bytes::ensures_0 [ensures] sha256=6fc1faf1b4dc9954
+theorem taut_obl_coro_fused_frame_bytes_ensures_0 (parent_bytes : Int) (child_bytes : Int) (h_ref_parent_bytes : ((CF_HDR_BYTES ≤ parent_bytes) ∧ (parent_bytes ≤ CORO_MAX_FRAME_BYTES))) (h_ref_child_bytes : ((0 ≤ child_bytes) ∧ (child_bytes ≤ CORO_MAX_FRAME_BYTES))) : (let result := (coro_fused_frame_bytes parent_bytes child_bytes); (((result ≥ (parent_bytes + child_bytes)) ∧ ((result % 16) = 0)) ∧ (result ≤ 131072))) := by
   dsimp only [coro_fused_frame_bytes] at *
-  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [CF_HDR_BYTES, CORO_MAX_FRAME_BYTES] at * | intro _h | trivial)
 
 def rwdata_pad_to_align (rw_bytes : Int) : Int :=
   (let rem := (rw_bytes % 16); (if (rem = 0) then 0 else (16 - rem)))

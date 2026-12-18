@@ -14,7 +14,9 @@
 //   - Automatically falls back to OS-thread `gantry_rt_go_spawn` for blocking FFI / mutex / recover funcs.
 
 import std.collections
+import std.verify
 import kernels
+import kernels.coro as coro_abi
 import layout
 import taut_kit.coro_kit as coro_kit
 
@@ -25,14 +27,105 @@ pub record CoroLowerStats {
     pub layouts        List[coro_kit.CoroFrameLayout]
 }
 
-// Compact 32B `CoroFrameHeader` offsets (matches `runtime/coro_sched.taut:CoroFrameHeader`)
-pub const CORO_CF_OFF_META    Int = 8
-pub const CORO_CF_OFF_ENV_PTR Int = 24
-pub const CORO_CF_HDR_BYTES   Int = 32
+// Single-authority `CoroFrameHeader` offsets, `meta` bit-field masks/shifts, scratch sizes,
+// poll return codes, and `select` ABI constants live exclusively in `kernels/coro/coro_abi.taut`.
 
-// On-demand suspend scratch sizes: 16B for single-channel send/recv, 40B only for multi-way `select`
-pub const CORO_SCRATCH_SINGLE Int = 16
-pub const CORO_SCRATCH_SELECT Int = 40
+/// Formally proved by Z3 on every compiler build: `coro_abi.rt_coro_pack_meta`, `rt_coro_unpack_*`,
+/// `rt_coro_meta_with_state_id`, and `rt_coro_meta_with_queued` satisfy exact roundtrip &
+/// bit-level non-interference across ALL valid `(state_id, frame_bytes)`.
+@verify.checkfree
+@verify.unique_result
+pub pure fn verify_coro_meta_abi_roundtrip(
+    state_id Int where 0 <= self && self <= coro_abi.CORO_META_STATE_MASK,
+    frame_bytes Int where 0 <= self && self <= coro_abi.CORO_MAX_FRAME_BYTES
+) Bool
+    ensures result == true
+{
+    let m0 = coro_abi.rt_coro_pack_meta(0, 0, frame_bytes)
+    let m1 = coro_abi.rt_coro_meta_with_state_id(m0, state_id)
+    let m2 = coro_abi.rt_coro_meta_with_queued(m1, 1)
+    let m3 = coro_abi.rt_coro_meta_with_queued(m2, 0)
+    coro_abi.rt_coro_unpack_state_id(m0) == 0
+        && coro_abi.rt_coro_unpack_queued(m0) == 0
+        && coro_abi.rt_coro_unpack_frame_size(m0) == frame_bytes
+        && coro_abi.rt_coro_unpack_state_id(m1) == state_id
+        && coro_abi.rt_coro_unpack_queued(m1) == 0
+        && coro_abi.rt_coro_unpack_frame_size(m1) == frame_bytes
+        && coro_abi.rt_coro_unpack_state_id(m2) == state_id
+        && coro_abi.rt_coro_unpack_queued(m2) == 1
+        && coro_abi.rt_coro_unpack_frame_size(m2) == frame_bytes
+        && coro_abi.rt_coro_unpack_state_id(m3) == state_id
+        && coro_abi.rt_coro_unpack_queued(m3) == 0
+        && coro_abi.rt_coro_unpack_frame_size(m3) == frame_bytes
+}
+
+/// Fail-closed ABI contract validator linking a packed `coro_kit.CoroFrameLayout`, the emitted
+/// `gantry_rt_coro_spawn(..., frame_bytes)` argument, and single-authority `coro_abi.CoroFrameHeader`.
+pub pure fn verify_coro_frame_layout_abi(
+    lay coro_kit.CoroFrameLayout,
+    spawn_frame_bytes Int,
+    max_state_id Int
+) Result[Bool, Text] {
+    if lay.header_bytes != coro_abi.CF_HDR_BYTES {
+        return Err(
+            f"E_CORO_ABI_HDR: `{lay.fn_name}` header_bytes {lay.header_bytes} != CF_HDR_BYTES ({coro_abi.CF_HDR_BYTES})"
+        )
+    }
+    if lay.frame_align != coro_abi.CORO_FRAME_ALIGN {
+        return Err(
+            f"E_CORO_ABI_ALIGN: `{lay.fn_name}` frame_align {lay.frame_align} != CORO_FRAME_ALIGN ({coro_abi.CORO_FRAME_ALIGN})"
+        )
+    }
+    if !coro_abi.coro_frame_bytes_valid(lay.total_bytes) {
+        return Err(
+            f"E_CORO_ABI_SIZE: `{lay.fn_name}` total_bytes {lay.total_bytes} violates [{coro_abi.CF_HDR_BYTES}, {coro_abi.CORO_MAX_FRAME_BYTES}] % {coro_abi.CORO_FRAME_ALIGN} == 0"
+        )
+    }
+    if coro_abi.coro_frame_align_size(lay.total_bytes) != lay.total_bytes {
+        return Err(f"E_CORO_ABI_ALIGN_SIZE: `{lay.fn_name}` total_bytes {lay.total_bytes} not fixed under coro_frame_align_size")
+    }
+    if spawn_frame_bytes != lay.total_bytes || !coro_abi.coro_frame_bytes_valid(spawn_frame_bytes) {
+        return Err(
+            f"E_CORO_ABI_SPAWN_MISMATCH: `{lay.fn_name}` spawn frame_bytes {spawn_frame_bytes} != layout total_bytes {lay.total_bytes}"
+        )
+    }
+    if lay.ptrdata_bytes < 0 || (lay.ptrdata_bytes > 0 && lay.ptrdata_bytes < coro_abi.CF_HDR_BYTES)
+        || lay.ptrdata_bytes > lay.total_bytes || (lay.ptrdata_bytes % 8) != 0 {
+        return Err(
+            f"E_CORO_ABI_PTRDATA: `{lay.fn_name}` ptrdata_bytes {lay.ptrdata_bytes} outside {{0}} U [{coro_abi.CF_HDR_BYTES}, {lay.total_bytes}]"
+        )
+    }
+    for _, sl in lay.slots {
+        if !coro_abi.coro_slot_in_frame_bounds(sl.offset, sl.size_bytes, lay.total_bytes) {
+            return Err(
+                f"E_CORO_ABI_SLOT_BOUNDS: `{lay.fn_name}` slot `{sl.name}` [{sl.offset}..{sl.offset + sl.size_bytes}) outside [{coro_abi.CF_HDR_BYTES}..{lay.total_bytes})"
+            )
+        }
+        if sl.is_gc_ptr {
+            if sl.offset + sl.size_bytes > lay.ptrdata_bytes {
+                return Err(
+                    f"E_CORO_ABI_PTR_PREFIX: `{lay.fn_name}` GC slot `{sl.name}` exceeds ptrdata_bytes {lay.ptrdata_bytes}"
+                )
+            }
+        } else if sl.offset < lay.ptrdata_bytes {
+            return Err(
+                f"E_CORO_ABI_NONPTR_PREFIX: `{lay.fn_name}` non-GC slot `{sl.name}` overlaps ptrdata prefix {lay.ptrdata_bytes}"
+            )
+        }
+    }
+    if !lay.verify_packed_layout() {
+        return Err(f"E_CORO_ABI_PACKED: `{lay.fn_name}` failed coro_kit.verify_packed_layout()")
+    }
+    if max_state_id < 0 || max_state_id > coro_abi.CORO_META_STATE_MASK {
+        return Err(
+            f"E_CORO_ABI_STATE_ID: `{lay.fn_name}` max_state_id {max_state_id} outside [0, {coro_abi.CORO_META_STATE_MASK}]"
+        )
+    }
+    if !verify_coro_meta_abi_roundtrip(max_state_id, lay.total_bytes) {
+        return Err(f"E_CORO_ABI_META_ROUNDTRIP: `{lay.fn_name}` failed meta pack/unpack roundtrip")
+    }
+    Ok(true)
+}
 
 const REMAT_NONE       Int = 0
 const REMAT_CONST_INT  Int = 1
@@ -251,7 +344,7 @@ pure fn is_coro_split_eligible(
     if (has_gc_frame || len(src.gc_roots) > 0) && has_non_leaf_call {
         return false
     }
-    n_susp >= 1 && n_susp <= 65535 && total_alloca_bytes <= 2048
+    n_susp >= 1 && n_susp <= coro_abi.CORO_META_STATE_MASK && total_alloca_bytes <= 2048
 }
 
 /// Identifies all instructions belonging purely to a GC shadow-stack frame in a non-GC-allocating
@@ -700,7 +793,7 @@ pure fn coro_emit_remat(
     if rkind == REMAT_SYM_ADDR {
         return rf.emit(cur_bb, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, ins.sym_name))
     }
-    let ep_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, CORO_CF_OFF_ENV_PTR, ""))
+    let ep_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, coro_abi.CF_OFF_ENV_PTR, ""))
     let ep = rf.emit(cur_bb, MirInst.new(MirOp.Load, ep_a, VNONE, 8, 0, ""))
     if rkind == REMAT_PARAM {
         let slot_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, ep, VNONE, 0, env_word_off + ins.int_val * 8, ""))
@@ -1138,7 +1231,7 @@ fn build_coro_resume_fn(
     }
 
     let n_susp = len(suspend_inst_ids)
-    if n_susp == 0 || n_susp > 65535 {
+    if n_susp == 0 || n_susp > coro_abi.CORO_META_STATE_MASK {
         return Err(f"coroutine `{resume_name}` has unsupported live suspend count {n_susp}")
     }
 
@@ -1529,7 +1622,7 @@ fn build_coro_resume_fn(
     }
 
     // Add on-demand `suspend_scratch` (`16B` for single-channel, `40B` only for `select`) live across all suspends!
-    let scratch_bytes = if has_select { CORO_SCRATCH_SELECT } else { CORO_SCRATCH_SINGLE }
+    let scratch_bytes = if has_select { coro_abi.CORO_SCRATCH_SELECT } else { coro_abi.CORO_SCRATCH_SINGLE }
     let scratch_val_idx = len(val_to_vreg)
     var scr_val = coro_kit.CoroVal.new(
         scratch_val_idx,
@@ -1565,17 +1658,11 @@ fn build_coro_resume_fn(
         ev_last,
         val_is_escaping
     )
-    let packed = cfn.pack_frame_aligned(liveness, CORO_CF_HDR_BYTES, 16)?
+    let packed = cfn.pack_frame_aligned(liveness, coro_abi.CF_HDR_BYTES, coro_abi.CORO_FRAME_ALIGN)?
     if !packed.verify_against_liveness(cfn, liveness) {
         return Err(f"coroutine `{resume_name}` packed frame failed coro_kit.verify_against_liveness()")
     }
-    if packed.total_bytes < CORO_CF_HDR_BYTES || packed.total_bytes > 65536 {
-        return Err(f"coroutine `{resume_name}` packed frame size {packed.total_bytes}B outside [32, 65536]")
-    }
-    let aligned_chk = kernels.coro_frame_align_size(packed.total_bytes)
-    if aligned_chk != packed.total_bytes {
-        return Err(f"coroutine `{resume_name}` packed frame size {packed.total_bytes}B is not 16B aligned")
-    }
+    discard verify_coro_frame_layout_abi(packed, packed.total_bytes, n_susp)?
 
     // Extract packed offsets for frame-resident allocas, cross-suspend SSA spills, and on-demand scratch
     var alloca_off = List.filled(n_inst, -1)
@@ -1595,21 +1682,27 @@ fn build_coro_resume_fn(
             }
         }
     }
-    if scr_base < CORO_CF_HDR_BYTES {
-        return Err(f"coroutine `{resume_name}` missing packed suspend scratch slot")
+    if !coro_abi.coro_slot_in_frame_bounds(scr_base, scratch_bytes, packed.total_bytes) {
+        return Err(f"coroutine `{resume_name}` missing or out-of-bounds packed suspend scratch slot")
     }
-    let scr_arg0 = scr_base
-    let scr_arg1 = scr_base + 8
-    let scr_ok = scr_base + 32
+    let scr_arg0 = scr_base + coro_abi.CORO_SCRATCH_ARG0_OFF
+    let scr_arg1 = scr_base + coro_abi.CORO_SCRATCH_ARG1_OFF
+    let scr_ok = scr_base + coro_abi.CORO_SCRATCH_SELECT_OUT
 
-    // 6. Create resume function + 32B packed-meta dispatcher + park block + stack-only allocas
+    // 6. Create resume function + single-authority `coro_abi` packed-meta dispatcher + park block + stack-only allocas
     var rf = MirFunc.new(resume_name, layout.CallConv.C, 1, 8)
     let bb_disp = rf.add_block("coro_disp")
     let frame_val = rf.emit(bb_disp, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
-    let meta_addr = rf.emit(bb_disp, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, CORO_CF_OFF_META, ""))
+    let meta_addr = rf.emit(bb_disp, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, coro_abi.CF_OFF_META, ""))
     let meta_val = rf.emit(bb_disp, MirInst.new(MirOp.Load, meta_addr, VNONE, 8, 0, ""))
-    let mask16 = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 65535, ""))
-    let state_val = rf.emit(bb_disp, MirInst.new(MirOp.BitAnd, meta_val, mask16, 0, 0, ""))
+    let meta_shifted = if coro_abi.CORO_META_STATE_SHIFT == 0 {
+        meta_val
+    } else {
+        let sh_c = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_META_STATE_SHIFT, ""))
+        rf.emit(bb_disp, MirInst.new(MirOp.LShr, meta_val, sh_c, 0, 0, ""))
+    }
+    let mask16 = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_META_STATE_MASK, ""))
+    let state_val = rf.emit(bb_disp, MirInst.new(MirOp.BitAnd, meta_shifted, mask16, 0, 0, ""))
 
     // Emit native C-stack scratch slots for synchronous post-resume `{val, ok}` outputs (0B heap frame!)
     let local_pair = if has_chan_recv_i64 || has_chan_recv_gen {
@@ -1644,7 +1737,7 @@ fn build_coro_resume_fn(
         si += 1
     }
     let bb_park = rf.add_block("coro_park")
-    let one_park = rf.emit(bb_park, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 1, ""))
+    let one_park = rf.emit(bb_park, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_POLL_PARKED, ""))
     discard rf.emit(bb_park, MirInst.new(MirOp.Ret, one_park, VNONE, 8, 0, ""))
 
     var retry_bbs List[MirBlockId] = []
@@ -1916,10 +2009,10 @@ fn build_coro_resume_fn(
                         global_stack_ssa
                     )
                 } else {
-                    // `gantry_rt_select_run(state, cases_ptr, n_cases, has_default)` (40B scratch)
+                    // `gantry_rt_select_run(state, cases_ptr, n_cases, has_default)` (`CORO_SCRATCH_SELECT` scratch)
                     let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
                     discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[1], 8, 0, ""))
-                    let one_sh = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 1, ""))
+                    let one_sh = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_PACK_SHIFT, ""))
                     let n_sh = rf.emit(cur_bb, MirInst.new(MirOp.Shl, rargs[2], one_sh, 0, 0, ""))
                     let packed_nd = rf.emit(cur_bb, MirInst.new(MirOp.BitOr, n_sh, rargs[3], 0, 0, ""))
                     let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
@@ -1937,7 +2030,7 @@ fn build_coro_resume_fn(
                     let res = rf.emit(rbb, ci)
                     let r_out = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_ok, ""))
                     discard rf.emit(rbb, MirInst.new(MirOp.Store, r_out, res, 8, 0, ""))
-                    let neg2 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, -2, ""))
+                    let neg2 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_RET_PARKED, ""))
                     let parked = rf.emit(rbb, MirInst.new(MirOp.CmpEq, res, neg2, 0, 0, ""))
                     discard rf.emit(rbb, MirInst.branch(parked, bb_park, cbb))
 
@@ -1984,7 +2077,7 @@ fn build_coro_resume_fn(
                 break
             }
             if ins.op == MirOp.Ret {
-                let z0 = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                let z0 = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_POLL_DONE, ""))
                 discard rf.emit(cur_bb, MirInst.new(MirOp.Ret, z0, VNONE, 8, 0, ""))
                 break
             }
@@ -2179,9 +2272,10 @@ pure fn ensure_coro_externs(inout m MirModule) {
 }
 
 /// Phase-2 stackless coroutine lowering pass: rewrites eligible `gantry_rt_go_spawn` sites to
-/// zero-OS-thread `gantry_rt_coro_spawn` with `coro_kit`-packed 16B-aligned state machines.
+/// zero-OS-thread `gantry_rt_coro_spawn` with `coro_kit`-packed 16B-aligned state machines and
+/// reconciles `rep.plans` with the single authoritative `coro_kit.CoroFrameLayout`.
 impl MirModule {
-    pub fn lower_stackless_coros(inout self, rep CoroAnalysisReport) CoroLowerStats {
+    pub fn lower_stackless_coros(inout self, inout rep CoroAnalysisReport) CoroLowerStats {
         let nf = len(self.funcs)
         var sym_idx = collections.Map[Text, MirFuncId].new()
         var i = 0
@@ -2189,9 +2283,11 @@ impl MirModule {
             sym_idx.set(self.funcs[i].name, MirFuncId.from(i))
             i += 1
         }
+        var plan_idx = collections.Map[Text, Int].new()
         var may_susp_set = collections.Set[MirFuncId].new()
         i = 0
         while i < len(rep.plans) {
+            plan_idx.set(rep.plans[i].fn_name, i)
             match sym_idx.get(rep.plans[i].fn_name) {
                 Some(fi) => { may_susp_set.insert(fi) }
                 None => {}
@@ -2267,6 +2363,12 @@ impl MirModule {
                                                     Ok((rf, lay, ns)) => {
                                                         new_funcs.push(rf)
                                                         layouts.push(lay)
+                                                        match plan_idx.get(target_sym) {
+                                                            Some(pi) if pi >= 0 && pi < len(rep.plans) => {
+                                                                rep.plans[pi] = rep.plans[pi].with_packed_layout(lay)
+                                                            }
+                                                            _ => {}
+                                                        }
                                                         total_susp += ns
                                                         lowered_cache.set(cache_key, (rname, lay.total_bytes))
                                                         resume_sym = rname
@@ -2333,5 +2435,147 @@ impl MirModule {
             suspend_points = total_susp,
             layouts,
         }
+    }
+
+    /// Independent fail-closed verifier auditing EVERY lowered `gantry_rt_coro_spawn` call site,
+    /// its emitted resume function's `CoroFrameHeader` accesses, its authoritative `coro_kit.CoroFrameLayout`,
+    /// and its reconciled `CoroFramePlan` against single-authority `kernels/coro/coro_abi.taut`.
+    pub pure fn verify_coro_lower_consistency(
+        self,
+        layouts List[coro_kit.CoroFrameLayout],
+        plans List[CoroFramePlan]
+    ) Result[Int, Text] {
+        var lay_by_name = collections.Map[Text, Int].new()
+        var li = 0
+        while li < len(layouts) {
+            let nm = layouts[li].fn_name
+            if lay_by_name.has(nm) {
+                return Err(f"E_CORO_ABI_DUP_LAYOUT: duplicate layout entry for `{nm}`")
+            }
+            lay_by_name.set(nm, li)
+            li += 1
+        }
+        var fn_by_name = collections.Map[Text, Int].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            fn_by_name.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+
+        // 1. Audit every `gantry_rt_coro_spawn(state, resume_fn, env_ptr, frame_bytes)` call site
+        var verified_spawns = 0
+        fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_coro_spawn" {
+                    if len(ins.args) != 4 {
+                        return Err(
+                            f"E_CORO_ABI_SPAWN_ARITY: `gantry_rt_coro_spawn` in `@{f.name}` has {len(ins.args)} args (expected 4)"
+                        )
+                    }
+                    let r_v = ins.args[1]
+                    let fb_v = ins.args[3]
+                    if r_v.is_none() || r_v.idx() >= len(f.insts) || f.insts[r_v.idx()].op != MirOp.SymAddr {
+                        return Err(f"E_CORO_ABI_SPAWN_SYM: `gantry_rt_coro_spawn` in `@{f.name}` missing SymAddr resume fn")
+                    }
+                    if fb_v.is_none() || fb_v.idx() >= len(f.insts) || f.insts[fb_v.idx()].op != MirOp.ConstInt {
+                        return Err(f"E_CORO_ABI_SPAWN_SIZE: `gantry_rt_coro_spawn` in `@{f.name}` missing ConstInt frame_bytes")
+                    }
+                    let rsym = f.insts[r_v.idx()].sym_name
+                    let spawn_fb = f.insts[fb_v.idx()].int_val
+                    let lidx = match lay_by_name.get(rsym) {
+                        Some(idx) => idx
+                        None => {
+                            return Err(f"E_CORO_ABI_MISSING_LAYOUT: `@{rsym}` spawned in `@{f.name}` has no CoroFrameLayout")
+                        }
+                    }
+                    let lay = layouts[lidx]
+                    discard verify_coro_frame_layout_abi(lay, spawn_fb, coro_abi.CORO_META_STATE_MASK)?
+                    let rf_idx = match fn_by_name.get(rsym) {
+                        Some(idx) => idx
+                        None => {
+                            return Err(f"E_CORO_ABI_MISSING_FN: `@{rsym}` spawned in `@{f.name}` missing from MirModule")
+                        }
+                    }
+                    let rf = self.funcs[rf_idx]
+                    if len(rf.blocks) == 0 {
+                        return Err(f"E_CORO_ABI_EMPTY_FN: resume function `@{rsym}` has 0 blocks")
+                    }
+                    // Identify `frame` Param(0) and verify every `PtrAddImm(frame, off)` in `rf`
+                    var frame_param = VNONE
+                    var rii = 0
+                    while rii < len(rf.insts) {
+                        let rins = rf.insts[rii]
+                        if rins.op == MirOp.Param && rins.int_val == 0 {
+                            frame_param = MirVReg.from(rii)
+                            break
+                        }
+                        rii += 1
+                    }
+                    if frame_param.is_none() {
+                        return Err(f"E_CORO_ABI_NO_FRAME_PARAM: resume function `@{rsym}` missing frame Param(0)")
+                    }
+                    var saw_meta_load = false
+                    var saw_state_mask = false
+                    rii = 0
+                    while rii < len(rf.insts) {
+                        let rins = rf.insts[rii]
+                        if rins.op == MirOp.PtrAddImm && rins.a0 == frame_param {
+                            let off = rins.int_val
+                            if off == coro_abi.CF_OFF_META {
+                                saw_meta_load = true
+                            } else if off != coro_abi.CF_OFF_ENV_PTR {
+                                if off < coro_abi.CF_HDR_BYTES || off >= lay.total_bytes {
+                                    return Err(
+                                        f"E_CORO_ABI_HDR_OVERLAP: resume fn `@{rsym}` accesses frame offset {off} outside header/payload [{coro_abi.CF_HDR_BYTES}..{lay.total_bytes})"
+                                    )
+                                }
+                            }
+                        } else if rins.op == MirOp.BitAnd && rins.a1.is_valid() && rins.a1.idx() < len(rf.insts) {
+                            let mask_ins = rf.insts[rins.a1.idx()]
+                            if mask_ins.op == MirOp.ConstInt && mask_ins.int_val == coro_abi.CORO_META_STATE_MASK {
+                                saw_state_mask = true
+                            }
+                        }
+                        rii += 1
+                    }
+                    if !saw_meta_load || !saw_state_mask {
+                        return Err(
+                            f"E_CORO_ABI_DISP: resume fn `@{rsym}` missing CF_OFF_META ({coro_abi.CF_OFF_META}) load or CORO_META_STATE_MASK ({coro_abi.CORO_META_STATE_MASK}) dispatch"
+                        )
+                    }
+                    verified_spawns += 1
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+
+        // 2. Audit every reconciled `CoroFramePlan` carrying a lowered `CoroFrameLayout`
+        var pi = 0
+        while pi < len(plans) {
+            let p = plans[pi]
+            match p.lowered_layout {
+                Some(pl) => {
+                    if p.frame_bytes != pl.total_bytes || p.ptr_end_off != pl.ptrdata_bytes {
+                        return Err(
+                            f"E_CORO_ABI_PLAN_DRIFT: CoroFramePlan `{p.fn_name}` ({p.frame_bytes}B, ptr_end={p.ptr_end_off}) disagrees with CoroFrameLayout ({pl.total_bytes}B, ptrdata={pl.ptrdata_bytes})"
+                        )
+                    }
+                    let sid_chk = if p.suspend_pts >= 0 && p.suspend_pts <= coro_abi.CORO_META_STATE_MASK {
+                        p.suspend_pts
+                    } else {
+                        0
+                    }
+                    discard verify_coro_frame_layout_abi(pl, p.frame_bytes, sid_chk)?
+                }
+                None => {}
+            }
+            pi += 1
+        }
+        Ok(verified_spawns)
     }
 }

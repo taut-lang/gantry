@@ -8,6 +8,7 @@
 //   - Full mutex-synchronized interoperability whenever OS-thread goroutines (`RT_OFF_MT_EVER != 0`) exist
 
 import std.ffi
+import kernels.coro as coro_abi
 import kernels.rt as rt_kernels
 
 // Shared runtime state offsets (inside `@gantry_rt_state`, after `RT_OFF_NAN_NONCE = 202392`)
@@ -15,14 +16,6 @@ pub const RT_OFF_CORO_SCHED_PTR Int = 202400 // 8B -> `CoroSched*`
 pub const RT_OFF_CORO_ACTIVE    Int = 202408 // 8B -> live stackless coroutine count
 pub const RT_OFF_GC_MTX         Int = 202416 // 96B -> reserved GC lock slot
 pub const RT_OFF_MT_EVER        Int = 202512 // 8B -> monotonic 0->1 set before first OS thread spawn (never reset!)
-
-@ffi.repr(C)
-pub record CoroFrameHeader {
-    resume_fn Int
-    meta      Int
-    wait_head WaitNodePtr
-    env_ptr   RawMemPtr
-}
 
 @ffi.repr(C)
 pub record WaitNodeLayout {
@@ -48,43 +41,38 @@ pub record CoroSchedLayout {
     mtx      [UInt8; 96]
 }
 
-// `CoroFrame` header offsets (32 bytes, 16-byte aligned; `[24..ptrdata)` = GC-traced pointers)
-// `meta` packs `{state_id: bits 0..15, queued: bit 16, frame_sz: bits 32..48}` via `rt_kernels.rt_coro_pack_meta`.
-pub const CF_OFF_RESUME_FN Int = CoroFrameHeader.type.offset_of(resume_fn)
-pub const CF_OFF_META      Int = CoroFrameHeader.type.offset_of(meta)
-pub const CF_OFF_WAIT_HEAD Int = CoroFrameHeader.type.offset_of(wait_head)
-pub const CF_OFF_ENV_PTR   Int = CoroFrameHeader.type.offset_of(env_ptr)
-pub const CF_HDR_BYTES     Int = CoroFrameHeader.type.size
+// Single-authority `CoroFrameHeader` offsets live in `kernels/coro/coro_abi.taut` (32B header, 16B aligned).
+// `meta` packs `{state_id: bits 0..15, queued: bit 16, frame_sz: bits 32..48}` via `coro_abi.rt_coro_pack_meta`.
 
 impl CoroFramePtr {
     pub fn state_id(self) Int {
-        self.read_i64(CF_OFF_META) & 65535
+        coro_abi.rt_coro_unpack_state_id(self.read_i64(coro_abi.CF_OFF_META))
     }
 
     pub fn is_queued(self) Bool {
-        ((self.read_i64(CF_OFF_META) >> 16) & 1) != 0
+        coro_abi.rt_coro_unpack_queued(self.read_i64(coro_abi.CF_OFF_META)) != 0
     }
 
     pub fn frame_size(self) Int {
-        (self.read_i64(CF_OFF_META) >> 32) & 131071
+        coro_abi.rt_coro_unpack_frame_size(self.read_i64(coro_abi.CF_OFF_META))
     }
 
     pub fn set_state_id(self, sid Int) {
-        let m = self.read_i64(CF_OFF_META)
-        let s_c = if sid < 0 { 0 } else if sid > 65535 { 65535 } else { sid }
-        let q_c = (m >> 16) & 1
-        let f_raw = (m >> 32) & 131071
-        let f_c = if f_raw > 65552 { 65552 } else { f_raw }
-        self.write_i64(CF_OFF_META, rt_kernels.rt_coro_pack_meta(s_c, q_c, f_c))
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        let s_c = if sid < 0 {
+            0
+        } else if sid > coro_abi.CORO_META_STATE_MASK {
+            coro_abi.CORO_META_STATE_MASK
+        } else {
+            sid
+        }
+        self.write_i64(coro_abi.CF_OFF_META, coro_abi.rt_coro_meta_with_state_id(m, s_c))
     }
 
     pub fn set_queued(self, queued Bool) {
-        let m = self.read_i64(CF_OFF_META)
-        let s_c = m & 65535
+        let m = self.read_i64(coro_abi.CF_OFF_META)
         let q_c = if queued { 1 } else { 0 }
-        let f_raw = (m >> 32) & 131071
-        let f_c = if f_raw > 65552 { 65552 } else { f_raw }
-        self.write_i64(CF_OFF_META, rt_kernels.rt_coro_pack_meta(s_c, q_c, f_c))
+        self.write_i64(coro_abi.CF_OFF_META, coro_abi.rt_coro_meta_with_queued(m, q_c))
     }
 }
 
@@ -234,8 +222,8 @@ fn coro_chan_link_waiter(cs CoroSchedHandle, ch ChanPtr, is_snd Int, frame CoroF
     wn.write_i64(WN_OFF_IS_SND, is_snd)
     wn.write_i64(WN_OFF_FRAME, frame.raw())
     wn.write_i64(WN_OFF_OUT_PTR, out_ptr)
-    wn.write_i64(WN_OFF_SIB, frame.read_i64(CF_OFF_WAIT_HEAD))
-    frame.write_i64(CF_OFF_WAIT_HEAD, wn.raw())
+    wn.write_i64(WN_OFF_SIB, frame.read_i64(coro_abi.CF_OFF_WAIT_HEAD))
+    frame.write_i64(coro_abi.CF_OFF_WAIT_HEAD, wn.raw())
 
     let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
     let t_off = if is_snd != 0 { CH_OFF_CORO_SND_TAIL } else { CH_OFF_CORO_RCV_TAIL }
@@ -256,8 +244,8 @@ fn coro_chan_link_waiter(cs CoroSchedHandle, ch ChanPtr, is_snd Int, frame CoroF
 /// Unlinks ALL active `WaitNode`s owned by `frame` (single-channel OR multi-case `select`) in O(k_cases) = O(1)!
 fn coro_unlink_all_waiters(cs CoroSchedHandle, frame CoroFramePtr) {
     if frame.is_null() { return }
-    var wn = WaitNodePtr.from(frame.read_i64(CF_OFF_WAIT_HEAD))
-    frame.write_i64(CF_OFF_WAIT_HEAD, 0)
+    var wn = WaitNodePtr.from(frame.read_i64(coro_abi.CF_OFF_WAIT_HEAD))
+    frame.write_i64(coro_abi.CF_OFF_WAIT_HEAD, 0)
     while !wn.is_null() {
         let sib = WaitNodePtr.from(wn.read_i64(WN_OFF_SIB))
         let ch = ChanPtr.from(wn.read_i64(WN_OFF_CHAN))
@@ -354,25 +342,29 @@ impl RtStateHandle {
     }
 }
 
-/// Spawns a stackless coroutine frame (16B-aligned via `kernels.coro_frame_align_size`) onto the M:N ring deque.
+/// Spawns a stackless coroutine frame (16B-aligned via `coro_abi.coro_frame_align_size`) onto the M:N ring deque.
 /// Zero OS thread creation!
 impl RtStateHandle {
     pub fn coro_spawn(self, resume_fn Int, env_ptr Int, frame_bytes Int) {
         if self.is_null() || resume_fn == 0 { return }
         let cs = self.coro_ensure_sched()
-        let clamped = if frame_bytes < CF_HDR_BYTES {
-            CF_HDR_BYTES
-        } else if frame_bytes > 65536 {
-            65536
-        } else {
+        let fsz = if coro_abi.coro_frame_bytes_valid(frame_bytes) {
             frame_bytes
+        } else {
+            let clamped = if frame_bytes < coro_abi.CF_HDR_BYTES {
+                coro_abi.CF_HDR_BYTES
+            } else if frame_bytes > coro_abi.CORO_MAX_FRAME_BYTES {
+                coro_abi.CORO_MAX_FRAME_BYTES
+            } else {
+                frame_bytes
+            }
+            coro_abi.coro_frame_align_size(clamped)
         }
-        let fsz = rt_kernels.rt_coro_frame_align_size(clamped)
         let frame = CoroFramePtr.from(rt_alloc_zero(fsz))
-        frame.write_i64(CF_OFF_RESUME_FN, resume_fn)
-        frame.write_i64(CF_OFF_META, rt_kernels.rt_coro_pack_meta(0, 0, fsz))
-        frame.write_i64(CF_OFF_WAIT_HEAD, 0)
-        frame.write_i64(CF_OFF_ENV_PTR, env_ptr)
+        frame.write_i64(coro_abi.CF_OFF_RESUME_FN, resume_fn)
+        frame.write_i64(coro_abi.CF_OFF_META, coro_abi.rt_coro_pack_meta(0, 0, fsz))
+        frame.write_i64(coro_abi.CF_OFF_WAIT_HEAD, 0)
+        frame.write_i64(coro_abi.CF_OFF_ENV_PTR, env_ptr)
         let use_lock = self.read_i64(RT_OFF_MT_EVER) != 0
         if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
         let act = self.read_i64(RT_OFF_CORO_ACTIVE)
@@ -393,7 +385,7 @@ impl RtStateHandle {
         let frame = coro_ring_pop(cs)
         if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
         if frame.is_null() { return 0 }
-        let rfn = frame.read_i64(CF_OFF_RESUME_FN)
+        let rfn = frame.read_i64(coro_abi.CF_OFF_RESUME_FN)
         let status = CoroPollStatus.from_raw(if rfn != 0 {
                 unsafe { c_call_ptr(rfn, frame.raw()) }
             } else {
@@ -740,16 +732,20 @@ impl CoroFramePtr {
 /// Returns `0..n-1` on ready case, `-1` on default, or `-2` after parking `frame` on all case channels.
 impl CoroFramePtr {
     pub fn select(self, cases_ptr Int, packed_n_def Int, state_id Int) Int {
-        let n_cases = packed_n_def >> 1
-        let has_default = packed_n_def & 1
+        let n_cases = coro_abi.rt_coro_unpack_select_n_cases(packed_n_def)
+        let has_default = coro_abi.rt_coro_unpack_select_has_default(packed_n_def)
         if n_cases <= 0 {
-            return if has_default != 0 { -1 } else { -2 }
+            return if has_default != 0 {
+                coro_abi.CORO_SELECT_RET_DEFAULT
+            } else {
+                coro_abi.CORO_SELECT_RET_PARKED
+            }
         }
         // Locate `@gantry_rt_state` from first non-nil channel
         var st = RtStateHandle.null()
         var fi = 0
         while fi < n_cases {
-            let ch0 = ChanPtr.from(rt_read_i64(cases_ptr.wrapping_add(fi.wrapping_mul(SC_STRIDE)), SC_OFF_CH))
+            let ch0 = ChanPtr.from(rt_read_i64(cases_ptr.wrapping_add(fi.wrapping_mul(coro_abi.SC_STRIDE)), coro_abi.SC_OFF_CH))
             if !ch0.is_null() {
                 st = RtStateHandle.from(ch0.read_i64(CH_OFF_RT_STATE))
                 break
@@ -757,7 +753,11 @@ impl CoroFramePtr {
             fi = fi.wrapping_add(1)
         }
         if st.is_null() {
-            return if has_default != 0 { -1 } else { -2 }
+            return if has_default != 0 {
+                coro_abi.CORO_SELECT_RET_DEFAULT
+            } else {
+                coro_abi.CORO_SELECT_RET_PARKED
+            }
         }
         let cs = st.coro_ensure_sched()
         let use_lock = st.read_i64(RT_OFF_MT_EVER) != 0
@@ -771,11 +771,11 @@ impl CoroFramePtr {
         while k < n_cases {
             let sum = start.wrapping_add(k)
             let idx = if sum >= n_cases { sum.wrapping_sub(n_cases) } else { sum }
-            let cp = cases_ptr.wrapping_add(idx.wrapping_mul(SC_STRIDE))
-            let dir = ChanSelectDir.from_raw(rt_read_i64(cp, SC_OFF_DIR))
-            let ch = ChanPtr.from(rt_read_i64(cp, SC_OFF_CH))
-            let vp = rt_read_i64(cp, SC_OFF_VAL_PTR)
-            let okp = rt_read_i64(cp, SC_OFF_OK_PTR)
+            let cp = cases_ptr.wrapping_add(idx.wrapping_mul(coro_abi.SC_STRIDE))
+            let dir = ChanSelectDir.from_raw(rt_read_i64(cp, coro_abi.SC_OFF_DIR))
+            let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
+            let vp = rt_read_i64(cp, coro_abi.SC_OFF_VAL_PTR)
+            let okp = rt_read_i64(cp, coro_abi.SC_OFF_OK_PTR)
             if !ch.is_null() {
                 let hit = match dir {
                     ChanSelectDir.Send => coro_try_send_nonblock(st, ch, vp)
@@ -788,26 +788,26 @@ impl CoroFramePtr {
             k = k.wrapping_add(1)
         }
         if has_default != 0 {
-            return -1
+            return coro_abi.CORO_SELECT_RET_DEFAULT
         }
         // Park `frame` onto EVERY case channel's O(1) doubly-linked waiter list atomically under `cs.mtx`!
         self.set_state_id(state_id)
         if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
         var pi = 0
         while pi < n_cases {
-            let cp = cases_ptr.wrapping_add(pi.wrapping_mul(SC_STRIDE))
-            let dir = rt_read_i64(cp, SC_OFF_DIR)
-            let ch = ChanPtr.from(rt_read_i64(cp, SC_OFF_CH))
+            let cp = cases_ptr.wrapping_add(pi.wrapping_mul(coro_abi.SC_STRIDE))
+            let dir = rt_read_i64(cp, coro_abi.SC_OFF_DIR)
+            let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
             if !ch.is_null() {
                 coro_chan_link_waiter(cs, ch, dir, self, pi)
-                if dir == 0 && ch.read_i64(CH_OFF_CAP) == 0 {
+                if dir == coro_abi.CORO_SELECT_DIR_RECV && ch.read_i64(CH_OFF_CAP) == 0 {
                     discard coro_wake_one_locked(cs, ch, 1)
                 }
             }
             pi = pi.wrapping_add(1)
         }
         if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
-        -2
+        coro_abi.CORO_SELECT_RET_PARKED
     }
 }
 
