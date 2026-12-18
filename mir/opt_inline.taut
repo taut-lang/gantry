@@ -2,60 +2,33 @@
 //
 // Soundly inlines small, non-recursive Go helper functions (both GC-free helpers like `rotr32`,
 // `littleEndian.Uint32`, `atomic.Bool.Load`, `strings.IndexByte`, AND small `may_gc` wrappers
-// like `Execution.poll`, `Memory.Load`/`Store` into `may_gc` callers via sound GC-shadow-frame
-// slot merging!) before SSA promotion, constant folding, and demanded-bits elision:
+// like `Execution.poll`, `Memory.Load`/`Store` into `SetJmp`-free callers!) before SSA promotion,
+// constant folding, demanded-bits elision, and post-inline GC shadow-stack lowering (`mir/gc_shadow.taut`):
 //   - Fast zero-CFG-split path for single-block callees
 //   - Full CFG-splitting path for multi-block callees (e.g., bounds-checked memory/slice ops)
-//   - Strictly GC-safe: GC-free callees inline into any caller; `may_gc` callees inline ONLY into
-//     `may_gc` callers, merging any canonical callee `GcShadowFrame` slots directly into the
-//     caller's `GcShadowFrame` (zero-initialized in `bb0`, deactivated on every callee `Ret`) so
-//     zero live GC roots are ever dropped and callers keep a single canonical `GcShadowFrame`.
+//   - Strictly GC-safe: GC-free callees inline into any caller; `may_gc` fast-path callees remap
+//     declarative `gc_roots` directly into `SetJmp`-free callers so `mir/gc_shadow.taut` roots
+//     caller + inlined callee pointer words cleanly post-inline with zero hot-path overhead!
 
 import layout
 import std.collections
 
 /// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that unconditionally disqualify MIR inlining.
-/// Note: `CallDepth` (if `enter_id` unused) and canonical `GcFrame` (merged into caller's `GcShadowFrame`
-/// on `may_gc` -> `may_gc` inlining) are validated structurally by `is_inline_candidate` / `inspect_gc_frame`.
+/// Note: `CallDepth` (if `enter_id` unused) is validated structurally by `is_inline_candidate`.
+/// Pre-built `GcFrame` calls only exist on `SetJmp`/defer functions (already disqualified).
 @deny(wildcard_match)
 pure fn is_inline_blocking_rt_call(sym Text) Bool {
     match classify_rt_helper(sym) {
-        RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp | RtHelperClass.DeferPushOrRecover
-            | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking
-            | RtHelperClass.SleepBlocking | RtHelperClass.GoroutineSpawn => true
-        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
+        RtHelperClass.GcFrame | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp
+            | RtHelperClass.DeferPushOrRecover | RtHelperClass.CoroSuspend
+            | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
+            | RtHelperClass.GoroutineSpawn => true
+        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth
             | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf
             | RtHelperClass.NonGcGeneral | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc
             | RtHelperClass.PanicRterr | RtHelperClass.CoroSafeNoSuspend | RtHelperClass.GcAllocPrim
             | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
             | RtHelperClass.General => false
-    }
-}
-
-/// Verified structural descriptor for a function's canonical `GcShadowFrame` (fail-closed!).
-record GcFrameInfo {
-    valid         Bool
-    has_frame     Bool
-    frame_id      MirVReg
-    push_id       MirVReg
-    push_pos      Int
-    cnt_ptr_id    MirVReg
-    cnt_store_id  MirVReg
-    cnt_store_pos Int
-    n_slots       Int
-}
-
-pure fn empty_gc_frame_info(valid Bool) GcFrameInfo {
-    GcFrameInfo {
-        valid,
-        has_frame = false,
-        frame_id = VNONE,
-        push_id = VNONE,
-        push_pos = -1,
-        cnt_ptr_id = VNONE,
-        cnt_store_id = VNONE,
-        cnt_store_pos = -1,
-        n_slots = 0,
     }
 }
 
@@ -71,193 +44,6 @@ pure fn inst_refs_vreg(ins MirInst, target MirVReg) Bool {
         ai += 1
     }
     false
-}
-
-/// Appends detached instructions zeroing `frame_id`'s size words for slots `[start_slot .. start_slot + count)`.
-pure fn append_zero_gc_slots(
-    inout f MirFunc,
-    frame_id MirVReg,
-    start_slot Int,
-    count Int,
-    inout out List[MirVReg]
-) {
-    let z_id = MirVReg.from(len(f.insts))
-    var z_i = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, "")
-    z_i.id = z_id
-    f.insts.push(z_i)
-    out.push(z_id)
-    var sj = 0
-    while sj < count {
-        let pa_id = MirVReg.from(len(f.insts))
-        var pa_i = MirInst.new(MirOp.PtrAddImm, frame_id, VNONE, 0, 24 + (start_slot + sj) * 16 + 8, "")
-        pa_i.id = pa_id
-        f.insts.push(pa_i)
-        let st_id = MirVReg.from(len(f.insts))
-        var st_i = MirInst.new(MirOp.Store, pa_id, z_id, 8, 0, "")
-        st_i.id = st_id
-        f.insts.push(st_i)
-        out.push(pa_id)
-        out.push(st_id)
-        sj += 1
-    }
-}
-
-/// Fail-closed structural verifier for a function's `GcShadowFrame`.
-/// Returns `valid=true, has_frame=false` when the function has zero `gc_push_frame`/`gc_pop_frame` calls,
-/// `valid=true, has_frame=true` ONLY when the frame has a single canonical `bb0` `Alloca` + `push_frame` +
-/// `count` store and every derived slot pointer is exclusively used as `Store.a0`, and `valid=false` otherwise!
-pure fn inspect_gc_frame(f MirFunc) GcFrameInfo {
-    let ni = len(f.insts)
-    if ni == 0 || len(f.blocks) == 0 {
-        return empty_gc_frame_info(true)
-    }
-    var push_id = VNONE
-    var push_cnt = 0
-    var pop_cnt = 0
-    var i = 0
-    while i < ni {
-        let ins = f.insts[i]
-        if ins.op == MirOp.Call {
-            if ins.sym_name == "gantry_rt_gc_push_frame" {
-                push_cnt += 1
-                push_id = ins.id
-            } else if ins.sym_name == "gantry_rt_gc_pop_frame" {
-                pop_cnt += 1
-            }
-        }
-        i += 1
-    }
-    if push_cnt == 0 {
-        return empty_gc_frame_info(pop_cnt == 0)
-    }
-    if push_cnt != 1 || push_id.is_none() {
-        return empty_gc_frame_info(false)
-    }
-    let push_ins = f.insts[push_id.idx()]
-    if len(push_ins.args) < 2 || push_ins.args[1].is_none() || push_ins.args[1].idx() >= ni {
-        return empty_gc_frame_info(false)
-    }
-    let frame_id = push_ins.args[1]
-    if f.insts[frame_id.idx()].op != MirOp.Alloca {
-        return empty_gc_frame_info(false)
-    }
-    var push_pos = -1
-    let b0 = f.blocks[0].insts
-    var k0 = 0
-    while k0 < len(b0) {
-        if b0[k0] == push_id {
-            push_pos = k0
-            break
-        }
-        k0 += 1
-    }
-    if push_pos < 0 {
-        return empty_gc_frame_info(false)
-    }
-    var cnt_ptr_id = VNONE
-    var cnt_ptr_cnt = 0
-    var max_slot_idx = -1
-    var slot_ptrs = collections.Set[MirVReg].new()
-    i = 0
-    while i < ni {
-        let ins = f.insts[i]
-        if ins.op != MirOp.Nop && ins.id != frame_id && inst_refs_vreg(ins, frame_id) {
-            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && ins.id == push_id
-                && len(ins.args) == 2 && ins.args[0] != frame_id && ins.args[1] == frame_id {
-            } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_pop_frame"
-                && len(ins.args) == 2 && ins.args[0] != frame_id && ins.args[1] == frame_id {
-            } else if ins.op == MirOp.PtrAddImm && ins.a0 == frame_id && ins.a1.is_none() {
-                if ins.int_val == 16 {
-                    cnt_ptr_cnt += 1
-                    cnt_ptr_id = ins.id
-                } else if ins.int_val >= 24 && ((ins.int_val - 24) % 8) == 0 {
-                    let sidx = (ins.int_val - 24) / 16
-                    if sidx > max_slot_idx { max_slot_idx = sidx }
-                    slot_ptrs.insert(ins.id)
-                } else {
-                    return empty_gc_frame_info(false)
-                }
-            } else {
-                return empty_gc_frame_info(false)
-            }
-        }
-        i += 1
-    }
-    if cnt_ptr_cnt != 1 || cnt_ptr_id.is_none() {
-        return empty_gc_frame_info(false)
-    }
-    var cnt_store_id = VNONE
-    var cnt_store_cnt = 0
-    var n_slots = 0
-    i = 0
-    while i < ni {
-        let ins = f.insts[i]
-        if ins.op != MirOp.Nop {
-            if inst_refs_vreg(ins, cnt_ptr_id) {
-                if ins.op == MirOp.Store && ins.a0 == cnt_ptr_id && ins.aux == 8
-                    && ins.a1.is_valid() && ins.a1.idx() < ni
-                    && f.insts[ins.a1.idx()].op == MirOp.ConstInt
-                {
-                    cnt_store_cnt += 1
-                    cnt_store_id = ins.id
-                    n_slots = f.insts[ins.a1.idx()].int_val
-                } else {
-                    return empty_gc_frame_info(false)
-                }
-            }
-            if ins.a1.is_valid() && slot_ptrs.contains(ins.a1) {
-                return empty_gc_frame_info(false)
-            }
-            if ins.a0.is_valid() && slot_ptrs.contains(ins.a0) && ins.op != MirOp.Store {
-                return empty_gc_frame_info(false)
-            }
-            var ai = 0
-            while ai < len(ins.args) {
-                if ins.args[ai].is_valid() && slot_ptrs.contains(ins.args[ai]) {
-                    return empty_gc_frame_info(false)
-                }
-                ai += 1
-            }
-        }
-        i += 1
-    }
-    if cnt_store_cnt != 1 || cnt_store_id.is_none() || n_slots < 1 || n_slots > 64 || max_slot_idx >= n_slots {
-        return empty_gc_frame_info(false)
-    }
-    var cnt_store_pos = -1
-    k0 = 0
-    while k0 < len(b0) {
-        if b0[k0] == cnt_store_id {
-            cnt_store_pos = k0
-            break
-        }
-        k0 += 1
-    }
-    if cnt_store_pos <= push_pos {
-        return empty_gc_frame_info(false)
-    }
-    GcFrameInfo {
-        valid = true,
-        has_frame = true,
-        frame_id,
-        push_id,
-        push_pos,
-        cnt_ptr_id,
-        cnt_store_id,
-        cnt_store_pos,
-        n_slots,
-    }
-}
-
-pure fn is_skipped_inlined_gc_inst(gi MirInst, g_gc GcFrameInfo) Bool {
-    if !g_gc.has_frame {
-        return false
-    }
-    gi.id == g_gc.frame_id
-        || gi.id == g_gc.push_id
-        || gi.id == g_gc.cnt_ptr_id
-        || gi.id == g_gc.cnt_store_id
-        || (gi.op == MirOp.Call && gi.sym_name == "gantry_rt_gc_pop_frame")
 }
 
 /// Returns `(active_end, first_term_op)` for `g.blocks[bb_idx]`:
@@ -387,24 +173,17 @@ pure fn has_gc_free_return_path(
 }
 
 /// Checks whether callee `g` is eligible for sound MIR inlining (either GC-free OR small `may_gc`
-/// callee with a GC-free fast return path, canonical mergeable `GcShadowFrame`, zero `SetJmp`, and
+/// callee with a GC-free fast return path, zero pre-built `GcShadowFrame`, zero `SetJmp`, and
 /// unused `call_enter`), counting active instructions up to the first terminator of each block.
 pure fn is_inline_candidate(
     g MirFunc,
     may_gc collections.Set[Text],
-    defined collections.Set[Text],
-    g_gc GcFrameInfo
+    defined collections.Set[Text]
 ) Bool {
     if g.cc != layout.CallConv.Go || g.name == "main" || g.name == "__gantry_go_main" || g.is_cabi_tramp {
         return false
     }
     let is_mg = may_gc.contains(g.name)
-    if !g_gc.valid {
-        return false
-    }
-    if g_gc.has_frame && (!is_mg || g_gc.n_slots > 8) {
-        return false
-    }
     if is_mg && !has_gc_free_return_path(g, may_gc, defined) {
         return false
     }
@@ -562,11 +341,28 @@ pure fn clone_inst_with_maps(
     out
 }
 
+/// Remaps declarative callee `MirGcRoot` entries into `f.gc_roots` after inlining `g`.
+pure fn remap_inlined_gc_roots(inout f MirFunc, g MirFunc, vmap List[MirVReg]) {
+    var ri = 0
+    while ri < len(g.gc_roots) {
+        let r = g.gc_roots[ri]
+        let nv = lookup_mapped_vreg(vmap, r.vreg)
+        if nv.is_valid() {
+            f.gc_roots.push(MirGcRoot {
+                    vreg = nv,
+                    byte_size = r.byte_size,
+                    ptr_mask = r.ptr_mask,
+                    is_boxed = r.is_boxed,
+            })
+        }
+        ri += 1
+    }
+}
+
 /// Applies one bounded round of small-function inlining across `caller`.
 pure fn inline_into_func(
     inout f MirFunc,
     cand_map collections.Map[Text, Int],
-    cand_gc List[GcFrameInfo],
     may_gc collections.Set[Text],
     all_funcs List[MirFunc]
 ) Int {
@@ -574,9 +370,19 @@ pure fn inline_into_func(
         return 0
     }
     let caller_may_gc = may_gc.contains(f.name)
-    var f_gc = inspect_gc_frame(f)
-    let orig_n_slots = f_gc.n_slots
-    var merged_gc_slots = 0
+    // Fail-closed: detect whether `f` uses `SetJmp` or already has a raw pre-built `GcShadowFrame`
+    // (defer/recover frames cannot absorb declarative `gc_roots` from `may_gc` callees!).
+    var caller_has_raw_gcf = false
+    var ci_chk = 0
+    while ci_chk < len(f.insts) {
+        let ins = f.insts[ci_chk]
+        if ins.op == MirOp.SetJmp
+            || (ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame") {
+            caller_has_raw_gcf = true
+            break
+        }
+        ci_chk += 1
+    }
     var inlined = 0
     var rep = collections.Map[MirVReg, MirVReg].new()
     var bi = 0
@@ -599,29 +405,12 @@ pure fn inline_into_func(
                 pos += 1
                 continue
             }
-            let g_gc = cand_gc[g_idx]
             let g_may_gc = may_gc.contains(g.name)
             if g_may_gc {
-                if !caller_may_gc {
+                if !caller_may_gc || (caller_has_raw_gcf && len(g.gc_roots) > 0) {
                     pos += 1
                     continue
                 }
-                if g_gc.has_frame {
-                    if !f_gc.valid || !f_gc.has_frame || f_gc.n_slots + g_gc.n_slots > 64 {
-                        pos += 1
-                        continue
-                    }
-                    if bi == 0 && pos <= f_gc.cnt_store_pos {
-                        pos += 1
-                        continue
-                    }
-                }
-            }
-            let merge_gc = g_gc.has_frame
-            let base_slot = if merge_gc { f_gc.n_slots } else { 0 }
-            if merge_gc {
-                f_gc.n_slots += g_gc.n_slots
-                merged_gc_slots += g_gc.n_slots
             }
 
             // Build resolved argument list (accounting for any earlier inlines in this round)
@@ -635,12 +424,7 @@ pure fn inline_into_func(
             // Pre-initialize callee VReg map to `VNONE`, then map ONLY active-prefix `Param(k)`
             // instructions (stopping at the first active terminator of each block so dead
             // trailing/orphaned `Param` instructions are NEVER mapped into `vmap`!).
-            var vmap List[MirVReg] = []
-            var vi = 0
-            while vi < len(g.insts) {
-                vmap.push(VNONE)
-                vi += 1
-            }
+            var vmap = List.filled(len(g.insts), VNONE)
             var pbi = 0
             while pbi < len(g.blocks) {
                 let (p_end, _) = block_active_prefix(g, pbi)
@@ -673,7 +457,7 @@ pure fn inline_into_func(
                 while k < sb_end {
                     let g_id = gbis[k]
                     let gi = g.insts[g_id.idx()]
-                    if gi.op == MirOp.Nop || gi.op == MirOp.Param || is_skipped_inlined_gc_inst(gi, g_gc) {
+                    if gi.op == MirOp.Nop || gi.op == MirOp.Param {
                         k += 1
                         continue
                     }
@@ -681,16 +465,9 @@ pure fn inline_into_func(
                         if g.ret_w > 0 && gi.a0.is_valid() {
                             ret_val = remap_vreg(vmap, gi.a0)
                         }
-                        if merge_gc {
-                            append_zero_gc_slots(f, f_gc.frame_id, base_slot, g_gc.n_slots, new_ids)
-                        }
                         break
                     }
-                    var ci = if merge_gc && gi.op == MirOp.PtrAddImm && gi.a0 == g_gc.frame_id {
-                        MirInst.new(MirOp.PtrAddImm, f_gc.frame_id, VNONE, 0, gi.int_val + base_slot * 16, "")
-                    } else {
-                        clone_inst_with_maps(gi, vmap, [])
-                    }
+                    var ci = clone_inst_with_maps(gi, vmap, [])
                     let nid = MirVReg.from(len(f.insts))
                     ci.id = nid
                     f.insts.push(ci)
@@ -733,6 +510,9 @@ pure fn inline_into_func(
                     rep.set(cid, ret_val)
                 }
                 remap_inlined_bce_certs(f, g, vmap)
+                if g_may_gc && len(g.gc_roots) > 0 {
+                    remap_inlined_gc_roots(f, g, vmap)
+                }
                 inlined += 1
                 pos += len(new_ids)
                 continue
@@ -773,7 +553,7 @@ pure fn inline_into_func(
             }
             discard f.emit(cur_bb, MirInst.jump(blk_map[0]))
 
-            // Pre-assign fresh VRegs for every cloned active-prefix non-Nop/Param/Ret/skipped-GC instruction
+            // Pre-assign fresh VRegs for every cloned active-prefix non-Nop/Param/Ret instruction
             // across all blocks so forward-block SSA references (if any) remap cleanly in one pass!
             gbi = 0
             while gbi < len(g.blocks) {
@@ -783,9 +563,7 @@ pure fn inline_into_func(
                 while k < mb_end {
                     let g_id = gbis[k]
                     let gi = g.insts[g_id.idx()]
-                    if gi.op != MirOp.Nop && gi.op != MirOp.Param && gi.op != MirOp.Ret
-                        && !is_skipped_inlined_gc_inst(gi, g_gc)
-                    {
+                    if gi.op != MirOp.Nop && gi.op != MirOp.Param && gi.op != MirOp.Ret {
                         let nid = MirVReg.from(len(f.insts))
                         var placeholder = gi
                         placeholder.id = nid
@@ -807,7 +585,7 @@ pure fn inline_into_func(
                 while k < mb_end {
                     let g_id = gbis[k]
                     let gi = g.insts[g_id.idx()]
-                    if gi.op == MirOp.Nop || gi.op == MirOp.Param || is_skipped_inlined_gc_inst(gi, g_gc) {
+                    if gi.op == MirOp.Nop || gi.op == MirOp.Param {
                         k += 1
                         continue
                     }
@@ -816,30 +594,11 @@ pure fn inline_into_func(
                             let rv = remap_vreg(vmap, gi.a0)
                             discard f.emit(dst_bb, MirInst.new(MirOp.Store, ret_slot, rv, 8, 0, ""))
                         }
-                        if merge_gc {
-                            let z_id = f.emit(dst_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
-                            var sj = 0
-                            while sj < g_gc.n_slots {
-                                let pa_id = f.emit(
-                                    dst_bb,
-                                    MirInst.new(
-                                        MirOp.PtrAddImm, f_gc.frame_id, VNONE, 0,
-                                        24 + (base_slot + sj) * 16 + 8, ""
-                                    )
-                                )
-                                discard f.emit(dst_bb, MirInst.new(MirOp.Store, pa_id, z_id, 8, 0, ""))
-                                sj += 1
-                            }
-                        }
                         discard f.emit(dst_bb, MirInst.jump(cont_bb))
                         break
                     }
                     let nid = vmap[g_id.idx()]
-                    var ci = if merge_gc && gi.op == MirOp.PtrAddImm && gi.a0 == g_gc.frame_id {
-                        MirInst.new(MirOp.PtrAddImm, f_gc.frame_id, VNONE, 0, gi.int_val + base_slot * 16, "")
-                    } else {
-                        clone_inst_with_maps(gi, vmap, blk_map)
-                    }
+                    var ci = clone_inst_with_maps(gi, vmap, blk_map)
                     ci.id = nid
                     f.insts[nid.idx()] = ci
                     var dblk = f.blocks[dst_bb.idx()]
@@ -850,8 +609,11 @@ pure fn inline_into_func(
                 gbi += 1
             }
 
-            // Remap callee BCE certificates into caller `f` so inlined unchecked accesses stay independently verified!
+            // Remap callee BCE certificates & declarative GC roots into caller `f`!
             remap_inlined_bce_certs(f, g, vmap)
+            if g_may_gc && len(g.gc_roots) > 0 {
+                remap_inlined_gc_roots(f, g, vmap)
+            }
 
             // Populate `cont_bb` with optional `Load(ret_slot)` followed by `post_insts`
             if g.ret_w > 0 {
@@ -883,44 +645,6 @@ pure fn inline_into_func(
         bi += 1
     }
 
-    // Finalize merged `GcShadowFrame` slots in `bb0`: grow `Alloca`, zero-initialize newly merged
-    // slot sizes right after `gc_push_frame`, and raise `frame.n_slots` via a fresh `ConstInt`!
-    if merged_gc_slots > 0 && f_gc.has_frame {
-        let req_sz = (((24 + f_gc.n_slots * 16) + 15) / 16) * 16
-        if f_gc.frame_id.idx() < len(f.insts) && f.insts[f_gc.frame_id.idx()].int_val < req_sz {
-            f.insts[f_gc.frame_id.idx()].int_val = req_sz
-        }
-        var z_inits List[MirVReg] = []
-        append_zero_gc_slots(f, f_gc.frame_id, orig_n_slots, f_gc.n_slots - orig_n_slots, z_inits)
-        let cnt_id = MirVReg.from(len(f.insts))
-        var cnt_i = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, f_gc.n_slots, "")
-        cnt_i.id = cnt_id
-        f.insts.push(cnt_i)
-        f.insts[f_gc.cnt_store_id.idx()].a1 = cnt_id
-
-        let b0_old = f.blocks[0].insts
-        var b0_new List[MirVReg] = []
-        var k0 = 0
-        while k0 < len(b0_old) {
-            let id0 = b0_old[k0]
-            if id0 == f_gc.cnt_store_id {
-                b0_new.push(cnt_id)
-            }
-            b0_new.push(id0)
-            if id0 == f_gc.push_id {
-                var zi = 0
-                while zi < len(z_inits) {
-                    b0_new.push(z_inits[zi])
-                    zi += 1
-                }
-            }
-            k0 += 1
-        }
-        var b0_blk = f.blocks[0]
-        b0_blk.insts = b0_new
-        f.blocks[0] = b0_blk
-    }
-
     if inlined == 0 || rep.len() == 0 {
         return inlined
     }
@@ -941,6 +665,18 @@ pure fn inline_into_func(
         }
         i += 1
     }
+    // Remap any `is_boxed` SSA `gc_roots` pointing to an inlined `Call` result!
+    if len(f.gc_roots) > 0 {
+        var gri = 0
+        while gri < len(f.gc_roots) {
+            var gr = f.gc_roots[gri]
+            if gr.is_boxed && gr.vreg.is_valid() && rep.has(gr.vreg) {
+                gr.vreg = resolve_ssa_rep(rep, gr.vreg)
+                f.gc_roots[gri] = gr
+            }
+            gri += 1
+        }
+    }
     rewrite_bce_certs_with_rep(f, rep)
     inlined
 }
@@ -960,12 +696,9 @@ impl MirModule {
         var round = 0
         while round < 3 {
             var cand_map = collections.Map[Text, Int].new()
-            var cand_gc List[GcFrameInfo] = []
             var fi = 0
             while fi < len(self.funcs) {
-                let g_gc = inspect_gc_frame(self.funcs[fi])
-                cand_gc.push(g_gc)
-                if is_inline_candidate(self.funcs[fi], may_gc, defined, g_gc) {
+                if is_inline_candidate(self.funcs[fi], may_gc, defined) {
                     cand_map.set(self.funcs[fi].name, fi)
                 }
                 fi += 1
@@ -978,7 +711,7 @@ impl MirModule {
             fi = 0
             while fi < len(self.funcs) {
                 var f = self.funcs[fi]
-                let n = inline_into_func(f, cand_map, cand_gc, may_gc, snapshot)
+                let n = inline_into_func(f, cand_map, may_gc, snapshot)
                 if n > 0 {
                     self.funcs[fi] = f
                     round_inlined += n
@@ -1160,7 +893,7 @@ impl MirFunc {
             i += 1
         }
 
-        var rep = collections.Map[MirVReg, MirVReg].new()
+        var rep = List.filled(ni, VNONE)
         var forwarded = 0
 
         // Pass 1 & 2 combined per basic block: cross-block single-bb0-store + intra-block forwarding/CSE
@@ -1189,7 +922,7 @@ impl MirFunc {
                             && any_store_cnt.get(key).unwrap_or(0) == 1
                             && bb0_store_cnt.get(key).unwrap_or(0) == 1 {
                             match bb0_store_val.get(key) {
-                                Some(sv) => { hit = resolve_ssa_rep(rep, sv) }
+                                Some(sv) => { hit = resolve_ssa_rep_dense(rep, sv) }
                                 None => {}
                             }
                         }
@@ -1200,14 +933,14 @@ impl MirFunc {
                                     let cw = cache_w.get(key).unwrap_or(0)
                                     let csgn = cache_sgn.get(key).unwrap_or(-2)
                                     if cw == ins.aux && (csgn == ins.int_val || (ins.aux == 8 && csgn == -1)) {
-                                        hit = resolve_ssa_rep(rep, cv)
+                                        hit = resolve_ssa_rep_dense(rep, cv)
                                     }
                                 }
                                 None => {}
                             }
                         }
                         if hit.is_valid() && hit != vid {
-                            rep.set(vid, hit)
+                            rep[idx] = hit
                             var n = ins
                             n.op = MirOp.Nop
                             n.a0 = VNONE
@@ -1246,7 +979,7 @@ impl MirFunc {
                             None => {}
                         }
                         if sw == 8 && ins.a1.is_valid() {
-                            cache_val.set(key, resolve_ssa_rep(rep, ins.a1))
+                            cache_val.set(key, resolve_ssa_rep_dense(rep, ins.a1))
                             cache_w.set(key, 8)
                             cache_sgn.set(key, -1)
                             var kl = slot_keys.get(bs).unwrap_or([])
@@ -1298,12 +1031,17 @@ impl MirFunc {
         while i < ni {
             var ins = self.insts[i]
             if ins.op != MirOp.Nop {
-                if ins.a0.is_valid() { ins.a0 = resolve_ssa_rep(rep, ins.a0) }
-                if ins.a1.is_valid() { ins.a1 = resolve_ssa_rep(rep, ins.a1) }
+                if ins.a0.is_valid() && ins.a0.idx() < ni && rep[ins.a0.idx()].is_valid() {
+                    ins.a0 = resolve_ssa_rep_dense(rep, ins.a0)
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && rep[ins.a1.idx()].is_valid() {
+                    ins.a1 = resolve_ssa_rep_dense(rep, ins.a1)
+                }
                 var ai = 0
                 while ai < len(ins.args) {
-                    if ins.args[ai].is_valid() {
-                        ins.args[ai] = resolve_ssa_rep(rep, ins.args[ai])
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && rep[av.idx()].is_valid() {
+                        ins.args[ai] = resolve_ssa_rep_dense(rep, av)
                     }
                     ai += 1
                 }
@@ -1311,7 +1049,18 @@ impl MirFunc {
             }
             i += 1
         }
-        rewrite_bce_certs_with_rep(self, rep)
+        if len(self.gc_roots) > 0 {
+            var gri = 0
+            while gri < len(self.gc_roots) {
+                var gr = self.gc_roots[gri]
+                if gr.is_boxed && gr.vreg.is_valid() && gr.vreg.idx() < ni && rep[gr.vreg.idx()].is_valid() {
+                    gr.vreg = resolve_ssa_rep_dense(rep, gr.vreg)
+                    self.gc_roots[gri] = gr
+                }
+                gri += 1
+            }
+        }
+        rewrite_bce_certs_with_dense_rep(self, rep)
         forwarded
     }
 }

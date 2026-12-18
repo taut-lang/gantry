@@ -43,16 +43,17 @@ impl MirFunc {
         if ni == 0 {
             return 0
         }
-        var used = collections.Set[MirVReg].new()
+        var used = List.filled(ni, false)
         var i = 0
         while i < ni {
             let ins = self.insts[i]
             if ins.op != MirOp.Nop {
-                if ins.a0.is_valid() { used.insert(ins.a0) }
-                if ins.a1.is_valid() { used.insert(ins.a1) }
+                if ins.a0.is_valid() && ins.a0.idx() < ni { used[ins.a0.idx()] = true }
+                if ins.a1.is_valid() && ins.a1.idx() < ni { used[ins.a1.idx()] = true }
                 var ai = 0
                 while ai < len(ins.args) {
-                    if ins.args[ai].is_valid() { used.insert(ins.args[ai]) }
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni { used[av.idx()] = true }
                     ai += 1
                 }
             }
@@ -62,7 +63,7 @@ impl MirFunc {
         i = 0
         while i < ni {
             var ins = self.insts[i]
-            if (ins.op == MirOp.CmpNe || ins.op == MirOp.CmpEq) && !used.contains(ins.id) {
+            if (ins.op == MirOp.CmpNe || ins.op == MirOp.CmpEq) && !used[i] {
                 ins.op = MirOp.Nop
                 ins.a0 = VNONE
                 ins.a1 = VNONE
@@ -733,6 +734,35 @@ impl MirFunc {
             bb_i += 1
         }
 
+        // Synchronize declarative `gc_roots`: any `is_boxed` root pointing to a rewritten `Param(pi)`
+        // now lives in the mutable loop parameter slot `param_slots[pi]` (`Alloca(8, 8)`)!
+        if len(self.gc_roots) > 0 {
+            var gri = 0
+            while gri < len(self.gc_roots) {
+                let gr = self.gc_roots[gri]
+                if gr.is_boxed && gr.vreg.is_valid() {
+                    var pmatch = -1
+                    pi = 0
+                    while pi < self.param_count {
+                        if param_ids[pi] == gr.vreg {
+                            pmatch = pi
+                            break
+                        }
+                        pi += 1
+                    }
+                    if pmatch >= 0 {
+                        self.gc_roots[gri] = MirGcRoot {
+                            vreg = param_slots[pmatch],
+                            byte_size = 8,
+                            ptr_mask = 1,
+                            is_boxed = false,
+                        }
+                    }
+                }
+                gri += 1
+            }
+        }
+
         // 2. If `need_trma`, patch all base `Ret` blocks to return `Load(acc_slot) + base_val`
         if need_trma {
             var rbi = 0
@@ -908,89 +938,93 @@ impl MirFunc {
         }
 
         // 2. Collect all registered shadow-frame slots `(root_addr, box_val, sz_off, reg_store_iid)`
+        //    in strictly linear O(N) time with dense `List[...]` tables (zero hash sets, zero O(N^2) scans!)
         let n_inst = len(self.insts)
+        var user_used = List.filled(n_inst, false)
+        var store_to_cnt = List.filled(n_inst, 0)
+        var first_store_val = List.filled(n_inst, VNONE)
+        var sz_reg_cnt = List.filled(48, 0)
+        var sz_reg_iid = List.filled(48, VNONE)
+        var is_reg_iid = List.filled(n_inst, false)
+
+        var ii = 0
+        while ii < n_inst {
+            let ins = self.insts[ii]
+            if ins.op.match(MirOp.Load | MirOp.PtrAdd | MirOp.PtrAddImm) {
+                if ins.a0.is_valid() && ins.a0.idx() < n_inst { user_used[ins.a0.idx()] = true }
+                if ins.a1.is_valid() && ins.a1.idx() < n_inst { user_used[ins.a1.idx()] = true }
+            } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst {
+                let pa = self.insts[ins.a0.idx()]
+                let dst_is_gcf = pa.op == MirOp.PtrAddImm && pa.a0 == gcf
+                if dst_is_gcf {
+                    if pa.int_val >= 32 && ((pa.int_val - 32) % 16) == 0 {
+                        let sidx = (pa.int_val - 32) / 16
+                        if sidx >= 0 && sidx < 48 {
+                            let is_zero_sz = ins.a1.is_valid() && ins.a1.idx() < n_inst
+                                && self.insts[ins.a1.idx()].op == MirOp.ConstInt
+                                && self.insts[ins.a1.idx()].int_val == 0
+                            if !is_zero_sz {
+                                sz_reg_cnt[sidx] += 1
+                                sz_reg_iid[sidx] = MirVReg.from(ii)
+                                is_reg_iid[ii] = true
+                            }
+                        }
+                    }
+                } else {
+                    if ins.a1.is_valid() && ins.a1.idx() < n_inst {
+                        user_used[ins.a1.idx()] = true
+                    }
+                    let a0i = ins.a0.idx()
+                    if ins.a1.is_valid() {
+                        if store_to_cnt[a0i] == 0 {
+                            first_store_val[a0i] = ins.a1
+                        }
+                        store_to_cnt[a0i] += 1
+                    }
+                }
+            } else if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
+                var ai = 0
+                while ai < len(ins.args) {
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < n_inst { user_used[av.idx()] = true }
+                    ai += 1
+                }
+            }
+            ii += 1
+        }
+
         var slot_root List[MirVReg] = []
         var slot_box List[MirVReg] = []
         var slot_sz_off List[Int] = []
         var slot_reg_iid List[MirVReg] = []
-        var reg_iids = collections.Set[MirVReg].new()
+        var is_broot_slot = List.filled(n_inst, false)
+        var any_broot = false
         var cannot_kill_pre = 0
 
-        var ii = 0
+        ii = 0
         while ii < n_inst && len(slot_root) < 48 {
             let ins = self.insts[ii]
             if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst {
                 let pa = self.insts[ins.a0.idx()]
                 if pa.op == MirOp.PtrAddImm && pa.a0 == gcf && pa.int_val >= 24 && ((pa.int_val - 24) % 16) == 0 {
                     let pair_off = pa.int_val
+                    let sidx = (pair_off - 24) / 16
                     let root_v = ins.a1
-                    // Determine if `root_v` is an internal 8B `broot` (NEVER loaded/indexed by user code,
-                    // only written via `Store(broot, box_val)` and registered into `gcf + pair_off`),
-                    // vs a regular local `Alloca` variable (e.g. `var p *StkObj`, which user code loads/mutates!).
-                    var root_is_used_by_user = false
-                    var si_chk = 0
-                    while si_chk < n_inst {
-                        let ci = self.insts[si_chk]
-                        if ci.op.match(MirOp.Load | MirOp.PtrAdd | MirOp.PtrAddImm) {
-                            if ci.a0 == root_v || ci.a1 == root_v {
-                                root_is_used_by_user = true
-                                break
-                            }
-                        } else if ci.op == MirOp.Store && ci.a1 == root_v && si_chk != ii {
-                            let dst_is_gcf = ci.a0.is_valid() && ci.a0.idx() < n_inst
-                                && self.insts[ci.a0.idx()].op == MirOp.PtrAddImm
-                                && self.insts[ci.a0.idx()].a0 == gcf
-                            if !dst_is_gcf {
-                                root_is_used_by_user = true
-                                break
-                            }
-                        } else if ci.op == MirOp.Call || ci.op == MirOp.CallIndirect {
-                            var ai = 0
-                            while ai < len(ci.args) {
-                                if ci.args[ai] == root_v {
-                                    root_is_used_by_user = true
-                                    break
-                                }
-                                ai += 1
-                            }
-                            if root_is_used_by_user { break }
-                        }
-                        si_chk += 1
-                    }
+                    let root_is_used_by_user = root_v.is_valid() && root_v.idx() < n_inst && user_used[root_v.idx()]
                     var box_v = VNONE
                     var box_store_count = 0
-                    var reg_sz_iid = VNONE
-                    var reg_sz_count = 0
-                    var si_scan = 0
-                    while si_scan < n_inst {
-                        let li = self.insts[si_scan]
-                        if li.op == MirOp.Store && li.a0.is_valid() && li.a0.idx() < n_inst {
-                            if !root_is_used_by_user && li.a0 == root_v && li.a1.is_valid() {
-                                if box_v.is_none() {
-                                    box_v = li.a1
-                                }
-                                box_store_count += 1
-                                reg_iids.insert(MirVReg.from(si_scan))
-                            } else {
-                                let lpa = self.insts[li.a0.idx()]
-                                if lpa.op == MirOp.PtrAddImm && lpa.a0 == gcf && lpa.int_val == pair_off + 8 {
-                                    let is_zero_sz = li.a1.is_valid() && li.a1.idx() < n_inst
-                                        && self.insts[li.a1.idx()].op == MirOp.ConstInt
-                                        && self.insts[li.a1.idx()].int_val == 0
-                                    if !is_zero_sz {
-                                        reg_sz_iid = MirVReg.from(si_scan)
-                                        reg_sz_count += 1
-                                        reg_iids.insert(reg_sz_iid)
-                                    }
-                                }
-                            }
-                        }
-                        si_scan += 1
+                    if !root_is_used_by_user && root_v.is_valid() && root_v.idx() < n_inst {
+                        box_v = first_store_val[root_v.idx()]
+                        box_store_count = store_to_cnt[root_v.idx()]
+                        is_broot_slot[root_v.idx()] = true
+                        any_broot = true
                     }
+                    let reg_sz_count = if sidx >= 0 && sidx < 48 { sz_reg_cnt[sidx] } else { 0 }
+                    var reg_sz_iid = if sidx >= 0 && sidx < 48 { sz_reg_iid[sidx] } else { VNONE }
                     if reg_sz_iid.is_none() {
                         reg_sz_iid = MirVReg.from(ii)
                     }
-                    reg_iids.insert(MirVReg.from(ii))
+                    is_reg_iid[ii] = true
                     slot_root.push(root_v)
                     slot_box.push(box_v)
                     slot_sz_off.push(pair_off + 8)
@@ -1003,18 +1037,26 @@ impl MirFunc {
             }
             ii += 1
         }
+        if any_broot {
+            ii = 0
+            while ii < n_inst {
+                let ins = self.insts[ii]
+                if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst
+                    && is_broot_slot[ins.a0.idx()] && ins.a1.is_valid() {
+                    is_reg_iid[ii] = true
+                }
+                ii += 1
+            }
+        }
         let n_slots = len(slot_root)
         if n_slots == 0 {
             return 0
         }
 
         // 3. Propagate derived pointer aliases (`PtrAddImm`/`PtrAdd` from `root_v` or `box_v`) -> slot bitmask
-        var val_slot_mask List[Int] = []
-        ii = 0
-        while ii < n_inst {
-            val_slot_mask.push(0)
-            ii += 1
-        }
+        var val_slot_mask = List.filled(n_inst, 0)
+        var seen_src_stamp = List.filled(n_inst, 0)
+        var cur_src_stamp = 0
         var si = 0
         while si < n_slots {
             let bit = 1 << si
@@ -1028,13 +1070,13 @@ impl MirFunc {
                 // or sibling `PtrAdd(base, ...)` (e.g. `gantry_rt_gc_str_concat`) keeps this root slot live!
                 let bins = self.insts[slot_box[si].idx()]
                 if bins.op == MirOp.Load && bins.a0.is_valid() && bins.a0.idx() < n_inst {
+                    cur_src_stamp += 1
                     var cur_src = bins.a0
-                    var seen_src = collections.Set[Int].new()
                     var hops = 0
                     while hops < n_inst && cur_src.is_valid() && cur_src.idx() < n_inst
-                        && !seen_src.contains(cur_src.idx())
+                        && seen_src_stamp[cur_src.idx()] != cur_src_stamp
                     {
-                        seen_src.insert(cur_src.idx())
+                        seen_src_stamp[cur_src.idx()] = cur_src_stamp
                         val_slot_mask[cur_src.idx()] = val_slot_mask[cur_src.idx()] | bit
                         let cins = self.insts[cur_src.idx()]
                         if cins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load)
@@ -1050,12 +1092,7 @@ impl MirFunc {
             }
             si += 1
         }
-        var is_reg_root List[Bool] = []
-        ii = 0
-        while ii < n_inst {
-            is_reg_root.push(false)
-            ii += 1
-        }
+        var is_reg_root = List.filled(n_inst, false)
         si = 0
         while si < n_slots {
             if slot_root[si].is_valid() && slot_root[si].idx() < n_inst { is_reg_root[slot_root[si].idx()] = true }
@@ -1078,7 +1115,7 @@ impl MirFunc {
                         val_slot_mask[ii] = val_slot_mask[ii] | pm
                         p_chg = true
                     }
-                } else if ins.op == MirOp.Store && !reg_iids.contains(MirVReg.from(ii))
+                } else if ins.op == MirOp.Store && !is_reg_iid[ii]
                     && ins.a0.is_valid() && ins.a0.idx() < n_inst && ins.a1.is_valid() && ins.a1.idx() < n_inst
                 {
                     let vm = val_slot_mask[ins.a1.idx()]
@@ -1104,12 +1141,7 @@ impl MirFunc {
 
         // Check if any non-boxed root's STACK ADDRESS (`root_v` or `PtrAdd*` derived from `root_v`,
         // NOT a loaded field value like `sink = p.h`!) escapes via `Store(_, root_addr)` outside registration.
-        var addr_slot_mask List[Int] = []
-        ii = 0
-        while ii < n_inst {
-            addr_slot_mask.push(0)
-            ii += 1
-        }
+        var addr_slot_mask = List.filled(n_inst, 0)
         si = 0
         while si < n_slots {
             if slot_box[si].is_none() && slot_root[si].is_valid() && slot_root[si].idx() < n_inst {
@@ -1140,7 +1172,7 @@ impl MirFunc {
         var cannot_kill = cannot_kill_pre
         ii = 0
         while ii < n_inst {
-            if !reg_iids.contains(MirVReg.from(ii)) {
+            if !is_reg_iid[ii] {
                 let ins = self.insts[ii]
                 if ins.op == MirOp.Store && ins.a1.is_valid() && ins.a1.idx() < n_inst {
                     let m = addr_slot_mask[ins.a1.idx()]
@@ -1154,15 +1186,15 @@ impl MirFunc {
 
         // 4. Compute per-instruction and per-block use bitmasks + backward CFG liveness fixpoint
         let n_bb = len(self.blocks)
-        var inst_use List[Int] = []
+        var inst_use = List.filled(n_inst, 0)
         ii = 0
         while ii < n_inst {
-            var um = 0
-            if !reg_iids.contains(MirVReg.from(ii)) {
+            if !is_reg_iid[ii] {
                 let ins = self.insts[ii]
                 if ins.op != MirOp.Jump && ins.op != MirOp.Alloca && ins.op != MirOp.ConstInt
                     && ins.op != MirOp.ConstStr && ins.op != MirOp.SymAddr && ins.op != MirOp.Param
                 {
+                    var um = 0
                     if ins.a0.is_valid() && ins.a0.idx() < n_inst { um = um | val_slot_mask[ins.a0.idx()] }
                     if ins.a1.is_valid() && ins.a1.idx() < n_inst {
                         um = um | val_slot_mask[ins.a1.idx()]
@@ -1173,9 +1205,9 @@ impl MirFunc {
                         if av.is_valid() && av.idx() < n_inst { um = um | val_slot_mask[av.idx()] }
                         ai += 1
                     }
+                    inst_use[ii] = um
                 }
             }
-            inst_use.push(um)
             ii += 1
         }
 
@@ -1370,8 +1402,9 @@ impl MirFunc {
 pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
     let n = len(f.insts)
     if n == 0 { return 0 }
-    var cand_w = collections.Map[MirVReg, Int].new()
-    var disq = collections.Set[MirVReg].new()
+    var cand_w = List.filled(n, 0)
+    var disq = List.filled(n, false)
+    var cand_cnt = 0
     var i = 0
     while i < n {
         let ins = f.insts[i]
@@ -1380,11 +1413,12 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
             return 0
         }
         if ins.op == MirOp.Alloca && ins.int_val.match(1 | 2 | 4) {
-            cand_w.set(ins.id, ins.int_val)
+            cand_w[i] = ins.int_val
+            cand_cnt += 1
         }
         i += 1
     }
-    if cand_w.len() == 0 { return 0 }
+    if cand_cnt == 0 { return 0 }
 
     // Disqualify any slot that is address-taken, accessed with mismatched width, or sign-extended.
     i = 0
@@ -1392,30 +1426,31 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
         let ins = f.insts[i]
         match ins.op {
             MirOp.Load => {
-                if ins.a0.is_valid() {
-                    match cand_w.get(ins.a0) {
-                        Some(sw) if ins.aux != sw || (ins.aux != 1 && ins.aux != 2 && ins.aux != 4)
-                            || ins.int_val != 0 => { disq.insert(ins.a0) }
-                        _ => {}
+                if ins.a0.is_valid() && ins.a0.idx() < n {
+                    let sw = cand_w[ins.a0.idx()]
+                    if sw > 0 && (ins.aux != sw || (ins.aux != 1 && ins.aux != 2 && ins.aux != 4)
+                        || ins.int_val != 0) {
+                        disq[ins.a0.idx()] = true
                     }
                 }
             }
             MirOp.Store => {
-                if ins.a1.is_valid() { disq.insert(ins.a1) }
-                if ins.a0.is_valid() {
-                    match cand_w.get(ins.a0) {
-                        Some(sw) if ins.aux != sw => { disq.insert(ins.a0) }
-                        _ => {}
+                if ins.a1.is_valid() && ins.a1.idx() < n { disq[ins.a1.idx()] = true }
+                if ins.a0.is_valid() && ins.a0.idx() < n {
+                    let sw = cand_w[ins.a0.idx()]
+                    if sw > 0 && ins.aux != sw {
+                        disq[ins.a0.idx()] = true
                     }
                 }
             }
             MirOp.Nop | MirOp.Alloca | MirOp.Jump | MirOp.Unreachable => {}
             _ => {
-                if ins.a0.is_valid() { disq.insert(ins.a0) }
-                if ins.a1.is_valid() { disq.insert(ins.a1) }
+                if ins.a0.is_valid() && ins.a0.idx() < n { disq[ins.a0.idx()] = true }
+                if ins.a1.is_valid() && ins.a1.idx() < n { disq[ins.a1.idx()] = true }
                 var ai = 0
                 while ai < len(ins.args) {
-                    if ins.args[ai].is_valid() { disq.insert(ins.args[ai]) }
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < n { disq[av.idx()] = true }
                     ai += 1
                 }
             }
@@ -1425,16 +1460,17 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
 
     // Fixpoint: verify every value stored into each surviving candidate slot is provably
     // zero-extended within `[0, (1 << (8*w)) - 1]`.
-    var valid = collections.Set[MirVReg].new()
+    var valid = List.filled(n, false)
+    var valid_cnt = 0
     i = 0
     while i < n {
-        let ins = f.insts[i]
-        if ins.op == MirOp.Alloca && cand_w.has(ins.id) && !disq.contains(ins.id) {
-            valid.insert(ins.id)
+        if cand_w[i] > 0 && !disq[i] {
+            valid[i] = true
+            valid_cnt += 1
         }
         i += 1
     }
-    if valid.len() == 0 { return 0 }
+    if valid_cnt == 0 { return 0 }
 
     var changed = true
     var rounds = 0
@@ -1444,8 +1480,8 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
         i = 0
         while i < n {
             let ins = f.insts[i]
-            if ins.op == MirOp.Store && ins.a0.is_valid() && valid.contains(ins.a0) {
-                let sw = cand_w.get(ins.a0).unwrap_or(0)
+            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n && valid[ins.a0.idx()] {
+                let sw = cand_w[ins.a0.idx()]
                 let max_v = if sw == 1 { 255 } else if sw == 2 { 65535 } else { 4294967295 }
                 let min_shr = 64 - sw * 8
                 var zext_ok = false
@@ -1459,8 +1495,8 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
                             if src.int_val == 0 && src.aux.match(1 | 2 | 4)
                                 && src.aux <= sw {
                                 zext_ok = true
-                            } else if src.a0.is_valid() && valid.contains(src.a0)
-                                && cand_w.get(src.a0).unwrap_or(8) <= sw {
+                            } else if src.a0.is_valid() && src.a0.idx() < n && valid[src.a0.idx()]
+                                && cand_w[src.a0.idx()] <= sw {
                                 zext_ok = true
                             }
                         }
@@ -1488,25 +1524,27 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
                     }
                 }
                 if !zext_ok {
-                    valid.remove(ins.a0)
+                    valid[ins.a0.idx()] = false
+                    valid_cnt -= 1
                     changed = true
                 }
             }
             i += 1
         }
     }
-    if valid.len() == 0 { return 0 }
+    if valid_cnt == 0 { return 0 }
 
     // Rewrite every surviving slot & its loads/stores to 64-bit (`w = 8`)!
     var widened = 0
     i = 0
     while i < n {
         var ins = f.insts[i]
-        if ins.op == MirOp.Alloca && valid.contains(ins.id) {
+        if ins.op == MirOp.Alloca && valid[i] {
             ins.int_val = 8
             f.insts[i] = ins
             widened += 1
-        } else if (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.a0.is_valid() && valid.contains(ins.a0) {
+        } else if (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.a0.is_valid()
+            && ins.a0.idx() < n && valid[ins.a0.idx()] {
             ins.aux = 8
             f.insts[i] = ins
         }

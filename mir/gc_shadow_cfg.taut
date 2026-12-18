@@ -1,0 +1,1332 @@
+// mir/gc_shadow_cfg.taut — CFG, Dominators, Bitsets, Provenance & Root Liveness for GC Shadow Lowering
+//
+// Sibling analysis module of `mir/gc_shadow.taut` (D-26 package `mir`).
+// 100% dense `List[...]` tables indexed by `MirVReg.idx()` / `MirBlockId.idx()` (C3).
+
+import std.collections
+import std.ffi
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+enum GcRootKind {
+    SsaWord = 0
+    AllocaWord = 1
+    RangeAlloca = 2
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+enum GcShrinkWrapMode {
+    EagerPrologue = 0
+    ScopedPushPop = 1
+    LazyPush = 2
+}
+
+record CanonGcRoot {
+    kind      GcRootKind
+    base_vreg MirVReg
+    word_off  Int
+    byte_size Int
+}
+
+record GcShadowCfg {
+    ni          Int
+    nb          Int
+    active_end  List[Int]
+    term_op     List[MirOp]
+    inst_bb     List[Int]
+    inst_pos    List[Int]
+    reach       List[Bool]
+    rpo         List[Int]
+    rpo_num     List[Int]
+    preds       List[List[Int]]
+    succs       List[List[Int]]
+    idom        List[Int]
+    in_loop     List[Bool]
+}
+
+// =========================================================================
+// 1. Dense CFG, RPO, Cooper-Harvey-Kennedy Dominators & Natural Loops
+// =========================================================================
+
+pure fn cfg_block_succs(f MirFunc, term MirInst, nb Int) List[Int] {
+    var out List[Int] = []
+    if term.op == MirOp.Jump {
+        if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+            out.push(term.target_bb.idx())
+        }
+    } else if term.op == MirOp.Branch {
+        if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+            out.push(term.target_bb.idx())
+        }
+        if term.false_bb.is_valid() && term.false_bb.idx() < nb
+            && term.false_bb.idx() != term.target_bb.idx() {
+            out.push(term.false_bb.idx())
+        }
+    } else if term.op == MirOp.Switch {
+        if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+            out.push(term.target_bb.idx())
+        }
+        var sk = 1
+        while sk < len(term.arg_w) {
+            let sbb = term.arg_w[sk]
+            if sbb >= 0 && sbb < nb {
+                var dup = false
+                var j = 0
+                while j < len(out) {
+                    if out[j] == sbb {
+                        dup = true
+                        break
+                    }
+                    j += 1
+                }
+                if !dup {
+                    out.push(sbb)
+                }
+            }
+            sk += 2
+        }
+    }
+    out
+}
+
+pure fn dom_intersect(idom List[Int], rpo_num List[Int], a Int, b Int) Int {
+    var f1 = a
+    var f2 = b
+    var guard = 0
+    while f1 != f2 && guard < 4096 {
+        guard += 1
+        while f1 != f2 && rpo_num[f1] > rpo_num[f2] && guard < 4096 {
+            let nx = idom[f1]
+            if nx < 0 || nx == f1 { return 0 }
+            f1 = nx
+            guard += 1
+        }
+        while f1 != f2 && rpo_num[f2] > rpo_num[f1] && guard < 4096 {
+            let nx = idom[f2]
+            if nx < 0 || nx == f2 { return 0 }
+            f2 = nx
+            guard += 1
+        }
+    }
+    if f1 == f2 { f1 } else { 0 }
+}
+
+pure fn blk_dominates(idom List[Int], dom_b Int, sub_b Int) Bool {
+    if dom_b == sub_b { return true }
+    if dom_b == 0 { return true }
+    var cur = sub_b
+    var steps = 0
+    while cur >= 0 && steps < 4096 {
+        if cur == dom_b { return true }
+        if cur == 0 { return false }
+        let nx = idom[cur]
+        if nx < 0 || nx == cur { return false }
+        cur = nx
+        steps += 1
+    }
+    false
+}
+
+pure fn build_gc_shadow_cfg(f MirFunc) GcShadowCfg {
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    var active_end = List.filled(nb, 0)
+    var term_op = List.filled(nb, MirOp.Nop)
+    var inst_bb = List.filled(ni, -1)
+    var inst_pos = List.filled(ni, -1)
+    var succs List[List[Int]] = []
+    var preds List[List[Int]] = []
+    var b = 0
+    while b < nb {
+        succs.push([])
+        preds.push([])
+        let bis = f.blocks[b].insts
+        var aend = len(bis)
+        var top = MirOp.Nop
+        var k = 0
+        while k < len(bis) {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let op = f.insts[iid.idx()].op
+                if op.is_terminator() {
+                    aend = k + 1
+                    top = op
+                    succs[b] = cfg_block_succs(f, f.insts[iid.idx()], nb)
+                    break
+                }
+            }
+            k += 1
+        }
+        active_end[b] = aend
+        term_op[b] = top
+        b += 1
+    }
+
+    // Iterative DFS RPO from `bb0`
+    var reach = List.filled(nb, false)
+    var post List[Int] = []
+    if nb > 0 {
+        reach[0] = true
+        var st_b List[Int] = [0]
+        var st_e List[Bool] = [false]
+        while len(st_b) > 0 {
+            let top = len(st_b) - 1
+            let cur = st_b[top]
+            if st_e[top] {
+                discard st_b.pop()
+                discard st_e.pop()
+                post.push(cur)
+                continue
+            }
+            st_e[top] = true
+            let scs = succs[cur]
+            var si = len(scs) - 1
+            while si >= 0 {
+                let nxt = scs[si]
+                if !reach[nxt] {
+                    reach[nxt] = true
+                    st_b.push(nxt)
+                    st_e.push(false)
+                }
+                si -= 1
+            }
+        }
+    }
+    var rpo List[Int] = []
+    var rpo_num = List.filled(nb, -1)
+    var pi = len(post) - 1
+    while pi >= 0 {
+        let bb = post[pi]
+        rpo_num[bb] = len(rpo)
+        rpo.push(bb)
+        pi -= 1
+    }
+
+    // Populate reachable-only predecessor lists and instruction `(bb, pos)` index
+    var ri = 0
+    while ri < len(rpo) {
+        let bb = rpo[ri]
+        let scs = succs[bb]
+        var si = 0
+        while si < len(scs) {
+            preds[scs[si]].push(bb)
+            si += 1
+        }
+        let bis = f.blocks[bb].insts
+        let aend = active_end[bb]
+        var k = 0
+        while k < aend {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                inst_bb[iid.idx()] = bb
+                inst_pos[iid.idx()] = k
+            }
+            k += 1
+        }
+        ri += 1
+    }
+
+    // Cooper-Harvey-Kennedy iterative dominators over reachable RPO
+    var idom = List.filled(nb, -1)
+    if nb > 0 && reach[0] {
+        idom[0] = 0
+        var changed = true
+        var rounds = 0
+        while changed && rounds < nb + 8 {
+            changed = false
+            rounds += 1
+            ri = 1
+            while ri < len(rpo) {
+                let bb = rpo[ri]
+                let ps = preds[bb]
+                var new_idom = -1
+                var j = 0
+                while j < len(ps) {
+                    let p = ps[j]
+                    if idom[p] >= 0 {
+                        if new_idom < 0 {
+                            new_idom = p
+                        } else {
+                            new_idom = dom_intersect(idom, rpo_num, p, new_idom)
+                        }
+                    }
+                    j += 1
+                }
+                if new_idom >= 0 && new_idom != idom[bb] {
+                    idom[bb] = new_idom
+                    changed = true
+                }
+                ri += 1
+            }
+        }
+    }
+
+    // Natural loop membership via backedges `u -> h` where `h` dominates `u`
+    var in_loop = List.filled(nb, false)
+    ri = 0
+    while ri < len(rpo) {
+        let u = rpo[ri]
+        let scs = succs[u]
+        var si = 0
+        while si < len(scs) {
+            let h = scs[si]
+            if blk_dominates(idom, h, u) {
+                in_loop[h] = true
+                if !in_loop[u] {
+                    in_loop[u] = true
+                    var wl List[Int] = [u]
+                    while len(wl) > 0 {
+                        let cur = wl[len(wl) - 1]
+                        discard wl.pop()
+                        let ps = preds[cur]
+                        var j = 0
+                        while j < len(ps) {
+                            let p = ps[j]
+                            if !in_loop[p] {
+                                in_loop[p] = true
+                                wl.push(p)
+                            }
+                            j += 1
+                        }
+                    }
+                }
+            }
+            si += 1
+        }
+        ri += 1
+    }
+
+    GcShadowCfg {
+        ni,
+        nb,
+        active_end,
+        term_op,
+        inst_bb,
+        inst_pos,
+        reach,
+        rpo,
+        rpo_num,
+        preds,
+        succs,
+        idom,
+        in_loop,
+    }
+}
+
+// =========================================================================
+// 2. Dense Bitset Helpers (60 bits per signed `Int` word — zero sign-bit UB)
+// =========================================================================
+
+const BS_BITS Int = 60
+
+pure fn bs_set(inout arr List[Int], base Int, bit_idx Int) {
+    let w = bit_idx / BS_BITS
+    let b = bit_idx % BS_BITS
+    arr[base + w] = arr[base + w] | (1 << b)
+}
+
+pure fn bs_test(arr List[Int], base Int, bit_idx Int) Bool {
+    let w = bit_idx / BS_BITS
+    let b = bit_idx % BS_BITS
+    ((arr[base + w] >> b) & 1) != 0
+}
+
+pure fn bs_or_same(inout arr List[Int], dbase Int, sbase Int, n_words Int) Bool {
+    var chg = false
+    var w = 0
+    while w < n_words {
+        let nw = arr[dbase + w] | arr[sbase + w]
+        if nw != arr[dbase + w] {
+            arr[dbase + w] = nw
+            chg = true
+        }
+        w += 1
+    }
+    chg
+}
+
+pure fn bs_or_into(inout dst List[Int], dbase Int, src List[Int], sbase Int, n_words Int) Bool {
+    var chg = false
+    var w = 0
+    while w < n_words {
+        let nw = dst[dbase + w] | src[sbase + w]
+        if nw != dst[dbase + w] {
+            dst[dbase + w] = nw
+            chg = true
+        }
+        w += 1
+    }
+    chg
+}
+
+pure fn bs_any_nonzero(arr List[Int], base Int, n_words Int) Bool {
+    var w = 0
+    while w < n_words {
+        if arr[base + w] != 0 { return true }
+        w += 1
+    }
+    false
+}
+
+// =========================================================================
+// 3. Dense `Alloca` + `PtrAddImm` Provenance & Escape Analysis
+// =========================================================================
+
+record AllocaProv {
+    root_slot   List[Int]  // `-1` or root `Alloca` index
+    root_off    List[Int]  // exact non-negative byte offset from `root_slot`
+    escapes     List[Bool] // `true` if `Alloca` is address-taken or used incompatibly with direct ptr
+    addr_stored List[Bool] // `true` if `Alloca` (or derived `PtrAdd*`) is stored into memory (`Store.a1`)
+    load_cnt    List[Int]  // number of direct `Load`s from this `Alloca`
+    store_cnt   List[Int]  // number of direct `Store`s to this `Alloca`
+}
+
+pure fn analyze_alloca_provenance(f MirFunc, cfg GcShadowCfg) AllocaProv {
+    let ni = cfg.ni
+    var root_slot = List.filled(ni, -1)
+    var root_off = List.filled(ni, 0)
+    var slot_sz = List.filled(ni, 0)
+    var slot_al = List.filled(ni, 0)
+    var escapes = List.filled(ni, false)
+    var addr_stored = List.filled(ni, false)
+    var load_cnt = List.filled(ni, 0)
+    var store_cnt = List.filled(ni, 0)
+
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Alloca {
+            let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
+            let al = if ins.aux > 0 { ins.aux } else { 8 }
+            root_slot[i] = i
+            root_off[i] = 0
+            slot_sz[i] = sz
+            slot_al[i] = al
+            if sz > 256 || al <= 0 || (al & (al - 1)) != 0 || al < 8 {
+                escapes[i] = true
+            }
+        }
+        i += 1
+    }
+
+    // Order-independent `PtrAddImm` chain resolution (matches `kir_emit.taut:find_direct_ptr_allocas`)
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.PtrAddImm {
+            var cur = i
+            var off = 0
+            var hops = 0
+            var exact = true
+            var found = -1
+            while hops < 64 {
+                if cur < 0 || cur >= ni { break }
+                let cins = f.insts[cur]
+                if cins.op == MirOp.Alloca {
+                    found = cur
+                    break
+                }
+                if cins.op == MirOp.PtrAddImm && cins.a0.is_valid() && cins.a0.idx() < ni {
+                    if hops >= 12 || cins.int_val < -1048576 || cins.int_val > 1048576 {
+                        exact = false
+                    } else {
+                        off += cins.int_val
+                        if off < -1048576 || off > 1048576 { exact = false }
+                    }
+                    cur = cins.a0.idx()
+                    hops += 1
+                } else {
+                    break
+                }
+            }
+            if found >= 0 {
+                if exact && off >= 0 && off < slot_sz[found] {
+                    root_slot[i] = found
+                    root_off[i] = off
+                } else {
+                    escapes[found] = true
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Also track dynamic `PtrAdd` chains from `Alloca`s for `addr_stored` R4 safety
+    var dyn_root = List.filled(ni, -1)
+    i = 0
+    while i < ni {
+        dyn_root[i] = root_slot[i]
+        i += 1
+    }
+    var dr = 0
+    while dr < 3 {
+        var chg = false
+        i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            if (ins.op == MirOp.PtrAdd || ins.op == MirOp.PtrAddImm)
+                && ins.a0.is_valid() && ins.a0.idx() < ni
+                && dyn_root[ins.a0.idx()] >= 0 && dyn_root[i] < 0 {
+                dyn_root[i] = dyn_root[ins.a0.idx()]
+                chg = true
+            }
+            i += 1
+        }
+        if !chg { break }
+        dr += 1
+    }
+
+    // Scan reachable live instructions to mark escaping allocas & `addr_stored` allocas
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Nop || cfg.inst_bb[i] < 0 {
+            i += 1
+            continue
+        }
+        match ins.op {
+            MirOp.Alloca | MirOp.Jump | MirOp.Unreachable => {}
+            MirOp.PtrAddImm => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && root_slot[ins.a1.idx()] >= 0 {
+                    escapes[root_slot[ins.a1.idx()]] = true
+                }
+            }
+            MirOp.Load => {
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let r = root_slot[ins.a0.idx()]
+                    if r >= 0 {
+                        load_cnt[r] += 1
+                        let off = root_off[ins.a0.idx()]
+                        let w = if ins.aux > 0 { ins.aux } else { 8 }
+                        if !w.match(1 | 2 | 4 | 8) || off < 0 || off + w > slot_sz[r]
+                            || (off % w) != 0 || w > slot_al[r] {
+                            escapes[r] = true
+                        }
+                    }
+                }
+            }
+            MirOp.Store => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni {
+                    if root_slot[ins.a1.idx()] >= 0 {
+                        escapes[root_slot[ins.a1.idx()]] = true
+                    }
+                    if dyn_root[ins.a1.idx()] >= 0 {
+                        addr_stored[dyn_root[ins.a1.idx()]] = true
+                    }
+                }
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let r = root_slot[ins.a0.idx()]
+                    if r >= 0 {
+                        store_cnt[r] += 1
+                        let off = root_off[ins.a0.idx()]
+                        let w = if ins.aux > 0 { ins.aux } else { 8 }
+                        if !w.match(1 | 2 | 4 | 8) || off < 0 || off + w > slot_sz[r]
+                            || (off % w) != 0 || w > slot_al[r] {
+                            escapes[r] = true
+                        }
+                    }
+                }
+            }
+            _ => {
+                if ins.op == MirOp.Call && ins.sym_name == "__gantry_gc_keep_alive" {
+                    // Pseudo-liveness barrier erased right after GC lowering — never causes escape!
+                } else {
+                    if ins.a0.is_valid() && ins.a0.idx() < ni && root_slot[ins.a0.idx()] >= 0 {
+                        escapes[root_slot[ins.a0.idx()]] = true
+                    }
+                    if ins.a1.is_valid() && ins.a1.idx() < ni && root_slot[ins.a1.idx()] >= 0 {
+                        escapes[root_slot[ins.a1.idx()]] = true
+                    }
+                    var ai = 0
+                    while ai < len(ins.args) {
+                        let av = ins.args[ai]
+                        if av.is_valid() && av.idx() < ni && root_slot[av.idx()] >= 0 {
+                            escapes[root_slot[av.idx()]] = true
+                        }
+                        ai += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    AllocaProv { root_slot, root_off, escapes, addr_stored, load_cnt, store_cnt }
+}
+
+// =========================================================================
+// 4. Stage 1–3 Analysis Functions (Safepoints, Root Canonicalization, Liveness)
+// =========================================================================
+
+record GcSafepointScan {
+    is_sp    List[Bool]
+    is_rt_sp List[Bool]
+    sp_list  List[Int]
+}
+
+record GcCanonPlan {
+    roots         List[CanonGcRoot]
+    is_reg_alloca List[Bool]
+    aw_allocas    List[Int]
+    aw_offs       List[Int]
+    aw_rids       List[Int]
+}
+
+record GcLivenessPlan {
+    sp_slot_of        List[Int]
+    active_sp_ids     List[Int]
+    sp_live_words     List[List[Int]]
+    sp_live_ranges    List[List[Int]]
+    root_used_at_sp   List[Bool]
+    range_needs_hoist List[Bool]
+    max_spill_words   Int
+    max_ranges_at_sp  Int
+}
+
+pure fn scan_func_safepoints(f MirFunc, cfg GcShadowCfg, ana MayGcAnalysis) GcSafepointScan {
+    let ni = cfg.ni
+    // Stage 1: Identify exact reachable `may_gc_normal` safepoint instructions
+    var is_sp = List.filled(ni, false)
+    var is_rt_sp = List.filled(ni, false)
+    var sp_list List[Int] = []
+    var ri = 0
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        let bis = f.blocks[bb].insts
+        let aend = cfg.active_end[bb]
+        var k = 0
+        while k < aend {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ana.inst_is_normal_safepoint(f, ins) {
+                    is_sp[iid.idx()] = true
+                    is_rt_sp[iid.idx()] = ana.call_needs_arg_rooting(ins)
+                    sp_list.push(iid.idx())
+                }
+            }
+            k += 1
+        }
+        ri += 1
+    }
+    GcSafepointScan { is_sp, is_rt_sp, sp_list }
+}
+
+pure fn canonicalize_gc_roots(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    sp_scan GcSafepointScan,
+    has_setjmp Bool
+) GcCanonPlan {
+    let ni = cfg.ni
+    let nb = cfg.nb
+    let sp_list = sp_scan.sp_list
+    var roots List[CanonGcRoot] = []
+    // Dedup tables: `seen_ssa[v]`, `seen_range[a]`, and `alloca_word_rid` via dense parallel scan
+    var seen_ssa = List.filled(ni, false)
+    var seen_range = List.filled(ni, false)
+    // Track `(alloca, off)` -> root index for non-escaping `AllocaWord` roots (also marks `is_reg_alloca[a]`)
+    var is_reg_alloca = List.filled(ni, false)
+    var aw_allocas List[Int] = []
+    var aw_offs List[Int] = []
+    var aw_rids List[Int] = []
+
+    var gi = 0
+    while gi < len(f.gc_roots) {
+        let gr = f.gc_roots[gi]
+        gi += 1
+        if gr.vreg.is_none() || gr.vreg.idx() >= ni { continue }
+        let vidx = gr.vreg.idx()
+        let vins = f.insts[vidx]
+        if vins.op == MirOp.Nop { continue }
+        if vins.op != MirOp.Alloca && (cfg.inst_bb[vidx] < 0 || !cfg.reach[cfg.inst_bb[vidx]]) {
+            continue
+        }
+        if gr.is_boxed {
+            // Constants, static rodata/globals, and stack addresses are never GC heap objects
+            if vins.op.match(MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Alloca) {
+                continue
+            }
+            if !seen_ssa[vidx] {
+                seen_ssa[vidx] = true
+                roots.push(CanonGcRoot {
+                        kind = GcRootKind.SsaWord,
+                        base_vreg = gr.vreg,
+                        word_off = 0,
+                        byte_size = 8,
+                })
+            }
+            continue
+        }
+        // Non-boxed root: `Alloca` (or `PtrAddImm` into `Alloca` / heap)
+        if vins.op != MirOp.Alloca {
+            let parent_a = prov.root_slot[vidx]
+            if parent_a >= 0 {
+                let psz = if f.insts[parent_a].int_val > 0 { f.insts[parent_a].int_val } else { 8 }
+                if !seen_range[parent_a] {
+                    seen_range[parent_a] = true
+                    is_reg_alloca[parent_a] = true
+                    roots.push(CanonGcRoot {
+                            kind = GcRootKind.RangeAlloca,
+                            base_vreg = MirVReg.from(parent_a),
+                            word_off = 0,
+                            byte_size = psz,
+                    })
+                }
+            } else if !vins.op.match(MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr) && !seen_ssa[vidx] {
+                seen_ssa[vidx] = true
+                roots.push(CanonGcRoot {
+                        kind = GcRootKind.SsaWord,
+                        base_vreg = gr.vreg,
+                        word_off = 0,
+                        byte_size = 8,
+                })
+            }
+            continue
+        }
+        let slot_sz = if vins.int_val > 0 { vins.int_val } else { 8 }
+        let eff_sz = if gr.byte_size > 0 && gr.byte_size <= slot_sz { gr.byte_size } else { slot_sz }
+        is_reg_alloca[vidx] = true
+        // Decide Spill (`AllocaWord`) vs Range (`RangeAlloca`).
+        // Write-only rooting slots (`load_cnt == 0 && store_cnt > 0`) stay as `RangeAlloca`
+        // so backward liveness can never treat them as dead while holding a rooted pointer.
+        let is_write_only_root = prov.load_cnt[vidx] == 0 && prov.store_cnt[vidx] > 0
+        var use_words = !has_setjmp && !prov.escapes[vidx] && !is_write_only_root && eff_sz >= 8 && eff_sz <= 256
+        var word_offs List[Int] = []
+        if use_words {
+            var off = 0
+            var widx = 0
+            while off + 8 <= eff_sz {
+                let is_ptr = if gr.ptr_mask < 0 {
+                    true
+                } else if widx < 62 {
+                    ((gr.ptr_mask >> widx) & 1) != 0
+                } else {
+                    true
+                }
+                if is_ptr {
+                    word_offs.push(off)
+                }
+                off += 8
+                widx += 1
+            }
+            if len(word_offs) == 0 || len(word_offs) > 8 {
+                use_words = false
+            }
+        }
+        if use_words && !seen_range[vidx] {
+            var wi = 0
+            while wi < len(word_offs) {
+                let woff = word_offs[wi]
+                var dup = false
+                var ai = 0
+                while ai < len(aw_allocas) {
+                    if aw_allocas[ai] == vidx && aw_offs[ai] == woff {
+                        dup = true
+                        break
+                    }
+                    ai += 1
+                }
+                if !dup {
+                    let rid = len(roots)
+                    roots.push(CanonGcRoot {
+                            kind = GcRootKind.AllocaWord,
+                            base_vreg = gr.vreg,
+                            word_off = woff,
+                            byte_size = 8,
+                    })
+                    aw_allocas.push(vidx)
+                    aw_offs.push(woff)
+                    aw_rids.push(rid)
+                }
+                wi += 1
+            }
+        } else if !seen_range[vidx] {
+            seen_range[vidx] = true
+            roots.push(CanonGcRoot {
+                    kind = GcRootKind.RangeAlloca,
+                    base_vreg = gr.vreg,
+                    word_off = 0,
+                    byte_size = eff_sz,
+            })
+        }
+    }
+
+    // Automatically include freshly heap-allocated runtime pointer SSA results (`gc_alloc*`,
+    // `map_make`, `chan_make`) as `SsaWord` root candidates: zero overhead when dead across
+    // safepoints, 100% sound if live across a subsequent allocation/GC (e.g. closure env boxes).
+    var ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Call && cfg.inst_bb[ii] >= 0 && cfg.reach[cfg.inst_bb[ii]] && !seen_ssa[ii] {
+            if ins.sym_name == "gantry_rt_gc_alloc"
+                || ins.sym_name == "gantry_rt_gc_alloc_nogc"
+                || ins.sym_name == "gantry_rt_map_make"
+                || ins.sym_name == "gantry_rt_chan_make" {
+                seen_ssa[ii] = true
+                roots.push(CanonGcRoot {
+                        kind = GcRootKind.SsaWord,
+                        base_vreg = MirVReg.from(ii),
+                        word_off = 0,
+                        byte_size = 8,
+                })
+            }
+        }
+        ii += 1
+    }
+
+    // Safety guard for mutable `AllocaWord`s: if an `AllocaWord` `(a, off)` has >= 2 stores
+    // AND a `Load` `ld` of `(a, off)` is used in another block or after a safepoint in the
+    // same block, promote `ld` to an `SsaWord` root so an intervening overwrite of `(a, off)`
+    // can never drop `ld`'s older heap pointer across a safepoint!
+    if len(aw_allocas) > 0 {
+        var aw_store_cnt = List.filled(len(aw_allocas), 0)
+        // Map `alloca_idx -> first index in aw_*`? Usually small, use fast `has_aw[ni]` filter!
+        var has_aw = List.filled(ni, false)
+        var ai = 0
+        while ai < len(aw_allocas) {
+            has_aw[aw_allocas[ai]] = true
+            ai += 1
+        }
+        ii = 0
+        while ii < ni {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Store && cfg.inst_bb[ii] >= 0 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                let ra = prov.root_slot[ins.a0.idx()]
+                if ra >= 0 && has_aw[ra] {
+                    let ro = prov.root_off[ins.a0.idx()]
+                    let rw = if ins.aux > 0 { ins.aux } else { 8 }
+                    ai = 0
+                    while ai < len(aw_allocas) {
+                        if aw_allocas[ai] == ra && ro < aw_offs[ai] + 8 && ro + rw > aw_offs[ai] {
+                            aw_store_cnt[ai] += 1
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            ii += 1
+        }
+        var any_mut_aw = false
+        ai = 0
+        while ai < len(aw_store_cnt) {
+            if aw_store_cnt[ai] >= 2 {
+                any_mut_aw = true
+                break
+            }
+            ai += 1
+        }
+        if any_mut_aw {
+            // Find `Load`s from mutable `AllocaWord`s
+            var is_mut_ld = List.filled(ni, false)
+            var any_mld = false
+            ii = 0
+            while ii < ni {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Load && cfg.inst_bb[ii] >= 0 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let ra = prov.root_slot[ins.a0.idx()]
+                    if ra >= 0 && has_aw[ra] {
+                        let ro = prov.root_off[ins.a0.idx()]
+                        let rw = if ins.aux > 0 { ins.aux } else { 8 }
+                        ai = 0
+                        while ai < len(aw_allocas) {
+                            if aw_allocas[ai] == ra && aw_store_cnt[ai] >= 2
+                                && ro < aw_offs[ai] + 8 && ro + rw > aw_offs[ai] {
+                                is_mut_ld[ii] = true
+                                any_mld = true
+                                break
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+                ii += 1
+            }
+            if any_mld {
+                // Promote only `Load`s whose use crosses a block boundary or a safepoint in the same block
+                var bb_has_sp = List.filled(nb, false)
+                var si = 0
+                while si < len(sp_list) {
+                    let sbb = cfg.inst_bb[sp_list[si]]
+                    if sbb >= 0 { bb_has_sp[sbb] = true }
+                    si += 1
+                }
+                var promote_ld = List.filled(ni, false)
+                ii = 0
+                while ii < ni {
+                    let ubb = cfg.inst_bb[ii]
+                    if ubb >= 0 && f.insts[ii].op != MirOp.Nop {
+                        let ins = f.insts[ii]
+                        let upos = cfg.inst_pos[ii]
+                        // Check `a0`, `a1`, `args`
+                        if ins.a0.is_valid() && ins.a0.idx() < ni && is_mut_ld[ins.a0.idx()] {
+                            let dbb = cfg.inst_bb[ins.a0.idx()]
+                            if dbb != ubb || (bb_has_sp[ubb] && upos > cfg.inst_pos[ins.a0.idx()] + 1) {
+                                promote_ld[ins.a0.idx()] = true
+                            }
+                        }
+                        if ins.a1.is_valid() && ins.a1.idx() < ni && is_mut_ld[ins.a1.idx()] {
+                            let dbb = cfg.inst_bb[ins.a1.idx()]
+                            if dbb != ubb || (bb_has_sp[ubb] && upos > cfg.inst_pos[ins.a1.idx()] + 1) {
+                                promote_ld[ins.a1.idx()] = true
+                            }
+                        }
+                        var ak = 0
+                        while ak < len(ins.args) {
+                            let av = ins.args[ak]
+                            if av.is_valid() && av.idx() < ni && is_mut_ld[av.idx()] {
+                                let dbb = cfg.inst_bb[av.idx()]
+                                if dbb != ubb || (bb_has_sp[ubb] && upos > cfg.inst_pos[av.idx()] + 1) {
+                                    promote_ld[av.idx()] = true
+                                }
+                            }
+                            ak += 1
+                        }
+                    }
+                    ii += 1
+                }
+                ii = 0
+                while ii < ni {
+                    if promote_ld[ii] && !seen_ssa[ii] {
+                        seen_ssa[ii] = true
+                        roots.push(CanonGcRoot {
+                                kind = GcRootKind.SsaWord,
+                                base_vreg = MirVReg.from(ii),
+                                word_off = 0,
+                                byte_size = 8,
+                        })
+                    }
+                    ii += 1
+                }
+            }
+        }
+    }
+
+    GcCanonPlan { roots, is_reg_alloca, aw_allocas, aw_offs, aw_rids }
+}
+
+pure fn compute_gc_root_liveness(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    sp_scan GcSafepointScan,
+    canon GcCanonPlan,
+    has_setjmp Bool
+) GcLivenessPlan {
+    let ni = cfg.ni
+    let nb = cfg.nb
+    let roots = canon.roots
+    let is_reg_alloca = canon.is_reg_alloca
+    let aw_allocas = canon.aw_allocas
+    let aw_offs = canon.aw_offs
+    let aw_rids = canon.aw_rids
+    let n_roots = len(roots)
+    let rw = (n_roots + BS_BITS - 1) / BS_BITS
+    var ii = 0
+    // Stage 3: Dense Multi-Word Bitset Root Provenance & Backward CFG Liveness
+    var val_bits = List.filled(ni * rw, 0)
+    var always_live_range = List.filled(rw, 0)
+    var has_aw_fast = List.filled(ni, false)
+    var aw_i = 0
+    while aw_i < len(aw_allocas) {
+        has_aw_fast[aw_allocas[aw_i]] = true
+        aw_i += 1
+    }
+
+    // Seed `val_bits` and `always_live_range`
+    var seen_stamp = List.filled(ni, 0)
+    var cur_stamp = 0
+    var rid = 0
+    while rid < n_roots {
+        let r = roots[rid]
+        let bidx = r.base_vreg.idx()
+        match r.kind {
+            GcRootKind.SsaWord => {
+                bs_set(val_bits, bidx * rw, rid)
+                // R3/R4 backward container-header provenance for `dptr = Load(hdr)` roots
+                let bins = f.insts[bidx]
+                if bins.op == MirOp.Load && bins.a0.is_valid() && bins.a0.idx() < ni {
+                    cur_stamp += 1
+                    var cur = bins.a0.idx()
+                    var hops = 0
+                    while hops < 32 && cur >= 0 && cur < ni && seen_stamp[cur] != cur_stamp {
+                        seen_stamp[cur] = cur_stamp
+                        bs_set(val_bits, cur * rw, rid)
+                        let cins = f.insts[cur]
+                        if cins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load)
+                            && cins.a0.is_valid() && cins.a0.idx() < ni {
+                            cur = cins.a0.idx()
+                            hops += 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            GcRootKind.RangeAlloca => {
+                bs_set(val_bits, bidx * rw, rid)
+                let is_wo = prov.load_cnt[bidx] == 0 && prov.store_cnt[bidx] > 0
+                if prov.addr_stored[bidx] || has_setjmp || is_wo {
+                    bs_set(always_live_range, 0, rid)
+                }
+            }
+            GcRootKind.AllocaWord => {
+                // Seeded on exact overlapping `Load`s below so unrelated fields (e.g. `slice.len`) stay disjoint!
+            }
+        }
+        rid += 1
+    }
+
+    // Seed `AllocaWord` bits on every `Load` overlapping `(a, off)`
+    if len(aw_allocas) > 0 {
+        var ii = 0
+        while ii < ni {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Load && cfg.inst_bb[ii] >= 0 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                let ra = prov.root_slot[ins.a0.idx()]
+                if ra >= 0 && has_aw_fast[ra] {
+                    let ro = prov.root_off[ins.a0.idx()]
+                    let lw = if ins.aux > 0 { ins.aux } else { 8 }
+                    var ai = 0
+                    while ai < len(aw_allocas) {
+                        if aw_allocas[ai] == ra && ro < aw_offs[ai] + 8 && ro + lw > aw_offs[ai] {
+                            bs_set(val_bits, ii * rw, aw_rids[ai])
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            ii += 1
+        }
+    }
+
+    // Forward provenance through `PtrAddImm`/`PtrAdd`/`Load` and stores/copies into UNREGISTERED temp `Alloca`s
+    var p_round = 0
+    while p_round < 4 {
+        var p_chg = false
+        ii = 0
+        while ii < ni {
+            if cfg.inst_bb[ii] >= 0 {
+                let ins = f.insts[ii]
+                if ins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load)
+                    && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    if bs_or_same(val_bits, ii * rw, ins.a0.idx() * rw, rw) {
+                        p_chg = true
+                    }
+                } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+                    && ins.a1.is_valid() && ins.a1.idx() < ni {
+                    let dbase = prov.root_slot[ins.a0.idx()]
+                    if dbase >= 0 && !is_reg_alloca[dbase] {
+                        if bs_or_same(val_bits, dbase * rw, ins.a1.idx() * rw, rw) {
+                            p_chg = true
+                        }
+                    }
+                } else if ins.op == MirOp.MemCopy && ins.a0.is_valid() && ins.a0.idx() < ni
+                    && ins.a1.is_valid() && ins.a1.idx() < ni {
+                    let dbase = prov.root_slot[ins.a0.idx()]
+                    if dbase >= 0 && !is_reg_alloca[dbase] {
+                        if bs_or_same(val_bits, dbase * rw, ins.a1.idx() * rw, rw) {
+                            p_chg = true
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+        if !p_chg { break }
+        p_round += 1
+    }
+
+    // Build per-instruction `inst_use` and `inst_def` dense bitsets
+    var inst_use = List.filled(ni * rw, 0)
+    var inst_def = List.filled(ni * rw, 0)
+    // Mark `SsaWord` definitions in `inst_def`
+    rid = 0
+    while rid < n_roots {
+        if roots[rid].kind == GcRootKind.SsaWord {
+            bs_set(inst_def, roots[rid].base_vreg.idx() * rw, rid)
+        }
+        rid += 1
+    }
+
+    ii = 0
+    while ii < ni {
+        if cfg.inst_bb[ii] >= 0 {
+            let ins = f.insts[ii]
+            let ub = ii * rw
+            match ins.op {
+                MirOp.Nop | MirOp.Alloca | MirOp.ConstInt | MirOp.ConstStr
+                    | MirOp.SymAddr | MirOp.Param | MirOp.Jump | MirOp.Unreachable => {}
+                MirOp.Load => {
+                    if ins.a0.is_valid() && ins.a0.idx() < ni {
+                        discard bs_or_into(inst_use, ub, val_bits, ins.a0.idx() * rw, rw)
+                        let ra = prov.root_slot[ins.a0.idx()]
+                        if ra >= 0 && has_aw_fast[ra] {
+                            let ro = prov.root_off[ins.a0.idx()]
+                            let lw = if ins.aux > 0 { ins.aux } else { 8 }
+                            var ai = 0
+                            while ai < len(aw_allocas) {
+                                if aw_allocas[ai] == ra && ro < aw_offs[ai] + 8 && ro + lw > aw_offs[ai] {
+                                    bs_set(inst_use, ub, aw_rids[ai])
+                                }
+                                ai += 1
+                            }
+                        }
+                    }
+                }
+                MirOp.Store => {
+                    if ins.a1.is_valid() && ins.a1.idx() < ni {
+                        discard bs_or_into(inst_use, ub, val_bits, ins.a1.idx() * rw, rw)
+                    }
+                    if ins.a0.is_valid() && ins.a0.idx() < ni {
+                        let ra = prov.root_slot[ins.a0.idx()]
+                        if ra >= 0 && has_aw_fast[ra] {
+                            let ro = prov.root_off[ins.a0.idx()]
+                            let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                            var ai = 0
+                            while ai < len(aw_allocas) {
+                                if aw_allocas[ai] == ra {
+                                    if ro == aw_offs[ai] && sw == 8 {
+                                        // Exact 8-byte overwrite kills `(ra, off)`!
+                                        bs_set(inst_def, ub, aw_rids[ai])
+                                    } else if ro < aw_offs[ai] + 8 && ro + sw > aw_offs[ai] {
+                                        // Partial sub-word overlap: fail closed as USE
+                                        bs_set(inst_use, ub, aw_rids[ai])
+                                    }
+                                }
+                                ai += 1
+                            }
+                        } else {
+                            discard bs_or_into(inst_use, ub, val_bits, ins.a0.idx() * rw, rw)
+                        }
+                    }
+                }
+                _ => {
+                    if ins.a0.is_valid() && ins.a0.idx() < ni {
+                        discard bs_or_into(inst_use, ub, val_bits, ins.a0.idx() * rw, rw)
+                    }
+                    if ins.a1.is_valid() && ins.a1.idx() < ni {
+                        discard bs_or_into(inst_use, ub, val_bits, ins.a1.idx() * rw, rw)
+                    }
+                    var ak = 0
+                    while ak < len(ins.args) {
+                        let av = ins.args[ak]
+                        if av.is_valid() && av.idx() < ni {
+                            discard bs_or_into(inst_use, ub, val_bits, av.idx() * rw, rw)
+                            if ins.op == MirOp.Call && ins.sym_name == "__gantry_gc_keep_alive" {
+                                let ra = prov.root_slot[av.idx()]
+                                if ra >= 0 && has_aw_fast[ra] {
+                                    var ai = 0
+                                    while ai < len(aw_allocas) {
+                                        if aw_allocas[ai] == ra {
+                                            bs_set(inst_use, ub, aw_rids[ai])
+                                        }
+                                        ai += 1
+                                    }
+                                }
+                            }
+                        }
+                        ak += 1
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // Per-block `blk_use` and `blk_def` (upward-exposed uses + block kills)
+    var blk_use = List.filled(nb * rw, 0)
+    var blk_def = List.filled(nb * rw, 0)
+    var live_in = List.filled(nb * rw, 0)
+    var live_out = List.filled(nb * rw, 0)
+    var ri = 0
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        let bis = f.blocks[bb].insts
+        let aend = cfg.active_end[bb]
+        let bbase = bb * rw
+        var k = aend - 1
+        while k >= 0 {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ib = iid.idx() * rw
+                var w = 0
+                while w < rw {
+                    blk_use[bbase + w] = (blk_use[bbase + w] & ~inst_def[ib + w]) | inst_use[ib + w]
+                    blk_def[bbase + w] = blk_def[bbase + w] | inst_def[ib + w]
+                    w += 1
+                }
+            }
+            k -= 1
+        }
+        var w = 0
+        while w < rw {
+            live_in[bbase + w] = blk_use[bbase + w]
+            w += 1
+        }
+        ri += 1
+    }
+
+    // Reverse-RPO backward liveness fixpoint (fail-closed if > 64 rounds)
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 64 {
+        changed = false
+        rounds += 1
+        ri = len(cfg.rpo) - 1
+        while ri >= 0 {
+            let bb = cfg.rpo[ri]
+            let bbase = bb * rw
+            let scs = cfg.succs[bb]
+            var w = 0
+            while w < rw {
+                var lo = 0
+                var si = 0
+                while si < len(scs) {
+                    lo = lo | live_in[scs[si] * rw + w]
+                    si += 1
+                }
+                let li = blk_use[bbase + w] | (lo & ~blk_def[bbase + w])
+                if lo != live_out[bbase + w] || li != live_in[bbase + w] {
+                    live_out[bbase + w] = lo
+                    live_in[bbase + w] = li
+                    changed = true
+                }
+                w += 1
+            }
+            ri -= 1
+        }
+    }
+    if changed {
+        // Fail closed: mark all roots live everywhere
+        var all_mask = (1 << BS_BITS) - 1
+        ri = 0
+        while ri < len(cfg.rpo) {
+            let bbase = cfg.rpo[ri] * rw
+            var w = 0
+            while w < rw {
+                live_in[bbase + w] = all_mask
+                live_out[bbase + w] = all_mask
+                w += 1
+            }
+            ri += 1
+        }
+    }
+
+    // Collect exact live `(words, ranges)` at every active safepoint!
+    // Map `sp_idx_in_inst[iid]` -> index into `active_sp_ids` (`-1` if not active)
+    var sp_slot_of = List.filled(ni, -1)
+    var active_sp_ids List[Int] = []
+    var sp_live_words List[List[Int]] = []
+    var sp_live_ranges List[List[Int]] = []
+    var root_used_at_sp = List.filled(n_roots, false)
+    var range_needs_hoist = List.filled(n_roots, false)
+    var max_spill_words = 0
+    var max_ranges_at_sp = 0
+    var cur_live = List.filled(rw, 0)
+
+    ri = 0
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        let bis = f.blocks[bb].insts
+        let aend = cfg.active_end[bb]
+        let bbase = bb * rw
+        var w = 0
+        while w < rw {
+            cur_live[w] = live_out[bbase + w]
+            w += 1
+        }
+        var k = aend - 1
+        while k >= 0 {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let idx = iid.idx()
+                let ib = idx * rw
+                if sp_scan.is_sp[idx] {
+                    var lw_ids List[Int] = []
+                    var lr_ids List[Int] = []
+                    let keep_args = sp_scan.is_rt_sp[idx]
+                    var rj = 0
+                    while rj < n_roots {
+                        let word_i = rj / BS_BITS
+                        let bit_i = rj % BS_BITS
+                        let mask = 1 << bit_i
+                        var is_live_here = (cur_live[word_i] & mask) != 0
+                            || (always_live_range[word_i] & mask) != 0
+                        if !is_live_here && keep_args {
+                            is_live_here = (inst_use[ib + word_i] & mask) != 0
+                        }
+                        if is_live_here {
+                            let rt = roots[rj]
+                            match rt.kind {
+                                GcRootKind.SsaWord => {
+                                    // Strict SSA dominance check before spilling `SsaWord`
+                                    let dbb = cfg.inst_bb[rt.base_vreg.idx()]
+                                    let dpos = cfg.inst_pos[rt.base_vreg.idx()]
+                                    let dom_ok = dbb >= 0
+                                        && ((dbb == bb && dpos < k) || (dbb != bb && blk_dominates(cfg.idom, dbb, bb)))
+                                    if dom_ok {
+                                        lw_ids.push(rj)
+                                        root_used_at_sp[rj] = true
+                                    }
+                                }
+                                GcRootKind.AllocaWord => {
+                                    let dbb = cfg.inst_bb[rt.base_vreg.idx()]
+                                    let dpos = cfg.inst_pos[rt.base_vreg.idx()]
+                                    if !(!cfg.in_loop[0] && bb == 0 && dbb == 0 && k < dpos) {
+                                        lw_ids.push(rj)
+                                        root_used_at_sp[rj] = true
+                                    }
+                                }
+                                GcRootKind.RangeAlloca => {
+                                    let dbb = cfg.inst_bb[rt.base_vreg.idx()]
+                                    let dpos = cfg.inst_pos[rt.base_vreg.idx()]
+                                    if !(!cfg.in_loop[0] && bb == 0 && dbb == 0 && k < dpos) {
+                                        lr_ids.push(rj)
+                                        root_used_at_sp[rj] = true
+                                        let dom_ok = dbb >= 0
+                                            && ((dbb == bb && dpos < k)
+                                            || (dbb != bb && blk_dominates(cfg.idom, dbb, bb)))
+                                        if !dom_ok {
+                                            range_needs_hoist[rj] = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rj += 1
+                    }
+                    if len(lw_ids) > 0 || len(lr_ids) > 0 {
+                        let aidx = len(active_sp_ids)
+                        sp_slot_of[idx] = aidx
+                        active_sp_ids.push(idx)
+                        sp_live_words.push(lw_ids)
+                        sp_live_ranges.push(lr_ids)
+                        if len(lw_ids) > max_spill_words { max_spill_words = len(lw_ids) }
+                        if len(lr_ids) > max_ranges_at_sp { max_ranges_at_sp = len(lr_ids) }
+                    }
+                }
+                w = 0
+                while w < rw {
+                    cur_live[w] = (cur_live[w] & ~inst_def[ib + w]) | inst_use[ib + w]
+                    w += 1
+                }
+            }
+            k -= 1
+        }
+        ri += 1
+    }
+
+    GcLivenessPlan {
+        sp_slot_of,
+        active_sp_ids,
+        sp_live_words,
+        sp_live_ranges,
+        root_used_at_sp,
+        range_needs_hoist,
+        max_spill_words,
+        max_ranges_at_sp,
+    }
+}

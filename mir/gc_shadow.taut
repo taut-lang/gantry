@@ -1,0 +1,905 @@
+// mir/gc_shadow.taut — Post-Inline Safepoint-Only & Shrink-Wrapped GC Shadow-Stack Lowering (Wave 2A)
+//
+// Soundly lowers declarative `MirFunc.gc_roots` on `SetJmp`-free Go functions AFTER inlining,
+// SSA promotion, branch folding, and coroutine lowering (paired with `mir/gc_shadow_cfg.taut`):
+//   1. Non-escaping pointer/slice/string/interface/func/struct `Alloca` locals (`<= 256B`,
+//      `<= 8` pointer words) are NEVER address-taken by `GcShadowFrame`, so `kir_emit.taut`'s
+//      `find_direct_ptr_allocas` emits typed `stack_slot.ptr<as0>` + `ptr_add.ptr<as0>` and
+//      Kova's verified `sroa.taut` + `mem2reg.taut` promote their fields directly into registers!
+//   2. Right before each active `may_gc_normal` safepoint, spills ONLY live-across-call pointer
+//      words into a compact contiguous `root_spill` buffer in slot 0 of `GcShadowFrame`, and
+//      clears `gcf.n_slots = 0` immediately after the call (1 store -> exact zero-false-retention).
+//   3. 3-mode CFG shrink-wrapping (`ScopedPushPop`, `LazyPush` <= 6 safepoints, `EagerPrologue`).
+
+import layout
+
+record GcShrinkWrapPlan {
+    mode          GcShrinkWrapMode
+    bb_has_act_sp List[Bool]
+    may_in        List[Bool]
+    must_in       List[Bool]
+}
+
+// =========================================================================
+// 4. MIR Emission Helpers (Detached + Block-Appended)
+// =========================================================================
+
+pure fn emit_detached(inout f MirFunc, ins MirInst) MirVReg {
+    let id = MirVReg.from(len(f.insts))
+    var cur = ins
+    cur.id = id
+    f.insts.push(cur)
+    id
+}
+
+pure fn append_rt_call_to(
+    inout f MirFunc,
+    sym Text,
+    args List[MirVReg],
+    inout out List[MirVReg]
+) {
+    var c = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, sym)
+    c.args = args
+    var aw List[Int] = []
+    var i = 0
+    while i < len(args) {
+        aw.push(8)
+        i += 1
+    }
+    c.arg_w = aw
+    out.push(emit_detached(f, c))
+}
+
+pure fn append_store_off_val(
+    inout f MirFunc,
+    base MirVReg,
+    off Int,
+    val MirVReg,
+    inout out List[MirVReg]
+) {
+    let ptr = if off == 0 {
+        base
+    } else {
+        let pa = emit_detached(f, MirInst.new(MirOp.PtrAddImm, base, VNONE, 0, off, ""))
+        out.push(pa)
+        pa
+    }
+    let st = emit_detached(f, MirInst.new(MirOp.Store, ptr, val, 8, 0, ""))
+    out.push(st)
+}
+
+pure fn append_store_off_const(
+    inout f MirFunc,
+    base MirVReg,
+    off Int,
+    imm Int,
+    inout out List[MirVReg]
+) {
+    let cv = emit_detached(f, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, imm, ""))
+    out.push(cv)
+    append_store_off_val(f, base, off, cv, out)
+}
+
+/// Emits spill stores into `root_spill`, active `RangeAlloca` pairs, and `gcf.n_slots = total`
+/// right before an active safepoint call.
+pure fn append_sp_activate(
+    inout f MirFunc,
+    gcf MirVReg,
+    root_spill MirVReg,
+    has_spill_slot Bool,
+    spill_addr_preinited Bool,
+    roots List[CanonGcRoot],
+    live_words List[Int],
+    live_ranges List[Int],
+    inout out List[MirVReg]
+) {
+    let nw = len(live_words)
+    var slot_idx = 0
+    if has_spill_slot {
+        // Spill every live pointer word contiguously into `root_spill[0 .. nw)`
+        var wi = 0
+        while wi < nw {
+            let r = roots[live_words[wi]]
+            let wval = if r.kind == GcRootKind.SsaWord {
+                r.base_vreg
+            } else {
+                let lp = if r.word_off == 0 {
+                    r.base_vreg
+                } else {
+                    let pa = emit_detached(f, MirInst.new(MirOp.PtrAddImm, r.base_vreg, VNONE, 0, r.word_off, ""))
+                    out.push(pa)
+                    pa
+                }
+                let ld = emit_detached(f, MirInst.new(MirOp.Load, lp, VNONE, 8, 0, ""))
+                out.push(ld)
+                ld
+            }
+            append_store_off_val(f, root_spill, wi * 8, wval, out)
+            wi += 1
+        }
+        if !spill_addr_preinited {
+            append_store_off_val(f, gcf, 24, root_spill, out)
+        }
+        append_store_off_const(f, gcf, 32, nw * 8, out)
+        slot_idx = 1
+    }
+    var ri = 0
+    while ri < len(live_ranges) {
+        let r = roots[live_ranges[ri]]
+        let pair_off = 24 + slot_idx * 16
+        append_store_off_val(f, gcf, pair_off, r.base_vreg, out)
+        append_store_off_const(f, gcf, pair_off + 8, r.byte_size, out)
+        slot_idx += 1
+        ri += 1
+    }
+    // Publish exact active slot count (`gcf.n_slots = slot_idx`)
+    append_store_off_const(f, gcf, 16, slot_idx, out)
+}
+
+/// Inserts `ids` into `bb0` right after leading `Alloca`/`Param` instructions so they
+/// dominate the entire function and respect `bb0` prologue ordering.
+pure fn insert_bb0_prologue(inout f MirFunc, ids List[MirVReg]) {
+    if len(f.blocks) == 0 || len(ids) == 0 { return }
+    let old = f.blocks[0].insts
+    var insert_at = 0
+    while insert_at < len(old) {
+        let iid = old[insert_at]
+        if iid.is_valid() && iid.idx() < len(f.insts) {
+            let op = f.insts[iid.idx()].op
+            if op == MirOp.Alloca || op == MirOp.Param || op == MirOp.Nop {
+                insert_at += 1
+                continue
+            }
+        }
+        break
+    }
+    var nbis List[MirVReg] = []
+    var k = 0
+    while k < insert_at {
+        nbis.push(old[k])
+        k += 1
+    }
+    k = 0
+    while k < len(ids) {
+        nbis.push(ids[k])
+        k += 1
+    }
+    k = insert_at
+    while k < len(old) {
+        nbis.push(old[k])
+        k += 1
+    }
+    var b0 = f.blocks[0]
+    b0.insts = nbis
+    f.blocks[0] = b0
+}
+
+/// Moves `alloca_id` to the very start of `bb0` (whether currently in `bb0` or any block `b > 0`).
+pure fn ensure_alloca_in_bb0(inout f MirFunc, alloca_id MirVReg) {
+    if len(f.blocks) == 0 || alloca_id.is_none() { return }
+    var bi = 0
+    while bi < len(f.blocks) {
+        let bis = f.blocks[bi].insts
+        var found = -1
+        var k = 0
+        while k < len(bis) {
+            if bis[k] == alloca_id {
+                found = k
+                break
+            }
+            k += 1
+        }
+        if found >= 0 {
+            if bi == 0 && found == 0 {
+                return
+            }
+            var nbis List[MirVReg] = []
+            if bi == 0 {
+                nbis.push(alloca_id)
+            }
+            k = 0
+            while k < len(bis) {
+                if k != found { nbis.push(bis[k]) }
+                k += 1
+            }
+            var blk = f.blocks[bi]
+            blk.insts = nbis
+            f.blocks[bi] = blk
+            if bi != 0 {
+                var b0 = f.blocks[0]
+                var n0 List[MirVReg] = [alloca_id]
+                k = 0
+                while k < len(b0.insts) {
+                    n0.push(b0.insts[k])
+                    k += 1
+                }
+                b0.insts = n0
+                f.blocks[0] = b0
+            }
+            return
+        }
+        bi += 1
+    }
+}
+
+// =========================================================================
+// 5. Per-Function Post-Inline Safepoint-Only & Shrink-Wrapped Lowering
+// =========================================================================
+
+pure fn compute_bb0_zero_init_roots(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    canon GcCanonPlan,
+    live GcLivenessPlan
+) List[Int] {
+    let ni = cfg.ni
+    let nb = cfg.nb
+    let aw_allocas = canon.aw_allocas
+    let aw_offs = canon.aw_offs
+    let aw_rids = canon.aw_rids
+    let n_roots = len(canon.roots)
+    let root_used_at_sp = live.root_used_at_sp
+    let sp_slot_of = live.sp_slot_of
+    let sp_live_words = live.sp_live_words
+    var has_aw_fast = List.filled(ni, false)
+    var aw_i = 0
+    while aw_i < len(aw_allocas) {
+        has_aw_fast[aw_allocas[aw_i]] = true
+        aw_i += 1
+    }
+    // Forward must-be-initialized check for used `AllocaWord` roots so spilled `Load(a + off)`
+    // can NEVER read uninitialized stack memory on any CFG path!
+    var need_bb0_zero List[Int] = []
+    if len(aw_allocas) > 0 {
+        var used_aw List[Int] = []
+        var ai = 0
+        while ai < len(aw_allocas) {
+            if root_used_at_sp[aw_rids[ai]] {
+                used_aw.push(ai)
+            }
+            ai += 1
+        }
+        let nu = len(used_aw)
+        if nu > 0 {
+            let uw = (nu + BS_BITS - 1) / BS_BITS
+            // Map `rid` -> `used_aw` bit index (`-1` if not)
+            var rid_to_u = List.filled(n_roots, -1)
+            var ui = 0
+            while ui < nu {
+                rid_to_u[aw_rids[used_aw[ui]]] = ui
+                ui += 1
+            }
+            // Per-block `gen_init[b]`: which `used_aw` bits are written in block `b`
+            var gen_init = List.filled(nb * uw, 0)
+            var must_in = List.filled(nb * uw, 0)
+            var must_out = List.filled(nb * uw, 0)
+            let full_u = (1 << BS_BITS) - 1
+            var ri = 0
+            while ri < len(cfg.rpo) {
+                let bb = cfg.rpo[ri]
+                let bis = f.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = f.insts[iid.idx()]
+                        if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni && ins.aux == 8 {
+                            let ra = prov.root_slot[ins.a0.idx()]
+                            if ra >= 0 && has_aw_fast[ra] {
+                                let ro = prov.root_off[ins.a0.idx()]
+                                ui = 0
+                                while ui < nu {
+                                    let awi = used_aw[ui]
+                                    if aw_allocas[awi] == ra && aw_offs[awi] == ro {
+                                        bs_set(gen_init, bb * uw, ui)
+                                    }
+                                    ui += 1
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                if bb != 0 {
+                    var w = 0
+                    while w < uw {
+                        must_in[bb * uw + w] = full_u
+                        must_out[bb * uw + w] = full_u
+                        w += 1
+                    }
+                } else {
+                    var w = 0
+                    while w < uw {
+                        must_out[w] = gen_init[w]
+                        w += 1
+                    }
+                }
+                ri += 1
+            }
+            var mchg = true
+            var mrd = 0
+            while mchg && mrd < 32 {
+                mchg = false
+                mrd += 1
+                ri = 1
+                while ri < len(cfg.rpo) {
+                    let bb = cfg.rpo[ri]
+                    let ps = cfg.preds[bb]
+                    var w = 0
+                    while w < uw {
+                        var mi = if len(ps) > 0 { full_u } else { 0 }
+                        var j = 0
+                        while j < len(ps) {
+                            mi = mi & must_out[ps[j] * uw + w]
+                            j += 1
+                        }
+                        let mo = mi | gen_init[bb * uw + w]
+                        if mi != must_in[bb * uw + w] || mo != must_out[bb * uw + w] {
+                            must_in[bb * uw + w] = mi
+                            must_out[bb * uw + w] = mo
+                            mchg = true
+                        }
+                        w += 1
+                    }
+                    ri += 1
+                }
+            }
+            // Check every active safepoint; if any used `AllocaWord` is not `must_init`, zero-init in `bb0`!
+            var zero_flag = List.filled(nu, false)
+            var cur_m = List.filled(uw, 0)
+            ri = 0
+            while ri < len(cfg.rpo) {
+                let bb = cfg.rpo[ri]
+                var w = 0
+                while w < uw {
+                    cur_m[w] = must_in[bb * uw + w]
+                    w += 1
+                }
+                let bis = f.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let idx = iid.idx()
+                        let sp_i = sp_slot_of[idx]
+                        if sp_i >= 0 {
+                            let lws = sp_live_words[sp_i]
+                            var li = 0
+                            while li < len(lws) {
+                                let u = rid_to_u[lws[li]]
+                                if u >= 0 && !bs_test(cur_m, 0, u) {
+                                    zero_flag[u] = true
+                                }
+                                li += 1
+                            }
+                        }
+                        let ins = f.insts[idx]
+                        if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni && ins.aux == 8 {
+                            let ra = prov.root_slot[ins.a0.idx()]
+                            if ra >= 0 && has_aw_fast[ra] {
+                                let ro = prov.root_off[ins.a0.idx()]
+                                ui = 0
+                                while ui < nu {
+                                    let awi = used_aw[ui]
+                                    if aw_allocas[awi] == ra && aw_offs[awi] == ro {
+                                        bs_set(cur_m, 0, ui)
+                                    }
+                                    ui += 1
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                ri += 1
+            }
+            ui = 0
+            while ui < nu {
+                if zero_flag[ui] {
+                    need_bb0_zero.push(aw_rids[used_aw[ui]])
+                }
+                ui += 1
+            }
+        }
+    }
+
+    need_bb0_zero
+}
+
+pure fn select_shrink_wrap_plan(
+    f MirFunc,
+    cfg GcShadowCfg,
+    live GcLivenessPlan,
+    has_setjmp Bool
+) GcShrinkWrapPlan {
+    let nb = cfg.nb
+    let active_sp_ids = live.active_sp_ids
+    // Stage 4: 3-Mode Shrink-Wrapping Analysis (`ScopedPushPop` / `LazyPush` / `EagerPrologue`)
+    var bb_has_act_sp = List.filled(nb, false)
+    var any_sp_in_loop = false
+    var asi = 0
+    while asi < len(active_sp_ids) {
+        let sbb = cfg.inst_bb[active_sp_ids[asi]]
+        if sbb >= 0 {
+            bb_has_act_sp[sbb] = true
+            if cfg.in_loop[sbb] {
+                any_sp_in_loop = true
+            }
+        }
+        asi += 1
+    }
+
+    // Check if any `MirOp.Ret` is reachable from `bb0` without hitting an active safepoint
+    var has_fast_path_ret = false
+    if nb > 0 && !bb_has_act_sp[0] {
+        var fvis = List.filled(nb, false)
+        fvis[0] = true
+        var fwl List[Int] = [0]
+        while len(fwl) > 0 {
+            let cur = fwl[len(fwl) - 1]
+            discard fwl.pop()
+            if cfg.term_op[cur] == MirOp.Ret {
+                has_fast_path_ret = true
+                break
+            }
+            let scs = cfg.succs[cur]
+            var si = 0
+            while si < len(scs) {
+                let nxt = scs[si]
+                if !fvis[nxt] && !bb_has_act_sp[nxt] {
+                    fvis[nxt] = true
+                    fwl.push(nxt)
+                }
+                si += 1
+            }
+        }
+    }
+
+    let bb0_has_pred = len(cfg.preds[0]) > 0
+    let mode = if bb0_has_pred {
+        // Synthetic CFG with backedge into `bb0`: `ScopedPushPop` is always balanced!
+        GcShrinkWrapMode.ScopedPushPop
+    } else if has_setjmp || !has_fast_path_ret {
+        GcShrinkWrapMode.EagerPrologue
+    } else if !any_sp_in_loop && len(active_sp_ids) <= 4 {
+        GcShrinkWrapMode.ScopedPushPop
+    } else if len(active_sp_ids) <= 6 {
+        GcShrinkWrapMode.LazyPush
+    } else {
+        // Large multi-safepoint functions (> 6 active safepoints): keep 100% non-address-taken
+        // SROA & 0 hot-loop spills via `EagerPrologue` without splitting >6 CFG diamonds.
+        GcShrinkWrapMode.EagerPrologue
+    }
+
+    // For `LazyPush`: compute forward `may_in`/`must_in` push state across reachable CFG
+    var may_in = List.filled(nb, false)
+    var may_out = List.filled(nb, false)
+    var must_in = List.filled(nb, false)
+    var must_out = List.filled(nb, false)
+    if mode == GcShrinkWrapMode.LazyPush {
+        var ri = 0
+        while ri < len(cfg.rpo) {
+            let bb = cfg.rpo[ri]
+            must_in[bb] = bb != 0
+            must_out[bb] = true
+            ri += 1
+        }
+        var lchg = true
+        var lrd = 0
+        while lchg && lrd < 64 {
+            lchg = false
+            lrd += 1
+            ri = 0
+            while ri < len(cfg.rpo) {
+                let bb = cfg.rpo[ri]
+                var mi = false
+                var mui = bb != 0
+                if bb != 0 {
+                    let ps = cfg.preds[bb]
+                    if len(ps) == 0 {
+                        mui = false
+                    } else {
+                        var j = 0
+                        while j < len(ps) {
+                            let p = ps[j]
+                            if may_out[p] { mi = true }
+                            if !must_out[p] { mui = false }
+                            j += 1
+                        }
+                    }
+                }
+                let mo = mi || bb_has_act_sp[bb]
+                let muo = mui || bb_has_act_sp[bb]
+                if mi != may_in[bb] || mo != may_out[bb] || mui != must_in[bb] || muo != must_out[bb] {
+                    may_in[bb] = mi
+                    may_out[bb] = mo
+                    must_in[bb] = mui
+                    must_out[bb] = muo
+                    lchg = true
+                }
+                ri += 1
+            }
+        }
+    }
+
+    GcShrinkWrapPlan { mode, bb_has_act_sp, may_in, must_in }
+}
+
+pure fn materialize_gc_shadow(
+    inout f MirFunc,
+    cfg GcShadowCfg,
+    canon GcCanonPlan,
+    live GcLivenessPlan,
+    need_bb0_zero List[Int],
+    sw GcShrinkWrapPlan
+) {
+    let ni = cfg.ni
+    let roots = canon.roots
+    let n_roots = len(roots)
+    let sp_slot_of = live.sp_slot_of
+    let sp_live_words = live.sp_live_words
+    let sp_live_ranges = live.sp_live_ranges
+    let range_needs_hoist = live.range_needs_hoist
+    let max_spill_words = live.max_spill_words
+    let max_ranges_at_sp = live.max_ranges_at_sp
+    let mode = sw.mode
+    let bb_has_act_sp = sw.bb_has_act_sp
+    let may_in = sw.may_in
+    let must_in = sw.must_in
+    // Stage 5: Materialize compact `GcShadowFrame`, optional `root_spill`, optional `pushed` flag
+    let has_spill_slot = max_spill_words > 0
+    let max_slots = (if has_spill_slot { 1 } else { 0 }) + max_ranges_at_sp
+    let gcf_bytes = (((24 + max_slots * 16) + 15) / 16) * 16
+
+    var pro_ids List[MirVReg] = []
+    let gcf = emit_detached(f, MirInst.new(MirOp.Alloca, VNONE, VNONE, 16, gcf_bytes, ""))
+    pro_ids.push(gcf)
+    let root_spill = if has_spill_slot {
+        let rs = emit_detached(f, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, max_spill_words * 8, ""))
+        pro_ids.push(rs)
+        rs
+    } else {
+        VNONE
+    }
+    let pushed_slot = if mode == GcShrinkWrapMode.LazyPush {
+        let ps = emit_detached(f, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, 8, ""))
+        pro_ids.push(ps)
+        ps
+    } else {
+        VNONE
+    }
+    let st_ptr = emit_detached(f, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, RT_STATE_SYM))
+    pro_ids.push(st_ptr)
+
+    if len(need_bb0_zero) > 0 {
+        let z0 = emit_detached(f, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+        pro_ids.push(z0)
+        var zi = 0
+        while zi < len(need_bb0_zero) {
+            let r = roots[need_bb0_zero[zi]]
+            append_store_off_val(f, r.base_vreg, r.word_off, z0, pro_ids)
+            zi += 1
+        }
+    }
+    if mode == GcShrinkWrapMode.LazyPush {
+        append_store_off_const(f, pushed_slot, 0, 0, pro_ids)
+    } else if mode == GcShrinkWrapMode.EagerPrologue {
+        append_rt_call_to(f, "gantry_rt_gc_push_frame", [st_ptr, gcf], pro_ids)
+        if has_spill_slot {
+            append_store_off_val(f, gcf, 24, root_spill, pro_ids)
+        }
+    }
+
+    // Rewrite every reachable block cleanly (in one forward pass; splits append new blocks without renumbering!)
+    var ri = 0
+    while ri < len(cfg.rpo) {
+        let orig_bb = cfg.rpo[ri]
+        let orig_bis = f.blocks[orig_bb].insts
+        let aend = cfg.active_end[orig_bb]
+        let needs_rw = bb_has_act_sp[orig_bb]
+            || (cfg.term_op[orig_bb] == MirOp.Ret
+            && (mode == GcShrinkWrapMode.EagerPrologue
+                || (mode == GcShrinkWrapMode.LazyPush && may_in[orig_bb])))
+        if !needs_rw {
+            ri += 1
+            continue
+        }
+        var cur_bb = orig_bb
+        var cur_bis List[MirVReg] = []
+        var cur_may = if mode == GcShrinkWrapMode.LazyPush { may_in[orig_bb] } else { false }
+        var cur_must = if mode == GcShrinkWrapMode.LazyPush { must_in[orig_bb] } else { false }
+
+        var k = 0
+        while k < aend {
+            let iid = orig_bis[k]
+            let idx = iid.idx()
+            let ins = f.insts[idx]
+            let sp_i = if iid.is_valid() && idx < ni { sp_slot_of[idx] } else { -1 }
+
+            if sp_i >= 0 {
+                var nk = k + 1
+                while nk < aend && orig_bis[nk].is_valid() && orig_bis[nk].idx() < ni
+                    && f.insts[orig_bis[nk].idx()].op == MirOp.Nop {
+                    nk += 1
+                }
+                let next_is_unreach = nk < aend
+                    && orig_bis[nk].is_valid()
+                    && orig_bis[nk].idx() < ni
+                    && f.insts[orig_bis[nk].idx()].op == MirOp.Unreachable
+                match mode {
+                    GcShrinkWrapMode.EagerPrologue => {
+                        append_sp_activate(
+                            f, gcf, root_spill, has_spill_slot, true,
+                            roots, sp_live_words[sp_i], sp_live_ranges[sp_i], cur_bis
+                        )
+                        cur_bis.push(iid)
+                        if !next_is_unreach {
+                            append_store_off_const(f, gcf, 16, 0, cur_bis)
+                        }
+                    }
+                    GcShrinkWrapMode.ScopedPushPop => {
+                        append_rt_call_to(f, "gantry_rt_gc_push_frame", [st_ptr, gcf], cur_bis)
+                        append_sp_activate(
+                            f, gcf, root_spill, has_spill_slot, false,
+                            roots, sp_live_words[sp_i], sp_live_ranges[sp_i], cur_bis
+                        )
+                        cur_bis.push(iid)
+                        if !next_is_unreach {
+                            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], cur_bis)
+                        }
+                    }
+                    GcShrinkWrapMode.LazyPush => {
+                        if !cur_must {
+                            if !cur_may {
+                                // First safepoint on this path -> unconditional lazy push, zero branch!
+                                append_rt_call_to(f, "gantry_rt_gc_push_frame", [st_ptr, gcf], cur_bis)
+                                if has_spill_slot {
+                                    append_store_off_val(f, gcf, 24, root_spill, cur_bis)
+                                }
+                                append_store_off_const(f, pushed_slot, 0, 1, cur_bis)
+                            } else {
+                                // Conditional lazy push: `if Load(pushed_slot) == 0 { push_frame; pushed = 1 }`
+                                let push_bb = f.add_block("gc_lazy_push")
+                                let cont_bb = f.add_block("gc_lazy_cont")
+                                let ld_p = emit_detached(f, MirInst.new(MirOp.Load, pushed_slot, VNONE, 8, 0, ""))
+                                let c0 = emit_detached(f, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                                let cmp = emit_detached(f, MirInst.new(MirOp.CmpEq, ld_p, c0, 0, 0, ""))
+                                let br = emit_detached(f, MirInst.branch(cmp, push_bb, cont_bb))
+                                cur_bis.push(ld_p)
+                                cur_bis.push(c0)
+                                cur_bis.push(cmp)
+                                cur_bis.push(br)
+                                var cblk = f.blocks[cur_bb]
+                                cblk.insts = cur_bis
+                                f.blocks[cur_bb] = cblk
+
+                                var pbis List[MirVReg] = []
+                                append_rt_call_to(f, "gantry_rt_gc_push_frame", [st_ptr, gcf], pbis)
+                                if has_spill_slot {
+                                    append_store_off_val(f, gcf, 24, root_spill, pbis)
+                                }
+                                append_store_off_const(f, pushed_slot, 0, 1, pbis)
+                                pbis.push(emit_detached(f, MirInst.jump(cont_bb)))
+                                var pblk = f.blocks[push_bb.idx()]
+                                pblk.insts = pbis
+                                f.blocks[push_bb.idx()] = pblk
+
+                                cur_bb = cont_bb.idx()
+                                cur_bis = []
+                            }
+                            cur_may = true
+                            cur_must = true
+                        }
+                        append_sp_activate(
+                            f, gcf, root_spill, has_spill_slot, true,
+                            roots, sp_live_words[sp_i], sp_live_ranges[sp_i], cur_bis
+                        )
+                        cur_bis.push(iid)
+                        if !next_is_unreach {
+                            append_store_off_const(f, gcf, 16, 0, cur_bis)
+                        }
+                    }
+                }
+            } else if ins.op == MirOp.Ret {
+                match mode {
+                    GcShrinkWrapMode.EagerPrologue => {
+                        append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], cur_bis)
+                        cur_bis.push(iid)
+                    }
+                    GcShrinkWrapMode.ScopedPushPop => {
+                        cur_bis.push(iid)
+                    }
+                    GcShrinkWrapMode.LazyPush => {
+                        if !cur_may {
+                            cur_bis.push(iid)
+                        } else if cur_must {
+                            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], cur_bis)
+                            cur_bis.push(iid)
+                        } else {
+                            let pop_bb = f.add_block("gc_lazy_pop")
+                            let ret_bb = f.add_block("gc_lazy_ret")
+                            let ld_p = emit_detached(f, MirInst.new(MirOp.Load, pushed_slot, VNONE, 8, 0, ""))
+                            let c0 = emit_detached(f, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                            let cmp = emit_detached(f, MirInst.new(MirOp.CmpNe, ld_p, c0, 0, 0, ""))
+                            let br = emit_detached(f, MirInst.branch(cmp, pop_bb, ret_bb))
+                            cur_bis.push(ld_p)
+                            cur_bis.push(c0)
+                            cur_bis.push(cmp)
+                            cur_bis.push(br)
+                            var cblk = f.blocks[cur_bb]
+                            cblk.insts = cur_bis
+                            f.blocks[cur_bb] = cblk
+
+                            var pop_bis List[MirVReg] = []
+                            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], pop_bis)
+                            pop_bis.push(emit_detached(f, MirInst.jump(ret_bb)))
+                            var pop_blk = f.blocks[pop_bb.idx()]
+                            pop_blk.insts = pop_bis
+                            f.blocks[pop_bb.idx()] = pop_blk
+
+                            var ret_blk = f.blocks[ret_bb.idx()]
+                            ret_blk.insts = [iid]
+                            f.blocks[ret_bb.idx()] = ret_blk
+                            cur_bb = -1
+                            cur_bis = []
+                        }
+                    }
+                }
+            } else {
+                cur_bis.push(iid)
+            }
+            k += 1
+        }
+        if cur_bb >= 0 {
+            var fin_blk = f.blocks[cur_bb]
+            fin_blk.insts = cur_bis
+            f.blocks[cur_bb] = fin_blk
+        }
+        ri += 1
+    }
+
+    // Hoist any `AllocaWord` needing `bb0` zero-init (or non-dominating `RangeAlloca`)
+    // to the front of `bb0`, then insert the `bb0` prologue!
+    var hz = 0
+    while hz < len(need_bb0_zero) {
+        ensure_alloca_in_bb0(f, roots[need_bb0_zero[hz]].base_vreg)
+        hz += 1
+    }
+    var hr = 0
+    while hr < n_roots {
+        if range_needs_hoist[hr] {
+            ensure_alloca_in_bb0(f, roots[hr].base_vreg)
+        }
+        hr += 1
+    }
+    insert_bb0_prologue(f, pro_ids)
+}
+
+pure fn lower_func_gc_shadow(inout f MirFunc, ana MayGcAnalysis) Int {
+    if len(f.gc_roots) == 0 {
+        return 0
+    }
+    if len(f.blocks) == 0 || len(f.insts) == 0 {
+        f.gc_roots = []
+        return 0
+    }
+    if !ana.normal.contains(f.name) {
+        f.gc_roots = []
+        return 0
+    }
+    var has_setjmp = false
+    var has_existing_gcf = false
+    var ii = 0
+    while ii < len(f.insts) {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.SetJmp {
+            has_setjmp = true
+        } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" {
+            has_existing_gcf = true
+        }
+        ii += 1
+    }
+    if has_existing_gcf {
+        f.gc_roots = []
+        return 0
+    }
+    // Preserve immutable pre-lowering witness snapshot for independent fail-closed auditing in `mir/cert_gc.taut`.
+    f.gc_root_witnesses = f.gc_roots
+
+    let cfg = build_gc_shadow_cfg(f)
+    let sp_scan = scan_func_safepoints(f, cfg, ana)
+    if len(sp_scan.sp_list) == 0 {
+        f.gc_roots = []
+        return 0
+    }
+    let prov = analyze_alloca_provenance(f, cfg)
+    let canon = canonicalize_gc_roots(f, cfg, prov, sp_scan, has_setjmp)
+    if len(canon.roots) == 0 {
+        f.gc_roots = []
+        return 0
+    }
+    let live = compute_gc_root_liveness(f, cfg, prov, sp_scan, canon, has_setjmp)
+    if len(live.active_sp_ids) == 0 {
+        f.gc_roots = []
+        return 0
+    }
+    let need_bb0_zero = compute_bb0_zero_init_roots(f, cfg, prov, canon, live)
+    let sw = select_shrink_wrap_plan(f, cfg, live, has_setjmp)
+    materialize_gc_shadow(f, cfg, canon, live, need_bb0_zero, sw)
+    f.gc_roots = []
+    1
+}
+
+pure fn ensure_gc_shadow_externs(inout m MirModule) {
+    m.ensure_extern(MirExternFn {
+            name = "gantry_rt_gc_push_frame",
+            cc = layout.CallConv.C,
+            param_w = [8, 8],
+            ret_w = 0,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    m.ensure_extern(MirExternFn {
+            name = "gantry_rt_gc_pop_frame",
+            cc = layout.CallConv.C,
+            param_w = [8, 8],
+            ret_w = 0,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+}
+
+/// Erases all `__gantry_gc_keep_alive` liveness barrier pseudo-calls to `MirOp.Nop`
+/// once GC shadow-stack lowering has completed (0 runtime instructions, 0 extern symbols).
+pure fn erase_gc_keep_alive_barriers(inout m MirModule) {
+    var fi = 0
+    while fi < len(m.funcs) {
+        var f = m.funcs[fi]
+        var changed = false
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Call && ins.sym_name == "__gantry_gc_keep_alive" {
+                var ni = ins
+                ni.op = MirOp.Nop
+                ni.a0 = VNONE
+                ni.a1 = VNONE
+                ni.args = []
+                ni.arg_w = []
+                ni.sym_name = ""
+                f.insts[ii] = ni
+                changed = true
+            }
+            ii += 1
+        }
+        if changed {
+            m.funcs[fi] = f
+        }
+        fi += 1
+    }
+}
+
+/// Lowers declarative `gc_roots` across all `SetJmp`-free functions in `self`.
+impl MirModule {
+    pub pure fn lower_gc_shadow_frames(inout self) Int {
+        let ana = self.compute_may_gc_analysis()
+        var lowered = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            if len(self.funcs[fi].gc_roots) > 0 {
+                var f = self.funcs[fi]
+                lowered += lower_func_gc_shadow(f, ana)
+                self.funcs[fi] = f
+            }
+            fi += 1
+        }
+        if lowered > 0 {
+            ensure_gc_shadow_externs(self)
+        }
+        erase_gc_keep_alive_barriers(self)
+        lowered
+    }
+}
