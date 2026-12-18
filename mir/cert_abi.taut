@@ -1,0 +1,522 @@
+// mir/cert_abi.taut — Independent Fail-Closed Certificate Auditors for Devirtualization & Multi-Return ABI
+//
+// Audited on EVERY Gantry compile via `MirModule.verify_certs()`:
+//   1. `DevirtCert`   : monomorphic interface devirtualization & direct `SymAddr` call rewrite
+//   2. `MultiRetCert` : target-bounded native multi-register return ABI (`A5`)
+
+import layout
+import std.collections
+import std.ffi
+
+// =========================================================================
+// 1. Certificate Data Structures & Target Multi-Return ABI Capacity
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum DevirtKind {
+    ItabSlotConst = 0
+    ItabDominatedEq = 1
+    DirectSymAddr = 2
+}
+
+pub record DevirtCert {
+    pub call_inst_id MirVReg
+    pub tag_vreg     MirVReg
+    pub concrete_tag Int
+    pub method_hash  Int
+    pub target_sym   Text
+    pub kind         DevirtKind
+}
+
+pub record MultiRetCert {
+    pub fn_name      Text
+    pub ret_words    Int
+    pub max_abi_regs Int
+}
+
+/// Maximum native GPR return registers supported by Kova's TargetPack for `target`:
+///   - `arm64` (`aarch64-macos`, `aarch64-linux`, `aarch64-windows`): `x0..x7` -> capped at 4
+///   - `amd64` (`x86_64-linux`, `x86_64-windows`, `x86_64-macos`): `rax, rdx` -> 2
+///   - all other targets (`386`, `wasm32`): 1 (disabled; fail closed!)
+pub pure fn target_max_ret_regs(target layout.TargetSpec) Int {
+    match target.id {
+        layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64 => 4
+        layout.TargetId.LinuxAmd64 | layout.TargetId.WindowsAmd64 | layout.TargetId.DarwinAmd64 => 2
+        _ => 1
+    }
+}
+
+// =========================================================================
+// 2. Independent Fail-Closed `DevirtCert` Auditor
+// =========================================================================
+
+pure fn verify_single_devirt_cert(
+    m MirModule,
+    f MirFunc,
+    cfg GcShadowCfg,
+    cert DevirtCert,
+    itab_map collections.Map[Text, Text],
+    fn_map collections.Map[Text, Int]
+) Result[Bool, Text] {
+    if cert.call_inst_id.is_none() || cert.call_inst_id.idx() >= cfg.ni {
+        return Err(f"E_CERT_DEVIRT: invalid call_inst_id {cert.call_inst_id.raw()} in @{f.name}")
+    }
+    let call_ins = f.insts[cert.call_inst_id.idx()]
+    let call_bb = cfg.inst_bb[cert.call_inst_id.idx()]
+    if call_ins.op == MirOp.Nop || call_bb < 0 {
+        return Ok(true)
+    }
+    if call_ins.op != MirOp.Call || call_ins.sym_name != cert.target_sym || cert.target_sym.is_empty() {
+        return Err(
+            f"E_CERT_DEVIRT: inst %v{cert.call_inst_id.raw()} is not Call @{cert.target_sym} in @{f.name}"
+        )
+    }
+    let callee_idx = fn_map.get(cert.target_sym) ?? -1
+    if callee_idx < 0 || callee_idx >= len(m.funcs) {
+        return Err(f"E_CERT_DEVIRT: target @{cert.target_sym} not defined in module for @{f.name}")
+    }
+    let callee = m.funcs[callee_idx]
+    if len(call_ins.args) != callee.param_count {
+        return Err(
+            f"E_CERT_DEVIRT: arity mismatch calling @{cert.target_sym} ({len(call_ins.args)} != {callee.param_count}) in @{f.name}"
+        )
+    }
+    let ret_ok = if len(callee.ret_ws) >= 2 {
+        call_ins.aux == 8 && call_ins.int_val == len(callee.ret_ws)
+    } else {
+        call_ins.aux == callee.ret_w
+    }
+    if !ret_ok {
+        return Err(f"E_CERT_DEVIRT: return width mismatch calling @{cert.target_sym} in @{f.name}")
+    }
+    if cert.tag_vreg.is_none() || cert.tag_vreg.idx() >= cfg.ni {
+        return Err(f"E_CERT_DEVIRT: invalid tag_vreg %v{cert.tag_vreg.raw()} in @{f.name}")
+    }
+
+    match cert.kind {
+        DevirtKind.ItabSlotConst => {
+            if cert.concrete_tag == 0 {
+                return Err(f"E_CERT_DEVIRT: zero concrete_tag in @{f.name}")
+            }
+            let key = f"{cert.concrete_tag}:{cert.method_hash}"
+            let reg_sym = itab_map.get(key) ?? ""
+            if reg_sym.is_empty() || reg_sym != cert.target_sym {
+                return Err(
+                    f"E_CERT_DEVIRT: itab ({key}) -> `{reg_sym}` does not match @{cert.target_sym} in @{f.name}"
+                )
+            }
+            let tins = f.insts[cert.tag_vreg.idx()]
+            if tins.op == MirOp.ConstInt && tins.int_val == cert.concrete_tag {
+                return Ok(true)
+            }
+            if tins.op == MirOp.Load && tins.aux == 8 {
+                let (slot_i, off) = prove_resolve_alloca_off(f, tins.a0)
+                if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
+                    var st_cnt = 0
+                    var has_dom_st = false
+                    var all_match = true
+                    var k = 0
+                    while k < cfg.ni {
+                        let ins = f.insts[k]
+                        if ins.op == MirOp.Store && cfg.inst_bb[k] >= 0 {
+                            let (ss, so) = prove_resolve_alloca_off(f, ins.a0)
+                            let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                            if ss == slot_i && so < off + 8 && so + sw > off {
+                                st_cnt += 1
+                                if so != off || sw != 8 || ins.a1.is_none() || ins.a1.idx() >= cfg.ni {
+                                    all_match = false
+                                    break
+                                }
+                                let sval = f.insts[ins.a1.idx()]
+                                if sval.op != MirOp.ConstInt || sval.int_val != cert.concrete_tag {
+                                    all_match = false
+                                    break
+                                }
+                                let sb = cfg.inst_bb[k]
+                                let tb = cfg.inst_bb[cert.tag_vreg.idx()]
+                                if (sb == tb && cfg.inst_pos[k] < cfg.inst_pos[cert.tag_vreg.idx()])
+                                    || (sb != tb && blk_dominates(cfg.idom, sb, tb)) {
+                                    has_dom_st = true
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                    if st_cnt > 0 && has_dom_st && all_match {
+                        return Ok(true)
+                    }
+                }
+            }
+            Err(
+                f"E_CERT_DEVIRT: tag %v{cert.tag_vreg.raw()} lacks constant provenance {cert.concrete_tag} in @{f.name}"
+            )
+        }
+        DevirtKind.ItabDominatedEq => {
+            if cert.concrete_tag == 0 {
+                return Err(f"E_CERT_DEVIRT: zero concrete_tag in @{f.name}")
+            }
+            let key = f"{cert.concrete_tag}:{cert.method_hash}"
+            let reg_sym = itab_map.get(key) ?? ""
+            if reg_sym.is_empty() || reg_sym != cert.target_sym {
+                return Err(
+                    f"E_CERT_DEVIRT: itab ({key}) -> `{reg_sym}` does not match @{cert.target_sym} in @{f.name}"
+                )
+            }
+            var cur = call_bb
+            var steps = 0
+            while cur > 0 && steps < 4096 {
+                let pbb = cfg.idom[cur]
+                if pbb < 0 || pbb == cur { break }
+                match prove_edge_branch_cond(f, cfg, pbb, cur) {
+                    Some((cop, lhs, rhs, truth)) => {
+                        let eq_match = (truth && cop == MirOp.CmpEq) || (!truth && cop == MirOp.CmpNe)
+                        if eq_match && lhs.is_valid() && rhs.is_valid()
+                            && lhs.idx() < cfg.ni && rhs.idx() < cfg.ni {
+                            if f.insts[rhs.idx()].op == MirOp.ConstInt
+                                && f.insts[rhs.idx()].int_val == cert.concrete_tag
+                                && prove_vregs_equiv_at(f, cfg, lhs, cert.tag_vreg, call_bb) {
+                                return Ok(true)
+                            }
+                            if f.insts[lhs.idx()].op == MirOp.ConstInt
+                                && f.insts[lhs.idx()].int_val == cert.concrete_tag
+                                && prove_vregs_equiv_at(f, cfg, rhs, cert.tag_vreg, call_bb) {
+                                return Ok(true)
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                match prove_edge_switch_eq(f, cfg, pbb, cur) {
+                    Some((sv, cval)) if cval == cert.concrete_tag
+                        && prove_vregs_equiv_at(f, cfg, sv, cert.tag_vreg, call_bb) => {
+                        return Ok(true)
+                    }
+                    _ => {}
+                }
+                cur = pbb
+                steps += 1
+            }
+            Err(
+                f"E_CERT_DEVIRT: missing dominating tag equality {cert.concrete_tag} for %v{cert.tag_vreg.raw()} in @{f.name}"
+            )
+        }
+        DevirtKind.DirectSymAddr => {
+            let tins = f.insts[cert.tag_vreg.idx()]
+            if tins.op == MirOp.SymAddr && tins.sym_name == cert.target_sym {
+                return Ok(true)
+            }
+            if tins.op == MirOp.Load && tins.aux == 8 {
+                let (slot_i, off) = prove_resolve_alloca_off(f, tins.a0)
+                if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
+                    var st_cnt = 0
+                    var has_dom_st = false
+                    var all_match = true
+                    var k = 0
+                    while k < cfg.ni {
+                        let ins = f.insts[k]
+                        if ins.op == MirOp.Store && cfg.inst_bb[k] >= 0 {
+                            let (ss, so) = prove_resolve_alloca_off(f, ins.a0)
+                            let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                            if ss == slot_i && so < off + 8 && so + sw > off {
+                                st_cnt += 1
+                                if so != off || sw != 8 || ins.a1.is_none() || ins.a1.idx() >= cfg.ni {
+                                    all_match = false
+                                    break
+                                }
+                                let sval = f.insts[ins.a1.idx()]
+                                if sval.op != MirOp.SymAddr || sval.sym_name != cert.target_sym {
+                                    all_match = false
+                                    break
+                                }
+                                let sb = cfg.inst_bb[k]
+                                let tb = cfg.inst_bb[cert.tag_vreg.idx()]
+                                if (sb == tb && cfg.inst_pos[k] < cfg.inst_pos[cert.tag_vreg.idx()])
+                                    || (sb != tb && blk_dominates(cfg.idom, sb, tb)) {
+                                    has_dom_st = true
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                    if st_cnt > 0 && has_dom_st && all_match {
+                        return Ok(true)
+                    }
+                }
+            }
+            Err(
+                f"E_CERT_DEVIRT: fn ptr %v{cert.tag_vreg.raw()} lacks DirectSymAddr @{cert.target_sym} provenance in @{f.name}"
+            )
+        }
+    }
+}
+
+// =========================================================================
+// 3. `MirModule` Itab Extraction & `DevirtCert` / `MultiRetCert` Auditors
+// =========================================================================
+
+impl MirModule {
+    /// Extracts authoritative `(type_tag, method_hash) -> wrapper_sym` map from all `gantry_rt_itab_register`
+    /// calls in `self`, marking any conflicting duplicate registrations as `""` (fail closed!).
+    pub pure fn build_itab_map(self) collections.Map[Text, Text] {
+        var out = collections.Map[Text, Text].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            let ni = len(f.insts)
+            var i = 0
+            while i < ni {
+                let ins = f.insts[i]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_itab_register" && len(ins.args) == 4 {
+                    let tag_v = ins.args[1]
+                    let mh_v = ins.args[2]
+                    let fn_v = ins.args[3]
+                    if tag_v.is_valid() && mh_v.is_valid() && fn_v.is_valid()
+                        && tag_v.idx() < ni && mh_v.idx() < ni && fn_v.idx() < ni {
+                        let ti = f.insts[tag_v.idx()]
+                        let mi = f.insts[mh_v.idx()]
+                        let fi_i = f.insts[fn_v.idx()]
+                        if ti.op == MirOp.ConstInt && ti.int_val != 0
+                            && mi.op == MirOp.ConstInt
+                            && fi_i.op == MirOp.SymAddr && !fi_i.sym_name.is_empty() {
+                            let key = f"{ti.int_val}:{mi.int_val}"
+                            match out.get(key) {
+                                Some(prev) if prev != fi_i.sym_name => {
+                                    out.set(key, "")
+                                }
+                                _ => {
+                                    out.set(key, fi_i.sym_name)
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            fi += 1
+        }
+        out
+    }
+
+    pub pure fn verify_devirt_certs(self) Result[Int, Text] {
+        var total = 0
+        var any_cert = false
+        var fi = 0
+        while fi < len(self.funcs) {
+            if len(self.funcs[fi].devirt_certs) > 0 {
+                any_cert = true
+                break
+            }
+            fi += 1
+        }
+        if !any_cert {
+            return Ok(0)
+        }
+        let itab_map = self.build_itab_map()
+        var fn_map = collections.Map[Text, Int].new()
+        fi = 0
+        while fi < len(self.funcs) {
+            fn_map.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+        fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            if len(f.devirt_certs) > 0 {
+                let cfg = build_gc_shadow_cfg(f)
+                var ci = 0
+                while ci < len(f.devirt_certs) {
+                    discard verify_single_devirt_cert(self, f, cfg, f.devirt_certs[ci], itab_map, fn_map)?
+                    total += 1
+                    ci += 1
+                }
+            }
+            fi += 1
+        }
+        Ok(total)
+    }
+
+    pub pure fn verify_multiret_certs(self) Result[Int, Text] {
+        let cap = target_max_ret_regs(self.target)
+        var fn_map = collections.Map[Text, Int].new()
+        var addr_taken = collections.Set[Text].new()
+        var any_multi = len(self.multiret_certs) > 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            fn_map.set(f.name, fi)
+            if len(f.ret_ws) >= 2 {
+                any_multi = true
+            }
+            fi += 1
+        }
+        if !any_multi {
+            return Ok(0)
+        }
+        // Collect all address-taken symbols (`SymAddr` + `MirDataReloc`) across the module
+        var di = 0
+        while di < len(self.rodata) {
+            var ri = 0
+            while ri < len(self.rodata[di].relocs) {
+                addr_taken.insert(self.rodata[di].relocs[ri].target_sym)
+                ri += 1
+            }
+            di += 1
+        }
+        fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var i = 0
+            while i < len(f.insts) {
+                let ins = f.insts[i]
+                if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+                    addr_taken.insert(ins.sym_name)
+                }
+                i += 1
+            }
+            fi += 1
+        }
+
+        // Verify every certified multi-ret function AND every `len(f.ret_ws) >= 2` function
+        var cert_words = collections.Map[Text, Int].new()
+        var ci = 0
+        while ci < len(self.multiret_certs) {
+            let mc = self.multiret_certs[ci]
+            if mc.ret_words < 2 || mc.ret_words > mc.max_abi_regs || mc.max_abi_regs > cap {
+                return Err(
+                    f"E_CERT_MULTIRET: @{mc.fn_name} ret_words={mc.ret_words} exceeds target capacity {cap}"
+                )
+            }
+            if addr_taken.contains(mc.fn_name) {
+                return Err(f"E_CERT_MULTIRET: address-taken function @{mc.fn_name} cannot use multi-ret ABI")
+            }
+            let fidx = fn_map.get(mc.fn_name) ?? -1
+            if fidx >= 0 {
+                let f = self.funcs[fidx]
+                if f.cc != layout.CallConv.Go || f.is_cabi_tramp || f.name == "main" {
+                    return Err(f"E_CERT_MULTIRET: non-internal Go function @{mc.fn_name}")
+                }
+                if len(f.ret_ws) != mc.ret_words {
+                    return Err(
+                        f"E_CERT_MULTIRET: @{mc.fn_name} ret_ws len {len(f.ret_ws)} != certified {mc.ret_words}"
+                    )
+                }
+            }
+            cert_words.set(mc.fn_name, mc.ret_words)
+            ci += 1
+        }
+
+        // Audit every `MirFunc` with `len(ret_ws) >= 2` and every `Call`/`RetVal` site in the module
+        fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            if len(f.ret_ws) >= 2 {
+                if len(f.ret_ws) > cap || f.cc != layout.CallConv.Go || f.is_cabi_tramp || f.name == "main"
+                    || addr_taken.contains(f.name) {
+                    return Err(f"E_CERT_MULTIRET: uncertified or illegal multi-ret signature on @{f.name}")
+                }
+                var bi = 0
+                while bi < len(f.blocks) {
+                    let bis = f.blocks[bi].insts
+                    var k = 0
+                    while k < len(bis) {
+                        let ins = f.insts[bis[k].idx()]
+                        if ins.op == MirOp.Ret {
+                            if len(ins.args) != len(f.ret_ws) {
+                                return Err(
+                                    f"E_CERT_MULTIRET: Ret arity {len(ins.args)} != {len(f.ret_ws)} in @{f.name}"
+                                )
+                            }
+                            var rj = 0
+                            while rj < len(ins.args) {
+                                if ins.args[rj].is_none() || ins.args[rj].idx() >= len(f.insts) {
+                                    return Err(f"E_CERT_MULTIRET: invalid Ret arg #{rj} in @{f.name}")
+                                }
+                                rj += 1
+                            }
+                            break
+                        }
+                        if ins.op.is_terminator() { break }
+                        k += 1
+                    }
+                    bi += 1
+                }
+            }
+            // Audit every `Call` to a multi-ret callee and every `RetVal` instruction in `f`
+            let ni = len(f.insts)
+            var inst_bb = List.filled(ni, -1)
+            var inst_pos = List.filled(ni, -1)
+            var bi = 0
+            while bi < len(f.blocks) {
+                let bis = f.blocks[bi].insts
+                var k = 0
+                while k < len(bis) {
+                    let id = bis[k]
+                    if id.is_valid() && id.idx() < ni {
+                        inst_bb[id.idx()] = bi
+                        inst_pos[id.idx()] = k
+                    }
+                    k += 1
+                }
+                bi += 1
+            }
+            var i = 0
+            while i < ni {
+                let ins = f.insts[i]
+                if ins.op == MirOp.Call && inst_bb[i] >= 0 {
+                    match fn_map.get(ins.sym_name) {
+                        Some(ti) if len(self.funcs[ti].ret_ws) >= 2 => {
+                            let expected = len(self.funcs[ti].ret_ws)
+                            if ins.aux != 8 || ins.int_val != expected {
+                                return Err(
+                                    f"E_CERT_MULTIRET: Call @{ins.sym_name} in @{f.name} missing multi-ret metadata"
+                                )
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if ins.op == MirOp.RetVal && inst_bb[i] >= 0 {
+                    if ins.a0.is_none() || ins.a0.idx() >= ni {
+                        return Err(f"E_CERT_MULTIRET: RetVal %v{i} invalid call ref in @{f.name}")
+                    }
+                    let cins = f.insts[ins.a0.idx()]
+                    let rbb = inst_bb[i]
+                    let cpos = inst_pos[ins.a0.idx()]
+                    let rpos = inst_pos[i]
+                    if cins.op != MirOp.Call || inst_bb[ins.a0.idx()] != rbb || cpos >= rpos {
+                        return Err(
+                            f"E_CERT_MULTIRET: RetVal %v{i} must follow same-block Call in @{f.name}"
+                        )
+                    }
+                    // Strict adjacency invariant: ZERO clobbering instructions (only sibling `RetVal`
+                    // for the SAME call or `Nop`) may appear between `Call` and `RetVal`!
+                    let rbis = f.blocks[rbb].insts
+                    var mid_p = cpos + 1
+                    while mid_p < rpos {
+                        let mid_id = rbis[mid_p]
+                        if mid_id.is_valid() && mid_id.idx() < ni {
+                            let mins = f.insts[mid_id.idx()]
+                            let ok_mid = mins.op == MirOp.Nop
+                                || (mins.op == MirOp.RetVal && mins.a0 == ins.a0)
+                            if !ok_mid {
+                                return Err(
+                                    f"E_CERT_MULTIRET: RetVal %v{i} separated from Call %v{ins.a0.raw()} by non-RetVal %v{mid_id.raw()} in @{f.name}"
+                                )
+                            }
+                        }
+                        mid_p += 1
+                    }
+                    let cti = fn_map.get(cins.sym_name) ?? -1
+                    if cti < 0 || ins.int_val < 1 || ins.int_val >= len(self.funcs[cti].ret_ws) {
+                        return Err(
+                            f"E_CERT_MULTIRET: RetVal %v{i} index {ins.int_val} out of range for @{cins.sym_name} in @{f.name}"
+                        )
+                    }
+                }
+                i += 1
+            }
+            fi += 1
+        }
+        Ok(len(self.multiret_certs))
+    }
+}

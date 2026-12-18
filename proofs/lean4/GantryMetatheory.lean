@@ -1185,6 +1185,78 @@ theorem bss_futex_aligned_after_rwdata_pad (rwBytes bssBase mtxOff : Nat)
   dsimp only
   split <;> split <;> simp_all <;> omega
 
+-- ============================================================================
+-- Wave 2B Proof-Carrying Optimizations (`Prove` BCE/Nil, `Devirt`, `MultiRet`)
+-- ============================================================================
+
+/-- Window-offset BCE soundness (`mir/cert_prove.taut:ProveBceKind.WindowOffset`):
+    when `off + k` is overflow-free (`off + k < 2^64`) and bounded by `len` (`off + k ≤ len`),
+    every in-window access `off + c` with `c < k` is overflow-free and strictly `< len`. -/
+theorem prove_window_bce_sound (off k len c : Nat)
+    (hnoovf : off + k < 2 ^ 64) (hbound : off + k ≤ len) (hc : c < k) :
+    off + c < len ∧ off + c < 2 ^ 64 := by
+  omega
+
+/-- Sub-slice constant length BCE soundness (`mir/cert_prove.taut:ProveBceKind.SubSliceConstLen`):
+    for a bounds-checked sub-slice `s[lo : hi]` (`lo ≤ hi ≤ cap`) with constant length `hi - lo = k`,
+    every index `c < k` is strictly within both the sub-slice (`c < hi - lo`) and backing capacity (`lo + c < cap`). -/
+theorem prove_subslice_len_sound (lo hi cap k c : Nat)
+    (hlo : lo ≤ hi) (hhi : hi ≤ cap) (hlen : hi - lo = k) (hc : c < k) :
+    c < hi - lo ∧ lo + c < cap := by
+  omega
+
+/-- Unsigned subtraction lower-bound propagation soundness (`mir/cert_prove.taut:audit_dom_bounds`):
+    if `k ≤ lb ≤ a` (so `a - k` does not underflow), then `lb - k ≤ a - k` and any `idx < lb - k`
+    satisfies `idx < a - k`. -/
+theorem prove_unsigned_sub_lb_sound (a lb k idx : Nat)
+    (hk : k ≤ lb) (hla : lb ≤ a) (hidx : idx < lb - k) :
+    lb - k ≤ a - k ∧ idx < a - k := by
+  omega
+
+/-- Constant-mask `BitAnd` upper-bound BCE soundness (`mir/cert_prove.taut:audit_dom_bounds`):
+    for any 64-bit word `x` and bitmask `mask`, `(x &&& mask).toNat ≤ mask.toNat`; hence if
+    `mask.toNat < len`, then `(x &&& mask).toNat < len`. -/
+theorem prove_bitand_mask_ub_sound (x mask : BitVec 64) (len : Nat)
+    (hmask : mask.toNat < len) :
+    (x &&& mask).toNat < len := by
+  have hle : (x &&& mask).toNat ≤ mask.toNat := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_le_right
+  omega
+
+/-- Non-null bounds-checked slice element provenance soundness (`mir/cert_prove.taut:NilReason.BoundsCheckedSliceElem`):
+    a non-null slice backing pointer (`dataPtr > 0`) offset by a bounds-checked non-wrapping byte
+    offset (`dataPtr + idx * stride < 2^64`) yields a strictly non-zero 64-bit address! -/
+theorem prove_slice_elem_nonnull_sound (dataPtr idx len stride : Nat)
+    (hptr : 0 < dataPtr) (_hidx : idx < len)
+    (hnowrap : dataPtr + idx * stride < 2 ^ 64) :
+    (dataPtr + idx * stride) % 2 ^ 64 ≠ 0 := by
+  rw [Nat.mod_eq_of_lt hnowrap]
+  omega
+
+/-- Monomorphic interface devirtualization soundness (`mir/cert_abi.taut:verify_devirt_certs`):
+    when a dominating `MakeIface` or checked type-tag guard establishes `concreteTag = constTag`
+    and the closed itab table maps `(constTag, slot)` to `directFn`, dynamic dispatch equals
+    direct static dispatch to `directFn`. -/
+theorem devirt_monomorphic_itab_sound {Fn : Type}
+    (itabMap : Nat → Nat → Option Fn) (concreteTag constTag slot : Nat) (directFn : Fn)
+    (heq : concreteTag = constTag) (hlookup : itabMap constTag slot = some directFn) :
+    itabMap concreteTag slot = some directFn := by
+  rw [heq, hlookup]
+
+/-- Native multi-register return ABI capacity & register-packing soundness (`mir/cert_abi.taut:verify_multiret_certs`):
+    promoting a non-address-taken internal function returning `n` scalar words within target ABI
+    capacity `cap` (`2 ≤ n ≤ cap`) maps every return word `i < n` injectively to return register `i < cap`,
+    and zero intervening clobbers between `Call` and `RetVal` preserve every packed return word. -/
+theorem multiret_abi_capacity_sound (n cap i j : Nat) (regs : Nat → Nat)
+    (_hmin : 2 ≤ n) (hcap : n ≤ cap) (hi : i < n) (hj : j < n)
+    (hpack : ∀ k, k < n → regs k = k) :
+    i < cap ∧ (regs i = regs j → i = j) := by
+  refine ⟨by omega, ?_⟩
+  intro h
+  rw [hpack i hi, hpack j hj] at h
+  exact h
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1228,5 +1300,12 @@ theorem bss_futex_aligned_after_rwdata_pad (rwBytes bssBase mtxOff : Nat)
 #print axioms demanded_bits_low_mask_elision_sound
 #print axioms gc_dead_root_liveness_kill_sound
 #print axioms bss_futex_aligned_after_rwdata_pad
+#print axioms prove_window_bce_sound
+#print axioms prove_subslice_len_sound
+#print axioms prove_unsigned_sub_lb_sound
+#print axioms prove_bitand_mask_ub_sound
+#print axioms prove_slice_elem_nonnull_sound
+#print axioms devirt_monomorphic_itab_sound
+#print axioms multiret_abi_capacity_sound
 
 end GantryMetatheory

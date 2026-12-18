@@ -1,0 +1,447 @@
+// mir/opt_devirt.taut — Proof-Carrying Go Interface & Closure Devirtualization Pass (`去虚化`)
+//
+// Runs BEFORE `opt_inline.taut` so devirtualized interface & closure calls become direct
+// static `MirOp.Call` instructions eligible for inlining, multi-return promotion, and SROA!
+//
+// Every rewrite emits a `DevirtCert` independently audited fail-closed by `mir/cert_prove.taut`:
+//   1. `DirectSymAddr`   : `CallIndirect(fn_ptr, ...)` where `fn_ptr` resolves via SSA or a
+//                          non-escaping local `Alloca` with unique `SymAddr(@sym)` provenance.
+//   2. `ItabSlotConst`   : `itab_lookup(st, dyn_tag, mh) -> CallIndirect` where `dyn_tag` is
+//                          provably a non-zero `ConstInt(T)` (either direct constant or loaded
+//                          from a non-escaping interface `Alloca` whose EVERY reaching store
+//                          writes `ConstInt(T)` — polymorphic `if/else` merges fail closed!).
+//   3. `ItabDominatedEq` : `itab_lookup(st, dyn_tag, mh) -> CallIndirect` dominated by a unique-pred
+//                          `Branch`/`Switch` proving `dyn_tag == T` (`T != 0`, e.g., type switch).
+//
+// Preserves exact nil-interface panic semantics (`T == 0` NEVER devirtualizes) and receiver ABI.
+
+import layout
+import std.collections
+
+/// Returns `Some(sym)` iff `v` resolves directly to `MirOp.SymAddr(@sym)` or via a non-escaping
+/// local `Alloca` whose every overlapping store in `f` writes `MirOp.SymAddr(@sym)` (with >= 1 dominating store).
+pure fn resolve_unique_symaddr(f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Text] {
+    if v.is_none() || v.idx() >= cfg.ni {
+        return None
+    }
+    let ins = f.insts[v.idx()]
+    if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+        return Some(ins.sym_name)
+    }
+    if ins.op == MirOp.Load && ins.aux == 8 {
+        let (slot_i, off) = prove_resolve_alloca_off(f, ins.a0)
+        if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
+            var sym = ""
+            var st_cnt = 0
+            var has_dom = false
+            let lbb = cfg.inst_bb[v.idx()]
+            var k = 0
+            while k < cfg.ni {
+                let sins = f.insts[k]
+                if sins.op == MirOp.Store && cfg.inst_bb[k] >= 0 {
+                    let (ss, so) = prove_resolve_alloca_off(f, sins.a0)
+                    let sw = if sins.aux > 0 { sins.aux } else { 8 }
+                    if ss == slot_i && so < off + 8 && so + sw > off {
+                        st_cnt += 1
+                        if so != off || sw != 8 || sins.a1.is_none() || sins.a1.idx() >= cfg.ni {
+                            return None
+                        }
+                        let sv = f.insts[sins.a1.idx()]
+                        if sv.op != MirOp.SymAddr || sv.sym_name.is_empty() {
+                            return None
+                        }
+                        if sym.is_empty() {
+                            sym = sv.sym_name
+                        } else if sym != sv.sym_name {
+                            return None
+                        }
+                        let sb = cfg.inst_bb[k]
+                        if lbb >= 0 && ((sb == lbb && cfg.inst_pos[k] < cfg.inst_pos[v.idx()])
+                            || (sb != lbb && blk_dominates(cfg.idom, sb, lbb))) {
+                            has_dom = true
+                        }
+                    }
+                }
+                k += 1
+            }
+            if st_cnt > 0 && has_dom && !sym.is_empty() {
+                return Some(sym)
+            }
+        }
+    }
+    None
+}
+
+/// Returns `Some((concrete_tag, kind))` iff `tag_v` is provably a single non-zero `ConstInt(T)`
+/// at `use_bb` either via `ItabSlotConst` (constant / single-value non-escaping interface `Alloca`)
+/// OR via `ItabDominatedEq` (strictly dominating `Branch`/`Switch` equality).
+pure fn resolve_monomorphic_tag(
+    f MirFunc,
+    cfg GcShadowCfg,
+    tag_v MirVReg,
+    use_bb Int
+) Option[(Int, DevirtKind)] {
+    if tag_v.is_none() || tag_v.idx() >= cfg.ni {
+        return None
+    }
+    let ins = f.insts[tag_v.idx()]
+    // 1. Direct constant tag
+    if ins.op == MirOp.ConstInt && ins.int_val != 0 {
+        return Some((ins.int_val, DevirtKind.ItabSlotConst))
+    }
+    // 2. Non-escaping local interface `Alloca` whose EVERY overlapping store writes the exact same non-zero tag
+    if ins.op == MirOp.Load && ins.aux == 8 {
+        let (slot_i, off) = prove_resolve_alloca_off(f, ins.a0)
+        if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
+            var tag_val = 0
+            var has_tag = false
+            var st_cnt = 0
+            var has_dom = false
+            var ok = true
+            let lbb = cfg.inst_bb[tag_v.idx()]
+            var k = 0
+            while k < cfg.ni {
+                let sins = f.insts[k]
+                if sins.op == MirOp.Store && cfg.inst_bb[k] >= 0 {
+                    let (ss, so) = prove_resolve_alloca_off(f, sins.a0)
+                    let sw = if sins.aux > 0 { sins.aux } else { 8 }
+                    if ss == slot_i && so < off + 8 && so + sw > off {
+                        st_cnt += 1
+                        if so != off || sw != 8 || sins.a1.is_none() || sins.a1.idx() >= cfg.ni {
+                            ok = false
+                            break
+                        }
+                        let sv = f.insts[sins.a1.idx()]
+                        if sv.op != MirOp.ConstInt || sv.int_val == 0 {
+                            ok = false
+                            break
+                        }
+                        if !has_tag {
+                            tag_val = sv.int_val
+                            has_tag = true
+                        } else if tag_val != sv.int_val {
+                            // Polymorphic merge (`if/else` storing two distinct concrete tags): fail closed!
+                            ok = false
+                            break
+                        }
+                        let sb = cfg.inst_bb[k]
+                        if lbb >= 0 && ((sb == lbb && cfg.inst_pos[k] < cfg.inst_pos[tag_v.idx()])
+                            || (sb != lbb && blk_dominates(cfg.idom, sb, lbb))) {
+                            has_dom = true
+                        }
+                    }
+                }
+                k += 1
+            }
+            if ok && st_cnt > 0 && has_dom && has_tag && tag_val != 0 {
+                return Some((tag_val, DevirtKind.ItabSlotConst))
+            }
+        }
+    }
+    // 3. Dominating `Branch`/`Switch` equality (`dyn_tag == T`, `T != 0`)
+    var cur = use_bb
+    var steps = 0
+    while cur > 0 && steps < 4096 {
+        let pbb = cfg.idom[cur]
+        if pbb < 0 || pbb == cur { break }
+        match prove_edge_branch_cond(f, cfg, pbb, cur) {
+            Some((cop, lhs, rhs, truth)) => {
+                let eq_match = (truth && cop == MirOp.CmpEq) || (!truth && cop == MirOp.CmpNe)
+                if eq_match && lhs.is_valid() && rhs.is_valid()
+                    && lhs.idx() < cfg.ni && rhs.idx() < cfg.ni {
+                    if f.insts[rhs.idx()].op == MirOp.ConstInt && f.insts[rhs.idx()].int_val != 0
+                        && prove_vregs_equiv_at(f, cfg, lhs, tag_v, use_bb) {
+                        return Some((f.insts[rhs.idx()].int_val, DevirtKind.ItabDominatedEq))
+                    }
+                    if f.insts[lhs.idx()].op == MirOp.ConstInt && f.insts[lhs.idx()].int_val != 0
+                        && prove_vregs_equiv_at(f, cfg, rhs, tag_v, use_bb) {
+                        return Some((f.insts[lhs.idx()].int_val, DevirtKind.ItabDominatedEq))
+                    }
+                }
+            }
+            None => {}
+        }
+        match prove_edge_switch_eq(f, cfg, pbb, cur) {
+            Some((sv, cval)) if cval != 0 && prove_vregs_equiv_at(f, cfg, sv, tag_v, use_bb) => {
+                return Some((cval, DevirtKind.ItabDominatedEq))
+            }
+            _ => {}
+        }
+        cur = pbb
+        steps += 1
+    }
+    None
+}
+
+/// Inspects `fn_ptr` of a `CallIndirect` to see if it originated from `gantry_rt_itab_lookup(st, dyn_tag, mh)`
+/// (either directly OR via `emit_itab_lookup_fast`'s 2-store `res_slot` diamond).
+/// Returns `Some((dyn_tag, mh, slow_call_id, res_slot_opt))`.
+pure fn match_itab_lookup_fnptr(
+    f MirFunc,
+    cfg GcShadowCfg,
+    fn_ptr MirVReg
+) Option[(MirVReg, Int, MirVReg, MirVReg)] {
+    if fn_ptr.is_none() || fn_ptr.idx() >= cfg.ni {
+        return None
+    }
+    let ins = f.insts[fn_ptr.idx()]
+    // Direct `gantry_rt_itab_lookup(st, dyn_tag, ConstInt(mh))`
+    if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_itab_lookup" && len(ins.args) == 3 {
+        let tag_v = ins.args[1]
+        let mh_v = ins.args[2]
+        if tag_v.is_valid() && mh_v.is_valid() && mh_v.idx() < cfg.ni
+            && f.insts[mh_v.idx()].op == MirOp.ConstInt {
+            return Some((tag_v, f.insts[mh_v.idx()].int_val, ins.id, VNONE))
+        }
+    }
+    // `emit_itab_lookup_fast` diamond: `fn_ptr = Load(res_slot)` where `res_slot` is a non-escaping
+    // 8-byte `Alloca` with 2 stores: cache-hit `r_fn` and cache-miss `Call(@gantry_rt_itab_lookup)`!
+    if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+        let slot = ins.a0
+        if f.insts[slot.idx()].op == MirOp.Alloca && f.insts[slot.idx()].int_val == 8
+            && prove_alloca_is_non_escaping(f, cfg, slot.idx()) {
+            var st_cnt = 0
+            var slow_id = VNONE
+            var k = 0
+            while k < cfg.ni {
+                let sins = f.insts[k]
+                if sins.op == MirOp.Store && cfg.inst_bb[k] >= 0 && sins.a0 == slot {
+                    st_cnt += 1
+                    if sins.a1.is_valid() && sins.a1.idx() < cfg.ni {
+                        let sv = f.insts[sins.a1.idx()]
+                        if sv.op == MirOp.Call && sv.sym_name == "gantry_rt_itab_lookup" && len(sv.args) == 3 {
+                            slow_id = sv.id
+                        }
+                    }
+                }
+                k += 1
+            }
+            if st_cnt <= 2 && slow_id.is_valid() {
+                let sc = f.insts[slow_id.idx()]
+                let tag_v = sc.args[1]
+                let mh_v = sc.args[2]
+                if tag_v.is_valid() && mh_v.is_valid() && mh_v.idx() < cfg.ni
+                    && f.insts[mh_v.idx()].op == MirOp.ConstInt {
+                    return Some((tag_v, f.insts[mh_v.idx()].int_val, slow_id, slot))
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Runs proof-carrying devirtualization over all functions in `self`.
+impl MirModule {
+    pub pure fn devirtualize_calls(inout self) Int {
+        if len(self.funcs) == 0 {
+            return 0
+        }
+        let itab_map = self.build_itab_map()
+        var fn_map = collections.Map[Text, Int].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            fn_map.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+
+        var total_devirt = 0
+        fi = 0
+        while fi < len(self.funcs) {
+            let f_scan = self.funcs[fi]
+            // Fast pre-scan: skip functions with zero `CallIndirect` instructions
+            var has_cind = false
+            var si = 0
+            while si < len(f_scan.insts) {
+                if f_scan.insts[si].op == MirOp.CallIndirect {
+                    has_cind = true
+                    break
+                }
+                si += 1
+            }
+            if !has_cind {
+                fi += 1
+                continue
+            }
+
+            var f = self.funcs[fi]
+            let cfg = build_gc_shadow_cfg(f)
+            let ni = cfg.ni
+            var fn_devirt = 0
+
+            var i = 0
+            while i < ni {
+                let ins = f.insts[i]
+                if ins.op != MirOp.CallIndirect || cfg.inst_bb[i] < 0 {
+                    i += 1
+                    continue
+                }
+                let call_bb = cfg.inst_bb[i]
+                let fn_ptr = ins.a0
+                if fn_ptr.is_none() || fn_ptr.idx() >= ni {
+                    i += 1
+                    continue
+                }
+
+                // Path 1: Direct `SymAddr` provenance (closures / function variables / constants)
+                match resolve_unique_symaddr(f, cfg, fn_ptr) {
+                    Some(target_sym) => {
+                        let cidx = fn_map.get(target_sym) ?? -1
+                        if cidx >= 0 && cidx < len(self.funcs) {
+                            let callee = self.funcs[cidx]
+                            let ret_ok = if len(callee.ret_ws) >= 2 {
+                                ins.aux == 8 && ins.int_val == len(callee.ret_ws)
+                            } else {
+                                ins.aux == callee.ret_w
+                            }
+                            if len(ins.args) == callee.param_count && ret_ok && ins.int_val == 0 {
+                                var rewritten = ins
+                                rewritten.op = MirOp.Call
+                                rewritten.a0 = VNONE
+                                rewritten.a1 = VNONE
+                                rewritten.sym_name = target_sym
+                                rewritten.int_val = if len(callee.ret_ws) >= 2 { len(callee.ret_ws) } else { 0 }
+                                f.insts[i] = rewritten
+                                f.devirt_certs.push(DevirtCert {
+                                        call_inst_id = ins.id,
+                                        tag_vreg = fn_ptr,
+                                        concrete_tag = 0,
+                                        method_hash = 0,
+                                        target_sym,
+                                        kind = DevirtKind.DirectSymAddr,
+                                })
+                                fn_devirt += 1
+                                i += 1
+                                continue
+                            }
+                        }
+                    }
+                    None => {}
+                }
+
+                // Path 2: Monomorphic interface dispatch (`ItabSlotConst` or `ItabDominatedEq`)
+                match match_itab_lookup_fnptr(f, cfg, fn_ptr) {
+                    Some((dyn_tag, mh, slow_id, res_slot)) => {
+                        match resolve_monomorphic_tag(f, cfg, dyn_tag, call_bb) {
+                            Some((concrete_tag, dkind)) => {
+                                let key = f"{concrete_tag}:{mh}"
+                                let target_sym = itab_map.get(key) ?? ""
+                                if !target_sym.is_empty() {
+                                    let cidx = fn_map.get(target_sym) ?? -1
+                                    if cidx >= 0 && cidx < len(self.funcs) {
+                                        let callee = self.funcs[cidx]
+                                        let ret_ok = if len(callee.ret_ws) >= 2 {
+                                            ins.aux == 8
+                                        } else {
+                                            ins.aux == callee.ret_w
+                                        }
+                                        if len(ins.args) == callee.param_count && ret_ok && ins.int_val == 0 {
+                                            var rewritten = ins
+                                            rewritten.op = MirOp.Call
+                                            rewritten.a0 = VNONE
+                                            rewritten.a1 = VNONE
+                                            rewritten.sym_name = target_sym
+                                            rewritten.int_val = if len(callee.ret_ws) >= 2 { len(callee.ret_ws) } else { 0 }
+                                            f.insts[i] = rewritten
+                                            f.devirt_certs.push(DevirtCert {
+                                                    call_inst_id = ins.id,
+                                                    tag_vreg = dyn_tag,
+                                                    concrete_tag,
+                                                    method_hash = mh,
+                                                    target_sym,
+                                                    kind = dkind,
+                                            })
+                                            // If `fn_ptr` is now ONLY consumed by nil-guard comparisons (`CmpEq`/`CmpNe`),
+                                            // replace it with `ConstInt(1)` so constant folding collapses the nil guard &
+                                            // drops the dead `gantry_rt_itab_lookup` without creating a spurious `SymAddr`!
+                                            var only_nil_cmp = true
+                                            var uk = 0
+                                            while uk < ni {
+                                                let ui = f.insts[uk]
+                                                if ui.op != MirOp.Nop && cfg.inst_bb[uk] >= 0 {
+                                                    let uses_fp = ui.a0 == fn_ptr || ui.a1 == fn_ptr
+                                                    var arg_uses = false
+                                                    var uak = 0
+                                                    while uak < len(ui.args) {
+                                                        if ui.args[uak] == fn_ptr {
+                                                            arg_uses = true
+                                                            break
+                                                        }
+                                                        uak += 1
+                                                    }
+                                                    if arg_uses
+                                                        || (uses_fp && ui.op != MirOp.CmpEq && ui.op != MirOp.CmpNe) {
+                                                        only_nil_cmp = false
+                                                        break
+                                                    }
+                                                }
+                                                uk += 1
+                                            }
+                                            if only_nil_cmp {
+                                                var fp_rep = f.insts[fn_ptr.idx()]
+                                                fp_rep.op = MirOp.ConstInt
+                                                fp_rep.a0 = VNONE
+                                                fp_rep.a1 = VNONE
+                                                fp_rep.args = []
+                                                fp_rep.arg_w = []
+                                                fp_rep.sym_name = ""
+                                                fp_rep.int_val = 1
+                                                f.insts[fn_ptr.idx()] = fp_rep
+                                                if slow_id.is_valid() && slow_id != fn_ptr && slow_id.idx() < ni {
+                                                    var slot_loaded = false
+                                                    if res_slot.is_valid() {
+                                                        var lk = 0
+                                                        while lk < ni {
+                                                            if f.insts[lk].op == MirOp.Load
+                                                                && f.insts[lk].a0 == res_slot {
+                                                                slot_loaded = true
+                                                                break
+                                                            }
+                                                            lk += 1
+                                                        }
+                                                    }
+                                                    if res_slot.is_valid() && !slot_loaded {
+                                                        var sk = 0
+                                                        while sk < ni {
+                                                            if f.insts[sk].op == MirOp.Store
+                                                                && f.insts[sk].a0 == res_slot {
+                                                                var ds = f.insts[sk]
+                                                                ds.op = MirOp.Nop
+                                                                ds.a0 = VNONE
+                                                                ds.a1 = VNONE
+                                                                f.insts[sk] = ds
+                                                            }
+                                                            sk += 1
+                                                        }
+                                                        var dsc = f.insts[slow_id.idx()]
+                                                        dsc.op = MirOp.Nop
+                                                        dsc.a0 = VNONE
+                                                        dsc.a1 = VNONE
+                                                        dsc.args = []
+                                                        dsc.arg_w = []
+                                                        dsc.sym_name = ""
+                                                        f.insts[slow_id.idx()] = dsc
+                                                    }
+                                                }
+                                            }
+                                            fn_devirt += 1
+                                        }
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                i += 1
+            }
+
+            if fn_devirt > 0 {
+                self.funcs[fi] = f
+                total_devirt += fn_devirt
+            }
+            fi += 1
+        }
+        total_devirt
+    }
+}

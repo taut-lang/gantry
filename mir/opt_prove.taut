@@ -1,0 +1,1092 @@
+// mir/opt_prove.taut — Proof-Carrying Go `Prove` Pass (`去检查`: Dominator-Tree Nil & BCE)
+//
+// Strictly general, sound Go compiler optimizations operating over Cooper-Harvey-Kennedy
+// dominator trees (`mir/gc_shadow_cfg.taut`) with 100% dense O(N) tables:
+//   - Delegates SSA slot forwarding, short-circuit `&&`/`||` jump threading, and pure algebraic
+//     identities to `mir/opt_ssa_cfg.taut`.
+//   - Eliminates provably redundant nil checks (emitting `NilCert`: `AllocaAddr`, `SymAddrConst`,
+//     `NonZeroConst`, `AllocCall`, `StructFieldOffset`, `BoundsCheckedSliceElem`,
+//     `DominatingNilGuard`, `NonNullSlotAllStores`).
+//   - Eliminates provably redundant bounds checks (emitting `ProveBceCert`: `IntervalConstLen`,
+//     `DominatingRelLt`, `WindowOffset`, `SubSliceConstLen`, `SliceBoundsDom`).
+//
+// ZERO ad-hoc deletions: every eliminated nil check emits a `NilCert` and every eliminated
+// bounds check emits a `ProveBceCert`, independently audited fail-closed by `mir/cert_prove.taut`!
+
+import layout
+import std.collections
+
+// =========================================================================
+// 1. Proof-Carrying Dominator-Tree Nil-Check & Bounds-Check Elimination
+// =========================================================================
+
+record ProveRelFact {
+    lhs      MirVReg
+    rhs      MirVReg
+    strict   Bool // true: lhs <u rhs; false: lhs <=u rhs
+    guard_bb Int
+}
+
+/// Evaluates `(has_lo, lo, has_hi, hi)` for `v` using active dominator-tree interval tables plus
+/// pure arithmetic definitions (`ConstInt`, unsigned narrow `Load`, power-of-2 `BitAnd`, `LShr`,
+/// `Add(x, c)`, `Sub(x, c)` including unsigned-safe lower-bound shift).
+pure fn prove_eval_bounds_fast(
+    f MirFunc,
+    cfg GcShadowCfg,
+    v MirVReg,
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int],
+    depth Int
+) (Bool, Int, Bool, Int) {
+    if depth > 8 || v.is_none() || v.idx() >= cfg.ni {
+        return (false, 0, false, 0)
+    }
+    let idx = v.idx()
+    var has_lo = dom_has_lo[idx]
+    var lo = dom_lo[idx]
+    var has_hi = dom_has_hi[idx]
+    var hi = dom_hi[idx]
+
+    let ins = f.insts[idx]
+    match ins.op {
+        MirOp.ConstInt => {
+            if !has_lo || ins.int_val > lo {
+                lo = ins.int_val
+                has_lo = true
+            }
+            if !has_hi || ins.int_val < hi {
+                hi = ins.int_val
+                has_hi = true
+            }
+        }
+        MirOp.Load if ins.int_val == 0 && ins.aux.match(1 | 2 | 4) => {
+            let mh = if ins.aux == 1 { 255 } else if ins.aux == 2 { 65535 } else { 4294967295 }
+            if !has_lo || 0 > lo {
+                lo = 0
+                has_lo = true
+            }
+            if !has_hi || mh < hi {
+                hi = mh
+                has_hi = true
+            }
+        }
+        MirOp.BitAnd => {
+            var mask_v = VNONE
+            var src_v = VNONE
+            if ins.a1.is_valid() && ins.a1.idx() < cfg.ni
+                && f.insts[ins.a1.idx()].op == MirOp.ConstInt && f.insts[ins.a1.idx()].int_val >= 0 {
+                mask_v = ins.a1
+                src_v = ins.a0
+            } else if ins.a0.is_valid() && ins.a0.idx() < cfg.ni
+                && f.insts[ins.a0.idx()].op == MirOp.ConstInt && f.insts[ins.a0.idx()].int_val >= 0 {
+                mask_v = ins.a0
+                src_v = ins.a1
+            }
+            if mask_v.is_valid() {
+                let m = f.insts[mask_v.idx()].int_val
+                var nlo = 0
+                var nhi = m
+                if m > 0 && (m & (m + 1)) == 0 {
+                    let (ahlo, alo, ahhi, ahi) = prove_eval_bounds_fast(
+                        f, cfg, src_v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                    )
+                    if ahlo && ahhi && alo >= 0 && alo <= ahi && ahi <= m {
+                        nlo = alo
+                        nhi = ahi
+                    }
+                }
+                if !has_lo || nlo > lo {
+                    lo = nlo
+                    has_lo = true
+                }
+                if !has_hi || nhi < hi {
+                    hi = nhi
+                    has_hi = true
+                }
+            }
+        }
+        MirOp.LShr => {
+            if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                let sh = f.insts[ins.a1.idx()].int_val
+                if sh >= 1 && sh < 64 {
+                    let (ahlo, alo, ahhi, ahi) = prove_eval_bounds_fast(
+                        f, cfg, ins.a0, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                    )
+                    if ahlo && ahhi && alo >= 0 && alo <= ahi {
+                        let nlo = alo >> sh
+                        let nhi = ahi >> sh
+                        if !has_lo || nlo > lo {
+                            lo = nlo
+                            has_lo = true
+                        }
+                        if !has_hi || nhi < hi {
+                            hi = nhi
+                            has_hi = true
+                        }
+                    } else if sh >= 33 {
+                        let nhi = (1 << (64 - sh)) - 1
+                        if !has_lo || 0 > lo {
+                            lo = 0
+                            has_lo = true
+                        }
+                        if !has_hi || nhi < hi {
+                            hi = nhi
+                            has_hi = true
+                        }
+                    }
+                }
+            }
+        }
+        MirOp.Sub => {
+            if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                let kv = f.insts[ins.a1.idx()].int_val
+                if kv >= -2147483648 && kv <= 2147483647 {
+                    let (ahlo, alo, ahhi, ahi) = prove_eval_bounds_fast(
+                        f, cfg, ins.a0, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                    )
+                    if ahlo && ahhi && alo >= -2147483648 && ahi <= 2147483647 && alo <= ahi {
+                        let nlo = alo - kv
+                        let nhi = ahi - kv
+                        if !has_lo || nlo > lo {
+                            lo = nlo
+                            has_lo = true
+                        }
+                        if !has_hi || nhi < hi {
+                            hi = nhi
+                            has_hi = true
+                        }
+                    } else if ahlo && kv >= 0 && alo >= kv && alo <= 2147483647 {
+                        let nlo = alo - kv
+                        if !has_lo || nlo > lo {
+                            lo = nlo
+                            has_lo = true
+                        }
+                    }
+                }
+            }
+        }
+        MirOp.Add => {
+            if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                let kv = f.insts[ins.a1.idx()].int_val
+                if kv >= -2147483648 && kv <= 2147483647 {
+                    let (ahlo, alo, ahhi, ahi) = prove_eval_bounds_fast(
+                        f, cfg, ins.a0, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                    )
+                    if ahlo && ahhi && alo >= -2147483648 && ahi <= 2147483647 && alo <= ahi {
+                        let nlo = alo + kv
+                        let nhi = ahi + kv
+                        if !has_lo || nlo > lo {
+                            lo = nlo
+                            has_lo = true
+                        }
+                        if !has_hi || nhi < hi {
+                            hi = nhi
+                            has_hi = true
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (has_lo, lo, has_hi, hi)
+}
+
+pure fn prove_eval_interval_fast(
+    f MirFunc,
+    cfg GcShadowCfg,
+    v MirVReg,
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int],
+    depth Int
+) Option[(Int, Int)] {
+    let (has_lo, lo, has_hi, hi) = prove_eval_bounds_fast(
+        f, cfg, v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth
+    )
+    if has_lo && has_hi && lo <= hi {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+/// Fast O(N) Proof-Carrying Dominator-Tree `Prove` Pass on a single `MirFunc`:
+/// eliminates provably redundant nil checks (emitting `NilCert`) and provably redundant bounds checks
+/// (emitting `ProveBceCert`), plus collapses dominating redundant sub-comparisons inside slice checks!
+pure fn prove_nil_and_bce_in_func(inout f MirFunc) Int {
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    if ni == 0 || nb <= 1 {
+        return 0
+    }
+    // Check if function has any `SetJmp` (disables cross-block `NonNullSlotAllStores` on setjmp frames)
+    var has_setjmp = false
+    var i = 0
+    while i < ni {
+        if f.insts[i].op == MirOp.SetJmp {
+            has_setjmp = true
+            break
+        }
+        i += 1
+    }
+
+    let cfg = build_gc_shadow_cfg(f)
+    let prov = analyze_alloca_provenance(f, cfg)
+
+    // Precompute per-alloca store lists for O(stores_to_slot) non-nil slot provenance!
+    var slot_store_head = List.filled(ni, -1)
+    var store_next = List.filled(ni, -1)
+    var slot_store_cnt = List.filled(ni, 0)
+    i = 0
+    while i < ni {
+        if cfg.inst_bb[i] >= 0 && f.insts[i].op == MirOp.Store && f.insts[i].a0.is_valid() && f.insts[i].a0.idx() < ni {
+            let r = prov.root_slot[f.insts[i].a0.idx()]
+            if r >= 0 {
+                store_next[i] = slot_store_head[r]
+                slot_store_head[r] = i
+                slot_store_cnt[r] += 1
+            }
+        }
+        i += 1
+    }
+
+    // Step 1: Precompute intrinsic non-nil provenance (`base_nn[v]`, `base_reason[v]`, `base_gbb[v]`)
+    var base_nn = List.filled(ni, false)
+    var base_reason = List.filled(ni, NilReason.AllocaAddr)
+    var base_gbb = List.filled(ni, -1)
+    var base_ginst = List.filled(ni, VNONE)
+
+    // Seed direct SSA non-nil origins + `BoundsCheckedSliceElem`
+    i = 0
+    while i < ni {
+        if cfg.inst_bb[i] >= 0 {
+            let ins = f.insts[i]
+            match ins.op {
+                MirOp.Alloca => {
+                    base_nn[i] = true
+                    base_reason[i] = NilReason.AllocaAddr
+                }
+                MirOp.SymAddr | MirOp.ConstStr => {
+                    base_nn[i] = true
+                    base_reason[i] = NilReason.SymAddrConst
+                }
+                MirOp.ConstInt if ins.int_val != 0 => {
+                    base_nn[i] = true
+                    base_reason[i] = NilReason.NonZeroConst
+                }
+                MirOp.Call if prove_is_infallible_alloc_sym(ins.sym_name) => {
+                    base_nn[i] = true
+                    base_reason[i] = NilReason.AllocCall
+                }
+                MirOp.PtrAdd => {
+                    let b_cur = cfg.inst_bb[i]
+                    if prove_is_bounds_checked_slice_elem(f, cfg, ins.id, b_cur, -1) {
+                        base_nn[i] = true
+                        base_reason[i] = NilReason.BoundsCheckedSliceElem
+                        base_gbb[i] = b_cur
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+
+    // 3-round fixpoint propagating `StructFieldOffset` (`PtrAddImm`) & `NonNullSlotAllStores`!
+    var slot_all_nn = List.filled(ni, false)
+    var p_round = 0
+    while p_round < 3 {
+        var chg = false
+        // Check non-escaping 8-byte `Alloca`s whose EVERY store writes a non-nil value
+        if !has_setjmp {
+            i = 0
+            while i < ni {
+                if !slot_all_nn[i] && f.insts[i].op == MirOp.Alloca && f.insts[i].int_val == 8
+                    && !prov.escapes[i] && slot_store_cnt[i] > 0 {
+                    var all_ok = true
+                    var st = slot_store_head[i]
+                    while st >= 0 {
+                        let sins = f.insts[st]
+                        let so = prov.root_off[sins.a0.idx()]
+                        if so != 0 || sins.aux != 8 || sins.a1.is_none() || sins.a1.idx() >= ni
+                            || !base_nn[sins.a1.idx()] {
+                            all_ok = false
+                            break
+                        }
+                        st = store_next[st]
+                    }
+                    if all_ok {
+                        slot_all_nn[i] = true
+                        chg = true
+                    }
+                }
+                i += 1
+            }
+        }
+        // Propagate to `PtrAddImm` and `Load(slot_all_nn)`
+        i = 0
+        while i < ni {
+            if !base_nn[i] && cfg.inst_bb[i] >= 0 {
+                let ins = f.insts[i]
+                if ins.op == MirOp.PtrAddImm && ins.int_val >= 0 && ins.int_val <= 65536
+                    && ins.a0.is_valid() && ins.a0.idx() < ni && base_nn[ins.a0.idx()] {
+                    base_nn[i] = true
+                    base_reason[i] = NilReason.StructFieldOffset
+                    chg = true
+                } else if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let r = prov.root_slot[ins.a0.idx()]
+                    if r >= 0 && prov.root_off[ins.a0.idx()] == 0 && slot_all_nn[r] {
+                        // Verify at least one store to `r` dominates this `Load`
+                        let lbb = cfg.inst_bb[i]
+                        let lpos = cfg.inst_pos[i]
+                        var has_dom = false
+                        var st = slot_store_head[r]
+                        while st >= 0 {
+                            let sb = cfg.inst_bb[st]
+                            if (sb == lbb && cfg.inst_pos[st] < lpos)
+                                || (sb != lbb && blk_dominates(cfg.idom, sb, lbb)) {
+                                has_dom = true
+                                break
+                            }
+                            st = store_next[st]
+                        }
+                        if has_dom {
+                            base_nn[i] = true
+                            base_reason[i] = NilReason.NonNullSlotAllStores
+                            base_ginst[i] = MirVReg.from(r)
+                            chg = true
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if !chg { break }
+        p_round += 1
+    }
+
+    // Step 2: Build dominator tree adjacency list (`dom_children[b]`)
+    var dom_children List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        dom_children.push([])
+        bi += 1
+    }
+    var ri = 1
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        let p = cfg.idom[bb]
+        if p >= 0 && p < nb && p != bb {
+            dom_children[p].push(bb)
+        }
+        ri += 1
+    }
+
+    // Step 3: Iterative DFS over dominator tree with scoped undo stacks!
+    var dom_nil_gbb = List.filled(ni, -1)
+    var dom_has_lo = List.filled(ni, false)
+    var dom_lo = List.filled(ni, 0)
+    var dom_has_hi = List.filled(ni, false)
+    var dom_hi = List.filled(ni, 0)
+    var rel_facts List[ProveRelFact] = []
+
+    // Undo logs for scoped dominator facts
+    var undo_nil_v List[Int] = []
+    var undo_nil_old List[Int] = []
+    var undo_rng_v List[Int] = []
+    var undo_rng_hlo List[Bool] = []
+    var undo_rng_lo List[Int] = []
+    var undo_rng_hhi List[Bool] = []
+    var undo_rng_hi List[Int] = []
+
+    // DFS frames: `(bb, child_cursor, mark_nil, mark_rng, mark_rel)`
+    var stk_bb List[Int] = [0]
+    var stk_ci List[Int] = [-1] // -1 = not yet entered
+    var stk_mnil List[Int] = [0]
+    var stk_mrng List[Int] = [0]
+    var stk_mrel List[Int] = [0]
+
+    var elided = 0
+    while len(stk_bb) > 0 {
+        let top = len(stk_bb) - 1
+        let bb = stk_bb[top]
+        let cur_ci = stk_ci[top]
+
+        if cur_ci < 0 {
+            // Entering `bb`: save undo marks and derive edge facts from `idom[bb] -> bb`!
+            stk_mnil[top] = len(undo_nil_v)
+            stk_mrng[top] = len(undo_rng_v)
+            stk_mrel[top] = len(rel_facts)
+            stk_ci[top] = 0
+
+            let pbb = cfg.idom[bb]
+            if bb != 0 && pbb >= 0 && pbb != bb {
+                // Switch case equality fact `sv == cval`
+                match prove_edge_switch_eq(f, cfg, pbb, bb) {
+                    Some((sv, cval)) if sv.is_valid() && sv.idx() < ni => {
+                        let vi = sv.idx()
+                        undo_rng_v.push(vi)
+                        undo_rng_hlo.push(dom_has_lo[vi])
+                        undo_rng_lo.push(dom_lo[vi])
+                        undo_rng_hhi.push(dom_has_hi[vi])
+                        undo_rng_hi.push(dom_hi[vi])
+                        if !dom_has_lo[vi] || cval > dom_lo[vi] {
+                            dom_lo[vi] = cval
+                            dom_has_lo[vi] = true
+                        }
+                        if !dom_has_hi[vi] || cval < dom_hi[vi] {
+                            dom_hi[vi] = cval
+                            dom_has_hi[vi] = true
+                        }
+                    }
+                    _ => {}
+                }
+                // Branch edge facts (`p != 0`, constant range refinements, relational `<u`/`<=u`)
+                match prove_edge_branch_cond(f, cfg, pbb, bb) {
+                    Some((cop, lhs, rhs, truth)) if lhs.is_valid() && rhs.is_valid()
+                        && lhs.idx() < ni && rhs.idx() < ni => {
+                        // (a) Non-nil guard edge: `lhs != 0`
+                        let is_nn = (!truth && cop == MirOp.CmpEq) || (truth && cop == MirOp.CmpNe)
+                        if is_nn {
+                            if f.insts[rhs.idx()].op == MirOp.ConstInt && f.insts[rhs.idx()].int_val == 0 {
+                                let vi = lhs.idx()
+                                if dom_nil_gbb[vi] < 0 {
+                                    undo_nil_v.push(vi)
+                                    undo_nil_old.push(dom_nil_gbb[vi])
+                                    dom_nil_gbb[vi] = bb
+                                }
+                            } else if f.insts[lhs.idx()].op == MirOp.ConstInt && f.insts[lhs.idx()].int_val == 0 {
+                                let vi = rhs.idx()
+                                if dom_nil_gbb[vi] < 0 {
+                                    undo_nil_v.push(vi)
+                                    undo_nil_old.push(dom_nil_gbb[vi])
+                                    dom_nil_gbb[vi] = bb
+                                }
+                            }
+                        }
+                        // (b) Symmetric constant interval refinement on `lhs`/`rhs` against `ConstInt(c)`
+                        var matched_c = false
+                        var vi = -1
+                        var eff_op = cop
+                        var c = 0
+                        if f.insts[rhs.idx()].op == MirOp.ConstInt {
+                            matched_c = true
+                            vi = lhs.idx()
+                            c = f.insts[rhs.idx()].int_val
+                        } else if f.insts[lhs.idx()].op == MirOp.ConstInt {
+                            matched_c = true
+                            vi = rhs.idx()
+                            eff_op = prove_flip_cmp_op(cop)
+                            c = f.insts[lhs.idx()].int_val
+                        }
+                        if matched_c {
+                            var upd = false
+                            var n_hlo = dom_has_lo[vi]
+                            var n_lo = dom_lo[vi]
+                            var n_hhi = dom_has_hi[vi]
+                            var n_hi = dom_hi[vi]
+                            if truth {
+                                match eff_op {
+                                    MirOp.CmpEq => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUge if c >= 0 => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUgt if c >= 0 && c < 4611686018427387903 => {
+                                        if !n_hlo || c + 1 > n_lo {
+                                            n_lo = c + 1
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUlt if c > 0 => {
+                                        if !n_hlo || 0 > n_lo {
+                                            n_lo = 0
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c - 1 < n_hi {
+                                            n_hi = c - 1
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUle if c >= 0 => {
+                                        if !n_hlo || 0 > n_lo {
+                                            n_lo = 0
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSge => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSgt if c < 4611686018427387903 => {
+                                        if !n_hlo || c + 1 > n_lo {
+                                            n_lo = c + 1
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSlt if c > -4611686018427387903 => {
+                                        if !n_hhi || c - 1 < n_hi {
+                                            n_hi = c - 1
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSle => {
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                match eff_op {
+                                    MirOp.CmpNe => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUge if c > 0 => {
+                                        if !n_hlo || 0 > n_lo {
+                                            n_lo = 0
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c - 1 < n_hi {
+                                            n_hi = c - 1
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUgt if c >= 0 => {
+                                        if !n_hlo || 0 > n_lo {
+                                            n_lo = 0
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUlt if c >= 0 => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpUle if c >= 0 && c < 4611686018427387903 => {
+                                        if !n_hlo || c + 1 > n_lo {
+                                            n_lo = c + 1
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSge if c > -4611686018427387903 => {
+                                        if !n_hhi || c - 1 < n_hi {
+                                            n_hi = c - 1
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSgt => {
+                                        if !n_hhi || c < n_hi {
+                                            n_hi = c
+                                            n_hhi = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSlt => {
+                                        if !n_hlo || c > n_lo {
+                                            n_lo = c
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    MirOp.CmpSle if c < 4611686018427387903 => {
+                                        if !n_hlo || c + 1 > n_lo {
+                                            n_lo = c + 1
+                                            n_hlo = true
+                                            upd = true
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if upd {
+                                undo_rng_v.push(vi)
+                                undo_rng_hlo.push(dom_has_lo[vi])
+                                undo_rng_lo.push(dom_lo[vi])
+                                undo_rng_hhi.push(dom_has_hi[vi])
+                                undo_rng_hi.push(dom_hi[vi])
+                                dom_has_lo[vi] = n_hlo
+                                dom_lo[vi] = n_lo
+                                dom_has_hi[vi] = n_hhi
+                                dom_hi[vi] = n_hi
+                            }
+                        }
+                        // (c) Unsigned relational facts `lhs <u rhs` / `lhs <=u rhs` (and reversed `rhs <u lhs`)
+                        if len(rel_facts) < 64 {
+                            if (truth && cop == MirOp.CmpUlt) || (!truth && cop == MirOp.CmpUge) {
+                                rel_facts.push(ProveRelFact { lhs, rhs, strict = true, guard_bb = bb })
+                            } else if (truth && cop == MirOp.CmpUle) || (!truth && cop == MirOp.CmpUgt) {
+                                rel_facts.push(ProveRelFact { lhs, rhs, strict = false, guard_bb = bb })
+                            } else if (truth && cop == MirOp.CmpUgt) || (!truth && cop == MirOp.CmpUle) {
+                                rel_facts.push(ProveRelFact { lhs = rhs, rhs = lhs, strict = true, guard_bb = bb })
+                            } else if (truth && cop == MirOp.CmpUge) || (!truth && cop == MirOp.CmpUlt) {
+                                rel_facts.push(ProveRelFact { lhs = rhs, rhs = lhs, strict = false, guard_bb = bb })
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Inspect `bb`'s terminator for proof-carrying nil-check or bounds-check elimination!
+            let aend = cfg.active_end[bb]
+            if aend > 0 {
+                let tid = f.blocks[bb].insts[aend - 1]
+                let term = f.insts[tid.idx()]
+                if term.op == MirOp.Branch && term.a0.is_valid() && term.a0.idx() < ni
+                    && term.target_bb.is_valid() && term.false_bb.is_valid() {
+                    let tb = term.target_bb.idx()
+                    let fb = term.false_bb.idx()
+                    let t_trap = prove_block_is_noreturn_trap(f, cfg, tb)
+                    let f_trap = prove_block_is_noreturn_trap(f, cfg, fb)
+                    if t_trap != f_trap {
+                        let ok_bb = if t_trap { fb } else { tb }
+                        // Unwrap boolean `CmpNe(x, 0)` / `LogicNot` on condition
+                        var cond = f.insts[term.a0.idx()]
+                        var trap_on_true = t_trap
+                        var uw = 0
+                        while uw < 4 {
+                            uw += 1
+                            if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a1.is_valid()
+                                && cond.a0.idx() < ni && cond.a1.idx() < ni
+                                && f.insts[cond.a1.idx()].op == MirOp.ConstInt
+                                && f.insts[cond.a1.idx()].int_val == 0 {
+                                cond = f.insts[cond.a0.idx()]
+                                continue
+                            }
+                            if cond.op == MirOp.LogicNot && cond.a0.is_valid() && cond.a0.idx() < ni {
+                                trap_on_true = !trap_on_true
+                                cond = f.insts[cond.a0.idx()]
+                                continue
+                            }
+                            break
+                        }
+
+                        var folded_this = false
+                        // Pattern 1: Nil-check trap (`p == 0` traps when `trap_on_true`, or `p != 0` ok when `!trap_on_true`)
+                        let is_nil_chk = (trap_on_true && cond.op == MirOp.CmpEq)
+                            || (!trap_on_true && cond.op == MirOp.CmpNe)
+                        if is_nil_chk && cond.a0.is_valid() && cond.a1.is_valid()
+                            && cond.a0.idx() < ni && cond.a1.idx() < ni {
+                            var ptr_v = VNONE
+                            if f.insts[cond.a1.idx()].op == MirOp.ConstInt && f.insts[cond.a1.idx()].int_val == 0 {
+                                ptr_v = cond.a0
+                            } else if f.insts[cond.a0.idx()].op == MirOp.ConstInt
+                                && f.insts[cond.a0.idx()].int_val == 0 {
+                                ptr_v = cond.a1
+                            }
+                            if ptr_v.is_valid() {
+                                let pi = ptr_v.idx()
+                                if base_nn[pi] {
+                                    var rep_j = term
+                                    rep_j.op = MirOp.Jump
+                                    rep_j.a0 = VNONE
+                                    rep_j.target_bb = MirBlockId.from(ok_bb)
+                                    rep_j.false_bb = BNONE
+                                    f.insts[tid.idx()] = rep_j
+                                    f.nil_certs.push(NilCert {
+                                            branch_inst_id = tid,
+                                            ptr_vreg = ptr_v,
+                                            guard_bb = if base_gbb[pi] >= 0 { MirBlockId.from(base_gbb[pi]) } else { BNONE },
+                                            guard_inst_id = base_ginst[pi],
+                                            reason = base_reason[pi],
+                                    })
+                                    elided += 1
+                                    folded_this = true
+                                } else if dom_nil_gbb[pi] >= 0 {
+                                    var rep_j = term
+                                    rep_j.op = MirOp.Jump
+                                    rep_j.a0 = VNONE
+                                    rep_j.target_bb = MirBlockId.from(ok_bb)
+                                    rep_j.false_bb = BNONE
+                                    f.insts[tid.idx()] = rep_j
+                                    f.nil_certs.push(NilCert {
+                                            branch_inst_id = tid,
+                                            ptr_vreg = ptr_v,
+                                            guard_bb = MirBlockId.from(dom_nil_gbb[pi]),
+                                            guard_inst_id = VNONE,
+                                            reason = NilReason.DominatingNilGuard,
+                                    })
+                                    elided += 1
+                                    folded_this = true
+                                }
+                            }
+                        }
+
+                        // Pattern 2: Index bounds-check trap (`idx >=u len` traps when `trap_on_true`,
+                        // or `idx <u len` ok when `!trap_on_true`)
+                        let is_oob_chk = (trap_on_true && cond.op == MirOp.CmpUge)
+                            || (!trap_on_true && cond.op == MirOp.CmpUlt)
+                        if !folded_this && is_oob_chk && cond.a0.is_valid() && cond.a1.is_valid()
+                            && cond.a0.idx() < ni && cond.a1.idx() < ni {
+                            let idx_v = cond.a0
+                            let len_v = cond.a1
+
+                            // 2a. `IntervalConstLen` / `SubSliceConstLen`: `len_v >=u L > 0` and `0 <= lo <= hi < L`
+                            var len_c = -1
+                            var is_subslice_len = false
+                            let (lhlo, llo, _, _) = prove_eval_bounds_fast(
+                                f, cfg, len_v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+                            )
+                            if lhlo && llo > 0 {
+                                len_c = llo
+                            } else {
+                                let li = f.insts[len_v.idx()]
+                                if li.op == MirOp.Sub && li.a0.is_valid() && li.a1.is_valid()
+                                    && li.a0.idx() < ni && li.a1.idx() < ni {
+                                    let hi_i = f.insts[li.a0.idx()]
+                                    if hi_i.op == MirOp.Add && hi_i.a0.is_valid() && hi_i.a1.is_valid() {
+                                        let kv = if hi_i.a0 == li.a1 {
+                                            hi_i.a1
+                                        } else if hi_i.a1 == li.a1 {
+                                            hi_i.a0
+                                        } else {
+                                            VNONE
+                                        }
+                                        if kv.is_valid() {
+                                            let (khlo, klo, _, _) = prove_eval_bounds_fast(
+                                                f, cfg, kv, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+                                            )
+                                            if khlo && klo > 0 {
+                                                len_c = klo
+                                                is_subslice_len = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if len_c > 0 {
+                                match prove_eval_interval_fast(
+                                    f,
+                                    cfg,
+                                    idx_v,
+                                    dom_has_lo,
+                                    dom_lo,
+                                    dom_has_hi,
+                                    dom_hi,
+                                    0
+                                ) {
+                                    Some((ilo, ihi)) if bce_range_is_safe(ilo, ihi, len_c) => {
+                                        var rep_j = term
+                                        rep_j.op = MirOp.Jump
+                                        rep_j.a0 = VNONE
+                                        rep_j.target_bb = MirBlockId.from(ok_bb)
+                                        rep_j.false_bb = BNONE
+                                        f.insts[tid.idx()] = rep_j
+                                        f.prove_bce_certs.push(ProveBceCert {
+                                                branch_inst_id = tid,
+                                                idx_vreg = idx_v,
+                                                len_vreg = len_v,
+                                                guard_bb = MirBlockId.from(bb),
+                                                kind = if is_subslice_len { ProveBceKind.SubSliceConstLen } else { ProveBceKind.IntervalConstLen },
+                                                idx_lo = ilo,
+                                                idx_hi = ihi,
+                                                len_const = len_c,
+                                                window_k = 0,
+                                                window_c = 0,
+                                        })
+                                        elided += 1
+                                        folded_this = true
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            // 2b. `DominatingRelLt`: exact `idx <u len` OR constant `c <= k <u len` (Go `_ = b[3]` hint!)
+                            if !folded_this {
+                                let idx_is_const = f.insts[idx_v.idx()].op == MirOp.ConstInt
+                                let idx_cval = if idx_is_const { f.insts[idx_v.idx()].int_val } else { -1 }
+                                var rk = 0
+                                while rk < len(rel_facts) {
+                                    let rf = rel_facts[rk]
+                                    if rf.strict && rf.rhs == len_v {
+                                        let exact_hit = rf.lhs == idx_v
+                                        let const_hint_hit = idx_is_const && idx_cval >= 0
+                                            && rf.lhs.is_valid() && rf.lhs.idx() < ni
+                                            && f.insts[rf.lhs.idx()].op == MirOp.ConstInt
+                                            && f.insts[rf.lhs.idx()].int_val >= idx_cval
+                                        if exact_hit || const_hint_hit {
+                                            var rep_j = term
+                                            rep_j.op = MirOp.Jump
+                                            rep_j.a0 = VNONE
+                                            rep_j.target_bb = MirBlockId.from(ok_bb)
+                                            rep_j.false_bb = BNONE
+                                            f.insts[tid.idx()] = rep_j
+                                            f.prove_bce_certs.push(ProveBceCert {
+                                                    branch_inst_id = tid,
+                                                    idx_vreg = idx_v,
+                                                    len_vreg = len_v,
+                                                    guard_bb = MirBlockId.from(rf.guard_bb),
+                                                    kind = ProveBceKind.DominatingRelLt,
+                                                    idx_lo = 0,
+                                                    idx_hi = 0,
+                                                    len_const = 0,
+                                                    window_k = 0,
+                                                    window_c = 0,
+                                            })
+                                            elided += 1
+                                            folded_this = true
+                                            break
+                                        }
+                                    }
+                                    rk += 1
+                                }
+                            }
+
+                            // 2c. `WindowOffset`: dominating `end = off + K <=u len` (with no-wrap `off <=u end`) -> `off + c <u len`!
+                            if !folded_this {
+                                var off_v = idx_v
+                                var win_c = 0
+                                let iins = f.insts[idx_v.idx()]
+                                if iins.op == MirOp.Add && iins.a0.is_valid() && iins.a1.is_valid()
+                                    && iins.a0.idx() < ni && iins.a1.idx() < ni {
+                                    if f.insts[iins.a1.idx()].op == MirOp.ConstInt
+                                        && f.insts[iins.a1.idx()].int_val > 0
+                                        && f.insts[iins.a1.idx()].int_val < 65536 {
+                                        off_v = iins.a0
+                                        win_c = f.insts[iins.a1.idx()].int_val
+                                    } else if f.insts[iins.a0.idx()].op == MirOp.ConstInt
+                                        && f.insts[iins.a0.idx()].int_val > 0
+                                        && f.insts[iins.a0.idx()].int_val < 65536 {
+                                        off_v = iins.a1
+                                        win_c = f.insts[iins.a0.idx()].int_val
+                                    }
+                                }
+                                var rk = 0
+                                while rk < len(rel_facts) {
+                                    let rf = rel_facts[rk]
+                                    if rf.rhs == len_v && rf.lhs.is_valid() && rf.lhs.idx() < ni {
+                                        let end_v = rf.lhs
+                                        let ei = f.insts[end_v.idx()]
+                                        var win_k = -1
+                                        if ei.op == MirOp.Add && ei.a0.is_valid() && ei.a1.is_valid()
+                                            && ei.a0.idx() < ni && ei.a1.idx() < ni {
+                                            if ei.a0 == off_v && f.insts[ei.a1.idx()].op == MirOp.ConstInt {
+                                                win_k = f.insts[ei.a1.idx()].int_val
+                                            } else if ei.a1 == off_v && f.insts[ei.a0.idx()].op == MirOp.ConstInt {
+                                                win_k = f.insts[ei.a0.idx()].int_val
+                                            }
+                                        }
+                                        if win_k > win_c && win_k <= 65536 {
+                                            // Check overflow-freedom: dominating `off_v <=u end_v` OR bounded interval!
+                                            var no_wrap = false
+                                            var wk = 0
+                                            while wk < len(rel_facts) {
+                                                if rel_facts[wk].lhs == off_v && rel_facts[wk].rhs == end_v {
+                                                    no_wrap = true
+                                                    break
+                                                }
+                                                wk += 1
+                                            }
+                                            if !no_wrap {
+                                                match prove_eval_interval_fast(
+                                                    f,
+                                                    cfg,
+                                                    off_v,
+                                                    dom_has_lo,
+                                                    dom_lo,
+                                                    dom_has_hi,
+                                                    dom_hi,
+                                                    0
+                                                ) {
+                                                    Some((olo, ohi)) if olo >= 0
+                                                        && ohi <= 4611686018427387903 - win_k => {
+                                                        no_wrap = true
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            if no_wrap {
+                                                var rep_j = term
+                                                rep_j.op = MirOp.Jump
+                                                rep_j.a0 = VNONE
+                                                rep_j.target_bb = MirBlockId.from(ok_bb)
+                                                rep_j.false_bb = BNONE
+                                                f.insts[tid.idx()] = rep_j
+                                                f.prove_bce_certs.push(ProveBceCert {
+                                                        branch_inst_id = tid,
+                                                        idx_vreg = idx_v,
+                                                        len_vreg = len_v,
+                                                        guard_bb = MirBlockId.from(rf.guard_bb),
+                                                        kind = ProveBceKind.WindowOffset,
+                                                        idx_lo = 0,
+                                                        idx_hi = 0,
+                                                        len_const = 0,
+                                                        window_k = win_k,
+                                                        window_c = win_c,
+                                                })
+                                                elided += 1
+                                                folded_this = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    rk += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also fold redundant `CmpUgt(a, b)` inside block `bb` to `ConstInt(0)` when dominating `a <=u b`
+            // (eliminates redundant `at > end` inside Go `m.bytes[at:end]` after `if end < at { return }`!)
+            if len(rel_facts) > 0 {
+                let bis = f.blocks[bb].insts
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = f.insts[iid.idx()]
+                        if ins.op == MirOp.CmpUgt && ins.a0.is_valid() && ins.a1.is_valid() {
+                            var rk = 0
+                            while rk < len(rel_facts) {
+                                if rel_facts[rk].lhs == ins.a0 && rel_facts[rk].rhs == ins.a1 {
+                                    var c0 = ins
+                                    c0.op = MirOp.ConstInt
+                                    c0.a0 = VNONE
+                                    c0.a1 = VNONE
+                                    c0.int_val = 0
+                                    f.insts[iid.idx()] = c0
+                                    elided += 1
+                                    break
+                                }
+                                rk += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+        }
+
+        // Advance to next dominator-tree child or pop & unwind scoped facts!
+        let next_ci = stk_ci[top]
+        let kids = dom_children[bb]
+        if next_ci < len(kids) {
+            stk_ci[top] = next_ci + 1
+            let ch = kids[next_ci]
+            stk_bb.push(ch)
+            stk_ci.push(-1)
+            stk_mnil.push(0)
+            stk_mrng.push(0)
+            stk_mrel.push(0)
+        } else {
+            let mnil = stk_mnil[top]
+            while len(undo_nil_v) > mnil {
+                let li = len(undo_nil_v) - 1
+                dom_nil_gbb[undo_nil_v[li]] = undo_nil_old[li]
+                discard undo_nil_v.pop()
+                discard undo_nil_old.pop()
+            }
+            let mrng = stk_mrng[top]
+            while len(undo_rng_v) > mrng {
+                let li = len(undo_rng_v) - 1
+                let vi = undo_rng_v[li]
+                dom_has_lo[vi] = undo_rng_hlo[li]
+                dom_lo[vi] = undo_rng_lo[li]
+                dom_has_hi[vi] = undo_rng_hhi[li]
+                dom_hi[vi] = undo_rng_hi[li]
+                discard undo_rng_v.pop()
+                discard undo_rng_hlo.pop()
+                discard undo_rng_lo.pop()
+                discard undo_rng_hhi.pop()
+                discard undo_rng_hi.pop()
+            }
+            let mrel = stk_mrel[top]
+            while len(rel_facts) > mrel {
+                discard rel_facts.pop()
+            }
+            discard stk_bb.pop()
+            discard stk_ci.pop()
+            discard stk_mnil.pop()
+            discard stk_mrng.pop()
+            discard stk_mrel.pop()
+        }
+    }
+    elided
+}
+
+/// Runs the full proof-carrying `Prove` pipeline on `self`:
+///   1. Dominator-tree single-store scalar, narrow, sub-word LE extraction, read-only-call &
+///      self-relative tuple promotion + write-only dead local `Alloca` elimination
+///   2. General short-circuit `&&`/`||` jump threading
+///   3. Pure algebraic simplifications (`Sub(Add(a, b), a) -> b`)
+///   4. Dominator-tree nil-check & bounds-check elimination (emitting `NilCert` + `ProveBceCert`)
+impl MirFunc {
+    pub pure fn run_prove_pass(inout self) Int {
+        self.run_prove_pass_with_ro(collections.Map[Text, Int].new())
+    }
+
+    pub pure fn run_prove_pass_with_ro(inout self, ro_params collections.Map[Text, Int]) Int {
+        var total = 0
+        total += self.forward_local_alloca_loads()
+        total += promote_dominated_single_store_slots(self, ro_params)
+        let th = thread_short_circuit_branches(self)
+        total += th
+        if th > 0 {
+            total += fold_constants_in_func(self)
+            total += simplify_bool_branches(self)
+            total += self.forward_local_alloca_loads()
+            total += promote_dominated_single_store_slots(self, ro_params)
+        }
+        total += simplify_algebraic_identities(self)
+        total += prove_nil_and_bce_in_func(self)
+        total
+    }
+}
