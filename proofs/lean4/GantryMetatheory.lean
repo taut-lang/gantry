@@ -1010,7 +1010,8 @@ theorem coro_frame_align_sound (rawBytes : Nat) :
     coroFrameAlign rawBytes ≥ 32 ∧
     coroFrameAlign rawBytes ≥ rawBytes ∧
     coroFrameAlign rawBytes % 16 = 0 ∧
-    coroFrameAlign rawBytes < (if rawBytes < 32 then 32 else rawBytes) + 16 := by
+    coroFrameAlign rawBytes < (if rawBytes < 32 then 32 else rawBytes) + 16 ∧
+    (rawBytes ≤ 65536 → coroFrameAlign rawBytes ≤ 65536) := by
   unfold coroFrameAlign
   dsimp only
   split
@@ -1119,12 +1120,12 @@ def coroFusedFrameBytes (parentBytes childBytes : Nat) : Nat :=
 
 theorem coro_frame_fusion_aligned_fits
     (parentBytes childBytes : Nat)
-    (hp : 48 ≤ parentBytes ∧ parentBytes ≤ 65536)
+    (hp : 32 ≤ parentBytes ∧ parentBytes ≤ 65536)
     (hc : childBytes ≤ 65536) :
     let fused := coroFusedFrameBytes parentBytes childBytes
     parentBytes + childBytes ≤ fused ∧
     fused % 16 = 0 ∧
-    fused ≤ 131088 := by
+    fused ≤ 131072 := by
   unfold coroFusedFrameBytes
   dsimp only
   split <;> omega
@@ -1477,6 +1478,152 @@ theorem coro_frame_meta_pack_roundtrip (stateId queued frameSz : Nat)
   · rw [h_q, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
   · rw [h_f, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
 
+/-- Exact bit-level bijectivity of `coroPackMeta`: distinct valid `(stateId, queued, frameSz)`
+    triples NEVER collide on their 64-bit packed `CoroFrameHeader.meta` word. -/
+theorem coro_frame_meta_pack_bijective
+    (s1 q1 f1 s2 q2 f2 : Nat)
+    (hs1 : s1 < 2 ^ 16) (hq1 : q1 < 2) (hf1 : f1 < 2 ^ 17)
+    (hs2 : s2 < 2 ^ 16) (hq2 : q2 < 2) (hf2 : f2 < 2 ^ 17)
+    (heq : coroPackMeta s1 q1 f1 = coroPackMeta s2 q2 f2) :
+    s1 = s2 ∧ q1 = q2 ∧ f1 = f2 := by
+  have hr1 := coro_frame_meta_pack_roundtrip s1 q1 f1 hs1 hq1 hf1
+  have hr2 := coro_frame_meta_pack_roundtrip s2 q2 f2 hs2 hq2 hf2
+  dsimp only at hr1 hr2
+  rw [heq] at hr1
+  exact ⟨hr1.1.symm.trans hr2.1, hr1.2.1.symm.trans hr2.2.1, hr1.2.2.symm.trans hr2.2.2⟩
+
+/-- In-place `state_id` field update (`kernels/coro/coro_abi.taut:rt_coro_meta_with_state_id`):
+    clearing bits `0..15` with `CORO_META_CLEAR_STATE_MASK = -65536` (`0xffffffffffff0000`) and
+    OR-ing `newStateId` equals `coroPackMeta newStateId queued frameSz` bit-for-bit, preserving
+    both `queued` and `frameSz` without interference! -/
+def coroMetaWithStateId (m : BitVec 64) (newStateId : Nat) : BitVec 64 :=
+  (m &&& BitVec.ofInt 64 (-65536)) ||| BitVec.ofNat 64 newStateId
+
+theorem coro_frame_meta_with_state_id_preserves
+    (stateId newStateId queued frameSz : Nat)
+    (hs : stateId < 2 ^ 16) (hns : newStateId < 2 ^ 16) (hq : queued < 2) (hf : frameSz < 2 ^ 17) :
+    let m' := coroMetaWithStateId (coroPackMeta stateId queued frameSz) newStateId
+    m' = coroPackMeta newStateId queued frameSz ∧
+    (m' &&& 65535#64).toNat = newStateId ∧
+    ((m' >>> 16) &&& 1#64).toNat = queued ∧
+    ((m' >>> 32) &&& 131071#64).toNat = frameSz := by
+  have hmask : ∀ i : Nat, i < 64 → (BitVec.ofInt 64 (-65536)).getLsbD i = decide (16 ≤ i) := by
+    intro i hi
+    have hval : BitVec.ofInt 64 (-65536) = ~~~(65535#64 : BitVec 64) := by decide
+    have h16 : (65535#64 : BitVec 64).toNat = 2 ^ 16 - 1 := by decide
+    rw [hval, BitVec.getLsbD_not]
+    simp only [hi, decide_true, Bool.true_and, BitVec.getLsbD, h16, Nat.testBit_two_pow_sub_one]
+    by_cases hlt : i < 16
+    · have hge : ¬ (16 ≤ i) := by omega
+      simp [hlt, hge]
+    · have hge : 16 ≤ i := by omega
+      simp [hlt, hge]
+  have h_lsb_ofNat : ∀ (n k i : Nat), n < 2 ^ k → k ≤ i → (BitVec.ofNat 64 n).getLsbD i = false := by
+    intro n k i hlt hle
+    have htb : n.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) hle))
+    simp [BitVec.getLsbD_ofNat, htb]
+  have h_eq : coroMetaWithStateId (coroPackMeta stateId queued frameSz) newStateId =
+      coroPackMeta newStateId queued frameSz := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    unfold coroMetaWithStateId coroPackMeta
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, hmask i hi]
+    by_cases hlt : i < 16
+    · have hge : ¬ (16 ≤ i) := by omega
+      have hlt32 : i < 32 := by omega
+      simp only [hlt, hge, hlt32, decide_true, decide_false, Bool.not_true, Bool.false_and,
+                 Bool.and_false, Bool.false_or, Bool.or_false]
+    · have hge : 16 ≤ i := by omega
+      have hs0 := h_lsb_ofNat stateId 16 i hs hge
+      have hns0 := h_lsb_ofNat newStateId 16 i hns hge
+      simp only [hge, hs0, hns0, decide_true, Bool.and_true, Bool.false_or, Bool.or_false]
+  have hrt := coro_frame_meta_pack_roundtrip newStateId queued frameSz hns hq hf
+  dsimp only at hrt
+  refine ⟨h_eq, ?_, ?_, ?_⟩
+  · rw [h_eq]; exact hrt.1
+  · rw [h_eq]; exact hrt.2.1
+  · rw [h_eq]; exact hrt.2.2
+
+/-- In-place `queued` flag update (`kernels/coro/coro_abi.taut:rt_coro_meta_with_queued`):
+    clearing bit `16` with `CORO_META_CLEAR_QUEUED_MASK = -65537` (`0xfffffffffffeffff`) and
+    OR-ing `newQueued <<< 16` equals `coroPackMeta stateId newQueued frameSz` bit-for-bit,
+    preserving both `stateId` and `frameSz` without interference! -/
+def coroMetaWithQueued (m : BitVec 64) (newQueued : Nat) : BitVec 64 :=
+  (m &&& BitVec.ofInt 64 (-65537)) ||| (BitVec.ofNat 64 newQueued <<< 16)
+
+theorem coro_frame_meta_with_queued_preserves
+    (stateId queued newQueued frameSz : Nat)
+    (hs : stateId < 2 ^ 16) (hq : queued < 2) (hnq : newQueued < 2) (hf : frameSz < 2 ^ 17) :
+    let m' := coroMetaWithQueued (coroPackMeta stateId queued frameSz) newQueued
+    m' = coroPackMeta stateId newQueued frameSz ∧
+    (m' &&& 65535#64).toNat = stateId ∧
+    ((m' >>> 16) &&& 1#64).toNat = newQueued ∧
+    ((m' >>> 32) &&& 131071#64).toNat = frameSz := by
+  have hmask : ∀ i : Nat, i < 64 → (BitVec.ofInt 64 (-65537)).getLsbD i = decide (i ≠ 16) := by
+    intro i hi
+    have hval : BitVec.ofInt 64 (-65537) = ~~~((1#64 : BitVec 64) <<< 16) := by decide
+    rw [hval, BitVec.getLsbD_not]
+    simp only [hi, decide_true, Bool.true_and, BitVec.getLsbD_shiftLeft]
+    by_cases h16 : i = 16
+    · subst h16
+      simp
+    · by_cases hlt : i < 16
+      · simp [h16, hlt]
+      · have hgt : i - 16 ≥ 1 := by omega
+        have h1 : (1#64 : BitVec 64).getLsbD (i - 16) = false := by
+          have htb : (1 : Nat).testBit (i - 16) = false :=
+            Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) hgt))
+          simp [BitVec.getLsbD_ofNat, htb]
+        simp [h16, hlt, h1]
+  have h_lsb_ofNat : ∀ (n k i : Nat), n < 2 ^ k → k ≤ i → (BitVec.ofNat 64 n).getLsbD i = false := by
+    intro n k i hlt hle
+    have htb : n.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) hle))
+    simp [BitVec.getLsbD_ofNat, htb]
+  have h_eq : coroMetaWithQueued (coroPackMeta stateId queued frameSz) newQueued =
+      coroPackMeta stateId newQueued frameSz := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    unfold coroMetaWithQueued coroPackMeta
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, hmask i hi]
+    by_cases h16 : i = 16
+    · subst h16
+      have hs0 := h_lsb_ofNat stateId 16 16 hs (by omega)
+      rw [hs0]
+      simp
+    · by_cases hlt : i < 16
+      · simp [h16, hlt]
+      · have hq0 := h_lsb_ofNat queued 1 (i - 16) hq (by omega)
+        have hnq0 := h_lsb_ofNat newQueued 1 (i - 16) hnq (by omega)
+        rw [hq0, hnq0]
+        simp [h16, hlt]
+  have hrt := coro_frame_meta_pack_roundtrip stateId newQueued frameSz hs hnq hf
+  dsimp only at hrt
+  refine ⟨h_eq, ?_, ?_, ?_⟩
+  · rw [h_eq]; exact hrt.1
+  · rw [h_eq]; exact hrt.2.1
+  · rw [h_eq]; exact hrt.2.2
+
+/-- Single-authority coroutine frame & slot bounds soundness
+    (`kernels/coro/coro_abi.taut:coro_frame_bytes_valid`, `coro_slot_in_frame_bounds`):
+    any valid 16B-aligned frame size `32 ≤ frameBytes ≤ 65536` is fixed under `coroFrameAlign`,
+    fits losslessly inside `coroPackMeta`'s 17-bit `frame_sz` field (`< 2^17`), and every valid
+    payload slot `[slotOff, slotOff + slotSz)` is strictly disjoint from the 32B `CoroFrameHeader`
+    `[0, 32)` and strictly inside `[0, frameBytes)`. -/
+theorem coro_frame_layout_bounds_sound (frameBytes slotOff slotSz : Nat)
+    (hvalid : 32 ≤ frameBytes ∧ frameBytes ≤ 65536 ∧ frameBytes % 16 = 0)
+    (hslot : 32 ≤ slotOff ∧ 0 < slotSz ∧ slotOff < frameBytes ∧ slotSz ≤ frameBytes - slotOff) :
+    coroFrameAlign frameBytes = frameBytes ∧
+    frameBytes < 2 ^ 17 ∧
+    32 ≤ slotOff ∧
+    slotOff + slotSz ≤ frameBytes := by
+  refine ⟨?_, by omega, by omega, by omega⟩
+  unfold coroFrameAlign
+  dsimp only
+  have hnotlt : ¬ (frameBytes < 32) := by omega
+  simp [hnotlt, hvalid.2.2]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1536,5 +1683,9 @@ theorem coro_frame_meta_pack_roundtrip (stateId queued frameSz : Nat)
 #print axioms prove_masked_subslice_len_sound
 #print axioms rotl32_masked_shift_sound
 #print axioms coro_frame_meta_pack_roundtrip
+#print axioms coro_frame_meta_pack_bijective
+#print axioms coro_frame_meta_with_state_id_preserves
+#print axioms coro_frame_meta_with_queued_preserves
+#print axioms coro_frame_layout_bounds_sound
 
 end GantryMetatheory
