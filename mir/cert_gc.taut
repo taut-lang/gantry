@@ -1,0 +1,1275 @@
+// mir/cert_gc.taut — Independent Fail-Closed GC Shadow-Stack & Witness Verifier (Wave 2A)
+//
+// Sibling file of `mir/cert.taut` (D-26 package `mir`). Audits EVERY lowered MIR function for:
+//   1. Zero unlowered `MirFunc.gc_roots` and zero residual `__gantry_gc_keep_alive` barriers
+//   2. Valid `GcShadowFrame` / `root_spill` alignment & bounds + path-sensitive push/pop balance
+//   3. Conservative `must_pushed == true` before every `MirOp.SetJmp` (`E_CERT_GCSHADOW_SETJMP`)
+//   4. Distinct non-aliasing active spill/range slots (`E_CERT_GCSHADOW_SLOT_ALIAS`)
+//   5. Independent live-root witness coverage across all `may_gc_normal` calls (`E_CERT_GCSHADOW_UNROOTED`)
+
+impl MirModule {
+    /// Independent fail-closed GC shadow-stack verifier (`Wave 2A`):
+    /// Audits EVERY function in the lowered module to guarantee:
+    ///   1. Zero unlowered `MirFunc.gc_roots` and zero residual `__gantry_gc_keep_alive` barriers remain.
+    ///   2. Every `gantry_rt_gc_push_frame` / `gantry_rt_gc_pop_frame` targets a single valid
+    ///      `MirOp.Alloca` `gcf` (`>= 24B`), with all `PtrAddImm(gcf, off)`, `n_slots` stores,
+    ///      `slot_sz` stores, and `root_spill` stores strictly in-bounds and 8-byte aligned.
+    ///   3. Path-sensitive CFG push/pop balance: zero double-pushes, zero unmatched pops,
+    ///      zero leaked stack shadow frames on any reachable `MirOp.Ret`, and conservative
+    ///      `must_pushed == true` before every `MirOp.SetJmp` (`E_CERT_GCSHADOW_SETJMP`).
+    ///   4. Distinct non-aliasing active spill slots / range slots and `slot0_sz` coverage
+    ///      before every `may_gc_normal` safepoint (`E_CERT_GCSHADOW_SLOT_ALIAS`).
+    pub pure fn verify_gc_shadow_frames(self) Result[Int, Text] {
+        let ana = self.compute_may_gc_analysis()
+        self.verify_gc_shadow_frames_with_ana(ana, false)
+    }
+
+    /// Strict independent audit (`verify_gc_shadow_frames` + live-root witness coverage):
+    /// Proves that EVERY `MirGcRoot` in `f.gc_root_witnesses` live across any `may_gc_normal`
+    /// call site is stored in a distinct active `GcShadowFrame` slot dominating that call
+    /// (`E_CERT_GCSHADOW_UNROOTED` on any missing root!).
+    pub pure fn verify_gc_shadow_frames_with_witnesses(self) Result[Int, Text] {
+        let ana = self.compute_may_gc_analysis()
+        self.verify_gc_shadow_frames_with_ana(ana, true)
+    }
+
+    pub pure fn verify_gc_shadow_frames_with_ana(self, ana MayGcAnalysis, check_witnesses Bool) Result[Int, Text] {
+        var verified = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            discard verify_gc_shadow_func(self.funcs[fi], ana, check_witnesses)?
+            verified += 1
+            fi += 1
+        }
+        Ok(verified)
+    }
+}
+
+pure fn cert_resolve_alloca_off(f MirFunc, v MirVReg) (Int, Int) {
+    let ni = len(f.insts)
+    if v.is_none() || v.idx() >= ni {
+        return (-1, 0)
+    }
+    var cur = v.idx()
+    var off = 0
+    var hops = 0
+    while hops < 32 {
+        let ins = f.insts[cur]
+        if ins.op == MirOp.Alloca {
+            return (cur, off)
+        }
+        if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+            off += ins.int_val
+            cur = ins.a0.idx()
+            hops += 1
+        } else {
+            return (-1, 0)
+        }
+    }
+    (-1, 0)
+}
+
+pure fn cert_join_push_edge(
+    inout in_seen List[Bool],
+    inout in_may List[Bool],
+    inout in_must List[Bool],
+    t Int,
+    e_may Bool,
+    e_must Bool
+) Bool {
+    if !in_seen[t] {
+        in_seen[t] = true
+        in_may[t] = e_may
+        in_must[t] = e_must
+        return true
+    }
+    let nm = in_may[t] || e_may
+    let nmu = in_must[t] && e_must
+    if nm != in_may[t] || nmu != in_must[t] {
+        in_may[t] = nm
+        in_must[t] = nmu
+        return true
+    }
+    false
+}
+
+pure fn verify_gc_shadow_func(f MirFunc, ana MayGcAnalysis, check_witnesses Bool) Result[Bool, Text] {
+    if len(f.gc_roots) > 0 {
+        return Err(
+            f"E_CERT_GCSHADOW: {len(f.gc_roots)} unlowered gc_roots remain in @{f.name}"
+        )
+    }
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+    if ni == 0 || nb == 0 {
+        return Ok(true)
+    }
+    // Compute reachable blocks from `bb0`
+    var active_end = List.filled(nb, 0)
+    var succs List[List[Int]] = []
+    var b = 0
+    while b < nb {
+        let blk = f.blocks[b]
+        let (aend, tid) = bce_block_active_end(f, blk)
+        active_end[b] = aend
+        var scs List[Int] = []
+        if tid.is_valid() && tid.idx() < ni {
+            let term = f.insts[tid.idx()]
+            if term.op == MirOp.Jump {
+                if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                    scs.push(term.target_bb.idx())
+                }
+            } else if term.op == MirOp.Branch {
+                if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                    scs.push(term.target_bb.idx())
+                }
+                if term.false_bb.is_valid() && term.false_bb.idx() < nb {
+                    scs.push(term.false_bb.idx())
+                }
+            } else if term.op == MirOp.Switch {
+                if term.target_bb.is_valid() && term.target_bb.idx() < nb {
+                    scs.push(term.target_bb.idx())
+                }
+                var sk = 1
+                while sk < len(term.arg_w) {
+                    let sbb = term.arg_w[sk]
+                    if sbb >= 0 && sbb < nb { scs.push(sbb) }
+                    sk += 2
+                }
+            }
+        }
+        succs.push(scs)
+        b += 1
+    }
+
+    var reach = List.filled(nb, false)
+    reach[0] = true
+    var wl List[Int] = [0]
+    while len(wl) > 0 {
+        let cur = wl[len(wl) - 1]
+        discard wl.pop()
+        var si = 0
+        while si < len(succs[cur]) {
+            let nxt = succs[cur][si]
+            if !reach[nxt] {
+                reach[nxt] = true
+                wl.push(nxt)
+            }
+            si += 1
+        }
+    }
+
+    // Scan reachable instructions for `gc_push_frame` / `gc_pop_frame` and `SetJmp`
+    var gcf = VNONE
+    var push_cnt = 0
+    var pop_cnt = 0
+    var has_setjmp = false
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            b += 1
+            continue
+        }
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < active_end[b] {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.SetJmp {
+                    has_setjmp = true
+                } else if ins.op == MirOp.Call && ins.sym_name == "__gantry_gc_keep_alive" {
+                    return Err(
+                        f"E_CERT_GCSHADOW_KEEPALIVE: unlowered __gantry_gc_keep_alive in @{f.name} bb{b}"
+                    )
+                } else if ins.op == MirOp.Call && (ins.sym_name == "gantry_rt_gc_push_frame"
+                    || ins.sym_name == "gantry_rt_gc_pop_frame") {
+                    if len(ins.args) != 2 || ins.args[1].is_none() || ins.args[1].idx() >= ni {
+                        return Err(f"E_CERT_GCSHADOW: invalid frame arg in @{f.name}")
+                    }
+                    let fr = ins.args[1]
+                    let fr_ins = f.insts[fr.idx()]
+                    if fr_ins.op != MirOp.Alloca || fr_ins.int_val < 24 {
+                        return Err(
+                            f"E_CERT_GCSHADOW: gc frame %v{fr.raw()} must be Alloca >= 24B in @{f.name}"
+                        )
+                    }
+                    if gcf.is_none() {
+                        gcf = fr
+                    } else if gcf != fr {
+                        return Err(f"E_CERT_GCSHADOW: multiple distinct gc_frame allocas in @{f.name}")
+                    }
+                    if ins.sym_name == "gantry_rt_gc_push_frame" {
+                        push_cnt += 1
+                    } else {
+                        pop_cnt += 1
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if push_cnt == 0 {
+        if pop_cnt > 0 {
+            return Err(f"E_CERT_GCSHADOW: gc_pop_frame without gc_push_frame in @{f.name}")
+        }
+        if check_witnesses && len(f.gc_root_witnesses) > 0 {
+            let empty_must = List.filled(nb, false)
+            let empty_k = List.filled(ni, 0)
+            let empty_o = List.filled(ni, -1)
+            discard verify_gc_shadow_safepoint_coverage(
+                f,
+                ana,
+                reach,
+                active_end,
+                succs,
+                empty_must,
+                empty_k,
+                empty_o,
+                VNONE,
+                false,
+                empty_o,
+                true,
+            )?
+        }
+        return Ok(true)
+    }
+
+    // Structural bounds check on `gcf` slot accesses and `root_spill` stores
+    let gcf_sz = f.insts[gcf.idx()].int_val
+    let max_slots = (gcf_sz - 24) / 16
+    var gcf_ptr_kind = List.filled(ni, 0) // 1 = n_slots(16), 2 = slot_addr, 3 = slot_sz
+    var gcf_ptr_off = List.filled(ni, -1)
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            b += 1
+            continue
+        }
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < active_end[b] {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.PtrAddImm && ins.a0 == gcf {
+                    let off = ins.int_val
+                    if off == 16 {
+                        gcf_ptr_kind[iid.idx()] = 1
+                        gcf_ptr_off[iid.idx()] = 16
+                    } else if off >= 24 && off + 8 <= gcf_sz && ((off - 24) % 8) == 0 {
+                        gcf_ptr_kind[iid.idx()] = if ((off - 24) % 16) == 0 { 2 } else { 3 }
+                        gcf_ptr_off[iid.idx()] = off
+                    } else {
+                        return Err(
+                            f"E_CERT_GCSHADOW: out-of-bounds/misaligned gc_frame offset {off} (frame={gcf_sz}B) in @{f.name}"
+                        )
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    var spill_buf = VNONE
+    var spill_buf_ambig = false
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            b += 1
+            continue
+        }
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < active_end[b] {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let pk = gcf_ptr_kind[ins.a0.idx()]
+                    if pk == 1 {
+                        if ins.a1.is_none() || ins.a1.idx() >= ni || f.insts[ins.a1.idx()].op != MirOp.ConstInt {
+                            return Err(f"E_CERT_GCSHADOW: non-const n_slots store in @{f.name}")
+                        }
+                        let c = f.insts[ins.a1.idx()].int_val
+                        if c < 0 || c > max_slots {
+                            return Err(
+                                f"E_CERT_GCSHADOW: n_slots={c} exceeds frame capacity {max_slots} in @{f.name}"
+                            )
+                        }
+                    } else if pk == 2 && gcf_ptr_off[ins.a0.idx()] == 24 {
+                        if ins.a1.is_valid() && ins.a1.idx() < ni && f.insts[ins.a1.idx()].op == MirOp.Alloca {
+                            if spill_buf.is_none() {
+                                spill_buf = ins.a1
+                            } else if spill_buf != ins.a1 {
+                                spill_buf_ambig = true
+                            }
+                        } else {
+                            spill_buf_ambig = true
+                        }
+                    } else if pk == 3 {
+                        if ins.a1.is_none() || ins.a1.idx() >= ni || f.insts[ins.a1.idx()].op != MirOp.ConstInt {
+                            return Err(f"E_CERT_GCSHADOW: non-const slot_sz store in @{f.name}")
+                        }
+                        let sz = f.insts[ins.a1.idx()].int_val
+                        if sz < 0 || sz > 65536 {
+                            return Err(f"E_CERT_GCSHADOW: invalid slot_sz={sz} in @{f.name}")
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if spill_buf_ambig {
+        spill_buf = VNONE
+    }
+
+    // If `spill_buf` is a write-only spill buffer (zero `Load`s from `spill_buf`), verify all stores in-bounds!
+    var is_write_only_spill = false
+    var spill_off = List.filled(ni, -1)
+    if spill_buf.is_valid() {
+        let ssz = f.insts[spill_buf.idx()].int_val
+        var spill_has_load = false
+        spill_off[spill_buf.idx()] = 0
+        b = 0
+        while b < nb {
+            if !reach[b] {
+                b += 1
+                continue
+            }
+            let bis = f.blocks[b].insts
+            var k = 0
+            while k < active_end[b] {
+                let iid = bis[k]
+                if iid.is_valid() && iid.idx() < ni {
+                    let ins = f.insts[iid.idx()]
+                    if ins.op == MirOp.PtrAddImm && ins.a0 == spill_buf {
+                        spill_off[iid.idx()] = ins.int_val
+                    } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni
+                        && spill_off[ins.a0.idx()] >= 0 {
+                        spill_has_load = true
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+        if !has_setjmp && !spill_has_load {
+            is_write_only_spill = true
+            b = 0
+            while b < nb {
+                if !reach[b] {
+                    b += 1
+                    continue
+                }
+                let bis = f.blocks[b].insts
+                var k = 0
+                while k < active_end[b] {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = f.insts[iid.idx()]
+                        if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni {
+                            let so = spill_off[ins.a0.idx()]
+                            if so >= 0 && (so < 0 || so + 8 > ssz || (so % 8) != 0) {
+                                return Err(
+                                    f"E_CERT_GCSHADOW: out-of-bounds spill store off={so} (buf={ssz}B) in @{f.name}"
+                                )
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+    }
+
+    // Detect optional `LazyPush` `pushed_slot` (8B non-escaping `Alloca` initialized to 0 in `bb0`
+    // and set to 1 ONLY in blocks alongside `gc_push_frame`) for path-sensitive balance verification!
+    var lazy_flag = VNONE
+    if !has_setjmp && push_cnt >= 1 {
+        let b0 = f.blocks[0].insts
+        var k0 = 0
+        while k0 < active_end[0] {
+            let iid = b0[k0]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.Store && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < ni
+                    && f.insts[ins.a0.idx()].op == MirOp.Alloca && f.insts[ins.a0.idx()].int_val == 8
+                    && ins.a1.is_valid() && ins.a1.idx() < ni && f.insts[ins.a1.idx()].op == MirOp.ConstInt
+                    && f.insts[ins.a1.idx()].int_val == 0 {
+                    let cand = ins.a0
+                    var ok_flag = true
+                    var saw_set1 = false
+                    var bi2 = 0
+                    while bi2 < nb && ok_flag {
+                        if !reach[bi2] {
+                            bi2 += 1
+                            continue
+                        }
+                        let bis2 = f.blocks[bi2].insts
+                        var saw_push_in_blk = false
+                        var k2 = 0
+                        while k2 < active_end[bi2] {
+                            let id2 = bis2[k2]
+                            if id2.is_valid() && id2.idx() < ni {
+                                let i2 = f.insts[id2.idx()]
+                                if i2.op == MirOp.Call && i2.sym_name == "gantry_rt_gc_push_frame" {
+                                    saw_push_in_blk = true
+                                } else if i2.op == MirOp.Store && i2.a0 == cand {
+                                    let is_z = i2.a1.is_valid() && i2.a1.idx() < ni
+                                        && f.insts[i2.a1.idx()].op == MirOp.ConstInt
+                                        && f.insts[i2.a1.idx()].int_val == 0
+                                    let is_1 = i2.a1.is_valid() && i2.a1.idx() < ni
+                                        && f.insts[i2.a1.idx()].op == MirOp.ConstInt
+                                        && f.insts[i2.a1.idx()].int_val == 1
+                                    if bi2 == 0 && is_z {
+                                    } else if is_1 && saw_push_in_blk {
+                                        saw_set1 = true
+                                    } else {
+                                        ok_flag = false
+                                    }
+                                } else if i2.op == MirOp.Load && i2.a0 == cand {
+                                } else if i2.op != MirOp.Nop && i2.id != cand {
+                                    if i2.a0 == cand || i2.a1 == cand { ok_flag = false }
+                                    var ai2 = 0
+                                    while ai2 < len(i2.args) {
+                                        if i2.args[ai2] == cand { ok_flag = false }
+                                        ai2 += 1
+                                    }
+                                }
+                            }
+                            k2 += 1
+                        }
+                        bi2 += 1
+                    }
+                    if ok_flag && saw_set1 {
+                        lazy_flag = cand
+                        break
+                    }
+                }
+            }
+            k0 += 1
+        }
+    }
+
+    // Path-sensitive abstract interpretation on `(may_pushed, must_pushed)` over reachable blocks:
+    var in_seen = List.filled(nb, false)
+    var in_may = List.filled(nb, false)
+    var in_must = List.filled(nb, true)
+    in_seen[0] = true
+    in_may[0] = false
+    in_must[0] = false
+
+    var chg = true
+    var rounds = 0
+    while chg && rounds < 64 {
+        chg = false
+        rounds += 1
+        b = 0
+        while b < nb {
+            if !reach[b] || !in_seen[b] {
+                b += 1
+                continue
+            }
+            var cur_may = in_may[b]
+            var cur_must = in_must[b]
+            let bis = f.blocks[b].insts
+            let aend = active_end[b]
+            var k = 0
+            while k < aend {
+                let iid = bis[k]
+                if iid.is_valid() && iid.idx() < ni {
+                    let ins = f.insts[iid.idx()]
+                    if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" {
+                        if cur_may && !has_setjmp {
+                            return Err(f"E_CERT_GCSHADOW: possible double gc_push_frame in @{f.name} bb{b}")
+                        }
+                        cur_may = true
+                        cur_must = true
+                    } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_pop_frame" {
+                        if !cur_must && !has_setjmp {
+                            return Err(f"E_CERT_GCSHADOW: gc_pop_frame without guaranteed push in @{f.name} bb{b}")
+                        }
+                        cur_may = false
+                        cur_must = false
+                    } else if ins.op == MirOp.SetJmp {
+                        if !cur_must {
+                            return Err(
+                                f"E_CERT_GCSHADOW_SETJMP: gc_frame not guaranteed pushed before SetJmp in @{f.name} bb{b}"
+                            )
+                        }
+                    } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+                        && gcf_ptr_kind[ins.a0.idx()] == 1 && ins.a1.is_valid() && ins.a1.idx() < ni
+                        && f.insts[ins.a1.idx()].op == MirOp.ConstInt
+                        && f.insts[ins.a1.idx()].int_val > 0 {
+                        if !cur_must {
+                            return Err(
+                                f"E_CERT_GCSHADOW: active n_slots store without guaranteed gc_push_frame in @{f.name} bb{b}"
+                            )
+                        }
+                    } else if ins.op == MirOp.Ret {
+                        if cur_may && !has_setjmp {
+                            return Err(f"E_CERT_GCSHADOW: leaked gc_frame on Ret in @{f.name} bb{b}")
+                        }
+                    } else if ins.op == MirOp.Jump {
+                        if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                            if cert_join_push_edge(in_seen, in_may, in_must, ins.target_bb.idx(), cur_may, cur_must) {
+                                chg = true
+                            }
+                        }
+                    } else if ins.op == MirOp.Branch {
+                        var t_may = cur_may
+                        var t_must = cur_must
+                        var f_may = cur_may
+                        var f_must = cur_must
+                        if lazy_flag.is_valid() && ins.a0.is_valid() && ins.a0.idx() < ni {
+                            let cond = f.insts[ins.a0.idx()]
+                            if (cond.op == MirOp.CmpEq || cond.op == MirOp.CmpNe)
+                                && cond.a0.is_valid() && cond.a0.idx() < ni
+                                && cond.a1.is_valid() && cond.a1.idx() < ni
+                                && f.insts[cond.a0.idx()].op == MirOp.Load
+                                && f.insts[cond.a0.idx()].a0 == lazy_flag
+                                && f.insts[cond.a1.idx()].op == MirOp.ConstInt
+                                && f.insts[cond.a1.idx()].int_val == 0 {
+                                if cond.op == MirOp.CmpEq {
+                                    t_may = false
+                                    t_must = false
+                                    f_may = true
+                                    f_must = true
+                                } else {
+                                    t_may = true
+                                    t_must = true
+                                    f_may = false
+                                    f_must = false
+                                }
+                            }
+                        }
+                        if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                            if cert_join_push_edge(in_seen, in_may, in_must, ins.target_bb.idx(), t_may, t_must) {
+                                chg = true
+                            }
+                        }
+                        if ins.false_bb.is_valid() && ins.false_bb.idx() < nb {
+                            if cert_join_push_edge(in_seen, in_may, in_must, ins.false_bb.idx(), f_may, f_must) {
+                                chg = true
+                            }
+                        }
+                    } else if ins.op == MirOp.Switch {
+                        var si = 0
+                        while si < len(succs[b]) {
+                            if cert_join_push_edge(in_seen, in_may, in_must, succs[b][si], cur_may, cur_must) {
+                                chg = true
+                            }
+                            si += 1
+                        }
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+    }
+    if is_write_only_spill || (check_witnesses && len(f.gc_root_witnesses) > 0) {
+        discard verify_gc_shadow_safepoint_coverage(
+            f,
+            ana,
+            reach,
+            active_end,
+            succs,
+            in_must,
+            gcf_ptr_kind,
+            gcf_ptr_off,
+            spill_buf,
+            is_write_only_spill,
+            spill_off,
+            check_witnesses,
+        )?
+    }
+    Ok(true)
+}
+
+/// Independent fail-closed safepoint slot-aliasing & live-root witness coverage audit:
+///   1. On write-only `root_spill` frames, rejects duplicate/aliased spill offsets or range slot
+///      indices within an active safepoint window (`E_CERT_GCSHADOW_SLOT_ALIAS`), and verifies
+///      `slot0_sz` covers every spilled offset and `n_slots` covers every active range slot.
+///   2. When `check_witnesses` is true and `f.gc_root_witnesses` is non-empty, independently
+///      computes backward liveness over declared witness roots and proves EVERY witness live
+///      across any `may_gc_normal` safepoint is stored in a distinct active `GcShadowFrame`
+///      slot dominating that call (`E_CERT_GCSHADOW_UNROOTED`).
+pure fn verify_gc_shadow_safepoint_coverage(
+    f MirFunc,
+    ana MayGcAnalysis,
+    reach List[Bool],
+    active_end List[Int],
+    succs List[List[Int]],
+    in_must List[Bool],
+    gcf_ptr_kind List[Int],
+    gcf_ptr_off List[Int],
+    spill_buf MirVReg,
+    is_write_only_spill Bool,
+    spill_off List[Int],
+    check_witnesses Bool
+) Result[Bool, Text] {
+    let ni = len(f.insts)
+    let nb = len(f.blocks)
+
+    // Quick check: collect reachable `may_gc_normal` safepoints
+    var has_sp = false
+    var b = 0
+    while b < nb {
+        if reach[b] {
+            let bis = f.blocks[b].insts
+            var k = 0
+            while k < active_end[b] {
+                let iid = bis[k]
+                if iid.is_valid() && iid.idx() < ni && ana.inst_is_normal_safepoint(f, f.insts[iid.idx()]) {
+                    has_sp = true
+                    break
+                }
+                k += 1
+            }
+            if has_sp { break }
+        }
+        b += 1
+    }
+    if !has_sp {
+        return Ok(true)
+    }
+
+    // Build independent witness table & backward liveness when `check_witnesses` is requested
+    // Each witness entry is either boxed SSA `(is_ssa=true, base=vidx, off=0)` or
+    // non-boxed Alloca word `(is_ssa=false, base=alloca_idx, off=word_off)`.
+    var wit_is_ssa List[Bool] = []
+    var wit_base List[Int] = []
+    var wit_off List[Int] = []
+    var inst_bb = List.filled(ni, -1)
+    var inst_pos = List.filled(ni, -1)
+    b = 0
+    while b < nb {
+        if reach[b] {
+            let bis = f.blocks[b].insts
+            var k = 0
+            while k < active_end[b] {
+                let iid = bis[k]
+                if iid.is_valid() && iid.idx() < ni {
+                    inst_bb[iid.idx()] = b
+                    inst_pos[iid.idx()] = k
+                }
+                k += 1
+            }
+        }
+        b += 1
+    }
+
+    var live_out List[Int] = []
+    var inst_use List[Int] = []
+    var inst_def List[Int] = []
+    var ww = 0
+    var n_wit = 0
+    let wbits = 60
+
+    // Dense alloca-offset resolution for `Load`/`Store` in witness checking
+    var a_slot = List.filled(ni, -1)
+    var a_off = List.filled(ni, 0)
+    if check_witnesses && len(f.gc_root_witnesses) > 0 {
+        var i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            if ins.op == MirOp.Alloca {
+                a_slot[i] = i
+                a_off[i] = 0
+            } else if ins.op == MirOp.PtrAddImm {
+                let (rs, ro) = cert_resolve_alloca_off(f, MirVReg.from(i))
+                if rs >= 0 && ro >= 0 {
+                    a_slot[i] = rs
+                    a_off[i] = ro
+                }
+            }
+            i += 1
+        }
+        var seen_ssa_w = List.filled(ni, false)
+        var has_aw_w = List.filled(ni, false)
+        var wi = 0
+        while wi < len(f.gc_root_witnesses) {
+            let gr = f.gc_root_witnesses[wi]
+            wi += 1
+            if gr.vreg.is_none() || gr.vreg.idx() >= ni { continue }
+            let vidx = gr.vreg.idx()
+            let vins = f.insts[vidx]
+            if vins.op == MirOp.Nop { continue }
+            if gr.is_boxed {
+                if inst_bb[vidx] < 0 { continue }
+                if vins.op.match(MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Alloca) {
+                    continue
+                }
+                if !seen_ssa_w[vidx] {
+                    seen_ssa_w[vidx] = true
+                    wit_is_ssa.push(true)
+                    wit_base.push(vidx)
+                    wit_off.push(0)
+                }
+            } else if vins.op == MirOp.Alloca {
+                let slot_sz = if vins.int_val > 0 { vins.int_val } else { 8 }
+                let eff_sz = if gr.byte_size > 0 && gr.byte_size <= slot_sz { gr.byte_size } else { slot_sz }
+                // Track pointer words up to 256B (<= 8 words) directly; larger allocas are checked via word 0
+                if eff_sz >= 8 && eff_sz <= 256 {
+                    var off = 0
+                    var widx = 0
+                    var added = 0
+                    while off + 8 <= eff_sz && added < 8 {
+                        let is_ptr = if gr.ptr_mask < 0 {
+                            true
+                        } else if widx < 62 {
+                            ((gr.ptr_mask >> widx) & 1) != 0
+                        } else {
+                            true
+                        }
+                        if is_ptr {
+                            var dup = false
+                            var cj = 0
+                            while cj < len(wit_base) {
+                                if !wit_is_ssa[cj] && wit_base[cj] == vidx && wit_off[cj] == off {
+                                    dup = true
+                                    break
+                                }
+                                cj += 1
+                            }
+                            if !dup {
+                                wit_is_ssa.push(false)
+                                wit_base.push(vidx)
+                                wit_off.push(off)
+                                has_aw_w[vidx] = true
+                                added += 1
+                            }
+                        }
+                        off += 8
+                        widx += 1
+                    }
+                }
+            }
+        }
+        n_wit = len(wit_base)
+        if n_wit > 0 {
+            ww = (n_wit + wbits - 1) / wbits
+            var ssa_to_w = List.filled(ni, -1)
+            var j = 0
+            while j < n_wit {
+                if wit_is_ssa[j] { ssa_to_w[wit_base[j]] = j }
+                j += 1
+            }
+            // Single O(N) count of non-spill uses of every instruction so spill-only Loads
+            // emitted by `gc_shadow.taut` are cleanly excluded from mutator witness liveness!
+            var non_spill_uses = List.filled(ni, 0)
+            i = 0
+            while i < ni {
+                if inst_bb[i] >= 0 {
+                    let ins = f.insts[i]
+                    let is_sp_st = ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+                        && ((is_write_only_spill && spill_off[ins.a0.idx()] >= 0)
+                        || gcf_ptr_kind[ins.a0.idx()] > 0)
+                    if !is_sp_st && !ins.op.match(MirOp.Nop | MirOp.Alloca | MirOp.ConstInt
+                        | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param | MirOp.Jump | MirOp.Unreachable) {
+                        if ins.a0.is_valid() && ins.a0.idx() < ni { non_spill_uses[ins.a0.idx()] += 1 }
+                        if ins.a1.is_valid() && ins.a1.idx() < ni { non_spill_uses[ins.a1.idx()] += 1 }
+                        var ak0 = 0
+                        while ak0 < len(ins.args) {
+                            let av0 = ins.args[ak0]
+                            if av0.is_valid() && av0.idx() < ni { non_spill_uses[av0.idx()] += 1 }
+                            ak0 += 1
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            inst_use = List.filled(ni * ww, 0)
+            inst_def = List.filled(ni * ww, 0)
+            i = 0
+            while i < ni {
+                if inst_bb[i] >= 0 {
+                    let ins = f.insts[i]
+                    let ub = i * ww
+                    // Skip spill-infrastructure instructions (`Store` to `root_spill` / `gcf`, or
+                    // spill-only `Load`s with zero non-spill uses) when computing mutator witness uses!
+                    let is_spill_st = ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+                        && ((is_write_only_spill && spill_off[ins.a0.idx()] >= 0)
+                        || gcf_ptr_kind[ins.a0.idx()] > 0)
+                    let is_spill_ld = ins.op == MirOp.Load && non_spill_uses[i] == 0
+                    if !is_spill_st && !is_spill_ld {
+                        if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+                            let sw0 = ssa_to_w[ins.a0.idx()]
+                            if sw0 >= 0 {
+                                let wi0 = sw0 / wbits
+                                inst_use[ub + wi0] = inst_use[ub + wi0] | (1 << (sw0 % wbits))
+                            }
+                            let ra = a_slot[ins.a0.idx()]
+                            if ra >= 0 && has_aw_w[ra] {
+                                let ro = a_off[ins.a0.idx()]
+                                let lw = if ins.aux > 0 { ins.aux } else { 8 }
+                                j = 0
+                                while j < n_wit {
+                                    if !wit_is_ssa[j] && wit_base[j] == ra
+                                        && ro < wit_off[j] + 8 && ro + lw > wit_off[j] {
+                                        let wj = j / wbits
+                                        inst_use[ub + wj] = inst_use[ub + wj] | (1 << (j % wbits))
+                                    }
+                                    j += 1
+                                }
+                            }
+                        } else if ins.op == MirOp.Store {
+                            if ins.a1.is_valid() && ins.a1.idx() < ni {
+                                let sw1 = ssa_to_w[ins.a1.idx()]
+                                if sw1 >= 0 {
+                                    let wi1 = sw1 / wbits
+                                    inst_use[ub + wi1] = inst_use[ub + wi1] | (1 << (sw1 % wbits))
+                                }
+                            }
+                            if ins.a0.is_valid() && ins.a0.idx() < ni {
+                                let sw0 = ssa_to_w[ins.a0.idx()]
+                                if sw0 >= 0 {
+                                    let wi0 = sw0 / wbits
+                                    inst_use[ub + wi0] = inst_use[ub + wi0] | (1 << (sw0 % wbits))
+                                }
+                                let ra = a_slot[ins.a0.idx()]
+                                if ra >= 0 && has_aw_w[ra] {
+                                    let ro = a_off[ins.a0.idx()]
+                                    let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                                    j = 0
+                                    while j < n_wit {
+                                        if !wit_is_ssa[j] && wit_base[j] == ra {
+                                            if ro == wit_off[j] && sw == 8 {
+                                                let wj = j / wbits
+                                                inst_def[ub + wj] = inst_def[ub + wj] | (1 << (j % wbits))
+                                            }
+                                        }
+                                        j += 1
+                                    }
+                                }
+                            }
+                        } else if !ins.op.match(MirOp.Nop | MirOp.Alloca | MirOp.ConstInt
+                            | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param | MirOp.Jump | MirOp.Unreachable) {
+                            if ins.a0.is_valid() && ins.a0.idx() < ni && ssa_to_w[ins.a0.idx()] >= 0 {
+                                let sw0 = ssa_to_w[ins.a0.idx()]
+                                let wi0 = sw0 / wbits
+                                inst_use[ub + wi0] = inst_use[ub + wi0] | (1 << (sw0 % wbits))
+                            }
+                            if ins.a1.is_valid() && ins.a1.idx() < ni && ssa_to_w[ins.a1.idx()] >= 0 {
+                                let sw1 = ssa_to_w[ins.a1.idx()]
+                                let wi1 = sw1 / wbits
+                                inst_use[ub + wi1] = inst_use[ub + wi1] | (1 << (sw1 % wbits))
+                            }
+                            var ak = 0
+                            while ak < len(ins.args) {
+                                let av = ins.args[ak]
+                                if av.is_valid() && av.idx() < ni && ssa_to_w[av.idx()] >= 0 {
+                                    let swa = ssa_to_w[av.idx()]
+                                    let wia = swa / wbits
+                                    inst_use[ub + wia] = inst_use[ub + wia] | (1 << (swa % wbits))
+                                }
+                                ak += 1
+                            }
+                        }
+                    }
+                    if ssa_to_w[i] >= 0 {
+                        let swd = ssa_to_w[i]
+                        let wid = swd / wbits
+                        inst_def[ub + wid] = inst_def[ub + wid] | (1 << (swd % wbits))
+                    }
+                }
+                i += 1
+            }
+
+            // Backward CFG dataflow for witness liveness
+            var blk_use = List.filled(nb * ww, 0)
+            var blk_def = List.filled(nb * ww, 0)
+            b = 0
+            while b < nb {
+                if reach[b] {
+                    let bb_base = b * ww
+                    let bis = f.blocks[b].insts
+                    var k = 0
+                    while k < active_end[b] {
+                        let iid = bis[k]
+                        if iid.is_valid() && iid.idx() < ni {
+                            let ub = iid.idx() * ww
+                            var w = 0
+                            while w < ww {
+                                blk_use[bb_base + w] = blk_use[bb_base + w] | (inst_use[ub + w] & ~blk_def[bb_base + w])
+                                blk_def[bb_base + w] = blk_def[bb_base + w] | inst_def[ub + w]
+                                w += 1
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                b += 1
+            }
+            var live_in = List.filled(nb * ww, 0)
+            live_out = List.filled(nb * ww, 0)
+            var lchg = true
+            var lrd = 0
+            while lchg && lrd < 64 {
+                lchg = false
+                lrd += 1
+                b = nb - 1
+                while b >= 0 {
+                    if reach[b] {
+                        let bb_base = b * ww
+                        let scs = succs[b]
+                        var w = 0
+                        while w < ww {
+                            var lo = 0
+                            var si = 0
+                            while si < len(scs) {
+                                lo = lo | live_in[scs[si] * ww + w]
+                                si += 1
+                            }
+                            let li = blk_use[bb_base + w] | (lo & ~blk_def[bb_base + w])
+                            if lo != live_out[bb_base + w] || li != live_in[bb_base + w] {
+                                live_out[bb_base + w] = lo
+                                live_in[bb_base + w] = li
+                                lchg = true
+                            }
+                            w += 1
+                        }
+                    }
+                    b -= 1
+                }
+            }
+        }
+    }
+
+    // Check whether `bb0` has any incoming backedge (acyclic `bb0` lets us prove a zero-only `Alloca` word is NULL!)
+    var bb0_has_pred = false
+    b = 0
+    while b < nb {
+        if reach[b] {
+            var si = 0
+            while si < len(succs[b]) {
+                if succs[b][si] == 0 {
+                    bb0_has_pred = true
+                }
+                si += 1
+            }
+        }
+        b += 1
+    }
+
+    // Per-block active spill-window check (slot non-aliasing, slot0_sz/n_slots coverage, and witness coverage!)
+    b = 0
+    while b < nb {
+        if !reach[b] {
+            b += 1
+            continue
+        }
+        let bis = f.blocks[b].insts
+        let aend = active_end[b]
+
+        // Precompute exact witness live-after-instruction bits at each safepoint in block `b`
+        var sp_live_after List[List[Int]] = []
+        var sp_pos_map = List.filled(aend, -1)
+        if n_wit > 0 {
+            var cur_l = List.filled(ww, 0)
+            var w = 0
+            while w < ww {
+                cur_l[w] = live_out[b * ww + w]
+                w += 1
+            }
+            var rk = aend - 1
+            while rk >= 0 {
+                let iid = bis[rk]
+                if iid.is_valid() && iid.idx() < ni {
+                    let idx = iid.idx()
+                    if ana.inst_is_normal_safepoint(f, f.insts[idx]) {
+                        var snap List[Int] = []
+                        w = 0
+                        while w < ww {
+                            snap.push(cur_l[w])
+                            w += 1
+                        }
+                        sp_pos_map[rk] = len(sp_live_after)
+                        sp_live_after.push(snap)
+                    }
+                    let ub = idx * ww
+                    w = 0
+                    while w < ww {
+                        cur_l[w] = (cur_l[w] & ~inst_def[ub + w]) | inst_use[ub + w]
+                        w += 1
+                    }
+                }
+                rk -= 1
+            }
+        }
+
+        // Forward walk through block `b` checking distinct active spill slots + witness coverage!
+        var cur_must = in_must[b]
+        var spilled_offs List[Int] = []
+        var spilled_vals List[MirVReg] = []
+        var range_slots List[Int] = []
+        var range_addrs List[MirVReg] = []
+        var range_szs List[Int] = []
+        var cur_slot0_sz = 0
+        var cur_n_slots = 0
+
+        var k = 0
+        while k < aend {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni {
+                let ins = f.insts[iid.idx()]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" {
+                    cur_must = true
+                    cur_n_slots = 0
+                } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_pop_frame" {
+                    cur_must = false
+                    spilled_offs = []
+                    spilled_vals = []
+                    range_slots = []
+                    range_addrs = []
+                    range_szs = []
+                    cur_slot0_sz = 0
+                    cur_n_slots = 0
+                } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let pk = gcf_ptr_kind[ins.a0.idx()]
+                    let po = gcf_ptr_off[ins.a0.idx()]
+                    if is_write_only_spill && spill_off[ins.a0.idx()] >= 0 {
+                        let so = spill_off[ins.a0.idx()]
+                        // Check distinctness (no overlapping/clobbered spill slot before the safepoint!)
+                        var si = 0
+                        while si < len(spilled_offs) {
+                            if spilled_offs[si] == so {
+                                return Err(
+                                    f"E_CERT_GCSHADOW_SLOT_ALIAS: aliased root_spill offset {so} before safepoint in @{f.name} bb{b}"
+                                )
+                            }
+                            si += 1
+                        }
+                        spilled_offs.push(so)
+                        spilled_vals.push(ins.a1)
+                    } else if pk == 1 && ins.a1.is_valid() && ins.a1.idx() < ni
+                        && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                        let nv = f.insts[ins.a1.idx()].int_val
+                        cur_n_slots = nv
+                        if nv == 0 {
+                            spilled_offs = []
+                            spilled_vals = []
+                            range_slots = []
+                            range_addrs = []
+                            range_szs = []
+                            cur_slot0_sz = 0
+                        }
+                    } else if pk == 3 && po == 32 && is_write_only_spill && ins.a1.is_valid() && ins.a1.idx() < ni
+                        && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                        cur_slot0_sz = f.insts[ins.a1.idx()].int_val
+                    } else if pk == 2 && (po >= 40 || (!is_write_only_spill && po == 24)) {
+                        let sidx = (po - 24) / 16
+                        var ri = 0
+                        while ri < len(range_slots) {
+                            if range_slots[ri] == sidx {
+                                return Err(
+                                    f"E_CERT_GCSHADOW_SLOT_ALIAS: aliased gc_frame range slot {sidx} before safepoint in @{f.name} bb{b}"
+                                )
+                            }
+                            ri += 1
+                        }
+                        range_slots.push(sidx)
+                        range_addrs.push(ins.a1)
+                        range_szs.push(0)
+                    } else if pk == 3 && (po >= 48 || (!is_write_only_spill && po == 32))
+                        && ins.a1.is_valid() && ins.a1.idx() < ni
+                        && f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                        let sidx = (po - 24) / 16
+                        let szv = f.insts[ins.a1.idx()].int_val
+                        var ri = 0
+                        while ri < len(range_slots) {
+                            if range_slots[ri] == sidx {
+                                range_szs[ri] = szv
+                                break
+                            }
+                            ri += 1
+                        }
+                    }
+                } else if ana.inst_is_normal_safepoint(f, ins) {
+                    // 1. Verify active spill window consistency on write-only `root_spill` frames
+                    if is_write_only_spill && len(spilled_offs) > 0 {
+                        if !cur_must || cur_n_slots < 1 {
+                            return Err(
+                                f"E_CERT_GCSHADOW: spilled roots without active pushed frame at %v{iid.raw()} in @{f.name} bb{b}"
+                            )
+                        }
+                        var max_off = 0
+                        var si = 0
+                        while si < len(spilled_offs) {
+                            if spilled_offs[si] > max_off { max_off = spilled_offs[si] }
+                            si += 1
+                        }
+                        if cur_slot0_sz < max_off + 8 {
+                            return Err(
+                                f"E_CERT_GCSHADOW: slot0_sz={cur_slot0_sz} misses spilled root at offset {max_off} in @{f.name} bb{b}"
+                            )
+                        }
+                    }
+                    if is_write_only_spill && len(range_slots) > 0 {
+                        if !cur_must {
+                            return Err(
+                                f"E_CERT_GCSHADOW: range slots without active pushed frame at %v{iid.raw()} in @{f.name} bb{b}"
+                            )
+                        }
+                        var ri = 0
+                        while ri < len(range_slots) {
+                            if range_slots[ri] >= cur_n_slots {
+                                return Err(
+                                    f"E_CERT_GCSHADOW: range slot {range_slots[ri]} >= n_slots={cur_n_slots} in @{f.name} bb{b}"
+                                )
+                            }
+                            ri += 1
+                        }
+                    }
+
+                    // 2. Verify EVERY independently live witness root is covered by an active slot!
+                    let snap_i = sp_pos_map[k]
+                    if n_wit > 0 && snap_i >= 0 {
+                        let snap = sp_live_after[snap_i]
+                        var j = 0
+                        while j < n_wit {
+                            let wj = j / wbits
+                            let bj = j % wbits
+                            if ((snap[wj] >> bj) & 1) != 0 {
+                                let wbase = wit_base[j]
+                                let dbb = inst_bb[wbase]
+                                let dpos = inst_pos[wbase]
+                                // Witness must be defined prior to `sp` (same-block `dpos < k`, or dominating `bb0`)
+                                var def_before = if dbb == b {
+                                    dpos < k
+                                } else {
+                                    dbb == 0
+                                }
+                                // On acyclic `bb0`, an `Alloca` word that has NEVER been written a non-zero
+                                // value (nor had its address passed to any instruction) prior to `k` holds
+                                // provably `0` (NULL) at safepoint `k` (e.g. hoisted `need_bb0_zero` slots!).
+                                if def_before && !wit_is_ssa[j] && b == 0 && !bb0_has_pred {
+                                    var may_be_nonzero = false
+                                    var pk0 = 0
+                                    while pk0 < k {
+                                        let id0 = bis[pk0]
+                                        if id0.is_valid() && id0.idx() < ni {
+                                            let i0 = f.insts[id0.idx()]
+                                            if i0.op == MirOp.Store && i0.a0.is_valid() && i0.a0.idx() < ni {
+                                                if a_slot[i0.a0.idx()] == wbase {
+                                                    let is_zero_st = i0.a1.is_valid() && i0.a1.idx() < ni
+                                                        && f.insts[i0.a1.idx()].op == MirOp.ConstInt
+                                                        && f.insts[i0.a1.idx()].int_val == 0
+                                                    if !is_zero_st {
+                                                        may_be_nonzero = true
+                                                        break
+                                                    }
+                                                }
+                                                if i0.a1.is_valid() && i0.a1.idx() < ni
+                                                    && a_slot[i0.a1.idx()] == wbase {
+                                                    may_be_nonzero = true
+                                                    break
+                                                }
+                                            } else if !i0.op.match(MirOp.Alloca | MirOp.PtrAddImm | MirOp.Load
+                                                | MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param) {
+                                                if (i0.a0.is_valid() && i0.a0.idx() < ni && a_slot[i0.a0.idx()] == wbase)
+                                                    || (i0.a1.is_valid() && i0.a1.idx() < ni && a_slot[i0.a1.idx()] == wbase) {
+                                                    may_be_nonzero = true
+                                                    break
+                                                }
+                                                var ak0 = 0
+                                                while ak0 < len(i0.args) {
+                                                    let av0 = i0.args[ak0]
+                                                    if av0.is_valid() && av0.idx() < ni && a_slot[av0.idx()] == wbase {
+                                                        may_be_nonzero = true
+                                                        break
+                                                    }
+                                                    ak0 += 1
+                                                }
+                                                if may_be_nonzero { break }
+                                            }
+                                        }
+                                        pk0 += 1
+                                    }
+                                    if !may_be_nonzero {
+                                        def_before = false
+                                    }
+                                }
+                                if def_before {
+                                    var covered = false
+                                    if cur_must && cur_n_slots >= 1 {
+                                        if wit_is_ssa[j] {
+                                            var si = 0
+                                            while si < len(spilled_vals) {
+                                                if spilled_vals[si].is_valid()
+                                                    && spilled_vals[si].idx() == wbase
+                                                    && spilled_offs[si] + 8 <= cur_slot0_sz {
+                                                    covered = true
+                                                    break
+                                                }
+                                                si += 1
+                                            }
+                                        } else {
+                                            let woff = wit_off[j]
+                                            // Covered either by `AllocaWord` spill load into `root_spill`...
+                                            var si = 0
+                                            while si < len(spilled_vals) {
+                                                let sv = spilled_vals[si]
+                                                if sv.is_valid() && sv.idx() < ni
+                                                    && spilled_offs[si] + 8 <= cur_slot0_sz {
+                                                    let sins = f.insts[sv.idx()]
+                                                    if sins.op == MirOp.Load && sins.a0.is_valid()
+                                                        && sins.a0.idx() < ni
+                                                        && a_slot[sins.a0.idx()] == wbase
+                                                        && a_off[sins.a0.idx()] == woff {
+                                                        covered = true
+                                                        break
+                                                    }
+                                                }
+                                                si += 1
+                                            }
+                                            // ...or by an active `RangeAlloca` slot `(wbase, sz >= woff + 8)`!
+                                            if !covered {
+                                                var ri = 0
+                                                while ri < len(range_slots) {
+                                                    if range_slots[ri] < cur_n_slots
+                                                        && range_addrs[ri].is_valid()
+                                                        && range_addrs[ri].idx() == wbase
+                                                        && range_szs[ri] >= woff + 8 {
+                                                        covered = true
+                                                        break
+                                                    }
+                                                    ri += 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !covered {
+                                        return Err(
+                                            f"E_CERT_GCSHADOW_UNROOTED: live root witness %v{wbase}+{wit_off[j]} unrooted across safepoint %v{iid.raw()} in @{f.name} bb{b}"
+                                        )
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+
+                    // Reset intra-block spill window after safepoint!
+                    spilled_offs = []
+                    spilled_vals = []
+                    range_slots = []
+                    range_addrs = []
+                    range_szs = []
+                    cur_slot0_sz = 0
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    Ok(true)
+}

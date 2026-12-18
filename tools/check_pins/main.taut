@@ -9,8 +9,11 @@
 //   taut run tools/check_pins/main.taut --backend kova -- --self-test  # run negative tamper control + audit
 //   GANTRY_PINS_UPDATE=1 taut run tools/check_pins/main.taut           # regenerate `verify/pins.txt`
 
+import std.collections
 import std.os.args
 import std.os.env
+import std.os.fs
+import std.os.io
 import taut_kit.verifykit as vk
 
 fn build_gantry_manifest() vk.PinManifest {
@@ -80,22 +83,476 @@ fn build_gantry_manifest() vk.PinManifest {
     m
 }
 
+// =========================================================================
+// Machine-Verified Transitive Runtime Safepoint Call-Graph Auditor
+//
+// Proves directly on compiled `build/gantry_rt.kir` that EVERY runtime export
+// classified as `RtSafepointKind.NoNormalSafepoint` or `RtSafepointKind.UnwindOnly`
+// in `mir/rt_symbols.taut` (including `gantry_rt_gc_alloc_nogc`, `gantry_rt_ret_buf`,
+// `gantry_rt_panic_rterr`, `gantry_rt_panic_type_assert`, and all `gantry_rt_atomic_*`)
+// NEVER transitively calls `gc_collect` / `gc_maybe_collect` or any `call_indirect`!
+// =========================================================================
+
+pure fn is_kir_ident_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 36
+}
+
+pure fn extract_func_body(src Text, sig Text) Text {
+    let n = src.len()
+    let m = sig.len()
+    var pos = -1
+    var i = 0
+    while i + m <= n {
+        if src[i..i + m] == sig {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    if pos < 0 {
+        return ""
+    }
+    var brace = pos
+    while brace < n && src.byte_at(brace).as(Int) != 123 {
+        brace += 1
+    }
+    if brace >= n {
+        return ""
+    }
+    var depth = 0
+    var cur = brace
+    while cur < n {
+        let ch = src.byte_at(cur).as(Int)
+        if ch == 123 {
+            depth += 1
+        } else if ch == 125 {
+            depth -= 1
+            if depth == 0 {
+                return src[brace + 1..cur]
+            }
+        }
+        cur += 1
+    }
+    ""
+}
+
+pure fn extract_rt_non_gc_symbols(rt_sym_src Text) Result[List[Text], Text] {
+    // 1. Parse `classify_rt_safepoint` to collect every `RtHelperClass.*` mapped to
+    //    `NoNormalSafepoint` or `UnwindOnly` (single source of truth; zero drift!).
+    let sp_body = extract_func_body(rt_sym_src, "fn classify_rt_safepoint(")
+    if sp_body.is_empty() {
+        return Err("E_RT_SAFEPOINT_AUDIT: missing `classify_rt_safepoint` in mir/rt_symbols.taut")
+    }
+    var no_gc_classes = collections.Set[Text].new()
+    // Also audit `PanicAlloc` (`gantry_rt_panic_fault`, `gantry_rt_panic_type_assert`) to guarantee gc_alloc_nogc-only!
+    no_gc_classes.insert("PanicAlloc")
+    var arm_classes List[Text] = []
+    let sp_lines = sp_body.split("\n")
+    for _, raw_ln in sp_lines {
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with("//") { continue }
+        // Find all `RtHelperClass.<Name>` tokens on this line before `=>`
+        var arrow = -1
+        var k = 0
+        while k + 1 < ln.len() {
+            if ln.byte_at(k).as(Int) == 61 && ln.byte_at(k + 1).as(Int) == 62 {
+                arrow = k
+                break
+            }
+            k += 1
+        }
+        let lhs = if arrow >= 0 { ln[0..arrow] } else { ln }
+        let rhs = if arrow >= 0 { ln[arrow + 2..ln.len()] } else { "" }
+        let pfx = "RtHelperClass."
+        var p = 0
+        while p + pfx.len() <= lhs.len() {
+            if lhs[p..p + pfx.len()] == pfx {
+                var e = p + pfx.len()
+                while e < lhs.len() && is_kir_ident_byte(lhs.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                if e > p + pfx.len() {
+                    arm_classes.push(lhs[p + pfx.len()..e])
+                }
+                p = e
+            } else {
+                p += 1
+            }
+        }
+        if arrow >= 0 {
+            if rhs.contains("NoNormalSafepoint") || rhs.contains("UnwindOnly") {
+                for _, cname in arm_classes {
+                    no_gc_classes.insert(cname)
+                }
+            }
+            arm_classes = []
+        }
+    }
+
+    // 2. Parse `classify_rt_helper` to extract every `"gantry_rt_..."` symbol whose class is in `no_gc_classes`.
+    let cls_body = extract_func_body(rt_sym_src, "fn classify_rt_helper(")
+    if cls_body.is_empty() {
+        return Err("E_RT_SAFEPOINT_AUDIT: missing `classify_rt_helper` in mir/rt_symbols.taut")
+    }
+    var out List[Text] = []
+    var seen = collections.Set[Text].new()
+    var pending_syms List[Text] = []
+    let cls_lines = cls_body.split("\n")
+    for _, raw_ln in cls_lines {
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with("//") { continue }
+        var arrow = -1
+        var k = 0
+        while k + 1 < ln.len() {
+            if ln.byte_at(k).as(Int) == 61 && ln.byte_at(k + 1).as(Int) == 62 {
+                arrow = k
+                break
+            }
+            k += 1
+        }
+        let lhs = if arrow >= 0 { ln[0..arrow] } else { ln }
+        // Extract quoted string literals from `lhs`
+        var q = 0
+        while q < lhs.len() {
+            if lhs.byte_at(q).as(Int) == 34 {
+                var e = q + 1
+                while e < lhs.len() && lhs.byte_at(e).as(Int) != 34 {
+                    e += 1
+                }
+                if e < lhs.len() {
+                    let s = lhs[q + 1..e]
+                    if s.starts_with("gantry_rt_") {
+                        pending_syms.push(s)
+                    }
+                    q = e + 1
+                } else {
+                    break
+                }
+            } else {
+                q += 1
+            }
+        }
+        // Check if this line carries `RtHelperClass.<Name>` on RHS (or standalone inside `{ ... }` arm)
+        let search_txt = if arrow >= 0 { ln[arrow + 2..ln.len()] } else { ln }
+        let pfx = "RtHelperClass."
+        var p = 0
+        while p + pfx.len() <= search_txt.len() {
+            if search_txt[p..p + pfx.len()] == pfx {
+                var e = p + pfx.len()
+                while e < search_txt.len() && is_kir_ident_byte(search_txt.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                let cls_name = search_txt[p + pfx.len()..e]
+                if no_gc_classes.contains(cls_name) {
+                    for _, sym in pending_syms {
+                        if !seen.contains(sym) {
+                            seen.insert(sym)
+                            out.push(sym)
+                        }
+                    }
+                }
+                pending_syms = []
+                break
+            }
+            p += 1
+        }
+    }
+    if len(out) < 20 {
+        return Err(f"E_RT_SAFEPOINT_AUDIT: extracted too few ({len(out)}) runtime symbols from mir/rt_symbols.taut")
+    }
+    Ok(out)
+}
+
+pure fn audit_rt_safepoint_kir(
+    kir_text Text,
+    target_syms List[Text],
+    must_exist List[Text]
+) Result[Int, Text] {
+    var fn_names List[Text] = []
+    var fn_id = collections.Map[Text, Int].new()
+    var raw_callees List[List[Text]] = []
+    var has_indirect List[Bool] = []
+    var is_forbidden List[Bool] = []
+
+    var cur_idx = -1
+    let lines = kir_text.split("\n")
+    for _, raw_ln in lines {
+        if raw_ln.starts_with("fn @") {
+            var e = 4
+            while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                e += 1
+            }
+            if e > 4 {
+                let nm = raw_ln[4..e]
+                cur_idx = len(fn_names)
+                fn_names.push(nm)
+                fn_id.set(nm, cur_idx)
+                raw_callees.push([])
+                has_indirect.push(false)
+                let forb = nm.contains("gc_collect") || nm.contains("gc_maybe_collect")
+                is_forbidden.push(forb)
+            }
+            continue
+        }
+        if raw_ln == "}" {
+            cur_idx = -1
+            continue
+        }
+        if cur_idx < 0 { continue }
+        let ln = raw_ln.trim()
+        if ln.contains("call_indirect") {
+            has_indirect[cur_idx] = true
+        }
+        // Scan direct call targets: `call... @callee(` or `tailcall... @callee(`
+        if ln.contains("call") && ln.contains("@") {
+            var i = 0
+            while i < ln.len() {
+                if ln.byte_at(i).as(Int) == 64 {
+                    var e = i + 1
+                    while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                        e += 1
+                    }
+                    if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                        let callee = ln[i + 1..e]
+                        var cs = raw_callees[cur_idx]
+                        cs.push(callee)
+                        raw_callees[cur_idx] = cs
+                    }
+                    i = e
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
+
+    let nf = len(fn_names)
+    if nf == 0 {
+        return Err("E_RT_SAFEPOINT_AUDIT: parsed 0 functions from runtime KIR")
+    }
+    // Build dense adjacency list indexed by `0..nf-1`
+    var adj List[List[Int]] = []
+    var fi = 0
+    while fi < nf {
+        var es List[Int] = []
+        let cs = raw_callees[fi]
+        for _, cname in cs {
+            match fn_id.get(cname) {
+                Some(cid) => { es.push(cid) }
+                None => {}
+            }
+        }
+        adj.push(es)
+        fi += 1
+    }
+
+    // Verify mandatory critical runtime symbols exist in the compiled KIR
+    for _, req in must_exist {
+        if !fn_id.has(req) {
+            return Err(f"E_RT_SAFEPOINT_AUDIT: required runtime export @{req} missing from KIR")
+        }
+    }
+
+    // Collect full audited symbol set: `target_syms` + all `gantry_rt_atomic_*` defined in KIR
+    var roots List[Int] = []
+    var root_seen = List.filled(nf, false)
+    for _, sym in target_syms {
+        match fn_id.get(sym) {
+            Some(id) => {
+                if !root_seen[id] {
+                    root_seen[id] = true
+                    roots.push(id)
+                }
+            }
+            None => {}
+        }
+    }
+    fi = 0
+    while fi < nf {
+        if fn_names[fi].starts_with("gantry_rt_atomic_") && !root_seen[fi] {
+            root_seen[fi] = true
+            roots.push(fi)
+        }
+        fi += 1
+    }
+
+    // BFS from every audited root: reject ANY transitive edge to GC collection OR `call_indirect`!
+    var visited = List.filled(nf, 0)
+    var parent = List.filled(nf, -1)
+    var stamp = 0
+    for _, r in roots {
+        stamp += 1
+        visited[r] = stamp
+        parent[r] = -1
+        var q List[Int] = [r]
+        var head = 0
+        while head < len(q) {
+            let u = q[head]
+            head += 1
+            if is_forbidden[u] || has_indirect[u] {
+                var chain = fn_names[u]
+                var cur = parent[u]
+                while cur >= 0 {
+                    chain = f"{fn_names[cur]} -> {chain}"
+                    cur = parent[cur]
+                }
+                let reason = if is_forbidden[u] { "reaches GC collection" } else { "reaches call_indirect" }
+                return Err(f"E_RT_SAFEPOINT_AUDIT: @{fn_names[r]} {reason}: {chain}")
+            }
+            let es = adj[u]
+            var ei = 0
+            while ei < len(es) {
+                let v = es[ei]
+                if visited[v] != stamp {
+                    visited[v] = stamp
+                    parent[v] = u
+                    q.push(v)
+                }
+                ei += 1
+            }
+        }
+    }
+    Ok(len(roots))
+}
+
+pure fn run_rt_safepoint_self_test() Result[Bool, Text] {
+    // Negative control 1: transitive call to `gc_maybe_collect` MUST fail closed!
+    let bad_gc_kir = "fn @gantry_rt_gc_alloc_nogc(i64) -> (i64) cc(c) {\nentry(i64 %p0):\n  %r = call.i64 @helper(%p0)\n  ret %r\n}\nfn @helper(i64) -> (i64) cc(c) {\nentry(i64 %p0):\n  call.void @taut_fn___m__RtStateHandle__gc_maybe_collect(%p0)\n  ret %p0\n}\nfn @taut_fn___m__RtStateHandle__gc_maybe_collect(i64) -> () cc(c) {\nentry(i64 %p0):\n  ret\n}\n"
+    match audit_rt_safepoint_kir(bad_gc_kir, ["gantry_rt_gc_alloc_nogc"], ["gantry_rt_gc_alloc_nogc"]) {
+        Ok(_) => { return Err("E_RT_SAFEPOINT_SELFTEST: failed to reject transitive gc_maybe_collect edge") }
+        Err(msg) => {
+            if !msg.contains("reaches GC collection") {
+                return Err(f"E_RT_SAFEPOINT_SELFTEST: unexpected error for GC edge: {msg}")
+            }
+        }
+    }
+    // Negative control 2: transitive `call_indirect` MUST fail closed!
+    let bad_ind_kir = "fn @gantry_rt_ret_buf(i64) -> (i64) cc(c) {\nentry(i64 %p0):\n  call.void @drive(%p0)\n  ret %p0\n}\nfn @drive(i64) -> () cc(c) {\nentry(i64 %p0):\n  call_indirect.void %p0()\n  ret\n}\n"
+    match audit_rt_safepoint_kir(bad_ind_kir, ["gantry_rt_ret_buf"], ["gantry_rt_ret_buf"]) {
+        Ok(_) => { return Err("E_RT_SAFEPOINT_SELFTEST: failed to reject transitive call_indirect") }
+        Err(msg) => {
+            if !msg.contains("reaches call_indirect") {
+                return Err(f"E_RT_SAFEPOINT_SELFTEST: unexpected error for indirect edge: {msg}")
+            }
+        }
+    }
+    // Positive control: clean non-GC helper MUST pass!
+    let ok_kir = "fn @gantry_rt_gc_alloc_nogc(i64) -> (i64) cc(c) {\nentry(i64 %p0):\n  ret %p0\n}\nfn @gantry_rt_ret_buf(i64) -> (i64) cc(c) {\nentry(i64 %p0):\n  ret %p0\n}\n"
+    match audit_rt_safepoint_kir(
+        ok_kir,
+        ["gantry_rt_gc_alloc_nogc", "gantry_rt_ret_buf"],
+        ["gantry_rt_gc_alloc_nogc", "gantry_rt_ret_buf"]
+    ) {
+        Ok(n) => {
+            if n != 2 {
+                return Err(f"E_RT_SAFEPOINT_SELFTEST: expected 2 audited roots, got {n}")
+            }
+        }
+        Err(msg) => { return Err(f"E_RT_SAFEPOINT_SELFTEST: clean KIR rejected: {msg}") }
+    }
+    Ok(true)
+}
+
+fn run_rt_safepoint_audit(kir_path Text, self_test Bool) Int {
+    if self_test {
+        match run_rt_safepoint_self_test() {
+            Ok(_) => {}
+            Err(msg) => {
+                io.eprintln(msg)
+                return 1
+            }
+        }
+    }
+    if !fs.exists(kir_path) {
+        return 0
+    }
+    let rt_sym_src = match fs.read("mir/rt_symbols.taut") {
+        Ok(s) => s
+        Err(e) => {
+            io.eprintln(f"E_RT_SAFEPOINT_AUDIT: cannot read mir/rt_symbols.taut: {e.message()}")
+            return 1
+        }
+    }
+    let target_syms = match extract_rt_non_gc_symbols(rt_sym_src) {
+        Ok(xs) => xs
+        Err(msg) => {
+            io.eprintln(msg)
+            return 1
+        }
+    }
+    let kir_text = match fs.read(kir_path) {
+        Ok(s) => s
+        Err(e) => {
+            io.eprintln(f"E_RT_SAFEPOINT_AUDIT: cannot read `{kir_path}`: {e.message()}")
+            return 1
+        }
+    }
+    let must_exist = [
+        "gantry_rt_gc_alloc_nogc",
+        "gantry_rt_ret_buf",
+        "gantry_rt_panic_rterr",
+        "gantry_rt_panic_raise",
+        "gantry_rt_panic_fault",
+        "gantry_rt_panic_type_assert",
+    ]
+    match audit_rt_safepoint_kir(kir_text, target_syms, must_exist) {
+        Ok(n) => {
+            let st_note = if self_test { ", negative-control PASS" } else { "" }
+            io.println(
+                f"RT SAFEPOINT CALL-GRAPH AUDIT PASS: {n} NoNormalSafepoint/UnwindOnly/PanicAlloc runtime export(s) verified transitively GC-free in `{kir_path}` (0 GC edges, 0 call_indirect{st_note})"
+            )
+            0
+        }
+        Err(msg) => {
+            io.eprintln(msg)
+            1
+        }
+    }
+}
+
 pub fn main() Int {
     let argv = args.program_args()
     var update_mode = env.Env.get("GANTRY_PINS_UPDATE").unwrap_or("") == "1"
         || env.Env.get("PLUMB_PINS_UPDATE").unwrap_or("") == "1"
     var self_test = false
-    for _, tok in argv {
+    var rt_kir_path = "build/gantry_rt.kir"
+    var require_rt_kir = false
+    var ai = 0
+    while ai < len(argv) {
+        let tok = argv[ai]
         if tok == "--update" {
             update_mode = true
         } else if tok == "--self-test" {
             self_test = true
+        } else if tok == "--rt-kir" && ai + 1 < len(argv) {
+            rt_kir_path = argv[ai + 1]
+            require_rt_kir = true
+            ai += 1
         }
+        ai += 1
+    }
+    if require_rt_kir && !self_test && !update_mode {
+        if !fs.exists(rt_kir_path) {
+            io.eprintln(f"E_RT_SAFEPOINT_AUDIT: `{rt_kir_path}` does not exist")
+            return 1
+        }
+        return run_rt_safepoint_audit(rt_kir_path, false)
     }
     let manifest = build_gantry_manifest()
-    manifest.run_cli(
+    let pin_rc = manifest.run_cli(
         "Gantry Marmot-Style Semantic Source Token-Hash Pins (generated by tools/check_pins/main.taut)",
         self_test,
         update_mode,
     )
+    if pin_rc != 0 {
+        return pin_rc
+    }
+    if !update_mode {
+        if require_rt_kir && !fs.exists(rt_kir_path) {
+            io.eprintln(f"E_RT_SAFEPOINT_AUDIT: `{rt_kir_path}` does not exist")
+            return 1
+        }
+        return run_rt_safepoint_audit(rt_kir_path, self_test)
+    }
+    0
 }

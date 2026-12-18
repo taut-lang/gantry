@@ -15,6 +15,84 @@ pub const MIR_GC_FRAME_MAX_SLOTS Int = 48
 pub const MIR_GC_FRAME_BYTES     Int = 800
 pub const KSM0_MAGIC_LE          Int = 0x004D534B // "KSM\0"
 pub const KSM0_VERSION           Int = 1
+/// Sentinel stored in `MirBuilder.gc_frame_slot` on `SetJmp`-free functions to defer
+/// `GcShadowFrame` materialization until post-inline `mir/gc_shadow.taut`.
+/// Satisfies `GC_FRAME_DEFERRED.is_none() == true`, so all existing thunk save/restore
+/// sites preserve it automatically with zero edits!
+pub const GC_FRAME_DEFERRED      MirVReg = MirVReg.from(-2)
+
+/// Computes the exact 62-bit pointer-word bitmask for Go type `tid` (bit `w` set iff
+/// 8-byte word at byte offset `w * 8` may hold a GC-managed heap pointer).
+/// Returns `0` if `tid` contains zero GC pointers, or `-1` (conservative all-words scan)
+/// whenever the type exceeds 496 bytes, nesting depth 8, or has any non-8B-aligned pointer.
+pub pure fn sem_type_ptr_mask(prog front.CheckedProgram, tid front.GoTypeId) Int {
+    sem_type_ptr_mask_depth(prog, tid, 0)
+}
+
+pure fn sem_type_ptr_mask_depth(prog front.CheckedProgram, tid front.GoTypeId, depth Int) Int {
+    if depth > 8 || tid.is_none() || tid.idx() >= len(prog.sem_types) {
+        return -1
+    }
+    let st = prog.sem_types[tid.idx()]
+    match st.kind {
+        layout.GoKind.Pointer
+            | layout.GoKind.UnsafePointer
+            | layout.GoKind.Map
+            | layout.GoKind.Chan
+            | layout.GoKind.Slice
+            | layout.GoKind.String => 1
+        layout.GoKind.Interface => 2
+        layout.GoKind.Func => if st.cc == layout.CallConv.Go { 2 } else { 0 }
+        layout.GoKind.Array => {
+            if !sem_type_has_gc_ptrs_depth(prog, st.elem_ty, depth + 1) || st.array_len <= 0 {
+                return 0
+            }
+            let esz = type_byte_size(prog, st.elem_ty)
+            let emask = sem_type_ptr_mask_depth(prog, st.elem_ty, depth + 1)
+            if esz <= 0 || (esz % 8) != 0 || emask <= 0 || st.array_len > 62
+                || st.array_len * esz > 496 {
+                return -1
+            }
+            let ewords = esz / 8
+            var mask = 0
+            var k = 0
+            while k < st.array_len {
+                let sh = k * ewords
+                if sh >= 62 { return -1 }
+                mask = mask | (emask << sh)
+                k += 1
+            }
+            if mask == 0 { -1 } else { mask }
+        }
+        layout.GoKind.Struct => {
+            if !sem_type_has_gc_ptrs_depth(prog, tid, depth) {
+                return 0
+            }
+            if len(st.fields) == 0 || len(st.fields) != len(st.type_layout.offsets) {
+                return -1
+            }
+            var mask = 0
+            var fi = 0
+            while fi < len(st.fields) {
+                let ft = st.fields[fi].type_id
+                if sem_type_has_gc_ptrs_depth(prog, ft, depth + 1) {
+                    let off = st.type_layout.offsets[fi].raw()
+                    let fsz = type_byte_size(prog, ft)
+                    let fmask = sem_type_ptr_mask_depth(prog, ft, depth + 1)
+                    if off < 0 || (off % 8) != 0 || fsz <= 0 || fmask <= 0 || off + fsz > 496 {
+                        return -1
+                    }
+                    let sh = off / 8
+                    if sh >= 62 { return -1 }
+                    mask = mask | (fmask << sh)
+                }
+                fi += 1
+            }
+            if mask == 0 { -1 } else { mask }
+        }
+        _ => 0
+    }
+}
 
 /// Returns true if values of Go type `tid` may contain GC-managed heap pointers.
 pub pure fn sem_type_has_gc_ptrs(prog front.CheckedProgram, tid front.GoTypeId) Bool {
@@ -441,6 +519,14 @@ impl MirBuilder {
     }
 
     pub pure fn setup_gc_frame_prologue(inout self) {
+        // On `SetJmp`-free functions (no `defer`/`recover`), defer `GcShadowFrame`
+        // materialization to post-inline `mir/gc_shadow.taut` so non-escaping pointer/slice/
+        // interface/struct locals stay 100% non-address-taken for Kova SROA + mem2reg and
+        // hot GC-free fast paths/loops pay zero shadow-frame overhead!
+        if !self.has_defers {
+            self.gc_frame_slot = GC_FRAME_DEFERRED
+            return
+        }
         self.gc_frame_slot = self.emit_alloca(MIR_GC_FRAME_BYTES, 16)
         let st_ptr = self.emit_rt_state_ptr()
         discard self.emit_rt_call("gantry_rt_gc_push_frame", [st_ptr, self.gc_frame_slot], 0)
@@ -453,6 +539,48 @@ impl MirBuilder {
         is_boxed Bool,
         scope_depth ScopeId
     ) {
+        if self.gc_frame_slot == GC_FRAME_DEFERRED {
+            if !is_boxed && !sem_type_has_gc_ptrs(self.prog, sem_ty) {
+                return
+            }
+            if slot_val.is_none() {
+                return
+            }
+            let rsz = if is_boxed { 8 } else { type_byte_size(self.prog, sem_ty) }
+            let pmask = if is_boxed { 1 } else { sem_type_ptr_mask(self.prog, sem_ty) }
+            if !is_boxed && pmask == 0 {
+                return
+            }
+            // Deduplicate identical `(slot_val, is_boxed)` registrations, keeping the broader size/mask.
+            var ri = 0
+            while ri < len(self.cur_fn.gc_roots) {
+                let prev = self.cur_fn.gc_roots[ri]
+                if prev.vreg == slot_val && prev.is_boxed == is_boxed {
+                    if rsz > prev.byte_size || pmask != prev.ptr_mask {
+                        let merged_mask = if prev.ptr_mask < 0 || pmask < 0 {
+                            -1
+                        } else {
+                            prev.ptr_mask | pmask
+                        }
+                        self.cur_fn.gc_roots[ri] = MirGcRoot {
+                            vreg = slot_val,
+                            byte_size = if rsz > prev.byte_size { rsz } else { prev.byte_size },
+                            ptr_mask = merged_mask,
+                            is_boxed,
+                        }
+                    }
+                    return
+                }
+                ri += 1
+            }
+            self.cur_fn.gc_roots.push(MirGcRoot {
+                    vreg = slot_val,
+                    byte_size = rsz,
+                    ptr_mask = pmask,
+                    is_boxed,
+            })
+            return
+        }
         if self.gc_frame_slot.is_none() {
             return
         }
@@ -527,6 +655,25 @@ impl MirBuilder {
     }
 
     pub pure fn record_ksm0_func_safepoint(inout self) {
+        if self.gc_frame_slot == GC_FRAME_DEFERRED {
+            let n_roots = len(self.cur_fn.gc_roots)
+            if n_roots <= 0 {
+                return
+            }
+            let cap_n = if n_roots > MIR_GC_FRAME_MAX_SLOTS { MIR_GC_FRAME_MAX_SLOTS } else { n_roots }
+            let frame_bytes = (((24 + cap_n * 16) + 15) / 16) * 16
+            var offs List[Int] = []
+            var i = 0
+            while i < cap_n {
+                let off = 24 + i * 16
+                if kernels.ksm0_slot_in_bounds(off, frame_bytes) {
+                    offs.push(off)
+                }
+                i += 1
+            }
+            self.ksm0_entries.push((frame_bytes, offs))
+            return
+        }
         if self.gc_frame_slot.is_none() || self.gc_frame_next_idx <= 0 {
             return
         }

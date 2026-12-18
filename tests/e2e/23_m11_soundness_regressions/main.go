@@ -1255,6 +1255,170 @@ func testWave1Soundness() {
 	fmt.Println("Wave1 OK")
 }
 
+type wave2ASummer interface {
+	AddVal(delta int) int
+}
+
+type wave2ABox struct {
+	id   int
+	nums []int
+	next *wave2ABox
+}
+
+func (b *wave2ABox) AddVal(delta int) int {
+	return b.id + b.nums[0] + delta
+}
+
+type wave2AValueStruct struct {
+	tag   int
+	ptr   *wave2ABox
+	slice []int
+	label string
+}
+
+//go:noinline
+func wave2AChurnAndGC(rounds int) int {
+	sink := 0
+	for r := 0; r < rounds; r++ {
+		tmp := make([]int, 64)
+		tmp[0] = r + 1
+		tmp[63] = r * 3
+		box := &wave2ABox{id: r, nums: tmp}
+		sink += box.nums[0] ^ box.nums[63]
+	}
+	runtime.GC()
+	runtime.GC()
+	return sink
+}
+
+//go:noinline
+func wave2ALoopWithColdGC(n int, trigger1 int, trigger2 int, earlyExit int) int {
+	// Non-escaping pointer, slice, nested slice, interface, and struct-with-pointers locals!
+	// Under Wave 2A, NONE of these are address-taken by GcShadowFrame; they are register-promoted
+	// by Kova SROA+mem2reg and spilled ONLY on the cold `runtime.GC()` branch!
+	head := &wave2ABox{
+		id:   100,
+		nums: []int{11, 22, 33, 44},
+		next: &wave2ABox{id: 200, nums: []int{55, 66}},
+	}
+	vals := make([]int, 8)
+	for j := 0; j < len(vals); j++ {
+		vals[j] = (j + 1) * 7
+	}
+	nested := [][]int{
+		{3, 5, 7},
+		{11, 13, 17},
+	}
+	var iface wave2ASummer = head
+	var anyVal any = head.next
+	st := wave2AValueStruct{
+		tag:   9,
+		ptr:   head,
+		slice: []int{101, 202, 303},
+		label: fmt.Sprintf("w2a-%d", n),
+	}
+
+	acc := 0
+	for i := 0; i < n; i++ {
+		if i == earlyExit {
+			// Fast-path early return before any cold GC safepoint runs!
+			return acc + vals[0] + head.id + len(st.label)
+		}
+		if i == trigger1 || i == trigger2 {
+			// Cold safepoint branch: heavy churn + explicit GC while all locals above are live!
+			_ = wave2AChurnAndGC(40)
+			if i == trigger1 {
+				// Also test mutable local reassignment across cold GC!
+				head = head.next
+				iface = head
+				vals = append(vals, i+900)
+			}
+		}
+		acc += vals[i&7] + nested[i&1][i%3] + head.nums[i&1] + st.slice[i%3] + st.ptr.id
+	}
+	// Verify every register-promoted / spilled object survived intact after the loop!
+	if head.id != 200 || head.nums[0] != 55 || head.nums[1] != 66 {
+		panic(fmt.Sprintf("Wave2A head corrupted: id=%d nums=%v", head.id, head.nums))
+	}
+	if iface.AddVal(5) != 260 {
+		panic(fmt.Sprintf("Wave2A iface corrupted: got=%d want 260", iface.AddVal(5)))
+	}
+	nb, ok := anyVal.(*wave2ABox)
+	if !ok || nb.id != 200 || nb.nums[1] != 66 {
+		panic("Wave2A anyVal corrupted after cold GC")
+	}
+	if st.tag != 9 || st.ptr.id != 100 || st.slice[2] != 303 || st.label != fmt.Sprintf("w2a-%d", n) {
+		panic(fmt.Sprintf("Wave2A struct-with-ptrs corrupted: %+v", st))
+	}
+	if nested[0][2] != 7 || nested[1][2] != 17 || vals[len(vals)-1] != trigger1+900 {
+		panic("Wave2A nested/mutated slices corrupted after cold GC")
+	}
+	return acc + len(vals)
+}
+
+//go:noinline
+func wave2AAcyclicScopedPushPop(x *wave2ABox, doGC bool) int {
+	// Acyclic cold-GC function -> exercises `ScopedPushPop` (zero bb0 push, zero fast-path pop!)
+	if doGC {
+		_ = wave2AChurnAndGC(25)
+	}
+	return x.id + x.nums[0] + x.nums[1]
+}
+
+//go:noinline
+func wave2ADeadRootReclamation() (int, uint64, uint64) {
+	// Keep one register-promoted slice live while a dead transient chain becomes unreachable
+	// BEFORE explicit `runtime.GC()` inside the SAME function (zero false retention!).
+	keep := []int{41, 42, 43}
+	var head *wave2ABox
+	for i := 0; i < 400; i++ {
+		head = &wave2ABox{id: i, nums: make([]int, 16), next: head}
+	}
+	var peak runtime.MemStats
+	runtime.ReadMemStats(&peak)
+	sumDead := head.id + head.next.id
+	// `head` is dead after this point; `keep` remains live!
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if keep[0] != 41 || keep[1] != 42 || keep[2] != 43 {
+		panic("Wave2A live slice corrupted during dead-root reclamation")
+	}
+	return sumDead + keep[0] + keep[1] + keep[2], peak.HeapObjects, after.HeapObjects
+}
+
+func testWave2AGcShrinkWrapTorture() {
+	// 1. Hot loop + cold GC branch (`LazyPush`) with register-promoted pointers/slices/nested/ifaces/structs
+	rCold := wave2ALoopWithColdGC(200, 17, 131, -1)
+	rCold2 := wave2ALoopWithColdGC(200, 17, 131, -1)
+	if rCold != rCold2 || rCold <= 0 {
+		panic(fmt.Sprintf("Wave2A loop cold-GC mismatch: %d vs %d", rCold, rCold2))
+	}
+	// 2. Fast-path early return before any cold GC runs (must not leak/corrupt shadow stack!)
+	rFast := wave2ALoopWithColdGC(200, 17, 131, 10)
+	if rFast <= 0 {
+		panic(fmt.Sprintf("Wave2A loop fast-path FAIL: %d", rFast))
+	}
+	// 3. Acyclic `ScopedPushPop` fast-path + cold-GC stress
+	box := &wave2ABox{id: 77, nums: []int{10, 20}}
+	for i := 0; i < 2000; i++ {
+		got := wave2AAcyclicScopedPushPop(box, (i&255) == 127)
+		if got != 107 {
+			panic(fmt.Sprintf("Wave2A ScopedPushPop FAIL at %d: got=%d want 107", i, got))
+		}
+	}
+	// 4. Exact dead-root reclamation (zero false retention after active safepoint!)
+	tot, peakObjs, afterObjs := wave2ADeadRootReclamation()
+	if tot != (399+398+41+42+43) {
+		panic(fmt.Sprintf("Wave2A dead-root sum FAIL: got=%d", tot))
+	}
+	if afterObjs+200 >= peakObjs {
+		panic(fmt.Sprintf("Wave2A dead-root false retention: peak=%d after=%d", peakObjs, afterObjs))
+	}
+	fmt.Println("Wave2A OK")
+}
+
 func main() {
 	testP01InteriorPtrs()
 	testP02SliceEscape()
@@ -1264,5 +1428,6 @@ func main() {
 	testP1Regressions()
 	testR3Regressions()
 	testWave1Soundness()
+	testWave2AGcShrinkWrapTorture()
 	fmt.Println("ALL M11 SOUNDNESS REGRESSIONS PASSED")
 }
