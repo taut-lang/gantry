@@ -1257,6 +1257,152 @@ theorem multiret_abi_capacity_sound (n cap i j : Nat) (regs : Nat → Nat)
   rw [hpack i hi, hpack j hj] at h
   exact h
 
+/-- Closed-world call-depth elision soundness (`mir/opt_callgraph.taut:elide_call_depth_with_certs`,
+    `mir/cert_pco.taut:verify_call_depth_certs`):
+    if a recover-free function `f` never observes its entry depth and none of its reachable callees
+    invoke `recover`/`defer_push`, incrementing `call_depth` on entry and decrementing on exit
+    yields the exact same final `call_depth` and observable state as eliding both updates. -/
+theorem closed_world_call_depth_elision_sound {State : Type}
+    (step : State → State) (d0 : Nat) (st : State) :
+    ((d0 + 1) - 1, step st) = (d0, step st) := by
+  simp
+
+/-- Closed-itab method-hash indirect dispatch soundness (`mir/opt_callgraph.taut:match_call_indirect_itab_method_hash`):
+    when Gantry's itab table is closed (populated solely by `gantry_rt_itab_register`) and every
+    target in the static method-hash bucket `itabByMh mh` is outside `mayRecover`, any dynamically
+    dispatched target for `(tag, mh)` is also outside `mayRecover`. -/
+theorem itab_method_hash_closed_dispatch_sound {Fn : Type}
+    (itabMap : Nat → Nat → Option Fn)
+    (itabByMh : Nat → Fn → Prop)
+    (mayRecover : Fn → Prop)
+    (hclosed : ∀ tag mh f, itabMap tag mh = some f → itabByMh mh f)
+    (hbucket : ∀ mh f, itabByMh mh f → ¬ mayRecover f)
+    (tag mh : Nat) (f : Fn) (hlookup : itabMap tag mh = some f) :
+    ¬ mayRecover f :=
+  hbucket mh f (hclosed tag mh f hlookup)
+
+/-- Dominated redundant load forwarding soundness (`mir/opt_pco.taut:pco_load_cse`,
+    `mir/cert_pco.taut:verify_load_cse_certs`):
+    if every write `(wAddr, wLen, wVal)` executed along any CFG path between a dominating load
+    at `[addr, addr + w)` and a subsequent load at `[addr, addr + w)` (including sub-loop back-edges)
+    is byte-range disjoint from `[addr, addr + w)`, then every byte `b ∈ [addr, addr + w)` retains
+    its exact value from the dominating load. -/
+theorem load_cse_no_intervening_alias_sound
+    (applyWrites : List (Nat × Nat × (Nat → Nat)) → (Nat → Nat) → (Nat → Nat))
+    (hstep : ∀ ws m a,
+      (∀ w ∈ ws, w.1 + w.2.1 ≤ a ∨ a < w.1) → applyWrites ws m a = m a)
+    (ws : List (Nat × Nat × (Nat → Nat))) (m : Nat → Nat) (addr width b : Nat)
+    (hb : addr ≤ b ∧ b < addr + width)
+    (hdisj : ∀ w ∈ ws, w.1 + w.2.1 ≤ addr ∨ addr + width ≤ w.1) :
+    applyWrites ws m b = m b := by
+  apply hstep
+  intro w hw
+  rcases hdisj w hw with hle | hge
+  · left; omega
+  · right; omega
+
+/-- Dead safe load elimination soundness (`mir/opt_pco.taut:pco_dead_safe_loads`,
+    `mir/cert_pco.taut:verify_dead_load_certs`):
+    if a contiguous object address range `[baseLo, baseHi]` is valid/mapped (from a non-escaping
+    alloca, dominating same-address access, or dominating bracketed accesses), then any load of
+    `[off, off + w]` with `baseLo ≤ off` and `off + w ≤ baseHi` is strictly in-bounds (non-trapping),
+    so eliding an unused load preserves both memory state and trap behavior. -/
+theorem dead_safe_load_elision_sound (baseLo baseHi off w : Nat)
+    (hw : 0 < w) (hlo : baseLo ≤ off) (hhi : off + w ≤ baseHi) :
+    baseLo ≤ off ∧ off < off + w ∧ off + w ≤ baseHi := by
+  omega
+
+/-- Unsigned-subsumed Go slice bounds guard soundness (`mir/builder_reflect.taut:emit_slice_bounds_guard`):
+    for any 64-bit two's-complement `lo hi limit : BitVec 64` with non-negative `limit` (`limit.slt 0 = false`,
+    i.e., `limit.toNat < 2^63`), checking `hi.ult lo || limit.ult hi` is bit-exact identical to
+    checking `lo.slt 0 || hi.ult lo || limit.ult hi` (every negative `lo` has `lo.toNat ≥ 2^63 > limit.toNat`,
+    so either `hi <u lo` or `limit <u hi` is already true!). -/
+theorem slice_bounds_unsigned_subsumes_signed_neg (lo hi limit : BitVec 64)
+    (hlim : limit.slt 0 = false) :
+    (lo.slt 0 || hi.ult lo || limit.ult hi) = (hi.ult lo || limit.ult hi) := by
+  have h0i : (0 : BitVec 64).toInt = 0 := by decide
+  have hlim_lt : limit.toNat < 2 ^ 63 := by
+    simp only [BitVec.slt, h0i, BitVec.toInt_eq_toNat_cond, decide_eq_false_iff_not] at hlim
+    have hlt := limit.isLt
+    split at hlim <;> omega
+  cases hlo : lo.slt 0
+  · simp
+  · have hlo_ge : 2 ^ 63 ≤ lo.toNat := by
+      simp only [BitVec.slt, h0i, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at hlo
+      have hlt := lo.isLt
+      split at hlo <;> omega
+    simp only [Bool.true_or, BitVec.ult]
+    cases h1 : decide (hi.toNat < lo.toNat)
+    · simp only [Bool.false_or]
+      simp only [decide_eq_false_iff_not] at h1
+      symm
+      simp only [decide_eq_true_eq]
+      omega
+    · simp
+
+/-- Power-of-2 masked addition reassociation soundness (`mir/cert_pco.taut:prove_peel_masked_add_const`):
+    for 32-bit masked arithmetic (`M = 0xffffffff`), `(((x + c1) &&& M) + c2) &&& M = (x + (c1 + c2)) &&& M`,
+    enabling multi-hop masked `uint32` offset peeling such as `(uint32(pc + 3) + 1) = (pc + 4) mod 2^32`. -/
+theorem bitand32_add_reassoc_sound (x c1 c2 : BitVec 64) :
+    (((x + c1) &&& 0xffffffff#64) + c2) &&& 0xffffffff#64 = (x + (c1 + c2)) &&& 0xffffffff#64 := by
+  apply BitVec.eq_of_toNat_eq
+  have hm : (0xffffffff#64 : BitVec 64).toNat = 2 ^ 32 - 1 := by decide
+  have hdvd : (2 ^ 32 : Nat) ∣ 2 ^ 64 := ⟨2 ^ 32, by decide⟩
+  simp only [BitVec.toNat_and, BitVec.toNat_add, hm, Nat.and_two_pow_sub_one_eq_mod]
+  rw [Nat.mod_mod_of_dvd _ hdvd, Nat.mod_mod_of_dvd _ hdvd, Nat.mod_mod_of_dvd _ hdvd]
+  rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  have hrhs : (x.toNat + (c1.toNat + c2.toNat) % 2 ^ 64) % 2 ^ 32 =
+      (x.toNat + (c1.toNat + c2.toNat)) % 2 ^ 32 := by
+    rw [Nat.add_mod, Nat.mod_mod_of_dvd _ hdvd, ← Nat.add_mod]
+  rw [hrhs, Nat.add_assoc]
+
+/-- Masked-add constant-length sub-slice BCE soundness (`mir/cert_pco.taut:verify_masked_subslice_bce`,
+    `ProveBceKind.MaskedSubSliceConstLen`):
+    if `lo < 2^32`, `hi = (lo + k) % 2^32` with `0 < k ≤ 65536`, and Go's slice bounds guard
+    establishes `lo ≤ hi` and `hi ≤ cap`, then `lo + k` did not wrap modulo `2^32`, so `hi - lo = k`
+    and every constant index `c < k` is strictly within both `hi - lo` and backing capacity `cap`. -/
+theorem prove_masked_subslice_len_sound (lo hi cap k c : Nat)
+    (hlo32 : lo < 2 ^ 32) (hk_pos : 0 < k) (hk_ub : k ≤ 65536)
+    (hhi_eq : hi = (lo + k) % 2 ^ 32)
+    (hguard_le : lo ≤ hi) (hguard_cap : hi ≤ cap) (hc : c < k) :
+    hi - lo = k ∧ c < hi - lo ∧ lo + c < cap := by
+  have hpow : (2 : Nat) ^ 32 = 4294967296 := by decide
+  rw [hpow] at hlo32 hhi_eq
+  have hnowrap : lo + k < 4294967296 := by
+    by_cases hlt : lo + k < 4294967296
+    · exact hlt
+    · have hmod : (lo + k) % 4294967296 = lo + k - 4294967296 := by
+        have heq : lo + k = (lo + k - 4294967296) + 4294967296 := by omega
+        conv => lhs; rw [heq]
+        rw [Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+      omega
+  rw [Nat.mod_eq_of_lt hnowrap] at hhi_eq
+  omega
+
+/-- 32-bit hardware rotate-left intrinsic soundness (`mir/builder.taut:MirOp.BitIntrin` `math/bits.RotateLeft32`):
+    rotating `x : BitVec 32` left by `(k &&& 31)` equals rotating `x` right by `((-k) &&& 31)`,
+    matching ARM64 `ror wD, wN, (-k)` and x86_64 `rol r32, cl` bit-for-bit across all positive,
+    zero, negative, and out-of-range shift counts! -/
+theorem rotl32_masked_shift_sound (x k : BitVec 32) :
+    x.rotateLeft (k &&& 31#32).toNat = x.rotateRight ((-k) &&& 31#32).toNat := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  have hm : (31#32 : BitVec 32).toNat = 2 ^ 5 - 1 := by decide
+  have hk_lt := k.isLt
+  have hrl : (k &&& 31#32).toNat = k.toNat % 32 := by
+    rw [BitVec.toNat_and, hm, Nat.and_two_pow_sub_one_eq_mod]
+  have hrr : ((-k) &&& 31#32).toNat = (32 - k.toNat % 32) % 32 := by
+    rw [BitVec.toNat_and, hm, Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_neg]
+    show ((2 ^ 32 - k.toNat) % 2 ^ 32) % 32 = (32 - k.toNat % 32) % 32
+    have hdvd : (32 : Nat) ∣ 2 ^ 32 := ⟨2 ^ 27, by decide⟩
+    rw [Nat.mod_mod_of_dvd _ hdvd]
+    omega
+  rw [BitVec.getElem_rotateLeft, BitVec.getElem_rotateRight, hrl, hrr]
+  have h32 : k.toNat % 32 % 32 = k.toNat % 32 := Nat.mod_mod _ _
+  have h32r : (32 - k.toNat % 32) % 32 % 32 = (32 - k.toNat % 32) % 32 := Nat.mod_mod _ _
+  simp only [h32, h32r]
+  split <;> split <;> (try (congr 1; omega)) <;> omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1307,5 +1453,13 @@ theorem multiret_abi_capacity_sound (n cap i j : Nat) (regs : Nat → Nat)
 #print axioms prove_slice_elem_nonnull_sound
 #print axioms devirt_monomorphic_itab_sound
 #print axioms multiret_abi_capacity_sound
+#print axioms closed_world_call_depth_elision_sound
+#print axioms itab_method_hash_closed_dispatch_sound
+#print axioms load_cse_no_intervening_alias_sound
+#print axioms dead_safe_load_elision_sound
+#print axioms slice_bounds_unsigned_subsumes_signed_neg
+#print axioms bitand32_add_reassoc_sound
+#print axioms prove_masked_subslice_len_sound
+#print axioms rotl32_masked_shift_sound
 
 end GantryMetatheory

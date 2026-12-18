@@ -1,0 +1,408 @@
+// backend/kova/pkg_cache.taut — Content-Addressed SHA-256 Per-Unit `.o` Cache & Parallel `-j` Pool
+//
+// Provides fail-closed incremental compilation for multi-package Go builds:
+//   - SHA-256 cache key over:
+//       (GANTRY_OBJ_CACHE_ABI, target triple, opt flag, Kova ABI + binary fingerprint, unit `.kbc` bytes)
+//     guaranteeing zero cross-target, cross-opt, or stale-toolchain collisions.
+//   - Same-directory atomic temp-write + `fs.rename` so concurrent builds never observe partial `.o` files.
+//   - LPT-scheduled dynamic work-stealing parallel compilation (`-j N`, default `min(ncpu, 4)` or `GANTRY_JOBS`)
+//     via lock-free `libkova.compile_kbc_mem_reentrant` (or parallel `kova compile` subprocess fallback).
+//   - Opt-out via `--no-cache` or `GANTRY_NO_CACHE=1`; custom root via `GANTRY_CACHE_DIR`.
+
+import std.crypto
+import std.ffi
+import std.os.env
+import std.os.fs
+import std.os.process
+import std.sync
+import std.time
+import taut_kit.kova_sdk as ksdk
+
+@target(os = "macos")
+extern "C" fn CC_SHA256(data Ptr[UInt8], len UInt32, md MutPtr[UInt8]) Ptr[UInt8]
+
+@target(os = "macos")
+pub fn fast_sha256_bytes(msg Bytes) Bytes {
+    let n = msg.len()
+    if n < 0 || n > 2147483647 {
+        return crypto.crypto_sha256_bytes(msg)
+    }
+    var out = Bytes.zeroed(32)
+    let dp_addr = ffi.with_bytes_slice(msg, |dp, _| dp.as(Int))
+    let op_addr = ffi.with_bytes_slice(out, |op, _| op.as(Int))
+    unsafe {
+        discard CC_SHA256(dp_addr.as(Ptr[UInt8]), n.as!(UInt32), op_addr.as(MutPtr[UInt8]))
+    }
+    // Keep `msg` pinned until after `CC_SHA256` completes.
+    if msg.len() < 0 {
+        return Bytes.zeroed(32)
+    }
+    out
+}
+
+@target(os = "linux")
+pub fn fast_sha256_bytes(msg Bytes) Bytes {
+    crypto.crypto_sha256_bytes(msg)
+}
+
+@target(os = "windows")
+pub fn fast_sha256_bytes(msg Bytes) Bytes {
+    crypto.crypto_sha256_bytes(msg)
+}
+
+pub const GANTRY_OBJ_CACHE_ABI Text = "gantry-obj-v1"
+
+/// Content-addressed object cache configuration.
+pub record ObjCache {
+    pub enabled     Bool
+    pub root_dir    Text
+    pub fingerprint Text
+}
+
+/// Result of compiling and/or retrieving a batch of `.kbc` compilation units.
+pub record UnitCompileSummary {
+    pub total_units    Int
+    pub cache_hits     Int
+    pub compiled_units Int
+    pub jobs_used      Int
+    pub obj_paths      List[Text]
+    pub temp_paths     List[Text]
+}
+
+record UnitWorkItem {
+    unit_idx Int
+    kbc      Bytes
+    obj_path Text
+}
+
+pure fn parse_positive_int(s Text) Int {
+    let t = s.trim()
+    if t.is_empty() { return 0 }
+    var acc = 0
+    var i = 0
+    while i < t.len() {
+        let b = t.byte_at(i).as(Int)
+        if b < 48 || b > 57 { return 0 }
+        acc = acc * 10 + (b - 48)
+        if acc > 64 { return 64 }
+        i += 1
+    }
+    acc
+}
+
+/// Resolves safe parallel worker count (`-j N` > `GANTRY_JOBS` > `min(hw_concurrency(), 4)`).
+pub fn resolve_parallel_jobs(cli_jobs Int) Int {
+    var raw = cli_jobs
+    if raw <= 0 {
+        let ev = env.Env.get("GANTRY_JOBS").unwrap_or("")
+        raw = parse_positive_int(ev)
+    }
+    if raw <= 0 {
+        let hc = sync.hw_concurrency()
+        raw = if hc <= 1 { 1 } else if hc > 4 { 4 } else { hc }
+    }
+    if raw < 1 { 1 } else if raw > 32 { 32 } else { raw }
+}
+
+pure fn push_len_prefixed_text(inout buf Bytes, s Text) {
+    let raw = s.to_bytes()
+    buf.push_u32_le(raw.len())
+    buf.append(raw)
+}
+
+impl ObjCache {
+    pub pure fn new(enabled Bool, root_dir Text, fingerprint Text) ObjCache {
+        ObjCache { enabled, root_dir, fingerprint }
+    }
+
+    pub fn discover(no_cache_flag Bool, fingerprint Text) ObjCache {
+        let disabled = no_cache_flag
+            || env.Env.get("GANTRY_NO_CACHE").unwrap_or("") == "1"
+            || env.Env.get("PLUMB_NO_CACHE").unwrap_or("") == "1"
+        if disabled {
+            return ObjCache { enabled = false, root_dir = "", fingerprint }
+        }
+        let custom = env.Env.get("GANTRY_CACHE_DIR").unwrap_or("")
+        let root = if !custom.is_empty() {
+            custom
+        } else {
+            f"{host_home_dir()}/.cache/gantry/obj_v1"
+        }
+        ObjCache { enabled = true, root_dir = root, fingerprint }
+    }
+
+    /// Computes a fail-closed canonical SHA-256 hex digest covering ABI tag, target, opt flag,
+    /// toolchain fingerprint, and exact canonical `.kbc` bytes.
+    pub fn compute_key(self, kbc Bytes, target_triple Text, opt_flag Text) Text {
+        var pre = Bytes.with_capacity(kbc.len() + 128)
+        push_len_prefixed_text(pre, GANTRY_OBJ_CACHE_ABI)
+        push_len_prefixed_text(pre, target_triple)
+        push_len_prefixed_text(pre, opt_flag)
+        push_len_prefixed_text(pre, self.fingerprint)
+        pre.push_u32_le(kbc.len())
+        pre.append(kbc)
+        crypto.crypto_bytes_to_hex(fast_sha256_bytes(pre))
+    }
+
+    pub pure fn shard_dir_for(self, key_hex Text) Text {
+        let sub = if key_hex.len() >= 2 { key_hex[..2] } else { "00" }
+        f"{self.root_dir}/{sub}"
+    }
+
+    pub pure fn obj_path_for(self, key_hex Text, obj_ext Text) Text {
+        f"{self.shard_dir_for(key_hex)}/{key_hex}.{obj_ext}"
+    }
+
+    pub fn write_atomic(self, final_path Text, shard_dir Text, data Bytes, worker_id Int) Result[Bool, Text] {
+        if !shard_dir.is_empty() {
+            discard fs.mkdir_all(shard_dir)
+        }
+        let tmp = f"{final_path}.{time.monotonic_ns()}_{worker_id}.tmp"
+        match fs.write_bytes(tmp, data) {
+            Ok(_) => {}
+            Err(e) => {
+                discard fs.remove_file(tmp)
+                return Err(f"cache write `{tmp}` failed: {e.message()}")
+            }
+        }
+        if fs.rename(tmp, final_path) {
+            return Ok(true)
+        }
+        discard fs.remove_file(tmp)
+        if fs.is_file(final_path) && fs.stat(final_path).size > 0 {
+            return Ok(true)
+        }
+        Err(f"atomic cache rename failed for `{final_path}`")
+    }
+}
+
+fn dir_of_path(p Text) Text {
+    var i = p.len() - 1
+    while i >= 0 {
+        let b = p.byte_at(i)
+        if b == 47 || b == 92 {
+            return if i == 0 { "/" } else { p[..i] }
+        }
+        i -= 1
+    }
+    ""
+}
+
+fn compile_kbc_unit_to_path(
+    drv KovaDriver,
+    kbc Bytes,
+    obj_path Text,
+    target_triple Text,
+    opt_flag Text,
+    worker_id Int,
+    cache ObjCache
+) Result[Bool, Text] {
+    let shard_dir = dir_of_path(obj_path)
+    match drv.libkova {
+        Some(lk) if lk.supports_kbc_mem_reentrant() => {
+            let ol = opt_level_from_flag(opt_flag)
+            let obj_bytes = match lk.compile_kbc_mem_reentrant(kbc, target_triple, ol) {
+                Ok(b) => b
+                Err(e) => { return Err(e.message) }
+            }
+            cache.write_atomic(obj_path, shard_dir, obj_bytes, worker_id)
+        }
+        _ => {
+            if !shard_dir.is_empty() {
+                discard fs.mkdir_all(shard_dir)
+            }
+            let stamp = time.monotonic_ns()
+            let tmp_kbc = f"{obj_path}.{stamp}_{worker_id}.kbc"
+            let tmp_obj = f"{obj_path}.{stamp}_{worker_id}.tmp"
+            match fs.write_bytes(tmp_kbc, kbc) {
+                Ok(_) => {}
+                Err(e) => { return Err(f"write `{tmp_kbc}` failed: {e.message()}") }
+            }
+            var args List[Text] = ["compile", tmp_kbc, target_triple, tmp_obj]
+            if !opt_flag.is_empty() {
+                args.push(opt_flag)
+            }
+            let res = process.Process.spawn_capture(drv.kova_bin, args)
+            discard fs.remove_file(tmp_kbc)
+            if !res.is_ok() {
+                discard fs.remove_file(tmp_obj)
+                return Err(f"kova compile failed:\n{res.stderr}\n{res.stdout}")
+            }
+            if fs.rename(tmp_obj, obj_path) {
+                return Ok(true)
+            }
+            discard fs.remove_file(tmp_obj)
+            if fs.is_file(obj_path) && fs.stat(obj_path).size > 0 {
+                return Ok(true)
+            }
+            Err(f"atomic rename failed for `{obj_path}`")
+        }
+    }
+}
+
+/// Sorts work items by descending KBC byte size (LPT scheduling) so heavy units start immediately.
+pure fn sort_work_lpt(inout items List[UnitWorkItem]) {
+    let n = len(items)
+    var i = 1
+    while i < n {
+        let cur = items[i]
+        let cur_sz = cur.kbc.len()
+        var j = i - 1
+        while j >= 0 && items[j].kbc.len() < cur_sz {
+            items[j + 1] = items[j]
+            j -= 1
+        }
+        items[j + 1] = cur
+        i += 1
+    }
+}
+
+/// Compiles all cache-missing `.kbc` units (in parallel up to `opts.jobs` workers) and returns
+/// the ordered list of `.o`/`.obj` paths ready for linking.
+fn compile_units_cached_impl(
+    drv KovaDriver,
+    units List[KbcUnit],
+    out_path Text,
+    opts BuildOptions
+) Result[UnitCompileSummary, Text] {
+    let n_units = len(units)
+    let obj_ext = if opts.target.is_windows { "obj" } else { "o" }
+    let fp = drv.toolchain_fingerprint()
+    let cache = ObjCache.discover(opts.no_cache, fp)
+    let target_triple = opts.target.kova_target
+
+    var obj_paths List[Text] = []
+    var temp_paths List[Text] = []
+    var misses List[UnitWorkItem] = []
+    var hits = 0
+
+    var i = 0
+    while i < n_units {
+        let u = units[i]
+        if cache.enabled {
+            let key = cache.compute_key(u.kbc, target_triple, opts.opt_flag)
+            let opath = cache.obj_path_for(key, obj_ext)
+            obj_paths.push(opath)
+            if fs.is_file(opath) && fs.stat(opath).size > 0 {
+                hits += 1
+            } else {
+                misses.push(UnitWorkItem { unit_idx = i, kbc = u.kbc, obj_path = opath })
+            }
+        } else {
+            let opath = f"{out_path}.gantry_u{i}.{obj_ext}"
+            obj_paths.push(opath)
+            temp_paths.push(opath)
+            misses.push(UnitWorkItem { unit_idx = i, kbc = u.kbc, obj_path = opath })
+        }
+        i += 1
+    }
+
+    let n_miss = len(misses)
+    if n_miss == 0 {
+        return Ok(UnitCompileSummary {
+                total_units = n_units,
+                cache_hits = hits,
+                compiled_units = 0,
+                jobs_used = 1,
+                obj_paths,
+                temp_paths,
+        })
+    }
+
+    sort_work_lpt(misses)
+    let req_jobs = resolve_parallel_jobs(opts.jobs)
+    let eff_jobs = if req_jobs > n_miss { n_miss } else { req_jobs }
+
+    if eff_jobs <= 1 {
+        var mi = 0
+        while mi < n_miss {
+            let item = misses[mi]
+            discard compile_kbc_unit_to_path(
+                drv,
+                item.kbc,
+                item.obj_path,
+                target_triple,
+                opts.opt_flag,
+                0,
+                cache
+            )?
+            mi += 1
+        }
+    } else {
+        let frozen_work = sync.Frozen.new(misses)
+        let next_idx = AtomicInt.new(0)
+        let err_slot = AtomicInt.new(-1)
+        var threads List[sync.Thread] = []
+        var w = 0
+        while w < eff_jobs {
+            let wid = w
+            let drv_c = drv
+            let cache_c = cache
+            let tgt_c = target_triple
+            let opt_c = opts.opt_flag
+            let th = sync.thread_start(|| {
+                    let work = frozen_work.get()
+                    let total = len(work)
+                    while true {
+                        if err_slot.load(sync.ORDER_ACQUIRE) >= 0 {
+                            return 1
+                        }
+                        let slot = next_idx.fetch_add(1, sync.ORDER_SEQ_CST)
+                        if slot >= total {
+                            return 0
+                        }
+                        let item = work[slot]
+                        match compile_kbc_unit_to_path(drv_c, item.kbc, item.obj_path, tgt_c, opt_c, wid, cache_c) {
+                            Ok(_) => {}
+                            Err(_) => {
+                                discard err_slot.cas(-1, slot, sync.ORDER_SEQ_CST)
+                                return 1
+                            }
+                        }
+                    }
+                    0
+            })
+            threads.push(th)
+            w += 1
+        }
+        var j = 0
+        while j < len(threads) {
+            discard threads[j].join()
+            j += 1
+        }
+        let bad = err_slot.load(sync.ORDER_SEQ_CST)
+        if bad >= 0 && bad < n_miss {
+            let item = misses[bad]
+            discard compile_kbc_unit_to_path(
+                drv,
+                item.kbc,
+                item.obj_path,
+                target_triple,
+                opts.opt_flag,
+                0,
+                cache
+            )?
+            return Err(f"parallel unit compilation failed on unit #{item.unit_idx}")
+        }
+    }
+
+    Ok(UnitCompileSummary {
+            total_units = n_units,
+            cache_hits = hits,
+            compiled_units = n_miss,
+            jobs_used = eff_jobs,
+            obj_paths,
+            temp_paths,
+    })
+}
+
+impl KovaDriver {
+    pub fn compile_units_cached(
+        self,
+        units List[KbcUnit],
+        out_path Text,
+        opts BuildOptions
+    ) Result[UnitCompileSummary, Text] {
+        compile_units_cached_impl(self, units, out_path, opts)
+    }
+}

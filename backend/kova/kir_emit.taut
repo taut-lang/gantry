@@ -382,7 +382,7 @@ pure fn emit_kir_func(tb text.TextBuilder, m mir.MirModule, f mir.MirFunc) {
     // Identify non-address-taken 8-byte scalar `Alloca` slots that can be emitted directly
     // as `ptr<as0>` with ZERO `bitcast.i64`/`bitcast.ptr<as0>` roundtrips so Kova's `mem2reg`
     // promotes every Go scalar local & loop induction variable straight into SSA registers!
-    let direct_ptr_slots = find_direct_ptr_allocas(f)
+    let direct_ptr_slots = find_direct_ptr_vregs(f)
 
     // Pre-scan all `MirOp.Alloca` across the function so every stack slot is hoisted to `bb0`
     // (guarantees strict SSA dominance across OpenDefer epilogues, loops, and branches!).
@@ -726,6 +726,102 @@ pure fn find_direct_ptr_allocas(f mir.MirFunc) collections.Set[mir.MirVReg] {
     out
 }
 
+/// Extends `find_direct_ptr_allocas(f)` with pure-memory-use `MirOp.PtrAdd` (and derived
+/// `MirOp.PtrAddImm`) chains so Kova's AArch64/x86_64 instruction selector receives typed
+/// `ptr_add.ptr<as0>` operations — unlocking multi-field `ldp`/`stp` pairing and unified
+/// scaled-index base registers (zero `bitcast` cloning across `[base, off]` vs `[base + off + 8]`).
+pure fn find_direct_ptr_vregs(f mir.MirFunc) collections.Set[mir.MirVReg] {
+    var out = find_direct_ptr_allocas(f)
+    let ni = len(f.insts)
+    if ni == 0 {
+        return out
+    }
+    var cand_root = List.filled(ni, -1)
+    var has_cand = false
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == mir.MirOp.PtrAdd && ins.a0.is_valid() && ins.a1.is_valid()
+            && !out.contains(mir.MirVReg.from(i)) {
+            cand_root[i] = i
+            has_cand = true
+        }
+        i += 1
+    }
+    if !has_cand {
+        return out
+    }
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == mir.MirOp.PtrAddImm && !out.contains(mir.MirVReg.from(i)) {
+            var cur = ins.a0.idx()
+            var hops = 0
+            var found = -1
+            while hops < 12 && cur >= 0 && cur < ni {
+                if cand_root[cur] >= 0 {
+                    found = cand_root[cur]
+                    break
+                }
+                let cins = f.insts[cur]
+                if cins.op == mir.MirOp.PtrAddImm && cins.a0.is_valid()
+                    && !out.contains(cins.id) {
+                    cur = cins.a0.idx()
+                    hops += 1
+                } else {
+                    break
+                }
+            }
+            if found >= 0 {
+                cand_root[i] = found
+            }
+        }
+        i += 1
+    }
+    var bad = List.filled(ni, false)
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op != mir.MirOp.Nop {
+            if ins.a0.is_valid() && ins.a0.idx() < ni {
+                let r0 = cand_root[ins.a0.idx()]
+                if r0 >= 0 {
+                    let ok_a0 = (ins.op == mir.MirOp.Load)
+                        || (ins.op == mir.MirOp.Store)
+                        || (ins.op == mir.MirOp.PtrAddImm && cand_root[i] == r0)
+                    if !ok_a0 {
+                        bad[r0] = true
+                    }
+                }
+            }
+            if ins.a1.is_valid() && ins.a1.idx() < ni {
+                let r1 = cand_root[ins.a1.idx()]
+                if r1 >= 0 {
+                    bad[r1] = true
+                }
+            }
+            var ai = 0
+            while ai < len(ins.args) {
+                let av = ins.args[ai]
+                if av.is_valid() && av.idx() < ni && cand_root[av.idx()] >= 0 {
+                    bad[cand_root[av.idx()]] = true
+                }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ni {
+        let r = cand_root[i]
+        if r >= 0 && !bad[r] {
+            out.insert(mir.MirVReg.from(i))
+        }
+        i += 1
+    }
+    out
+}
+
 pure fn emit_kir_inst(
     tb text.TextBuilder,
     is_windows Bool,
@@ -959,7 +1055,18 @@ pure fn emit_kir_inst(
             cmp_i1_tmp.set(vid, c)
         }
         mir.MirOp.PtrAdd => {
-            tb.push(f"    %v{vn} = add.wrap.i64 %v{a0}, %v{a1}\n")
+            if direct_ptr_slots.contains(vid) {
+                let b_str = if direct_ptr_slots.contains(ins.a0) {
+                    f"%v{a0}"
+                } else {
+                    let bp = alloc_kir_tmp(tmp_id).raw()
+                    tb.push(f"    %t{bp} = bitcast.ptr<as0> %v{a0}\n")
+                    f"%t{bp}"
+                }
+                tb.push(f"    %v{vn} = ptr_add.ptr<as0> {b_str}, %v{a1}\n")
+            } else {
+                tb.push(f"    %v{vn} = add.wrap.i64 %v{a0}, %v{a1}\n")
+            }
         }
         mir.MirOp.PtrAddImm => {
             let off_t = alloc_kir_tmp(tmp_id).raw()
@@ -1259,6 +1366,36 @@ pure fn emit_kir_inst(
         mir.MirOp.RetVal => {
             let rty = kir_type_for_w(if ins.aux > 0 { ins.aux } else { 8 })
             tb.push(f"    %v{vn} = ret_val.{rty} %v{a0}, {ins.int_val}\n")
+        }
+        mir.MirOp.BitIntrin => {
+            let iname = match ins.aux {
+                10 => "clz"
+                11 => "ctz"
+                12 => "popcnt"
+                14 => "bswap"
+                15 => "rotl"
+                _ => "rotr"
+            }
+            let is_bin = ins.aux == 15 || ins.aux == 16
+            if ins.int_val == 32 {
+                let x32 = alloc_kir_tmp(tmp_id).raw()
+                tb.push(f"    %t{x32} = trunc.i32 %v{a0}\n")
+                let r32 = alloc_kir_tmp(tmp_id).raw()
+                if is_bin {
+                    let s32 = alloc_kir_tmp(tmp_id).raw()
+                    tb.push(f"    %t{s32} = trunc.i32 %v{a1}\n")
+                    tb.push(f"    %t{r32} = intrin.{iname}.i32 %t{x32}, %t{s32}\n")
+                } else {
+                    tb.push(f"    %t{r32} = intrin.{iname}.i32 %t{x32}\n")
+                }
+                tb.push(f"    %v{vn} = zext.i64 %t{r32}\n")
+            } else {
+                if is_bin {
+                    tb.push(f"    %v{vn} = intrin.{iname}.i64 %v{a0}, %v{a1}\n")
+                } else {
+                    tb.push(f"    %v{vn} = intrin.{iname}.i64 %v{a0}\n")
+                }
+            }
         }
         mir.MirOp.Jump => {
             let tbb = kir_block_from_mir(ins.target_bb)

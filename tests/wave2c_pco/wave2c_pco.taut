@@ -1,0 +1,613 @@
+// tests/wave2c_pco/wave2c_pco.taut — Wave 2C Build Speed (.kbc + Pkg Cache) & PCO Tests
+//
+// Exercises EVERY Wave 2C compiler & build-speed subsystem with BOTH positive soundness checks
+// AND fail-closed forged-certificate negative-control rejection:
+//   1. `mir/opt_callgraph.taut` + `mir/cert_pco.taut` (`CallDepthCert` / `E_CERT_CALL_DEPTH`)
+//   2. `mir/opt_pco.taut` + `mir/cert_pco.taut` (`LoadCseCert` / `E_CERT_LOAD_CSE`,
+//      `DeadLoadCert` / `E_CERT_DEAD_LOAD`, including sub-loop back-edge clobber rejection!)
+//   3. `mir/opt_prove.taut` + `mir/cert_pco.taut` (`ProveBceKind.MaskedSubSliceConstLen` /
+//      `E_CERT_PROVE_BCE` + unsigned-subsumed slice guard)
+//   4. `mir/builder.taut` + `backend/kova/{kir,kbc}_emit.taut` (`MirOp.BitIntrin` `math/bits`)
+//   5. `backend/kova/{kbc_emit,kbc_units,pkg_cache}.taut` (direct `.kbc` v1 emission, package
+//      splitting, SHA-256 cache key isolation, and hardware `CC_SHA256` exact FIPS 180-4 parity)
+
+import std.crypto
+import layout
+import front
+import mir
+import backend.kova
+
+pub fn run_call_depth_pco_tests() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 1a. Positive Go source: program uses `recover()` in an unrelated function (setting
+    //     `prog_uses_recover = true` so `call_enter`/`call_leave` are emitted), while `step`,
+    //     `Add.Eval`, and `Sub.Eval` are proved recover-free via closed-world + closed-itab
+    //     `method_hash` analysis and MUST elide call_depth with verified `CallDepthCert`s!
+    let pos_src = "package main\nvar sink int\ntype Op interface { Eval(int) int }\ntype Add struct { k int }\nfunc (a *Add) Eval(x int) int { if x <= 0 { return a.k }; return a.Eval(x-1) + 1 }\ntype Sub struct { k int }\nfunc (s *Sub) Eval(x int) int { if x <= 0 { return s.k }; return s.Eval(x-1) - 1 }\nfunc step(o Op, x int) int { if x < 0 { return 0 }; return o.Eval(x) + 1 }\nfunc unrelatedCatch() {\n  defer func() { _ = recover() }()\n}\nfunc main() {\n  var o Op = &Add{k: 3}\n  sink = step(o, 10) + step(&Sub{k: 2}, 20)\n  if sink == -999 { unrelatedCatch() }\n}\n"
+    match front.parse_go_source("calldepth_pos.go", pos_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert len(mmod.call_depth_certs) >= 1
+                            // Ensure certified functions have zero residual call_enter/call_leave
+                            match mmod.verify_call_depth_certs() {
+                                Ok(n) => { assert n == len(mmod.call_depth_certs) }
+                                Err(_) => { assert false }
+                            }
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 1b. Negative Go source: function using `defer func() { recover() }()` MUST NOT elide
+    //     its own `call_enter`/`call_leave` frame tracking!
+    let neg_src = "package main\nvar sink int\nfunc safeDiv(a, b int) (r int) {\n  defer func() {\n    if recover() != nil { r = -1 }\n  }()\n  return a / b\n}\nfunc main() { sink = safeDiv(10, 0) }\n"
+    match front.parse_go_source("calldepth_rec.go", neg_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            var ci = 0
+                            while ci < len(mmod.call_depth_certs) {
+                                assert !mmod.call_depth_certs[ci].func_name.contains("safeDiv")
+                                ci += 1
+                            }
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 1c. Forged-certificate negative controls on `MirModule.verify_call_depth_certs()`:
+    // Forgery 1: claiming `CallDepthCert` on a function that directly calls `gantry_rt_panic_recover`
+    var fm1 = mir.MirModule.new("cd_forge1", mac)
+    var f_rec = mir.MirFunc.new("go_rec", layout.CallConv.Go, 0, 0)
+    let b1 = f_rec.add_block("entry")
+    let nop_e = f_rec.emit(b1, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_rec.emit(b1, mir.MirInst.new(mir.MirOp.Call, mir.VNONE, mir.VNONE, 8, 0, "gantry_rt_panic_recover"))
+    discard f_rec.emit(b1, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    fm1.funcs.push(f_rec)
+    fm1.call_depth_certs = [mir.CallDepthCert {
+            func_name = "go_rec",
+            enter_inst_id = nop_e,
+            leave_count = 1,
+            closed_world = true,
+    }]
+    match fm1.verify_call_depth_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_CALL_DEPTH") }
+    }
+
+    // Forgery 2: claiming `closed_world = true` when a user C export (`CallConv.C`) exists
+    var fm2 = mir.MirModule.new("cd_forge2", mac)
+    var f_cexp = mir.MirFunc.new("user_c_export", layout.CallConv.C, 0, 0)
+    let b2c = f_cexp.add_block("entry")
+    discard f_cexp.emit(b2c, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    fm2.funcs.push(f_cexp)
+    var f_leaf = mir.MirFunc.new("go_leaf", layout.CallConv.Go, 0, 0)
+    let b2g = f_leaf.add_block("entry")
+    let nop2 = f_leaf.emit(b2g, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_leaf.emit(b2g, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    fm2.funcs.push(f_leaf)
+    fm2.call_depth_certs = [mir.CallDepthCert {
+            func_name = "go_leaf",
+            enter_inst_id = nop2,
+            leave_count = 1,
+            closed_world = true,
+    }]
+    match fm2.verify_call_depth_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_CALL_DEPTH") }
+    }
+
+    // Forgery 3: `enter_inst_id` is NOT `MirOp.Nop` (residual live call!)
+    var fm3 = mir.MirModule.new("cd_forge3", mac)
+    var f3 = mir.MirFunc.new("go_res", layout.CallConv.Go, 0, 0)
+    let b3 = f3.add_block("entry")
+    let live_enter = f3.emit(b3, mir.MirInst.new(mir.MirOp.Call, mir.VNONE, mir.VNONE, 0, 0, "gantry_rt_call_enter"))
+    discard f3.emit(b3, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    fm3.funcs.push(f3)
+    fm3.call_depth_certs = [mir.CallDepthCert {
+            func_name = "go_res",
+            enter_inst_id = live_enter,
+            leave_count = 1,
+            closed_world = true,
+    }]
+    match fm3.verify_call_depth_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_CALL_DEPTH") }
+    }
+
+    // Forgery 4: `enter_inst_id` is `Nop`, but its value is still referenced by `Ret`!
+    var fm4 = mir.MirModule.new("cd_forge4", mac)
+    var f4 = mir.MirFunc.new("go_used", layout.CallConv.Go, 0, 8)
+    let b4 = f4.add_block("entry")
+    let used_nop = f4.emit(b4, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f4.emit(b4, mir.MirInst.new(mir.MirOp.Ret, used_nop, mir.VNONE, 8, 0, ""))
+    fm4.funcs.push(f4)
+    fm4.call_depth_certs = [mir.CallDepthCert {
+            func_name = "go_used",
+            enter_inst_id = used_nop,
+            leave_count = 1,
+            closed_world = true,
+    }]
+    match fm4.verify_call_depth_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_CALL_DEPTH") }
+    }
+}
+
+pub fn run_load_cse_and_dead_load_pco_tests() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 2a. Positive Go source: disjoint struct field store between two loads of `p.a` on a heap/global
+    //     pointer MUST forward `p.a` via a verified `LoadCseCert`!
+    let cse_src = "package main\nvar sink int\ntype Pair struct { a int; b int }\nvar gp = &Pair{a: 7, b: 1}\nvar gv = 9\nfunc touch(p *Pair, v int) int {\n  x := p.a\n  p.b = v\n  return x + p.a\n}\nfunc main() {\n  sink = touch(gp, gv)\n}\n"
+    match front.parse_go_source("load_cse_pos.go", cse_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            match mmod.verify_load_cse_certs() {
+                                Ok(n) => { assert n >= 1 }
+                                Err(_) => { assert false }
+                            }
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2b. Forged `LoadCseCert` negative controls:
+    // Forgery 1: intervening aliasing `Store` to SAME offset `(p + 0, 8)`
+    var f_alias = mir.MirFunc.new("cse_alias", layout.CallConv.Go, 2, 8)
+    let ba = f_alias.add_block("entry")
+    let pa = f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let va = f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 1, ""))
+    let l1 = f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Load, pa, mir.VNONE, 8, 0, ""))
+    discard f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Store, pa, va, 8, 0, ""))
+    let l2_nop = f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_alias.emit(ba, mir.MirInst.new(mir.MirOp.Ret, l1, mir.VNONE, 8, 0, ""))
+    f_alias.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = l2_nop,
+            dom_load_id = l1,
+            base_vreg = pa,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    match f_alias.verify_load_cse_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // Forgery 2: intervening `Call` between `dom_load` and `killed_load`
+    var f_call = mir.MirFunc.new("cse_call", layout.CallConv.Go, 1, 8)
+    let bc = f_call.add_block("entry")
+    let pc = f_call.emit(bc, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let lc1 = f_call.emit(bc, mir.MirInst.new(mir.MirOp.Load, pc, mir.VNONE, 8, 0, ""))
+    discard f_call.emit(bc, mir.MirInst.new(mir.MirOp.Call, mir.VNONE, mir.VNONE, 0, 0, "external_mutator"))
+    let lc2 = f_call.emit(bc, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_call.emit(bc, mir.MirInst.new(mir.MirOp.Ret, lc1, mir.VNONE, 8, 0, ""))
+    f_call.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = lc2,
+            dom_load_id = lc1,
+            base_vreg = pc,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    match f_call.verify_load_cse_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // Forgery 3: SUB-LOOP BACK-EDGE clobber AFTER `killed_load` in `use_bb`!
+    //   entry: l1 = Load(p); jmp loop
+    //   loop:  l2 = Nop (forged CSE of l1); Store(p, v); br cond, loop, exit
+    //   exit:  ret l1
+    // On iteration 2, execution reaches `l2` AFTER `Store(p, v)` via the loop back-edge!
+    var f_loop = mir.MirFunc.new("cse_subloop_clobber", layout.CallConv.Go, 3, 8)
+    let bl_ent = f_loop.add_block("entry")
+    let bl_lp = f_loop.add_block("loop")
+    let bl_ex = f_loop.add_block("exit")
+    let pl = f_loop.emit(bl_ent, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let vl = f_loop.emit(bl_ent, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 1, ""))
+    let cl = f_loop.emit(bl_ent, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 2, ""))
+    let ll1 = f_loop.emit(bl_ent, mir.MirInst.new(mir.MirOp.Load, pl, mir.VNONE, 8, 0, ""))
+    discard f_loop.emit(bl_ent, mir.MirInst.jump(bl_lp))
+    let ll2 = f_loop.emit(bl_lp, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_loop.emit(bl_lp, mir.MirInst.new(mir.MirOp.Store, pl, vl, 8, 0, ""))
+    discard f_loop.emit(bl_lp, mir.MirInst.branch(cl, bl_lp, bl_ex))
+    discard f_loop.emit(bl_ex, mir.MirInst.new(mir.MirOp.Ret, ll1, mir.VNONE, 8, 0, ""))
+    f_loop.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = ll2,
+            dom_load_id = ll1,
+            base_vreg = pl,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    match f_loop.verify_load_cse_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // Forgery 4: `SetJmp` present in function -> MUST fail closed
+    var f_sj = mir.MirFunc.new("cse_setjmp", layout.CallConv.Go, 1, 8)
+    let bsj = f_sj.add_block("entry")
+    let psj = f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let jb = f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 64, 0, ""))
+    discard f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.SetJmp, jb, mir.VNONE, 8, 0, ""))
+    let lsj1 = f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.Load, psj, mir.VNONE, 8, 0, ""))
+    let lsj2 = f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f_sj.emit(bsj, mir.MirInst.new(mir.MirOp.Ret, lsj1, mir.VNONE, 8, 0, ""))
+    f_sj.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = lsj2,
+            dom_load_id = lsj1,
+            base_vreg = psj,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    match f_sj.verify_load_cse_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // 2c. Positive & Forged `DeadLoadCert` tests (all 3 reasons: NonEscapingAlloca, DomSameAddr, DomBracketedBase):
+    var f_dl = mir.MirFunc.new("dead_load_ok", layout.CallConv.Go, 1, 8)
+    let bdl = f_dl.add_block("entry")
+    let pdl = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let slot = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 8, 16, ""))
+    let p_hi = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.PtrAddImm, pdl, mir.VNONE, 8, 16, ""))
+    let w_lo = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Load, pdl, mir.VNONE, 8, 0, ""))
+    let w_hi = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Load, p_hi, mir.VNONE, 8, 0, ""))
+    let k_alloca = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let k_same = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let k_brack = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let sum_w = f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Add, w_lo, w_hi, 8, 0, ""))
+    discard f_dl.emit(bdl, mir.MirInst.new(mir.MirOp.Ret, sum_w, mir.VNONE, 8, 0, ""))
+    f_dl.dead_load_certs = [
+        mir.DeadLoadCert {
+            killed_load_id = k_alloca,
+            base_vreg = slot,
+            byte_off = 8,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.NonEscapingAlloca,
+            witness_lo_id = mir.VNONE,
+            witness_hi_id = mir.VNONE,
+        },
+        mir.DeadLoadCert {
+            killed_load_id = k_same,
+            base_vreg = pdl,
+            byte_off = 0,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.DomSameAddr,
+            witness_lo_id = w_lo,
+            witness_hi_id = mir.VNONE,
+        },
+        mir.DeadLoadCert {
+            killed_load_id = k_brack,
+            base_vreg = pdl,
+            byte_off = 8,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.DomBracketedBase,
+            witness_lo_id = w_lo,
+            witness_hi_id = w_hi,
+        },
+    ]
+    match f_dl.verify_dead_load_certs_live() {
+        Ok(cnt) => { assert cnt == 3 }
+        Err(_) => { assert false }
+    }
+
+    // Forgery 1: `NonEscapingAlloca` out-of-bounds (`off=12, width=8 > 16`)
+    f_dl.dead_load_certs = [mir.DeadLoadCert {
+            killed_load_id = k_alloca,
+            base_vreg = slot,
+            byte_off = 12,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.NonEscapingAlloca,
+            witness_lo_id = mir.VNONE,
+            witness_hi_id = mir.VNONE,
+    }]
+    match f_dl.verify_dead_load_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEAD_LOAD") }
+    }
+
+    // Forgery 2: `DomBracketedBase` with unbracketed offset (`off=24, width=8 > hi_end=24`)
+    f_dl.dead_load_certs = [mir.DeadLoadCert {
+            killed_load_id = k_brack,
+            base_vreg = pdl,
+            byte_off = 24,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.DomBracketedBase,
+            witness_lo_id = w_lo,
+            witness_hi_id = w_hi,
+    }]
+    match f_dl.verify_dead_load_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEAD_LOAD") }
+    }
+
+    // Forgery 3: `killed_load_id` still has a live use (`w_lo` is used by `sum_w`)
+    f_dl.dead_load_certs = [mir.DeadLoadCert {
+            killed_load_id = w_lo,
+            base_vreg = pdl,
+            byte_off = 0,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.DomSameAddr,
+            witness_lo_id = w_lo,
+            witness_hi_id = mir.VNONE,
+    }]
+    match f_dl.verify_dead_load_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEAD_LOAD") }
+    }
+}
+
+pub fn run_masked_subslice_and_bit_intrin_tests() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 3a. Positive Go source: `uint32` masked sub-slice `b := buf[pc : pc+3+1]` -> `b[0]..b[3]`
+    //     Recursive depth prevents inlining `readU32` away so its `ProveBceKind.MaskedSubSliceConstLen`
+    //     certs remain directly inspectable & audited on `readU32`!
+    let ms_src = "package main\nvar sink uint32\nvar gpc uint32 = 0\nvar gdepth int = 0\nfunc readU32(buf []byte, pc uint32, d int) uint32 {\n  if d > 0 { return readU32(buf, pc, d-1) }\n  b := buf[pc : pc+3+1]\n  return uint32(b[0]) | (uint32(b[1]) << 8) | (uint32(b[2]) << 16) | (uint32(b[3]) << 24)\n}\nfunc main() {\n  buf := make([]byte, 16)\n  buf[0] = 1\n  buf[3] = 2\n  sink = readU32(buf, gpc, gdepth)\n}\n"
+    match front.parse_go_source("masked_subslice.go", ms_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            var masked_certs = 0
+                            var fi = 0
+                            while fi < len(mmod.funcs) {
+                                let fn_i = mmod.funcs[fi]
+                                var ci = 0
+                                while ci < len(fn_i.prove_bce_certs) {
+                                    if fn_i.prove_bce_certs[ci].kind == mir.ProveBceKind.MaskedSubSliceConstLen {
+                                        masked_certs += 1
+                                    }
+                                    ci += 1
+                                }
+                                fi += 1
+                            }
+                            assert masked_certs >= 4
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3b. Forged `ProveBceKind.MaskedSubSliceConstLen` negative controls:
+    // Build MIR: `lo = p & 0xffffffff`, `hi = (lo + 4) & 0xffffffff`, `slen = hi - lo`, NO `lo <=u hi` guard!
+    var f_ms = mir.MirFunc.new("forged_masked_bce", layout.CallConv.Go, 1, 8)
+    let bm0 = f_ms.add_block("entry")
+    let bm_ok = f_ms.add_block("ok")
+    let p_raw = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let mask32 = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 4294967295, ""))
+    let lo_v = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.BitAnd, p_raw, mask32, 8, 0, ""))
+    let c4 = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 4, ""))
+    let sum4 = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.Add, lo_v, c4, 8, 0, ""))
+    let hi_v = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.BitAnd, sum4, mask32, 8, 0, ""))
+    let slen = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.Sub, hi_v, lo_v, 8, 0, ""))
+    let c3 = f_ms.emit(bm0, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 3, ""))
+    let j_elided = f_ms.emit(bm0, mir.MirInst.jump(bm_ok))
+    discard f_ms.emit(bm_ok, mir.MirInst.new(mir.MirOp.Ret, slen, mir.VNONE, 8, 0, ""))
+
+    // Forgery 1: missing dominating `lo <=u hi` guard (wraparound possible!) -> MUST reject `E_CERT_PROVE_BCE`
+    f_ms.prove_bce_certs = [mir.ProveBceCert {
+            branch_inst_id = j_elided,
+            idx_vreg = c3,
+            len_vreg = slen,
+            guard_bb = mir.MirBlockId.from(0),
+            kind = mir.ProveBceKind.MaskedSubSliceConstLen,
+            idx_lo = 3,
+            idx_hi = 3,
+            len_const = 4,
+            window_k = 0,
+            window_c = 0,
+    }]
+    match f_ms.verify_prove_bce_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_PROVE_BCE") }
+    }
+
+    // Forgery 2: out-of-range index `c4 (4) >= len_const (4)` -> MUST reject `E_CERT_PROVE_BCE`
+    f_ms.prove_bce_certs = [mir.ProveBceCert {
+            branch_inst_id = j_elided,
+            idx_vreg = c4,
+            len_vreg = slen,
+            guard_bb = mir.MirBlockId.from(0),
+            kind = mir.ProveBceKind.MaskedSubSliceConstLen,
+            idx_lo = 4,
+            idx_hi = 4,
+            len_const = 4,
+            window_k = 0,
+            window_c = 0,
+    }]
+    match f_ms.verify_prove_bce_certs_live() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_PROVE_BCE") }
+    }
+
+    // 3c. Positive `math/bits` hardware intrinsic lowering (`MirOp.BitIntrin` -> KIR + KBC):
+    //     Uses package-mangled `p_math_bits__*` signatures (zero GOROOT dependency, mirroring `m12_checks`).
+    let bits_src = "package main\nfunc p_math_bits__RotateLeft32(x uint32, k int) uint32 { return 0 }\nfunc p_math_bits__RotateLeft64(x uint64, k int) uint64 { return 0 }\nfunc p_math_bits__LeadingZeros64(x uint64) int { return 0 }\nfunc p_math_bits__TrailingZeros64(x uint64) int { return 0 }\nfunc p_math_bits__OnesCount64(x uint64) int { return 0 }\nfunc p_math_bits__ReverseBytes64(x uint64) uint64 { return 0 }\nvar sink uint64\nvar gx uint64 = 0x123456789abcdef0\nvar gy uint32 = 0xdeadbeef\nvar gk int = 7\nfunc mix(x uint64, y uint32, k int) uint64 {\n  a := uint64(p_math_bits__RotateLeft32(y, k))\n  b := p_math_bits__RotateLeft64(x, k)\n  c := uint64(p_math_bits__LeadingZeros64(x) + p_math_bits__TrailingZeros64(x) + p_math_bits__OnesCount64(x))\n  return a ^ b ^ c ^ p_math_bits__ReverseBytes64(x)\n}\nfunc main() { sink = mix(gx, gy, gk) }\n"
+    match front.parse_go_source("bits_intrin.go", bits_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            var intrin_ops = 0
+                            var fi = 0
+                            while fi < len(mmod.funcs) {
+                                let fn_i = mmod.funcs[fi]
+                                var ii = 0
+                                while ii < len(fn_i.insts) {
+                                    if fn_i.insts[ii].op == mir.MirOp.BitIntrin {
+                                        intrin_ops += 1
+                                    }
+                                    ii += 1
+                                }
+                                fi += 1
+                            }
+                            assert intrin_ops >= 6
+                            let kir = kova.emit_kir_module(mmod)
+                            assert kir.contains("intrin.rotl")
+                            assert kir.contains("intrin.clz")
+                            assert kir.contains("intrin.ctz")
+                            assert kir.contains("intrin.popcnt")
+                            assert kir.contains("intrin.bswap")
+                            match kova.emit_kbc_module(mmod) {
+                                Ok(kbc) => {
+                                    assert kbc.len() > 32
+                                    assert kbc.get(0).as(Int) == 0x4B
+                                    assert kbc.get(1).as(Int) == 0x42
+                                    assert kbc.get(2).as(Int) == 0x43
+                                    assert kbc.get(3).as(Int) == 0x00
+                                }
+                                Err(_) => { assert false }
+                            }
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+pub fn run_kbc_and_pkg_cache_tests() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 4a. Package unit key extraction stability
+    assert kova.extract_pkg_unit_key("go_p_wasmvm__runSlots") == "wasmvm"
+    assert kova.extract_pkg_unit_key("gom_p_math_bits__T_M") == "math_bits"
+    assert kova.extract_pkg_unit_key("__gantry_closwrap_p_fmt__f1") == "fmt"
+    assert kova.extract_pkg_unit_key("__gantry_go_main") == "__main__"
+
+    // 4b. Direct `.kbc` v1 binary emission & package splitting determinism
+    let kbc_src = "package main\nvar out int\nfunc add(a, b int) int { return a + b }\nfunc main() { out = add(20, 22) }\n"
+    match front.parse_go_source("kbc_det.go", kbc_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            let kbc1 = match kova.emit_kbc_module(mmod) {
+                                Ok(b) => b
+                                Err(_) => {
+                                    assert false
+                                    Bytes.zeroed(0)
+                                }
+                            }
+                            let kbc2 = match kova.emit_kbc_module(mmod) {
+                                Ok(b) => b
+                                Err(_) => {
+                                    assert false
+                                    Bytes.zeroed(0)
+                                }
+                            }
+                            assert kbc1.len() == kbc2.len()
+                            assert kbc1.get(0).as(Int) == 0x4B
+                            assert kbc1.get(1).as(Int) == 0x42
+                            assert kbc1.get(2).as(Int) == 0x43
+                            assert kbc1.get(3).as(Int) == 0x00
+                            assert kbc1.get(4).as(Int) == 1
+                            // Byte-for-byte determinism via SHA-256
+                            let h1 = crypto.crypto_bytes_to_hex(kova.fast_sha256_bytes(kbc1))
+                            let h2 = crypto.crypto_bytes_to_hex(kova.fast_sha256_bytes(kbc2))
+                            assert h1 == h2
+
+                            match kova.emit_kbc_units(mmod, 48, 24000) {
+                                Ok(units) => {
+                                    assert len(units) >= 2
+                                    assert units[0].name == "__gantry_data_rt"
+                                    assert units[0].kbc.len() > 24
+                                }
+                                Err(_) => { assert false }
+                            }
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4c. Fail-closed SHA-256 cache key isolation (1-bit KBC flip, target, opt, toolchain fingerprint)
+    let c_a = kova.ObjCache.new(true, "/tmp/gantry_test_cache", "kova-fp-v1")
+    let c_b = kova.ObjCache.new(true, "/tmp/gantry_test_cache", "kova-fp-v2")
+    let payload1 = "KBC\x00test-unit-bytes-01".to_bytes()
+    let payload2 = "KBC\x00test-unit-bytes-02".to_bytes()
+    let k_base = c_a.compute_key(payload1, "arm64-apple-darwin", "-O3")
+    let k_same = c_a.compute_key(payload1, "arm64-apple-darwin", "-O3")
+    let k_flip = c_a.compute_key(payload2, "arm64-apple-darwin", "-O3")
+    let k_tgt = c_a.compute_key(payload1, "aarch64-unknown-linux-gnu", "-O3")
+    let k_opt = c_a.compute_key(payload1, "arm64-apple-darwin", "-O2")
+    let k_fp = c_b.compute_key(payload1, "arm64-apple-darwin", "-O3")
+    assert k_base.len() == 64
+    assert k_base == k_same
+    assert k_base != k_flip
+    assert k_base != k_tgt
+    assert k_base != k_opt
+    assert k_base != k_fp
+
+    // 4d. Exact FIPS 180-4 SHA-256 parity: `fast_sha256_bytes` == `std.crypto.crypto_sha256_bytes`
+    let empty_b = Bytes.zeroed(0)
+    let abc_b = "abc".to_bytes()
+    var big_b = Bytes.with_capacity(1024)
+    var bi = 0
+    while bi < 1024 {
+        big_b.push(((bi * 31 + 7) & 255).as!(UInt8))
+        bi += 1
+    }
+    let h_empty_fast = crypto.crypto_bytes_to_hex(kova.fast_sha256_bytes(empty_b))
+    let h_empty_std = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(empty_b))
+    assert h_empty_fast == h_empty_std
+    assert h_empty_fast == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let h_abc_fast = crypto.crypto_bytes_to_hex(kova.fast_sha256_bytes(abc_b))
+    let h_abc_std = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(abc_b))
+    assert h_abc_fast == h_abc_std
+    assert h_abc_fast == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let h_big_fast = crypto.crypto_bytes_to_hex(kova.fast_sha256_bytes(big_b))
+    let h_big_std = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(big_b))
+    assert h_big_fast == h_big_std
+}
