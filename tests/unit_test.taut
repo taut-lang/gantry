@@ -2107,3 +2107,242 @@ fn test_wave2c_pco_masked_subslice_and_bit_intrin() {
 fn test_wave2c_kbc_and_pkg_cache() {
     wave2c_pco.run_kbc_and_pkg_cache_tests()
 }
+
+@test
+fn test_phase41d_coro_kit_frame_packing_and_liveness() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 1. Exact Phase 4.0 benchmark goroutine frame sizes (`chan_ring_worker` = 64B = L,
+    //    `chan_ring_producer` = 64B = L, `unbuf_sender` = 48B = L) + 32B header + OptimalWithin(0)
+    let ring_src = "package main\nconst ( ringWorkers = 4; ringPerWorker = 5000 )\ntype waitGroup struct { state int64; sema int64 }\nfunc (w *waitGroup) Add(d int64) { w.state += d }\nfunc (w *waitGroup) Done() { w.Add(-1) }\nfunc (w *waitGroup) Wait() {}\nfunc runChanBench() int64 {\n  jobs := make(chan int64, 256)\n  results := make(chan int64, 256)\n  var wg waitGroup\n  for w := 0; w < ringWorkers; w++ {\n    wg.Add(1)\n    go func() {\n      defer wg.Done()\n      var local int64\n      for v := range jobs {\n        local += v*3 + 1\n      }\n      results <- local\n    }()\n  }\n  go func() {\n    for i := int64(1); i <= ringWorkers*ringPerWorker; i++ {\n      jobs <- i\n    }\n    close(jobs)\n  }()\n  var total int64\n  for w := 0; w < ringWorkers; w++ {\n    total += <-results\n  }\n  wg.Wait()\n  return total\n}\nfunc main() { _ = runChanBench() }\n"
+    match front.parse_go_source("phase41d_chan_ring.go", ring_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 2
+                            let w_lay = summary.coro_layouts[0]
+                            let p_lay = summary.coro_layouts[1]
+                            assert w_lay.verify_packed_layout()
+                            assert w_lay.header_bytes == 32
+                            assert w_lay.frame_align == 16
+                            assert w_lay.total_bytes == 64
+                            assert w_lay.lower_bound_bytes == 64
+                            assert w_lay.optimality.is_exact_optimal()
+                            assert !w_lay.is_fallback_sequential
+                            assert p_lay.verify_packed_layout()
+                            assert p_lay.header_bytes == 32
+                            assert p_lay.frame_align == 16
+                            assert p_lay.total_bytes == 64
+                            assert p_lay.lower_bound_bytes == 64
+                            assert p_lay.optimality.is_exact_optimal()
+                            assert !p_lay.is_fallback_sequential
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    let unbuf_src = "package main\nfunc main() {\n  unbuf := make(chan int)\n  go func() {\n    unbuf <- 42\n    unbuf <- 58\n    close(unbuf)\n  }()\n  _ = <-unbuf\n  _ = <-unbuf\n  _ = <-unbuf\n}\n"
+    match front.parse_go_source("phase41d_unbuf_sender.go", unbuf_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let u_lay = summary.coro_layouts[0]
+                            assert u_lay.verify_packed_layout()
+                            assert u_lay.header_bytes == 32
+                            assert u_lay.frame_align == 16
+                            assert u_lay.total_bytes == 48
+                            assert u_lay.lower_bound_bytes == 48
+                            assert u_lay.optimality.is_exact_optimal()
+                            assert !u_lay.is_fallback_sequential
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Non-suspend `if`/`for` BB overspill regression: intra-suspend cross-BB SSA values
+    //    MUST NOT spill into the heap frame (32B header + 16B single-chan scratch = 48B total, 0B user spill)
+    let nonsusp_bb_src = "package main\nfunc main() {\n  ch := make(chan int64, 1)\n  go func() {\n    var acc int64 = 0\n    for i := int64(1); i <= 10; i++ {\n      if i%2 == 0 {\n        acc += i * 3\n      } else {\n        acc += i + 1\n      }\n    }\n    ch <- acc\n  }()\n  _ = <-ch\n}\n"
+    match front.parse_go_source("phase41d_nonsusp_bb.go", nonsusp_bb_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let bb_lay = summary.coro_layouts[0]
+                            assert bb_lay.verify_packed_layout()
+                            assert bb_lay.header_bytes == 32
+                            assert bb_lay.total_bytes == 48
+                            assert bb_lay.lower_bound_bytes == 48
+                            assert bb_lay.stack_only_count >= 1
+                            assert len(bb_lay.slots) == 1
+                            assert bb_lay.optimality.is_exact_optimal()
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. Disjoint-state 2D byte-interval slot reuse: Phase A (`a1`, `a2`) and Phase B (`b1`, `b2`)
+    //    are live across disjoint suspend states and MUST share frame offsets (`total_bytes < naive_bytes`).
+    let disjoint_src = "package main\nfunc main() {\n  in := make(chan int64, 4)\n  ack := make(chan int64, 4)\n  out := make(chan int64, 4)\n  go func() {\n    a1 := <-in\n    a2 := a1*3 + 1\n    ack <- 1\n    out <- a1 + a2\n    b1 := <-in\n    b2 := b1*5 + 2\n    ack <- 2\n    out <- b1 + b2\n  }()\n  in <- 1\n  _ = <-ack\n  _ = <-out\n  in <- 2\n  _ = <-ack\n  _ = <-out\n}\n"
+    match front.parse_go_source("phase41d_disjoint_reuse.go", disjoint_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let d_lay = summary.coro_layouts[0]
+                            assert d_lay.verify_packed_layout()
+                            assert d_lay.header_bytes == 32
+                            assert d_lay.total_bytes == 64
+                            assert d_lay.total_bytes < d_lay.naive_bytes
+                            assert d_lay.optimality.is_exact_optimal()
+                            var found_shared_offset = false
+                            var si = 0
+                            while si < len(d_lay.slots) {
+                                var sj = si + 1
+                                while sj < len(d_lay.slots) {
+                                    let sa = d_lay.slots[si]
+                                    let sb = d_lay.slots[sj]
+                                    if sa.offset == sb.offset && (sa.state_mask & sb.state_mask) == 0 {
+                                        found_shared_offset = true
+                                    }
+                                    sj += 1
+                                }
+                                si += 1
+                            }
+                            assert found_shared_offset
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. Intra-segment interference safety: `brA` and `brB` computed in the same block before `if`,
+    //    each live across a different branch's suspend point, MUST receive non-overlapping offsets.
+    let branch_src = "package main\nfunc main() {\n  in := make(chan int64, 2)\n  ack := make(chan int64, 2)\n  out := make(chan int64, 2)\n  go func() {\n    x := <-in\n    brA := x + 10\n    brB := x * 20\n    if x > 0 {\n      ack <- 1\n      out <- brA\n    } else {\n      ack <- 2\n      out <- brB\n    }\n  }()\n  in <- 7\n  _ = <-ack\n  _ = <-out\n}\n"
+    match front.parse_go_source("phase41d_branch_interf.go", branch_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let b_lay = summary.coro_layouts[0]
+                            assert b_lay.verify_packed_layout()
+                            assert b_lay.header_bytes == 32
+                            // 32B header + 16B scratch + 8B brA + 8B brB = 64B (brA and brB MUST NOT overlap)
+                            assert b_lay.total_bytes == 64
+                            var non_scratch_slots = 0
+                            var off_a = -1
+                            var off_b = -1
+                            for _, sl in b_lay.slots {
+                                if sl.name != "__coro_suspend_scratch" {
+                                    non_scratch_slots += 1
+                                    if off_a < 0 {
+                                        off_a = sl.offset
+                                    } else {
+                                        off_b = sl.offset
+                                    }
+                                }
+                            }
+                            assert non_scratch_slots == 2
+                            assert off_a != off_b
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 5. On-demand suspend scratch: multi-way `select` reserves 40B scratch (vs 16B single-chan above)
+    let select_src = "package main\nfunc main() {\n  c1 := make(chan int64, 1)\n  c2 := make(chan int64, 1)\n  out := make(chan int64, 1)\n  go func() {\n    select {\n    case v := <-c1:\n      out <- v\n    case v := <-c2:\n      out <- v\n    }\n  }()\n  c1 <- 7\n  _ = <-out\n}\n"
+    match front.parse_go_source("phase41d_select_scratch.go", select_src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let s_lay = summary.coro_layouts[0]
+                            assert s_lay.verify_packed_layout()
+                            assert s_lay.header_bytes == 32
+                            var scratch_sz = 0
+                            for _, sl in s_lay.slots {
+                                if sl.name == "__coro_suspend_scratch" {
+                                    scratch_sz = sl.size_bytes
+                                }
+                            }
+                            assert scratch_sz == 40
+                            assert s_lay.total_bytes >= 80
+                            assert s_lay.optimality.is_exact_optimal()
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 6. Graceful `> 60` suspend-state fallback: 62 sequential channel sends lower cleanly via
+    //    `coro_kit`'s sequential fallback without failing compilation or breaking layout invariants.
+    let many_tb = text.TextBuilder.new()
+    many_tb.push("package main\nfunc main() {\n  ch := make(chan int64, 64)\n  go func() {\n")
+    var k = 0
+    while k < 62 {
+        many_tb.push(f"    ch <- {k}\n")
+        k += 1
+    }
+    many_tb.push("  }()\n  _ = <-ch\n}\n")
+    let many_sends = many_tb.finish()
+    match front.parse_go_source("phase41d_gt60_fallback.go", many_sends) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((_, summary)) => {
+                            assert len(summary.coro_layouts) == 1
+                            let fb_lay = summary.coro_layouts[0]
+                            assert fb_lay.verify_packed_layout()
+                            assert fb_lay.header_bytes == 32
+                            assert fb_lay.is_fallback_sequential
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}

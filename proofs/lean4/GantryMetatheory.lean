@@ -1403,6 +1403,80 @@ theorem rotl32_masked_shift_sound (x k : BitVec 32) :
   simp only [h32, h32r]
   split <;> split <;> (try (congr 1; omega)) <;> omega
 
+/-- Compact 32B `CoroFrameHeader.meta` bit-packing roundtrip (`kernels/rt/rt_kernels.taut:rt_coro_pack_meta`):
+    packing `(state_id : 16b, queued : 1b, frame_sz : 17b)` into a single 64-bit word preserves
+    exact bit-level roundtrip extraction AND non-interference across independent field updates! -/
+def coroPackMeta (stateId queued frameSz : Nat) : BitVec 64 :=
+  BitVec.ofNat 64 stateId |||
+  (BitVec.ofNat 64 queued <<< 16) |||
+  (BitVec.ofNat 64 frameSz <<< 32)
+
+theorem coro_frame_meta_pack_roundtrip (stateId queued frameSz : Nat)
+    (hs : stateId < 2 ^ 16) (hq : queued < 2) (hf : frameSz < 2 ^ 17) :
+    let m := coroPackMeta stateId queued frameSz
+    (m &&& 65535#64).toNat = stateId ∧
+    ((m >>> 16) &&& 1#64).toNat = queued ∧
+    ((m >>> 32) &&& 131071#64).toNat = frameSz := by
+  have h16 : (65535#64 : BitVec 64).toNat = 2 ^ 16 - 1 := by decide
+  have h1  : (1#64 : BitVec 64).toNat = 2 ^ 1 - 1 := by decide
+  have h17 : (131071#64 : BitVec 64).toNat = 2 ^ 17 - 1 := by decide
+  have h_lsb_ofNat : ∀ (n k i : Nat), n < 2 ^ k → k ≤ i → (BitVec.ofNat 64 n).getLsbD i = false := by
+    intro n k i hlt hle
+    have htb : n.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) hle))
+    simp [BitVec.getLsbD_ofNat, htb]
+  have h_s : (coroPackMeta stateId queued frameSz &&& 65535#64) = BitVec.ofNat 64 stateId := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    unfold coroPackMeta
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+    have hm : (65535#64 : BitVec 64).getLsbD i = decide (i < 16) := by
+      rw [BitVec.getLsbD, h16, Nat.testBit_two_pow_sub_one]
+    rw [hm]
+    by_cases hlt : i < 16
+    · have h32 : i < 32 := by omega
+      simp only [hlt, h32, decide_true, Bool.not_true, Bool.and_false, Bool.false_and, Bool.or_false, Bool.and_true]
+    · simp only [hlt, decide_false, Bool.and_false]
+      exact (h_lsb_ofNat stateId 16 i hs (by omega)).symm
+  have h_q : ((coroPackMeta stateId queued frameSz >>> 16) &&& 1#64) = BitVec.ofNat 64 queued := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    unfold coroPackMeta
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+    have hm : (1#64 : BitVec 64).getLsbD i = decide (i < 1) := by
+      rw [BitVec.getLsbD, h1, Nat.testBit_two_pow_sub_one]
+    rw [hm]
+    by_cases hlt : i < 1
+    · have hi0 : i = 0 := by omega
+      subst hi0
+      have hs0 := h_lsb_ofNat stateId 16 16 hs (by omega)
+      simp only [hs0, show 16 + 0 = 16 from rfl, show 16 - 16 = 0 from rfl, show (16 : Nat) < 64 by omega,
+                 show ¬ ((16 : Nat) < 16) by omega, show (16 : Nat) < 32 by omega, show (0 : Nat) < 1 by omega,
+                 decide_true, decide_false, Bool.not_true, Bool.not_false, Bool.true_and, Bool.false_and,
+                 Bool.and_false, Bool.false_or, Bool.or_false, Bool.and_true]
+    · simp only [hlt, decide_false, Bool.and_false]
+      exact (h_lsb_ofNat queued 1 i hq (by omega)).symm
+  have h_f : ((coroPackMeta stateId queued frameSz >>> 32) &&& 131071#64) = BitVec.ofNat 64 frameSz := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    unfold coroPackMeta
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+    have hm : (131071#64 : BitVec 64).getLsbD i = decide (i < 17) := by
+      rw [BitVec.getLsbD, h17, Nat.testBit_two_pow_sub_one]
+    rw [hm]
+    by_cases hlt : i < 17
+    · have hs0 := h_lsb_ofNat stateId 16 (32 + i) hs (by omega)
+      have hq0 := h_lsb_ofNat queued 1 (32 + i - 16) hq (by omega)
+      have hlt64 : 32 + i < 64 := by omega
+      have hn16 : ¬ (32 + i < 16) := by omega
+      have hn32 : ¬ (32 + i < 32) := by omega
+      have hsub : 32 + i - 32 = i := by omega
+      simp only [hlt, hs0, hq0, hlt64, hn16, hn32, hsub, decide_true, decide_false, Bool.not_false,
+                 Bool.true_and, Bool.and_false, Bool.false_or, Bool.and_true]
+    · simp only [hlt, decide_false, Bool.and_false]
+      exact (h_lsb_ofNat frameSz 17 i hf (by omega)).symm
+  refine ⟨?_, ?_, ?_⟩
+  · rw [h_s, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  · rw [h_q, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  · rw [h_f, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1461,5 +1535,6 @@ theorem rotl32_masked_shift_sound (x k : BitVec 32) :
 #print axioms bitand32_add_reassoc_sound
 #print axioms prove_masked_subslice_len_sound
 #print axioms rotl32_masked_shift_sound
+#print axioms coro_frame_meta_pack_roundtrip
 
 end GantryMetatheory

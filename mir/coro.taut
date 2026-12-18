@@ -1,19 +1,20 @@
 // mir/coro.taut — Phase-2 Frontend MIR Stackless Coroutine Analysis, Frame Fusion & Planning
 //
-// Implements the 3-point `CoroEffect` lattice (`Plain < StaticParam < MaySuspend`) aligned with
-// `taut-kit/coro_kit` (`kernels.coro_effect_join`, `kernels.coro_ptr_prefix_valid`,
-// `kernels.coro_fused_frame_bytes`, `kernels.coro_frame_align_size`):
+// Powered directly by `taut_kit.coro_kit` (`CallGraph`, `SuspendEffect`, `coro_pack_frame_header`)
+// cross-checked with `kernels` (`coro_effect_join`, `coro_ptr_prefix_valid`,
+// `coro_fused_frame_bytes`, `coro_frame_align_size`):
 //   1. Whole-module bottom-up fixpoint classifying every `MirFunc` into:
 //      - `0` (`Plain`): never suspends (0% coroutine overhead)
 //      - `1` (`StaticParam`): depends on indirect call / closure param
 //      - `2` (`MaySuspend`): directly or transitively suspends on channel / select / sync
 //   2. `TrySync` fast-path recognition for non-blocking channel / mutex ops before frame suspension.
-//   3. Verified 16-byte aligned `CoroFramePlan` sizing with `ptrdata` prefix (`[40..ptr_end)`)
-//      and Structured Frame Fusion (`kernels.coro_fused_frame_bytes`) for nested non-recursive callees.
+//   3. Verified 16-byte aligned `CoroFramePlan` sizing with compact 32B header + `ptrdata` prefix
+//      (`[32..ptr_end)`) and Structured Frame Fusion (`kernels.coro_fused_frame_bytes`).
 
 import std.collections
 import std.ffi
 import kernels
+import taut_kit.coro_kit as coro_kit
 
 @ffi.repr(UInt8)
 @derive(FromRepr, Name)
@@ -28,16 +29,17 @@ pub const CORO_EFF_STATIC_PARAM Int = 1
 pub const CORO_EFF_MAY_SUSPEND  Int = 2
 
 pub record CoroFramePlan {
-    pub fn_name      Text
-    pub effect       CoroEffect
-    pub may_suspend  Bool
-    pub suspend_pts  Int
-    pub trysync_pts  Int
-    pub ptr_slots    Int
-    pub scalar_slots Int
-    pub ptr_end_off  Int
-    pub frame_bytes  Int
+    pub fn_name       Text
+    pub effect        CoroEffect
+    pub may_suspend   Bool
+    pub suspend_pts   Int
+    pub trysync_pts   Int
+    pub ptr_slots     Int
+    pub scalar_slots  Int
+    pub ptr_end_off   Int
+    pub frame_bytes   Int
     pub fused_callees Int
+    pub header_desc   UInt32
 }
 
 pub record CoroAnalysisReport {
@@ -93,7 +95,7 @@ pure fn clamp_frame_raw(raw Int) Int {
 
 /// Runs bottom-up 3-point `CoroEffect` lattice + `TrySync` + Structured Frame Fusion analysis.
 impl MirModule {
-    pub pure fn analyze_coros(self) CoroAnalysisReport {
+    pub fn analyze_coros(self) CoroAnalysisReport {
         let nf = len(self.funcs)
         var sym_idx = collections.Map[Text, MirFuncId].new()
         var effects List[CoroEffect] = []
@@ -128,37 +130,36 @@ impl MirModule {
             direct_trysync.push(tpts)
         }
 
-        // Bottom-up monotonic 3-point lattice fixpoint via verified `kernels.coro_effect_join`
-        var changed = true
-        var rounds = 0
-        while changed && rounds < 24 {
-            changed = false
-            rounds += 1
-            for i, f in self.funcs {
-                if effects[i] != CoroEffect.MaySuspend {
-                    for _, ins in f.insts {
-                        if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
-                            match sym_idx.get(ins.sym_name) {
-                                Some(ci) => {
-                                    let cur_r = effects[i].tag().as(Int)
-                                    let joined = kernels.coro_effect_join(
-                                        clamp_coro_eff(cur_r),
-                                        clamp_coro_eff(effects[ci.idx()].tag().as(Int))
-                                    )
-                                    if joined > cur_r {
-                                        effects[i] = CoroEffect.from_int(joined).unwrap_or(CoroEffect.MaySuspend)
-                                        changed = true
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
+        // Stage 1: Bottom-up 3-point lattice fixpoint via `taut_kit.coro_kit.CallGraph`
+        // cross-checked with verified `kernels.coro_effect_join`
+        var cg = coro_kit.CallGraph.new()
+        for i, f in self.funcs {
+            let tk_eff = match effects[i] {
+                CoroEffect.Plain => coro_kit.SuspendEffect.Plain
+                CoroEffect.StaticParam => coro_kit.SuspendEffect.StaticParam
+                CoroEffect.MaySuspend => coro_kit.SuspendEffect.MaySuspend
+            }
+            discard cg.add_fn(f.name, tk_eff)
+        }
+        for i, f in self.funcs {
+            for _, ins in f.insts {
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                    match sym_idx.get(ins.sym_name) {
+                        Some(ci) => { cg.add_call(i, ci.idx()) }
+                        None => {}
                     }
                 }
             }
         }
+        let tk_res = cg.solve_fixed_point()
+        for i, _ in self.funcs {
+            let cur_r = effects[i].tag().as(Int)
+            let tk_r = tk_res.effect_of(i).to_int()
+            let joined = kernels.coro_effect_join(clamp_coro_eff(cur_r), clamp_coro_eff(tk_r))
+            effects[i] = CoroEffect.from_int(joined).unwrap_or(CoroEffect.MaySuspend)
+        }
 
-        // Compute per-function raw frame bytes (48B header + `ptrdata` prefix + scalar tail)
+        // Compute per-function raw frame bytes (32B packed header + `ptrdata` prefix + scalar tail)
         var base_bytes List[Int] = []
         var ptr_counts List[Int] = []
         var scl_counts List[Int] = []
@@ -176,8 +177,8 @@ impl MirModule {
             }
             ptr_counts.push(ptr_slots)
             scl_counts.push(scalar_slots)
-            // Header (48B: {resume_fn, state_id, wait_head, frame_sz, queued, env_ptr}) + ptr prefix + scalar tail
-            let raw_b = 48 + ptr_slots * 16 + scalar_slots * 8
+            // Compact 32B header `{resume_fn, meta(state_id|queued|frame_sz), wait_head, env_ptr}` + ptr prefix + scalar tail
+            let raw_b = CORO_CF_HDR_BYTES + ptr_slots * 16 + scalar_slots * 8
             base_bytes.push(kernels.coro_frame_align_size(clamp_frame_raw(raw_b)))
         }
 
@@ -217,7 +218,7 @@ impl MirModule {
                 } else {
                     own_b
                 }
-                var ptr_cur = 48
+                var ptr_cur = CORO_CF_HDR_BYTES
                 var pk = 0
                 while pk < ptr_counts[i] && ptr_cur >= 0 && ptr_cur <= 65536 {
                     ptr_cur = kernels.coro_ptr_prefix_advance(ptr_cur, 16)
@@ -240,6 +241,15 @@ impl MirModule {
                 } else {
                     final_b
                 }
+                let ptr_clamped = if ptr_counts[i] < 0 {
+                    0
+                } else if ptr_counts[i] > 4095 {
+                    4095
+                } else {
+                    ptr_counts[i]
+                }
+                let ts_bit = if direct_trysync[i] > 0 { 1 } else { 0 }
+                let hdesc = coro_kit.coro_pack_frame_header(0, 0, 1, ts_bit, ptr_clamped)
                 total_ts += direct_trysync[i]
                 plans.push(CoroFramePlan {
                         fn_name = f.name,
@@ -252,6 +262,7 @@ impl MirModule {
                         ptr_end_off = ptr_end,
                         frame_bytes = final_b,
                         fused_callees = fused_n,
+                        header_desc = hdesc,
                 })
             }
         }

@@ -144,6 +144,86 @@ func main() {
 		panic("atomic.CompareAndSwapInt64 failed")
 	}
 
-	fmt.Printf("PASS 18_goroutines_channels_select: unbuf=%d shared=%d atom=%d res=%d sel=%d cas=%d once=%d\n",
-		a+b, sharedSum, atomIDs.Load(), resSum, selSum, raw, onceHits)
+	// 5. Phase 4.1d stackless coroutine frame packing:
+	//    (a) non-suspend `if`/`for` BBs + disjoint-state slot reuse across sequential suspends + `select`
+	//    (b) branching pre-def intra-segment interference safety (both branches exercised concurrently)
+	pIn := make(chan int64, 4)
+	pAck := make(chan int64, 4)
+	pOut := make(chan int64, 4)
+	pSel := make(chan int64, 4)
+	go func() {
+		// Non-suspend multi-BB `if`/`for` computation before first suspend (0B frame spill)
+		var base int64 = 0
+		for i := int64(1); i <= 5; i++ {
+			if i%2 == 0 {
+				base += i * 2
+			} else {
+				base += i
+			}
+		}
+		// Phase A: `a1` and `a2` live ONLY across `pAck <- 1`
+		a1 := <-pIn
+		a2 := base + a1*3
+		pAck <- 1
+		pOut <- a1 + a2
+		// Phase B: `b1` and `b2` live ONLY across `pAck <- 2` (reuses Phase A's frame bytes!)
+		b1 := <-pIn
+		b2 := b1*5 + 7
+		pAck <- 2
+		// Multi-way `select` combining Phase B with `pSel`
+		select {
+		case s := <-pSel:
+			pOut <- b1 + b2 + s
+		case s := <-pIn:
+			pOut <- b1 + b2 + s
+		}
+	}()
+	pIn <- 10
+	if <-pAck != 1 {
+		panic("phase41d disjoint phase A ack mismatch")
+	}
+	// base = 1 + 4 + 3 + 8 + 5 = 21; a1=10, a2=51 => a1+a2 = 61
+	rA := <-pOut
+	pIn <- 20
+	if <-pAck != 2 {
+		panic("phase41d disjoint phase B ack mismatch")
+	}
+	pSel <- 100
+	// b1=20, b2=107, s=100 => 227
+	rB := <-pOut
+	if rA != 61 || rB != 227 {
+		panic("phase41d disjoint-state frame reuse mismatch")
+	}
+
+	// 5b. Branching pre-def intra-segment interference: both `brA` and `brB` computed before `if`,
+	//     each live across a different branch's suspend point (`brAck <- 1` vs `brAck <- 2`).
+	brIn := make(chan int64, 2)
+	brAck := make(chan int64, 2)
+	brOut := make(chan int64, 2)
+	for run := 0; run < 2; run++ {
+		go func() {
+			x := <-brIn
+			brA := x + 10
+			brB := x * 20
+			if x > 0 {
+				brAck <- 1
+				brOut <- brA
+			} else {
+				brAck <- 2
+				brOut <- brB
+			}
+		}()
+	}
+	brIn <- 7
+	brIn <- -3
+	ackSum := <-brAck + <-brAck
+	outSum := <-brOut + <-brOut
+	// branch 1: 7+10=17 (ack 1), branch 2: -3*20=-60 (ack 2) => ackSum=3, outSum=-43
+	if ackSum != 3 || outSum != -43 {
+		panic("phase41d branching pre-def interference mismatch")
+	}
+	packCheck := rA + rB + outSum
+
+	fmt.Printf("PASS 18_goroutines_channels_select: unbuf=%d shared=%d atom=%d res=%d sel=%d cas=%d once=%d pack=%d\n",
+		a+b, sharedSum, atomIDs.Load(), resSum, selSum, raw, onceHits, packCheck)
 }
