@@ -1115,6 +1115,146 @@ func testR3Regressions() {
 	fmt.Println("R3 OK")
 }
 
+// =========================================================================
+// Wave 1 Soundness: GC + defer/recover + Inlined Cold-GC Helpers + clear + SROA
+// =========================================================================
+type wave1Node struct {
+	val int
+	tag string
+}
+
+func wave1ColdGCHelper(n *wave1Node, triggerGC bool, doPanic bool) *wave1Node {
+	if triggerGC {
+		runtime.GC()
+		churnHeap(15000)
+		runtime.GC()
+	}
+	if doPanic {
+		var nilPtr *wave1Node
+		return nilPtr.selfPtr()
+	}
+	return n
+}
+
+func (n *wave1Node) selfPtr() *wave1Node {
+	return &wave1Node{val: n.val, tag: n.tag}
+}
+
+func wave1UnwindOnlyHelper(xs []int, idx int) (int, int) {
+	return xs[idx], xs[idx] + 1
+}
+
+//go:noinline
+func wave1DeferRecoverWithInlinedColdGC(triggerPanic bool) (gotVal int, gotTag string, recovered bool) {
+	keep := &wave1Node{val: 321, tag: string([]byte("keep-alive-node"))}
+	defer func() {
+		runtime.GC()
+		churnHeap(15000)
+		runtime.GC()
+		if r := recover(); r != nil {
+			recovered = true
+			gotVal = keep.val
+			gotTag = keep.tag
+		}
+	}()
+	local := &wave1Node{val: 654, tag: string([]byte("inlined-cold-gc"))}
+	res := wave1ColdGCHelper(local, true, triggerPanic)
+	if !triggerPanic {
+		gotVal = res.val + keep.val
+		gotTag = res.tag + ":" + keep.tag
+	}
+	return
+}
+
+//go:noinline
+func wave1DeferRecoverUnwindOnlyOOB() (gotVal int, recovered bool) {
+	keep := makeIntPtr(909)
+	defer func() {
+		runtime.GC()
+		churnHeap(15000)
+		runtime.GC()
+		if r := recover(); r != nil {
+			recovered = true
+			gotVal = *keep
+		}
+	}()
+	xs := []int{10, 20}
+	a, b := wave1UnwindOnlyHelper(xs, 5)
+	return a + b, false
+}
+
+type wave1Pair12 struct {
+	a uint32
+	b uint32
+	c uint32
+}
+
+//go:noinline
+func wave1SroaLocalAggregates(n int) uint64 {
+	var acc uint64
+	buf := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
+	for i := 0; i < n; i++ {
+		sub := buf[i&3 : (i&3)+4]
+		p := wave1Pair12{a: sub[0], b: sub[1], c: sub[2] + uint32(i)}
+		if (i & 1) == 0 {
+			p.b += p.a
+		} else {
+			p.c ^= p.b
+		}
+		acc += uint64(p.a) + uint64(p.b)*3 + uint64(p.c)*7 + uint64(len(sub))
+	}
+	return acc
+}
+
+func testWave1Soundness() {
+	// 1. Inlined cold-GC helper under GC stress (normal path + panic/recover path)
+	v1, t1, rec1 := wave1DeferRecoverWithInlinedColdGC(false)
+	if rec1 || v1 != 975 || t1 != "inlined-cold-gc:keep-alive-node" {
+		panic(fmt.Sprintf("Wave1 A1 normal FAIL: v=%d t=%q rec=%v", v1, t1, rec1))
+	}
+	v2, t2, rec2 := wave1DeferRecoverWithInlinedColdGC(true)
+	if !rec2 || v2 != 321 || t2 != "keep-alive-node" {
+		panic(fmt.Sprintf("Wave1 A1 recover FAIL: v=%d t=%q rec=%v", v2, t2, rec2))
+	}
+	// 2. Unwind-only panic_rterr + ret_buf helper called from defer/recover with GC stress
+	v3, rec3 := wave1DeferRecoverUnwindOnlyOOB()
+	if !rec3 || v3 != 909 {
+		panic(fmt.Sprintf("Wave1 A1 unwind-only FAIL: v=%d rec=%v", v3, rec3))
+	}
+	// 3. A2 clear(slice) & clear(map) across all edge cases
+	var nilSl []int
+	clear(nilSl)
+	emptySl := make([]int, 0, 8)
+	clear(emptySl)
+	zstSl := make([]struct{}, 16)
+	clear(zstSl)
+	nums := []int{10, 20, 30, 40, 50}
+	clear(nums[1:4])
+	if nums[0] != 10 || nums[1] != 0 || nums[2] != 0 || nums[3] != 0 || nums[4] != 50 {
+		panic(fmt.Sprintf("Wave1 A2 subslice clear FAIL: %v", nums))
+	}
+	ptrs := []*int{makeIntPtr(11), makeIntPtr(22)}
+	clear(ptrs)
+	if ptrs[0] != nil || ptrs[1] != nil {
+		panic("Wave1 A2 ptr slice clear FAIL")
+	}
+	nodes := []wave1Node{{val: 1, tag: "a"}, {val: 2, tag: "b"}}
+	clear(nodes[:1])
+	if nodes[0].val != 0 || nodes[0].tag != "" || nodes[1].val != 2 || nodes[1].tag != "b" {
+		panic("Wave1 A2 struct slice clear FAIL")
+	}
+	cm := map[string]int{"x": 1, "y": 2}
+	clear(cm)
+	if len(cm) != 0 {
+		panic("Wave1 A2 map clear FAIL")
+	}
+	// 4. A3 non-escaping aggregate SROA correctness
+	if got := wave1SroaLocalAggregates(32); got != 5120 {
+		panic(fmt.Sprintf("Wave1 A3 SROA FAIL: got=%d want 5120", got))
+	}
+	fmt.Println("Wave1 OK")
+}
+
 func main() {
 	testP01InteriorPtrs()
 	testP02SliceEscape()
@@ -1123,5 +1263,6 @@ func main() {
 	testP05PtrKeyMap()
 	testP1Regressions()
 	testR3Regressions()
+	testWave1Soundness()
 	fmt.Println("ALL M11 SOUNDNESS REGRESSIONS PASSED")
 }
