@@ -538,18 +538,28 @@ pure fn emit_kir_func(tb text.TextBuilder, m mir.MirModule, f mir.MirFunc) {
     tb.push("}\n")
 }
 
-/// Finds all 1/2/4/8-byte scalar `Alloca`s whose ONLY uses are as the pointer operand (`a0`)
-/// of matching-width `Load` / `Store` instructions (never address-taken, never cast to `i64`).
-/// Emitting these directly as `stack_slot.ptr<as0>` lets Kova's `mem2reg` promote every
-/// `uint32`/`int32`/`uint16`/`int16`/`byte`/`bool`/`int64`/`uint64` Go local straight into SSA registers!
+/// Finds all non-escaping scalar & aggregate `Alloca`s (`1..=256` bytes, `SetJmp`-free) and their
+/// constant-offset `PtrAddImm` chains whose ONLY uses are in-bounds aligned `Load` / `Store` pointer
+/// operands (`a0`, never address-taken, never stored into `gc_frame`, never cast to `i64`).
+/// Emitting these directly as `stack_slot.ptr<as0>` + `ptr_add.ptr<as0>` lets Kova's verified
+/// `sroa.taut`, `mem_opt.taut`, and `mem2reg.taut` split & promote Go slices (`24B`), structs
+/// (`12B`/`16B`/`32B`..), interfaces (`16B`), and scalar locals straight into SSA registers!
 pure fn find_direct_ptr_allocas(f mir.MirFunc) collections.Set[mir.MirVReg] {
-    var disqualified = collections.Set[mir.MirVReg].new()
-    // Functions containing `setjmp`/`_setjmp` (Go `defer` + `recover`) must NOT let `mem2reg`
+    let ni = len(f.insts)
+    if ni == 0 {
+        return collections.Set[mir.MirVReg].new()
+    }
+    // Functions containing `setjmp`/`_setjmp` (Go `defer` + `recover`) must NOT let `sroa`/`mem2reg`
     // promote stack slots (especially `defer_mask_slot` and locals mutated before `panic`)
     // across the non-local `longjmp` return edge!
-    var slot_w = collections.Map[mir.MirVReg, Int].new()
+    var root_slot = List.filled(ni, -1)
+    var root_off = List.filled(ni, 0)
+    var slot_sz = List.filled(ni, 0)
+    var slot_al = List.filled(ni, 0)
+    var disqualified = List.filled(ni, false)
+    var has_cand = false
     var i = 0
-    while i < len(f.insts) {
+    while i < ni {
         let ins = f.insts[i]
         if ins.op == mir.MirOp.SetJmp
             || (ins.op == mir.MirOp.Call
@@ -557,44 +567,127 @@ pure fn find_direct_ptr_allocas(f mir.MirFunc) collections.Set[mir.MirVReg] {
         {
             return collections.Set[mir.MirVReg].new()
         }
-        if ins.op == mir.MirOp.Alloca
-            && ins.int_val.match(1 | 2 | 4 | 8) {
-            slot_w.set(ins.id, ins.int_val)
+        if ins.op == mir.MirOp.Alloca && ins.int_val >= 1 && ins.int_val <= 256 {
+            let al = if ins.aux > 0 { ins.aux } else { 8 }
+            if al > 0 && (al & (al - 1)) == 0 {
+                root_slot[i] = i
+                root_off[i] = 0
+                slot_sz[i] = ins.int_val
+                slot_al[i] = al
+                has_cand = true
+            }
         }
         i += 1
     }
+    if !has_cand {
+        return collections.Set[mir.MirVReg].new()
+    }
+    // Resolve every `PtrAddImm` chain (order-independent, bounded up to 12 exact hops / 64 provenance hops)
     i = 0
-    while i < len(f.insts) {
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == mir.MirOp.PtrAddImm {
+            var cur = i
+            var off = 0
+            var hops = 0
+            var exact = true
+            var found_root = -1
+            while hops < 64 {
+                if cur < 0 || cur >= ni {
+                    break
+                }
+                let cins = f.insts[cur]
+                if cins.op == mir.MirOp.Alloca {
+                    if slot_sz[cur] > 0 {
+                        found_root = cur
+                    }
+                    break
+                }
+                if cins.op == mir.MirOp.PtrAddImm && cins.a0.is_valid() && cins.a0.idx() < ni {
+                    if hops >= 12 || cins.int_val < -1048576 || cins.int_val > 1048576 {
+                        exact = false
+                    } else {
+                        off += cins.int_val
+                        if off < -1048576 || off > 1048576 {
+                            exact = false
+                        }
+                    }
+                    cur = cins.a0.idx()
+                    hops += 1
+                } else {
+                    break
+                }
+            }
+            if hops >= 64 {
+                // Fail closed on cyclic / pathological pointer chains!
+                return collections.Set[mir.MirVReg].new()
+            }
+            if found_root >= 0 {
+                if exact && off >= 0 && off < slot_sz[found_root] {
+                    root_slot[i] = found_root
+                    root_off[i] = off
+                } else {
+                    disqualified[found_root] = true
+                }
+            }
+        }
+        i += 1
+    }
+    // Scan every live instruction to disqualify any candidate slot with escaping or invalid uses
+    i = 0
+    while i < ni {
         let ins = f.insts[i]
         match ins.op {
+            mir.MirOp.Nop | mir.MirOp.Alloca | mir.MirOp.Jump | mir.MirOp.Unreachable => {}
+            mir.MirOp.PtrAddImm => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && root_slot[ins.a1.idx()] >= 0 {
+                    disqualified[root_slot[ins.a1.idx()]] = true
+                }
+            }
             mir.MirOp.Load => {
-                if ins.a0.is_valid() {
-                    match slot_w.get(ins.a0) {
-                        Some(sw) if ins.aux != sw => { disqualified.insert(ins.a0) }
-                        None => { disqualified.insert(ins.a0) }
-                        _ => {}
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let r = root_slot[ins.a0.idx()]
+                    if r >= 0 {
+                        let off = root_off[ins.a0.idx()]
+                        let w = if ins.aux > 0 { ins.aux } else { 8 }
+                        if !w.match(1 | 2 | 4 | 8) || off < 0 || off + w > slot_sz[r]
+                            || (off % w) != 0 || w > slot_al[r]
+                        {
+                            disqualified[r] = true
+                        }
                     }
                 }
             }
             mir.MirOp.Store => {
-                if ins.a1.is_valid() {
-                    disqualified.insert(ins.a1)
+                if ins.a1.is_valid() && ins.a1.idx() < ni && root_slot[ins.a1.idx()] >= 0 {
+                    disqualified[root_slot[ins.a1.idx()]] = true
                 }
-                if ins.a0.is_valid() {
-                    match slot_w.get(ins.a0) {
-                        Some(sw) if ins.aux != sw => { disqualified.insert(ins.a0) }
-                        None => { disqualified.insert(ins.a0) }
-                        _ => {}
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let r = root_slot[ins.a0.idx()]
+                    if r >= 0 {
+                        let off = root_off[ins.a0.idx()]
+                        let w = if ins.aux > 0 { ins.aux } else { 8 }
+                        if !w.match(1 | 2 | 4 | 8) || off < 0 || off + w > slot_sz[r]
+                            || (off % w) != 0 || w > slot_al[r]
+                        {
+                            disqualified[r] = true
+                        }
                     }
                 }
             }
-            mir.MirOp.Nop | mir.MirOp.Alloca | mir.MirOp.Jump | mir.MirOp.Unreachable => {}
             _ => {
-                if ins.a0.is_valid() { disqualified.insert(ins.a0) }
-                if ins.a1.is_valid() { disqualified.insert(ins.a1) }
+                if ins.a0.is_valid() && ins.a0.idx() < ni && root_slot[ins.a0.idx()] >= 0 {
+                    disqualified[root_slot[ins.a0.idx()]] = true
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && root_slot[ins.a1.idx()] >= 0 {
+                    disqualified[root_slot[ins.a1.idx()]] = true
+                }
                 var ai = 0
                 while ai < len(ins.args) {
-                    if ins.args[ai].is_valid() { disqualified.insert(ins.args[ai]) }
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && root_slot[av.idx()] >= 0 {
+                        disqualified[root_slot[av.idx()]] = true
+                    }
                     ai += 1
                 }
             }
@@ -603,12 +696,10 @@ pure fn find_direct_ptr_allocas(f mir.MirFunc) collections.Set[mir.MirVReg] {
     }
     var out = collections.Set[mir.MirVReg].new()
     i = 0
-    while i < len(f.insts) {
-        let ins = f.insts[i]
-        if ins.op == mir.MirOp.Alloca
-            && ins.int_val.match(1 | 2 | 4 | 8)
-            && !disqualified.contains(ins.id) {
-            out.insert(ins.id)
+    while i < ni {
+        let r = root_slot[i]
+        if r >= 0 && !disqualified[r] {
+            out.insert(mir.MirVReg.from(i))
         }
         i += 1
     }
@@ -853,7 +944,11 @@ pure fn emit_kir_inst(
         mir.MirOp.PtrAddImm => {
             let off_t = alloc_kir_tmp(tmp_id).raw()
             tb.push(f"    %t{off_t} = const.i64 {ins.int_val}\n")
-            tb.push(f"    %v{vn} = add.wrap.i64 %v{a0}, %t{off_t}\n")
+            if direct_ptr_slots.contains(vid) {
+                tb.push(f"    %v{vn} = ptr_add.ptr<as0> %v{a0}, %t{off_t}\n")
+            } else {
+                tb.push(f"    %v{vn} = add.wrap.i64 %v{a0}, %t{off_t}\n")
+            }
         }
         mir.MirOp.AtomicLoad => {
             let pt = alloc_kir_tmp(tmp_id).raw()

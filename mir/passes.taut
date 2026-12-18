@@ -261,13 +261,14 @@ pub pure fn is_non_gc_rt_helper(sym Text) Bool {
         RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr | RtHelperClass.CoroSuspend
             | RtHelperClass.SleepBlocking | RtHelperClass.GoroutineSpawn
             | RtHelperClass.CoroSafeNoSuspend | RtHelperClass.GcAllocPrim
+            | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
             | RtHelperClass.General => false
     }
 }
 
-/// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that may enter `defer`/`recover`/`setjmp`.
+/// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that establish an unwind / defer handler.
 @deny(wildcard_match)
-pure fn is_may_recover_rt_helper(sym Text) Bool {
+pure fn is_unwind_handler_rt_helper(sym Text) Bool {
     match classify_rt_helper(sym) {
         RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp | RtHelperClass.DeferPushOrRecover => true
         RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
@@ -275,17 +276,99 @@ pure fn is_may_recover_rt_helper(sym Text) Bool {
             | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
             | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
             | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
-            | RtHelperClass.GcAllocPrim | RtHelperClass.General => false
+            | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
+            | RtHelperClass.General => false
     }
 }
 
-/// Interprocedural call-graph fixpoint: computes the conservative superset of Go functions that can
-/// transitively reach a GC safepoint (`CallIndirect` or any GC-capable / allocating extern call).
+/// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that may invoke dynamic `defer` or `recover()`.
+/// Note: static OpenDefer frames (`DeferPanicFrame`/`SetJmp`) directly consume `call_enter`'s result `enter_id`,
+/// so `elide_leaf_call_depth` already preserves `call_enter`/`call_leave` in those frames without poisoning
+/// recover-free callers!
+@deny(wildcard_match)
+pure fn is_may_recover_rt_helper(sym Text) Bool {
+    match classify_rt_helper(sym) {
+        RtHelperClass.DeferPushOrRecover => true
+        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
+            | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf | RtHelperClass.NonGcGeneral
+            | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp
+            | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
+            | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
+            | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
+            | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
+            | RtHelperClass.General => false
+    }
+}
+
+/// Fail-closed backward call-graph reachability fixpoint (`caller <- callee` along `edges`).
+pure fn propagate_callgraph_fixpoint(
+    funcs List[MirFunc],
+    edges collections.Map[Text, List[Text]],
+    inout set collections.Set[Text]
+) {
+    let max_rounds = len(funcs) + 2
+    var changed = true
+    var rounds = 0
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        var fi = 0
+        while fi < len(funcs) {
+            let fname = funcs[fi].name
+            if !set.contains(fname) {
+                match edges.get(fname) {
+                    Some(cs) => {
+                        var ci = 0
+                        while ci < len(cs) {
+                            if set.contains(cs[ci]) {
+                                set.insert(fname)
+                                changed = true
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+    }
+    if changed {
+        var fi = 0
+        while fi < len(funcs) {
+            let fname = funcs[fi].name
+            if edges.has(fname) {
+                set.insert(fname)
+            }
+            fi += 1
+        }
+    }
+}
+
+/// Split interprocedural safepoint sets:
+///   - `normal`: functions that can reach a real collecting GC safepoint on a normal execution path
+///               (or have a `SetJmp`/`defer`/`recover` unwind handler that can catch an unwind panic).
+///   - `unwind`: functions that can reach any panic unwind (`PanicRterr`/`PanicRaise`) or normal GC safepoint.
+pub record MayGcAnalysis {
+    pub normal collections.Set[Text]
+    pub unwind collections.Set[Text]
+}
+
+/// Interprocedural call-graph fixpoint: computes the conservative supersets `may_gc_normal` and
+/// `may_gc_unwind`. Non-collecting helpers (`RetBufNoGc`, `AllocNoGc`) and noreturn unwind-only
+/// panics (`PanicRterr`, `PanicRaise`) do NOT poison normal non-recovering functions into
+/// `may_gc_normal`, while any function containing `SetJmp`/`defer`/`recover` conservatively treats
+/// reachable `may_gc_unwind` paths as normal safepoints so recovered locals stay 100% GC-safe.
 /// Fail-closed: `CallIndirect` requires either direct local `SymAddr` provenance OR a proven
 /// closed-world pure-Go module (`main` entrypoint, zero C/stdcall exports, zero foreign extern calls,
-/// zero external function relocations); otherwise every indirect call is marked `may_gc = true`.
+/// zero external function relocations); otherwise every indirect call is marked `normal` & `unwind`.
 impl MirModule {
     pub pure fn compute_may_gc_funcs(self) collections.Set[Text] {
+        self.compute_may_gc_analysis().normal
+    }
+
+    pub pure fn compute_may_gc_analysis(self) MayGcAnalysis {
         var defined = collections.Set[Text].new()
         var fn_arity = collections.Map[Text, Int].new()
         var has_main = false
@@ -370,17 +453,23 @@ impl MirModule {
             fi += 1
         }
         let closed_world_pure_go = has_main && !any_c_export && !any_extern_addr_taken && !any_foreign_extern_call
-        var may_gc = collections.Set[Text].new()
+        var may_gc_normal = collections.Set[Text].new()
+        var may_gc_unwind = collections.Set[Text].new()
+        var unwind_handlers = collections.Set[Text].new()
         var edges = collections.Map[Text, List[Text]].new()
         fi = 0
         while fi < len(self.funcs) {
             let f = self.funcs[fi]
-            var local_gc = false
+            var local_normal = false
+            var local_unwind = false
+            var has_handler = false
             var callees List[Text] = []
             var i = 0
             while i < len(f.insts) {
                 let ins = f.insts[i]
-                if ins.op == MirOp.CallIndirect {
+                if ins.op == MirOp.SetJmp {
+                    has_handler = true
+                } else if ins.op == MirOp.CallIndirect {
                     // Direct local `SymAddr` provenance always resolves to the single known callee.
                     if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
                         && f.insts[ins.a0.idx()].op == MirOp.SymAddr
@@ -396,76 +485,72 @@ impl MirModule {
                                 }
                             }
                             // Fail closed: empty/unresolved indirect call signature bucket!
-                            _ => { local_gc = true }
+                            _ => {
+                                local_normal = true
+                                local_unwind = true
+                            }
                         }
                     } else {
                         // Fail closed: externally supplied callback / open-world module!
-                        local_gc = true
+                        local_normal = true
+                        local_unwind = true
                     }
                 } else if ins.op == MirOp.Call {
                     let s = ins.sym_name
-                    if !is_non_gc_rt_helper(s) {
-                        if defined.contains(s) {
-                            callees.push(s)
-                        } else {
-                            local_gc = true
+                    if is_unwind_handler_rt_helper(s) {
+                        has_handler = true
+                    }
+                    match classify_rt_safepoint(s) {
+                        RtSafepointKind.NoNormalSafepoint => {}
+                        RtSafepointKind.UnwindOnly => {
+                            local_unwind = true
+                        }
+                        RtSafepointKind.NormalSafepoint => {
+                            if defined.contains(s) {
+                                callees.push(s)
+                            } else {
+                                local_normal = true
+                                local_unwind = true
+                            }
                         }
                     }
                 }
                 i += 1
             }
-            if local_gc {
-                may_gc.insert(f.name)
-            } else if len(callees) > 0 {
+            if has_handler {
+                unwind_handlers.insert(f.name)
+            }
+            if local_normal {
+                may_gc_normal.insert(f.name)
+                may_gc_unwind.insert(f.name)
+            } else if local_unwind {
+                may_gc_unwind.insert(f.name)
+            }
+            if len(callees) > 0 {
                 edges.set(f.name, callees)
             }
             fi += 1
         }
-        // Complete fixpoint propagation (up to `len(m.funcs) + 2` rounds; fail closed if ever truncated!)
-        let max_rounds = len(self.funcs) + 2
-        var changed = true
-        var rounds = 0
-        while changed && rounds < max_rounds {
-            changed = false
-            rounds += 1
-            fi = 0
-            while fi < len(self.funcs) {
-                let fname = self.funcs[fi].name
-                if !may_gc.contains(fname) {
-                    match edges.get(fname) {
-                        Some(cs) => {
-                            var ci = 0
-                            while ci < len(cs) {
-                                if may_gc.contains(cs[ci]) {
-                                    may_gc.insert(fname)
-                                    changed = true
-                                    break
-                                }
-                                ci += 1
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                fi += 1
+        // Step 1: Propagate `may_gc_unwind` across the call graph.
+        propagate_callgraph_fixpoint(self.funcs, edges, may_gc_unwind)
+        // Step 2: Any function containing `SetJmp`/`defer`/`recover` that can reach an unwind panic
+        // conservatively promotes into `may_gc_normal` so recovered locals stay 100% GC-safe!
+        fi = 0
+        while fi < len(self.funcs) {
+            let fname = self.funcs[fi].name
+            if unwind_handlers.contains(fname) && may_gc_unwind.contains(fname) {
+                may_gc_normal.insert(fname)
             }
+            fi += 1
         }
-        if changed {
-            fi = 0
-            while fi < len(self.funcs) {
-                let fname = self.funcs[fi].name
-                if edges.has(fname) {
-                    may_gc.insert(fname)
-                }
-                fi += 1
-            }
-        }
-        may_gc
+        // Step 3: Propagate `may_gc_normal` across the call graph.
+        propagate_callgraph_fixpoint(self.funcs, edges, may_gc_normal)
+        MayGcAnalysis { normal = may_gc_normal, unwind = may_gc_unwind }
     }
 }
 
-/// Interprocedural call-graph fixpoint: computes the exact set of Go functions that can
-/// transitively invoke `recover()`, `defer`, `SetJmp`, or an indirect call.
+/// Interprocedural call-graph fixpoint: computes the conservative superset of Go functions that can
+/// transitively invoke `recover()`, dynamic `defer_push`, or an indirect/unknown call.
 pure fn compute_may_recover_funcs(m MirModule) collections.Set[Text] {
     var defined = collections.Set[Text].new()
     var fi = 0
@@ -483,13 +568,13 @@ pure fn compute_may_recover_funcs(m MirModule) collections.Set[Text] {
         var i = 0
         while i < len(f.insts) {
             let ins = f.insts[i]
-            if ins.op == MirOp.CallIndirect || ins.op == MirOp.SetJmp {
+            if ins.op == MirOp.CallIndirect {
                 local_rec = true
             } else if ins.op == MirOp.Call {
                 let s = ins.sym_name
                 if is_may_recover_rt_helper(s) {
                     local_rec = true
-                } else if !s.starts_with("gantry_rt_") {
+                } else if !s.starts_with("gantry_rt_") && s != "_setjmp" && s != "setjmp" {
                     if defined.contains(s) {
                         callees.push(s)
                     } else {
@@ -506,33 +591,7 @@ pure fn compute_may_recover_funcs(m MirModule) collections.Set[Text] {
         }
         fi += 1
     }
-    var changed = true
-    var rounds = 0
-    while changed && rounds < 32 {
-        changed = false
-        rounds += 1
-        fi = 0
-        while fi < len(m.funcs) {
-            let fname = m.funcs[fi].name
-            if !may_rec.contains(fname) {
-                match edges.get(fname) {
-                    Some(cs) => {
-                        var ci = 0
-                        while ci < len(cs) {
-                            if may_rec.contains(cs[ci]) {
-                                may_rec.insert(fname)
-                                changed = true
-                                break
-                            }
-                            ci += 1
-                        }
-                    }
-                    None => {}
-                }
-            }
-            fi += 1
-        }
-    }
+    propagate_callgraph_fixpoint(m.funcs, edges, may_rec)
     may_rec
 }
 
