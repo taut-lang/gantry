@@ -1,0 +1,937 @@
+// mir/opt_pco.taut — Wave 2C Proof-Carrying MIR Optimizations (GVN/CSE, Load CSE, Dead Safe Load, Pure DCE)
+//
+// Strictly general Go compiler passes (ZERO benchmark-specific rules):
+//   1. `dom_pure_cse`         : Dominator-tree pure GVN/CSE unifying duplicate address calculations,
+//                               shifts, arithmetic, comparisons, and same-block `SymAddr`.
+//   2. `pco_load_cse`         : Proof-Carrying Dominated Redundant Load Forwarding (`LoadCseCert`)
+//                               with backward-CFG alias-free verification (sound across loops!).
+//   3. `pco_dead_safe_loads`  : Proof-Carrying Dead Safe Load Elimination (`DeadLoadCert`) for
+//                               zero-use loads from non-escaping allocas or dominating dereferenced
+//                               object ranges.
+//   4. `prune_dead_pure_insts`: O(N) certificate-preserving backward DCE stripping dead pure ops
+//                               (e.g. dead `@gantry_rt_state` sym_addrs left after call-depth elision).
+
+import std.collections
+
+pure fn pco_is_cse_pure_op(op MirOp) Bool {
+    match op {
+        MirOp.Add
+            | MirOp.Sub
+            | MirOp.Mul
+            | MirOp.Neg
+            | MirOp.BitAnd
+            | MirOp.BitOr
+            | MirOp.BitXor
+            | MirOp.Shl
+            | MirOp.AShr
+            | MirOp.LShr
+            | MirOp.BitNot
+            | MirOp.PtrAdd
+            | MirOp.PtrAddImm
+            | MirOp.CmpEq
+            | MirOp.CmpNe
+            | MirOp.CmpSlt
+            | MirOp.CmpSle
+            | MirOp.CmpSgt
+            | MirOp.CmpSge
+            | MirOp.CmpUlt
+            | MirOp.CmpUle
+            | MirOp.CmpUgt
+            | MirOp.CmpUge
+            | MirOp.LogicNot
+            | MirOp.BitIntrin => true
+        _ => false
+    }
+}
+
+pure fn pco_is_commutative_op(op MirOp) Bool {
+    match op {
+        MirOp.Add
+            | MirOp.Mul
+            | MirOp.BitAnd
+            | MirOp.BitOr
+            | MirOp.BitXor
+            | MirOp.PtrAdd
+            | MirOp.CmpEq
+            | MirOp.CmpNe => true
+        _ => false
+    }
+}
+
+pure fn pco_cse_hash_key(op_tag Int, a0 Int, a1 Int, aux Int, imm Int) Int {
+    // 64-bit mixing hash (collision-checked by exact operand equality on lookup!)
+    var h = wrapping { op_tag * 1000003 }
+    h = wrapping { (h ^ (a0 + 1)) * 1000033 }
+    h = wrapping { (h ^ (a1 + 1)) * 1000037 }
+    h = wrapping { (h ^ aux) * 1000039 }
+    wrapping { h ^ imm }
+}
+
+pure fn pco_inst_matches_cse(
+    cand MirInst,
+    op MirOp,
+    ca0 Int,
+    ca1 Int,
+    aux Int,
+    imm Int,
+    is_comm Bool
+) Bool {
+    if cand.op != op || cand.aux != aux || cand.int_val != imm {
+        return false
+    }
+    var ea0 = cand.a0.raw()
+    var ea1 = cand.a1.raw()
+    if is_comm && ea0 > ea1 {
+        let tmp = ea0
+        ea0 = ea1
+        ea1 = tmp
+    }
+    ea0 == ca0 && ea1 == ca1
+}
+
+pure fn pco_apply_dense_rep(inout f MirFunc, rep List[MirVReg]) {
+    let ni = len(f.insts)
+    var i = 0
+    while i < ni {
+        var ins = f.insts[i]
+        if rep[i].is_valid() {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[i] = ins
+        } else if ins.op != MirOp.Nop && ins.op != MirOp.Jump && ins.op != MirOp.Unreachable {
+            var chg = false
+            if ins.a0.is_valid() && ins.a0.idx() < ni && rep[ins.a0.idx()].is_valid() {
+                ins.a0 = resolve_ssa_rep_dense(rep, ins.a0)
+                chg = true
+            }
+            if ins.a1.is_valid() && ins.a1.idx() < ni && rep[ins.a1.idx()].is_valid() {
+                ins.a1 = resolve_ssa_rep_dense(rep, ins.a1)
+                chg = true
+            }
+            var ak = 0
+            while ak < len(ins.args) {
+                let av = ins.args[ak]
+                if av.is_valid() && av.idx() < ni && rep[av.idx()].is_valid() {
+                    ins.args[ak] = resolve_ssa_rep_dense(rep, av)
+                    chg = true
+                }
+                ak += 1
+            }
+            if chg {
+                f.insts[i] = ins
+            }
+        }
+        i += 1
+    }
+    rewrite_bce_certs_with_dense_rep(f, rep)
+    var li = 0
+    while li < len(f.load_cse_certs) {
+        var lc = f.load_cse_certs[li]
+        if lc.dom_load_id.is_valid() && lc.dom_load_id.idx() < ni && rep[lc.dom_load_id.idx()].is_valid() {
+            lc.dom_load_id = resolve_ssa_rep_dense(rep, lc.dom_load_id)
+        }
+        if lc.base_vreg.is_valid() && lc.base_vreg.idx() < ni && rep[lc.base_vreg.idx()].is_valid() {
+            lc.base_vreg = resolve_ssa_rep_dense(rep, lc.base_vreg)
+        }
+        f.load_cse_certs[li] = lc
+        li += 1
+    }
+    var di = 0
+    while di < len(f.dead_load_certs) {
+        var dc = f.dead_load_certs[di]
+        if dc.base_vreg.is_valid() && dc.base_vreg.idx() < ni && rep[dc.base_vreg.idx()].is_valid() {
+            dc.base_vreg = resolve_ssa_rep_dense(rep, dc.base_vreg)
+        }
+        if dc.witness_lo_id.is_valid() && dc.witness_lo_id.idx() < ni && rep[dc.witness_lo_id.idx()].is_valid() {
+            dc.witness_lo_id = resolve_ssa_rep_dense(rep, dc.witness_lo_id)
+        }
+        if dc.witness_hi_id.is_valid() && dc.witness_hi_id.idx() < ni && rep[dc.witness_hi_id.idx()].is_valid() {
+            dc.witness_hi_id = resolve_ssa_rep_dense(rep, dc.witness_hi_id)
+        }
+        f.dead_load_certs[di] = dc
+        di += 1
+    }
+}
+
+pure fn pco_build_dom_children(cfg GcShadowCfg) List[List[Int]] {
+    var dom_children List[List[Int]] = []
+    var b = 0
+    while b < cfg.nb {
+        dom_children.push([])
+        b += 1
+    }
+    b = 1
+    while b < cfg.nb {
+        if cfg.reach[b] {
+            let idm = cfg.idom[b]
+            if idm >= 0 && idm < cfg.nb && idm != b {
+                dom_children[idm].push(b)
+            }
+        }
+        b += 1
+    }
+    dom_children
+}
+
+pure fn pco_load_key(base_idx Int, off Int, w Int, sgn Int) Int {
+    var h = wrapping { (base_idx + 1) * 1000003 }
+    h = wrapping { (h ^ (off + 1048576)) * 1000033 }
+    wrapping { h ^ ((w << 2) | (sgn & 1)) }
+}
+
+pure fn pco_mark_cert_pinned(f MirFunc, inout pinned List[Bool]) {
+    let ni = len(f.insts)
+    var i = 0
+    while i < len(f.bce_certs) {
+        let c = f.bce_certs[i]
+        if c.inst_id.is_valid() && c.inst_id.idx() < ni { pinned[c.inst_id.idx()] = true }
+        if c.idx_vreg.is_valid() && c.idx_vreg.idx() < ni { pinned[c.idx_vreg.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.esc_certs) {
+        let c = f.esc_certs[i]
+        if c.alloca_inst_id.is_valid() && c.alloca_inst_id.idx() < ni { pinned[c.alloca_inst_id.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.devirt_certs) {
+        let c = f.devirt_certs[i]
+        if c.tag_vreg.is_valid() && c.tag_vreg.idx() < ni { pinned[c.tag_vreg.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.nil_certs) {
+        let c = f.nil_certs[i]
+        if c.ptr_vreg.is_valid() && c.ptr_vreg.idx() < ni { pinned[c.ptr_vreg.idx()] = true }
+        if c.guard_inst_id.is_valid() && c.guard_inst_id.idx() < ni { pinned[c.guard_inst_id.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.prove_bce_certs) {
+        let c = f.prove_bce_certs[i]
+        if c.idx_vreg.is_valid() && c.idx_vreg.idx() < ni { pinned[c.idx_vreg.idx()] = true }
+        if c.len_vreg.is_valid() && c.len_vreg.idx() < ni { pinned[c.len_vreg.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.load_cse_certs) {
+        let c = f.load_cse_certs[i]
+        if c.dom_load_id.is_valid() && c.dom_load_id.idx() < ni { pinned[c.dom_load_id.idx()] = true }
+        if c.base_vreg.is_valid() && c.base_vreg.idx() < ni { pinned[c.base_vreg.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.dead_load_certs) {
+        let c = f.dead_load_certs[i]
+        if c.base_vreg.is_valid() && c.base_vreg.idx() < ni { pinned[c.base_vreg.idx()] = true }
+        if c.witness_lo_id.is_valid() && c.witness_lo_id.idx() < ni { pinned[c.witness_lo_id.idx()] = true }
+        if c.witness_hi_id.is_valid() && c.witness_hi_id.idx() < ni { pinned[c.witness_hi_id.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.gc_roots) {
+        let r = f.gc_roots[i].vreg
+        if r.is_valid() && r.idx() < ni { pinned[r.idx()] = true }
+        i += 1
+    }
+    i = 0
+    while i < len(f.gc_root_witnesses) {
+        let r = f.gc_root_witnesses[i].vreg
+        if r.is_valid() && r.idx() < ni { pinned[r.idx()] = true }
+        i += 1
+    }
+}
+
+pure fn pco_dom_dist_at_most(idom List[Int], dom_bb Int, use_bb Int, max_d Int) Bool {
+    var cur = use_bb
+    var d = 0
+    while d <= max_d {
+        if cur == dom_bb {
+            return true
+        }
+        if cur <= 0 || cur >= len(idom) {
+            return false
+        }
+        let p = idom[cur]
+        if p == cur || p < 0 {
+            return false
+        }
+        cur = p
+        d += 1
+    }
+    false
+}
+
+pure fn pco_block_ends_in_switch(f MirFunc, cfg GcShadowCfg, bb Int) Bool {
+    if bb < 0 || bb >= cfg.nb {
+        return false
+    }
+    let aend = cfg.active_end[bb]
+    if aend <= 0 {
+        return false
+    }
+    let tid = f.blocks[bb].insts[aend - 1]
+    tid.is_valid() && tid.idx() < cfg.ni && f.insts[tid.idx()].op == MirOp.Switch
+}
+
+impl MirFunc {
+    /// Dominator-tree pure GVN/CSE: unifies duplicate pure computations (`PtrAdd`, `PtrAddImm`,
+    /// shifts, arithmetic, bitwise, comparisons, `BitIntrin`) across dominated blocks plus
+    /// intra-block `SymAddr` deduplication. Never unifies `ConstInt` across blocks (avoids reg pressure).
+    pub pure fn dom_pure_cse(inout self) Int {
+        let ni = len(self.insts)
+        let nb = len(self.blocks)
+        if ni < 8 || nb == 0 {
+            return 0
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        let dom_children = pco_build_dom_children(cfg)
+        var rep = List.filled(ni, VNONE)
+        var eliminated = 0
+
+        // Scoped hash table `key -> representative vreg idx` with undo stack
+        var expr_tbl = collections.Map[Int, Int].new()
+        var expr_bb = List.filled(ni, -1)
+        var undo_k List[Int] = []
+        var undo_v List[Int] = [] // -1 = absent before insert
+
+        var stk_bb List[Int] = [0]
+        var stk_ci List[Int] = [-1]
+        var stk_mk List[Int] = [0]
+
+        while len(stk_bb) > 0 {
+            let top = len(stk_bb) - 1
+            let bb = stk_bb[top]
+            if stk_ci[top] < 0 {
+                stk_ci[top] = 0
+                stk_mk[top] = len(undo_k)
+                let aend = cfg.active_end[bb]
+                let bis = self.blocks[bb].insts
+                // Intra-block `SymAddr` dedup (avoids pinning callee-saved regs across blocks)
+                var blk_sym = collections.Map[Text, MirVReg].new()
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = self.insts[iid.idx()]
+                        if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+                            match blk_sym.get(ins.sym_name) {
+                                Some(prev) => {
+                                    rep[iid.idx()] = prev
+                                    eliminated += 1
+                                }
+                                None => {
+                                    blk_sym.set(ins.sym_name, iid)
+                                }
+                            }
+                        } else if pco_is_cse_pure_op(ins.op) {
+                            let ra0 = if ins.a0.is_valid() && ins.a0.idx() < ni && rep[ins.a0.idx()].is_valid() {
+                                resolve_ssa_rep_dense(rep, ins.a0)
+                            } else {
+                                ins.a0
+                            }
+                            let ra1 = if ins.a1.is_valid() && ins.a1.idx() < ni && rep[ins.a1.idx()].is_valid() {
+                                resolve_ssa_rep_dense(rep, ins.a1)
+                            } else {
+                                ins.a1
+                            }
+                            let is_comm = pco_is_commutative_op(ins.op)
+                            var ca0 = ra0.raw()
+                            var ca1 = ra1.raw()
+                            if is_comm && ca0 > ca1 {
+                                let tmp = ca0
+                                ca0 = ca1
+                                ca1 = tmp
+                            }
+                            let hkey = pco_cse_hash_key(ins.op.tag().as(Int), ca0, ca1, ins.aux, ins.int_val)
+                            match expr_tbl.get(hkey) {
+                                Some(prev_idx) if prev_idx >= 0 && prev_idx < ni
+                                    && pco_inst_matches_cse(
+                                    self.insts[prev_idx], ins.op, ca0, ca1, ins.aux, ins.int_val, is_comm
+                                ) => {
+                                    // Register-pressure-aware cost model:
+                                    //   - Never CSE `PtrAddImm` across blocks (folds into 0-cycle `[base, #imm]` locally!).
+                                    //   - In large dispatch functions (`nb > 64`), only CSE within the same block or
+                                    //     an immediate single-predecessor child to avoid cross-switch/cross-call spilling.
+                                    let pbb = expr_bb[prev_idx]
+                                    let cross_blk = pbb != bb
+                                    let allow_cse = if !cross_blk {
+                                        true
+                                    } else if ins.op == MirOp.PtrAddImm {
+                                        false
+                                    } else if nb > 64 {
+                                        cfg.idom[bb] == pbb && len(cfg.preds[bb]) == 1
+                                    } else {
+                                        true
+                                    }
+                                    if allow_cse {
+                                        rep[iid.idx()] = MirVReg.from(prev_idx)
+                                        eliminated += 1
+                                    } else {
+                                        if ra0 != ins.a0 || ra1 != ins.a1 {
+                                            var upd = ins
+                                            upd.a0 = ra0
+                                            upd.a1 = ra1
+                                            self.insts[iid.idx()] = upd
+                                        }
+                                        undo_k.push(hkey)
+                                        undo_v.push(prev_idx)
+                                        expr_bb[iid.idx()] = bb
+                                        expr_tbl.set(hkey, iid.idx())
+                                    }
+                                }
+                                Some(old_idx) => {
+                                    if ra0 != ins.a0 || ra1 != ins.a1 {
+                                        var upd = ins
+                                        upd.a0 = ra0
+                                        upd.a1 = ra1
+                                        self.insts[iid.idx()] = upd
+                                    }
+                                    undo_k.push(hkey)
+                                    undo_v.push(old_idx)
+                                    expr_bb[iid.idx()] = bb
+                                    expr_tbl.set(hkey, iid.idx())
+                                }
+                                None => {
+                                    // Canonicalize operands in-place if updated through `rep` so future collision checks match
+                                    if ra0 != ins.a0 || ra1 != ins.a1 {
+                                        var upd = ins
+                                        upd.a0 = ra0
+                                        upd.a1 = ra1
+                                        self.insts[iid.idx()] = upd
+                                    }
+                                    undo_k.push(hkey)
+                                    undo_v.push(-1)
+                                    expr_bb[iid.idx()] = bb
+                                    expr_tbl.set(hkey, iid.idx())
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            let next_ci = stk_ci[top]
+            let kids = dom_children[bb]
+            if next_ci < len(kids) {
+                stk_ci[top] = next_ci + 1
+                stk_bb.push(kids[next_ci])
+                stk_ci.push(-1)
+                stk_mk.push(0)
+            } else {
+                let mk = stk_mk[top]
+                while len(undo_k) > mk {
+                    let li = len(undo_k) - 1
+                    let hk = undo_k[li]
+                    let ov = undo_v[li]
+                    if ov < 0 {
+                        expr_tbl.remove(hk)
+                    } else {
+                        expr_tbl.set(hk, ov)
+                    }
+                    discard undo_k.pop()
+                    discard undo_v.pop()
+                }
+                discard stk_bb.pop()
+                discard stk_ci.pop()
+                discard stk_mk.pop()
+            }
+        }
+
+        if eliminated > 0 {
+            pco_apply_dense_rep(self, rep)
+        }
+        eliminated
+    }
+
+    /// Proof-Carrying Dominated Redundant Load Forwarding (`LoadCseCert`):
+    /// Forwards duplicate `Load(base+off, w, signed)` from an earlier dominating `Load` whenever
+    /// `pco_path_is_alias_free` proves zero aliasing stores/calls on ALL CFG paths (including loops).
+    pub pure fn pco_load_cse(inout self) Int {
+        let ni = len(self.insts)
+        let nb = len(self.blocks)
+        if ni < 8 || nb == 0 {
+            return 0
+        }
+        var i = 0
+        while i < ni {
+            if self.insts[i].op == MirOp.SetJmp {
+                return 0
+            }
+            i += 1
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        let prov = analyze_alloca_provenance(self, cfg)
+        let dom_children = pco_build_dom_children(cfg)
+
+        var rep = List.filled(ni, VNONE)
+        var forwarded = 0
+
+        // Scoped map: `pco_load_key -> (dom_load_idx, dom_bb, dom_pos)` stored in parallel arrays
+        var load_tbl = collections.Map[Int, Int].new()
+        var cand_bb = List.filled(ni, -1)
+        var cand_pos = List.filled(ni, -1)
+        var cand_base = List.filled(ni, VNONE)
+        var cand_off = List.filled(ni, 0)
+        var cand_w = List.filled(ni, 0)
+        var cand_sgn = List.filled(ni, 0)
+
+        var undo_k List[Int] = []
+        var undo_v List[Int] = []
+
+        var stk_bb List[Int] = [0]
+        var stk_ci List[Int] = [-1]
+        var stk_mk List[Int] = [0]
+
+        while len(stk_bb) > 0 {
+            let top = len(stk_bb) - 1
+            let bb = stk_bb[top]
+            if stk_ci[top] < 0 {
+                stk_ci[top] = 0
+                stk_mk[top] = len(undo_k)
+                let aend = cfg.active_end[bb]
+                let bis = self.blocks[bb].insts
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = self.insts[iid.idx()]
+                        if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+                            let lw = if ins.aux > 0 { ins.aux } else { 8 }
+                            if lw.match(1 | 2 | 4 | 8) {
+                                let (base_v, off) = pco_resolve_ptr_base(self, ins.a0)
+                                let eff_base = if base_v.is_valid() && base_v.idx() < ni
+                                    && rep[base_v.idx()].is_valid() {
+                                    resolve_ssa_rep_dense(rep, base_v)
+                                } else {
+                                    base_v
+                                }
+                                if eff_base.is_valid() {
+                                    let lkey = pco_load_key(eff_base.idx(), off, lw, ins.int_val)
+                                    var did_fwd = false
+                                    match load_tbl.get(lkey) {
+                                        Some(prev_idx) if prev_idx >= 0 && prev_idx < ni
+                                            && cand_base[prev_idx] == eff_base
+                                            && cand_off[prev_idx] == off
+                                            && cand_w[prev_idx] == lw
+                                            && cand_sgn[prev_idx] == ins.int_val => {
+                                            // Register-pressure-aware cost model: in large switch/dispatch functions
+                                            // (`nb > 64`), allow forwarding within the same block or a short local
+                                            // non-Switch diamond (`dom_dist <= 4`), avoiding cross-switch/cross-call
+                                            // live-range extension that causes stack spilling.
+                                            let pbb = cand_bb[prev_idx]
+                                            let allow_fwd = pbb == bb
+                                                || nb <= 64
+                                                || (pco_dom_dist_at_most(cfg.idom, pbb, bb, 4)
+                                                && !pco_block_ends_in_switch(self, cfg, pbb)
+                                                && !pco_block_ends_in_switch(self, cfg, bb))
+                                            if allow_fwd && pco_path_is_alias_free(
+                                                self,
+                                                cfg,
+                                                prov,
+                                                pbb,
+                                                cand_pos[prev_idx],
+                                                bb,
+                                                k,
+                                                eff_base,
+                                                off,
+                                                lw
+                                            ) {
+                                                rep[iid.idx()] = MirVReg.from(prev_idx)
+                                                self.load_cse_certs.push(LoadCseCert {
+                                                        killed_load_id = iid,
+                                                        dom_load_id = MirVReg.from(prev_idx),
+                                                        base_vreg = eff_base,
+                                                        byte_off = off,
+                                                        byte_width = lw,
+                                                        is_signed = ins.int_val,
+                                                })
+                                                forwarded += 1
+                                                did_fwd = true
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    if !did_fwd {
+                                        let old = load_tbl.get(lkey).unwrap_or(-1)
+                                        undo_k.push(lkey)
+                                        undo_v.push(old)
+                                        cand_bb[iid.idx()] = bb
+                                        cand_pos[iid.idx()] = k
+                                        cand_base[iid.idx()] = eff_base
+                                        cand_off[iid.idx()] = off
+                                        cand_w[iid.idx()] = lw
+                                        cand_sgn[iid.idx()] = ins.int_val
+                                        load_tbl.set(lkey, iid.idx())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            let next_ci = stk_ci[top]
+            let kids = dom_children[bb]
+            if next_ci < len(kids) {
+                stk_ci[top] = next_ci + 1
+                stk_bb.push(kids[next_ci])
+                stk_ci.push(-1)
+                stk_mk.push(0)
+            } else {
+                let mk = stk_mk[top]
+                while len(undo_k) > mk {
+                    let li = len(undo_k) - 1
+                    let lk = undo_k[li]
+                    let ov = undo_v[li]
+                    if ov < 0 {
+                        load_tbl.remove(lk)
+                    } else {
+                        load_tbl.set(lk, ov)
+                    }
+                    discard undo_k.pop()
+                    discard undo_v.pop()
+                }
+                discard stk_bb.pop()
+                discard stk_ci.pop()
+                discard stk_mk.pop()
+            }
+        }
+
+        if forwarded > 0 {
+            pco_apply_dense_rep(self, rep)
+        }
+        forwarded
+    }
+
+    /// Proof-Carrying Dead Safe Load Elimination (`DeadLoadCert`):
+    /// Eliminates zero-use `MirOp.Load` instructions proved non-trapping via `NonEscapingAlloca`,
+    /// `DomSameAddr`, or `DomBracketedBase`, preserving every certificate witness.
+    pub pure fn pco_dead_safe_loads(inout self) Int {
+        let ni = len(self.insts)
+        let nb = len(self.blocks)
+        if ni < 4 || nb == 0 {
+            return 0
+        }
+        var i = 0
+        while i < ni {
+            if self.insts[i].op == MirOp.SetJmp {
+                return 0
+            }
+            i += 1
+        }
+        var use_cnt = List.filled(ni, 0)
+        var pinned = List.filled(ni, false)
+        pco_mark_cert_pinned(self, pinned)
+        i = 0
+        while i < ni {
+            let ins = self.insts[i]
+            if ins.op != MirOp.Nop {
+                if ins.a0.is_valid() && ins.a0.idx() < ni { use_cnt[ins.a0.idx()] += 1 }
+                if ins.a1.is_valid() && ins.a1.idx() < ni { use_cnt[ins.a1.idx()] += 1 }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < ni { use_cnt[av.idx()] += 1 }
+                    ak += 1
+                }
+            }
+            i += 1
+        }
+        // Quick scan: skip building CFG if there are zero dead loads
+        var has_dead_load = false
+        i = 0
+        while i < ni {
+            if self.insts[i].op == MirOp.Load && use_cnt[i] == 0 && !pinned[i] {
+                has_dead_load = true
+                break
+            }
+            i += 1
+        }
+        if !has_dead_load {
+            return 0
+        }
+
+        let cfg = build_gc_shadow_cfg(self)
+        let prov = analyze_alloca_provenance(self, cfg)
+        let dom_children = pco_build_dom_children(cfg)
+
+        // Scoped dominating memory access brackets per `base_vreg`
+        var dom_lo_off = List.filled(ni, -1)
+        var dom_lo_wit = List.filled(ni, VNONE)
+        var dom_hi_end = List.filled(ni, -1)
+        var dom_hi_wit = List.filled(ni, VNONE)
+        var exact_wit = collections.Map[Int, Int].new()
+        var wit_base = List.filled(ni, VNONE)
+        var wit_off = List.filled(ni, 0)
+        var wit_w = List.filled(ni, 0)
+
+        var u_br_b List[Int] = []
+        var u_br_lo List[Int] = []
+        var u_br_lw List[MirVReg] = []
+        var u_br_he List[Int] = []
+        var u_br_hw List[MirVReg] = []
+        var u_ex_k List[Int] = []
+        var u_ex_v List[Int] = []
+
+        var killed = 0
+        var stk_bb List[Int] = [0]
+        var stk_ci List[Int] = [-1]
+        var stk_mb List[Int] = [0]
+        var stk_me List[Int] = [0]
+
+        while len(stk_bb) > 0 {
+            let top = len(stk_bb) - 1
+            let bb = stk_bb[top]
+            if stk_ci[top] < 0 {
+                stk_ci[top] = 0
+                stk_mb[top] = len(u_br_b)
+                stk_me[top] = len(u_ex_k)
+                let aend = cfg.active_end[bb]
+                let bis = self.blocks[bb].insts
+                var k = 0
+                while k < aend {
+                    let iid = bis[k]
+                    if iid.is_valid() && iid.idx() < ni {
+                        let ins = self.insts[iid.idx()]
+                        if (ins.op == MirOp.Load || ins.op == MirOp.Store)
+                            && ins.a0.is_valid() && ins.a0.idx() < ni
+                        {
+                            let w = if ins.aux > 0 { ins.aux } else { 8 }
+                            let (base_v, off) = pco_resolve_ptr_base(self, ins.a0)
+                            var was_killed = false
+                            if ins.op == MirOp.Load && use_cnt[iid.idx()] == 0 && !pinned[iid.idx()]
+                                && w.match(1 | 2 | 4 | 8)
+                            {
+                                // 1. Non-escaping local Alloca in bounds
+                                let rs = prov.root_slot[ins.a0.idx()]
+                                if rs >= 0 && !prov.escapes[rs] && self.insts[rs].op == MirOp.Alloca {
+                                    let roff = prov.root_off[ins.a0.idx()]
+                                    if roff >= 0 && roff + w <= self.insts[rs].int_val {
+                                        var np = ins
+                                        np.op = MirOp.Nop
+                                        np.a0 = VNONE
+                                        np.a1 = VNONE
+                                        self.insts[iid.idx()] = np
+                                        self.dead_load_certs.push(DeadLoadCert {
+                                                killed_load_id = iid,
+                                                base_vreg = MirVReg.from(rs),
+                                                byte_off = roff,
+                                                byte_width = w,
+                                                reason = DeadLoadReason.NonEscapingAlloca,
+                                                witness_lo_id = VNONE,
+                                                witness_hi_id = VNONE,
+                                        })
+                                        killed += 1
+                                        was_killed = true
+                                    }
+                                }
+                                // 2. Dominating exact same address access (`DomSameAddr`)
+                                if !was_killed && base_v.is_valid() && base_v.idx() < ni {
+                                    let ekey = pco_load_key(base_v.idx(), off, 0, 0)
+                                    match exact_wit.get(ekey) {
+                                        Some(wi) if wi >= 0 && wi < ni
+                                            && wit_base[wi] == base_v
+                                            && wit_off[wi] <= off
+                                            && off + w <= wit_off[wi] + wit_w[wi] => {
+                                            var np = ins
+                                            np.op = MirOp.Nop
+                                            np.a0 = VNONE
+                                            np.a1 = VNONE
+                                            self.insts[iid.idx()] = np
+                                            self.dead_load_certs.push(DeadLoadCert {
+                                                    killed_load_id = iid,
+                                                    base_vreg = base_v,
+                                                    byte_off = off,
+                                                    byte_width = w,
+                                                    reason = DeadLoadReason.DomSameAddr,
+                                                    witness_lo_id = MirVReg.from(wi),
+                                                    witness_hi_id = VNONE,
+                                            })
+                                            pinned[wi] = true
+                                            killed += 1
+                                            was_killed = true
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                // 3. Dominating bracketed access range on same `base_v` (`DomBracketedBase`)
+                                if !was_killed && base_v.is_valid() && base_v.idx() < ni {
+                                    let bi = base_v.idx()
+                                    if dom_lo_off[bi] >= 0
+                                        && dom_lo_off[bi] <= off
+                                        && off + w <= dom_hi_end[bi]
+                                        && dom_hi_end[bi] - dom_lo_off[bi] <= 4096
+                                    {
+                                        var np = ins
+                                        np.op = MirOp.Nop
+                                        np.a0 = VNONE
+                                        np.a1 = VNONE
+                                        self.insts[iid.idx()] = np
+                                        self.dead_load_certs.push(DeadLoadCert {
+                                                killed_load_id = iid,
+                                                base_vreg = base_v,
+                                                byte_off = off,
+                                                byte_width = w,
+                                                reason = DeadLoadReason.DomBracketedBase,
+                                                witness_lo_id = dom_lo_wit[bi],
+                                                witness_hi_id = dom_hi_wit[bi],
+                                        })
+                                        if dom_lo_wit[bi].is_valid() { pinned[dom_lo_wit[bi].idx()] = true }
+                                        if dom_hi_wit[bi].is_valid() { pinned[dom_hi_wit[bi].idx()] = true }
+                                        killed += 1
+                                        was_killed = true
+                                    }
+                                }
+                            }
+                            // Record live dominating Load/Store as witness for downstream dominated loads
+                            if !was_killed && base_v.is_valid() && base_v.idx() < ni && off >= 0
+                                && w.match(1 | 2 | 4 | 8) {
+                                let bi = base_v.idx()
+                                let ekey = pco_load_key(bi, off, 0, 0)
+                                let prev_ex = exact_wit.get(ekey).unwrap_or(-1)
+                                if prev_ex < 0 || wit_w[prev_ex] < w {
+                                    u_ex_k.push(ekey)
+                                    u_ex_v.push(prev_ex)
+                                    wit_base[iid.idx()] = base_v
+                                    wit_off[iid.idx()] = off
+                                    wit_w[iid.idx()] = w
+                                    exact_wit.set(ekey, iid.idx())
+                                }
+                                let old_lo = dom_lo_off[bi]
+                                let old_he = dom_hi_end[bi]
+                                let need_lo = old_lo < 0 || off < old_lo
+                                let need_hi = old_he < 0 || off + w > old_he
+                                if need_lo || need_hi {
+                                    u_br_b.push(bi)
+                                    u_br_lo.push(old_lo)
+                                    u_br_lw.push(dom_lo_wit[bi])
+                                    u_br_he.push(old_he)
+                                    u_br_hw.push(dom_hi_wit[bi])
+                                    if need_lo {
+                                        dom_lo_off[bi] = off
+                                        dom_lo_wit[bi] = iid
+                                    }
+                                    if need_hi {
+                                        dom_hi_end[bi] = off + w
+                                        dom_hi_wit[bi] = iid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            let next_ci = stk_ci[top]
+            let kids = dom_children[bb]
+            if next_ci < len(kids) {
+                stk_ci[top] = next_ci + 1
+                stk_bb.push(kids[next_ci])
+                stk_ci.push(-1)
+                stk_mb.push(0)
+                stk_me.push(0)
+            } else {
+                let mb = stk_mb[top]
+                while len(u_br_b) > mb {
+                    let li = len(u_br_b) - 1
+                    let bi = u_br_b[li]
+                    dom_lo_off[bi] = u_br_lo[li]
+                    dom_lo_wit[bi] = u_br_lw[li]
+                    dom_hi_end[bi] = u_br_he[li]
+                    dom_hi_wit[bi] = u_br_hw[li]
+                    discard u_br_b.pop()
+                    discard u_br_lo.pop()
+                    discard u_br_lw.pop()
+                    discard u_br_he.pop()
+                    discard u_br_hw.pop()
+                }
+                let me = stk_me[top]
+                while len(u_ex_k) > me {
+                    let li = len(u_ex_k) - 1
+                    let ek = u_ex_k[li]
+                    let ov = u_ex_v[li]
+                    if ov < 0 {
+                        exact_wit.remove(ek)
+                    } else {
+                        exact_wit.set(ek, ov)
+                    }
+                    discard u_ex_k.pop()
+                    discard u_ex_v.pop()
+                }
+                discard stk_bb.pop()
+                discard stk_ci.pop()
+                discard stk_mb.pop()
+                discard stk_me.pop()
+            }
+        }
+        killed
+    }
+
+    /// Certificate-preserving O(N) pure dead-instruction elimination:
+    /// strips unused pure ops (`SymAddr`, `ConstInt`, `PtrAddImm`, `Add`, `BitAnd`, `Cmp*`, etc.)
+    /// while preserving all live instruction operands and all proof-certificate witnesses.
+    pub pure fn prune_dead_pure_insts(inout self) Int {
+        let ni = len(self.insts)
+        if ni == 0 {
+            return 0
+        }
+        var live = List.filled(ni, false)
+        pco_mark_cert_pinned(self, live)
+        var work List[Int] = []
+        var i = 0
+        while i < ni {
+            let ins = self.insts[i]
+            if ins.op != MirOp.Nop && (live[i] || !ins.op.is_pure() || ins.op == MirOp.Param) {
+                live[i] = true
+                work.push(i)
+            }
+            i += 1
+        }
+        while len(work) > 0 {
+            let cur = work[len(work) - 1]
+            discard work.pop()
+            let ins = self.insts[cur]
+            if ins.a0.is_valid() && ins.a0.idx() < ni && !live[ins.a0.idx()] {
+                live[ins.a0.idx()] = true
+                work.push(ins.a0.idx())
+            }
+            if ins.a1.is_valid() && ins.a1.idx() < ni && !live[ins.a1.idx()] {
+                live[ins.a1.idx()] = true
+                work.push(ins.a1.idx())
+            }
+            var ak = 0
+            while ak < len(ins.args) {
+                let av = ins.args[ak]
+                if av.is_valid() && av.idx() < ni && !live[av.idx()] {
+                    live[av.idx()] = true
+                    work.push(av.idx())
+                }
+                ak += 1
+            }
+        }
+        var pruned = 0
+        i = 0
+        while i < ni {
+            let ins = self.insts[i]
+            if !live[i] && ins.op != MirOp.Nop && ins.op.is_pure() && ins.op != MirOp.Param {
+                var np = ins
+                np.op = MirOp.Nop
+                np.a0 = VNONE
+                np.a1 = VNONE
+                np.args = []
+                np.arg_w = []
+                np.sym_name = ""
+                self.insts[i] = np
+                pruned += 1
+            }
+            i += 1
+        }
+        pruned
+    }
+}

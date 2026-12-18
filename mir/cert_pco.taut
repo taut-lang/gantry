@@ -1,0 +1,859 @@
+// mir/cert_pco.taut — Independent Fail-Closed Certificate Auditors for Wave 2C PCO Passes
+//
+// Audited on EVERY Gantry compile via `MirModule.verify_certs()`:
+//   1. `CallDepthCert` : closed-world arity-bucketed `recover()`-free call-depth elision
+//   2. `LoadCseCert`   : dominated redundant load forwarding with backward-CFG no-aliasing-write proof
+//   3. `DeadLoadCert`  : zero-use non-trapping load elimination (`NonEscapingAlloca`, `DomSameAddr`,
+//                        `DomBracketedBase`)
+//
+// Backed by zero-`sorry` Lean 4 theorems in `proofs/lean4/GantryMetatheory.lean`.
+
+import std.collections
+import std.ffi
+
+// =========================================================================
+// 1. Certificate Data Structures
+// =========================================================================
+
+pub record CallDepthCert {
+    pub func_name     Text
+    pub enter_inst_id MirVReg
+    pub leave_count   Int
+    pub closed_world  Bool
+}
+
+pub record LoadCseCert {
+    pub killed_load_id MirVReg
+    pub dom_load_id    MirVReg
+    pub base_vreg      MirVReg
+    pub byte_off       Int
+    pub byte_width     Int
+    pub is_signed      Int
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum DeadLoadReason {
+    NonEscapingAlloca = 0
+    DomSameAddr = 1
+    DomBracketedBase = 2
+}
+
+pub record DeadLoadCert {
+    pub killed_load_id MirVReg
+    pub base_vreg      MirVReg
+    pub byte_off       Int
+    pub byte_width     Int
+    pub reason         DeadLoadReason
+    pub witness_lo_id  MirVReg
+    pub witness_hi_id  MirVReg
+}
+
+// =========================================================================
+// 2. Shared Independent Pointer-Base, Alias & Backward-CFG Path Predicates
+// =========================================================================
+
+/// Peels constant `PtrAddImm` offsets off `v` into `(base_vreg, total_byte_off)`.
+pure fn pco_resolve_ptr_base(f MirFunc, v MirVReg) (MirVReg, Int) {
+    let ni = len(f.insts)
+    var cur = v
+    var off = 0
+    var hops = 0
+    while hops < 16 && cur.is_valid() && cur.idx() < ni {
+        let ins = f.insts[cur.idx()]
+        if ins.op == MirOp.PtrAddImm
+            && ins.a0.is_valid()
+            && ins.int_val >= -65536
+            && ins.int_val <= 65536
+            && off + ins.int_val >= -1048576
+            && off + ins.int_val <= 1048576
+        {
+            off += ins.int_val
+            cur = ins.a0
+            hops += 1
+        } else {
+            break
+        }
+    }
+    (cur, off)
+}
+
+pure fn pco_ranges_disjoint(off1 Int, w1 Int, off2 Int, w2 Int) Bool {
+    if w1 <= 0 || w2 <= 0 {
+        return false
+    }
+    (off1 + w1 <= off2) || (off2 + w2 <= off1)
+}
+
+/// Fail-closed alias check: returns `true` iff instruction `ins` may clobber memory at
+/// `(load_base + load_off, load_width)`.
+pure fn pco_inst_may_clobber_load(
+    f MirFunc,
+    prov AllocaProv,
+    ins MirInst,
+    load_base MirVReg,
+    load_off Int,
+    load_w Int
+) Bool {
+    match ins.op {
+        MirOp.Nop
+            | MirOp.ConstInt
+            | MirOp.ConstStr
+            | MirOp.SymAddr
+            | MirOp.Param
+            | MirOp.Add
+            | MirOp.Sub
+            | MirOp.Mul
+            | MirOp.SDiv
+            | MirOp.UDiv
+            | MirOp.SRem
+            | MirOp.URem
+            | MirOp.Neg
+            | MirOp.BitAnd
+            | MirOp.BitOr
+            | MirOp.BitXor
+            | MirOp.Shl
+            | MirOp.AShr
+            | MirOp.LShr
+            | MirOp.BitNot
+            | MirOp.FAdd
+            | MirOp.FSub
+            | MirOp.FMul
+            | MirOp.FDiv
+            | MirOp.FNeg
+            | MirOp.CmpEq
+            | MirOp.CmpNe
+            | MirOp.CmpSlt
+            | MirOp.CmpSle
+            | MirOp.CmpSgt
+            | MirOp.CmpSge
+            | MirOp.CmpUlt
+            | MirOp.CmpUle
+            | MirOp.CmpUgt
+            | MirOp.CmpUge
+            | MirOp.LogicNot
+            | MirOp.FCmpEq
+            | MirOp.FCmpNe
+            | MirOp.FCmpLt
+            | MirOp.FCmpLe
+            | MirOp.FCmpGt
+            | MirOp.FCmpGe
+            | MirOp.SIToFP
+            | MirOp.UIToFP
+            | MirOp.FPToSI
+            | MirOp.FPToUI
+            | MirOp.FExt
+            | MirOp.FTrunc
+            | MirOp.Alloca
+            | MirOp.PtrAdd
+            | MirOp.PtrAddImm
+            | MirOp.Load
+            | MirOp.RetVal
+            | MirOp.BitIntrin
+            | MirOp.Jump
+            | MirOp.Branch
+            | MirOp.Switch
+            | MirOp.Ret
+            | MirOp.Unreachable => false
+        MirOp.Call => ins.sym_name != "__gantry_gc_keep_alive"
+        MirOp.Store => {
+            if ins.a0.is_none() || ins.a0.idx() >= len(f.insts) {
+                return true
+            }
+            let sw = if ins.aux > 0 { ins.aux } else { 8 }
+            let (st_base, st_off) = pco_resolve_ptr_base(f, ins.a0)
+            // Rule 1: Same base SSA pointer with disjoint byte intervals (e.g., two fields of same struct!)
+            if st_base == load_base && pco_ranges_disjoint(st_off, sw, load_off, load_w) {
+                return false
+            }
+            // Rule 2: Store targets a provably non-escaping local Alloca `rs`
+            let rs = prov.root_slot[ins.a0.idx()]
+            if rs >= 0 && !prov.escapes[rs] {
+                if load_base.is_valid() && load_base.idx() < len(f.insts) {
+                    let rl = prov.root_slot[load_base.idx()]
+                    if rl >= 0 {
+                        if rl != rs {
+                            return false
+                        }
+                        // Same non-escaping Alloca: check exact root offsets
+                        let l_root_off = prov.root_off[load_base.idx()] + load_off
+                        let s_root_off = prov.root_off[ins.a0.idx()]
+                        if pco_ranges_disjoint(s_root_off, sw, l_root_off, load_w) {
+                            return false
+                        }
+                        return true
+                    }
+                    // Load base is a Param, Load, SymAddr, or Alloc call -> cannot alias a non-escaping Alloca!
+                    let lb_op = f.insts[load_base.idx()].op
+                    if lb_op.match(MirOp.Param | MirOp.Load | MirOp.SymAddr | MirOp.ConstStr) {
+                        return false
+                    }
+                }
+            }
+            // Rule 3: Load targets a provably non-escaping local Alloca `rl`, and store targets a different/external pointer
+            if load_base.is_valid() && load_base.idx() < len(f.insts) {
+                let rl = prov.root_slot[load_base.idx()]
+                if rl >= 0 && !prov.escapes[rl] {
+                    if rs >= 0 && rs != rl {
+                        return false
+                    }
+                    if rs < 0 && st_base.is_valid() && st_base.idx() < len(f.insts) {
+                        let sb_op = f.insts[st_base.idx()].op
+                        if sb_op.match(MirOp.Param | MirOp.Load | MirOp.SymAddr | MirOp.ConstStr) {
+                            return false
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+pure fn pco_block_slice_clobbers(
+    f MirFunc,
+    prov AllocaProv,
+    bb Int,
+    pos_lo Int,
+    pos_hi Int,
+    load_base MirVReg,
+    load_off Int,
+    load_w Int
+) Bool {
+    let bis = f.blocks[bb].insts
+    let ni = len(f.insts)
+    var p = pos_lo
+    while p < pos_hi && p < len(bis) {
+        let id = bis[p]
+        if id.is_valid() && id.idx() < ni {
+            if pco_inst_may_clobber_load(f, prov, f.insts[id.idx()], load_base, load_off, load_w) {
+                return true
+            }
+        }
+        p += 1
+    }
+    false
+}
+
+/// Fail-closed backward-CFG clobber check from `(dom_bb, dom_pos)` to `(use_bb, use_pos)`.
+/// Sound even when `use_bb` lies inside a loop strictly dominated by `dom_bb` (in which case
+/// `use_bb` is re-entered by backward DFS and its FULL body including instructions after `use_pos`
+/// is checked!).
+pure fn pco_path_is_alias_free(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    dom_bb Int,
+    dom_pos Int,
+    use_bb Int,
+    use_pos Int,
+    load_base MirVReg,
+    load_off Int,
+    load_w Int
+) Bool {
+    if dom_bb < 0 || dom_bb >= cfg.nb || use_bb < 0 || use_bb >= cfg.nb {
+        return false
+    }
+    if !blk_dominates(cfg.idom, dom_bb, use_bb) {
+        return false
+    }
+    if dom_bb == use_bb {
+        if dom_pos < 0 || use_pos <= dom_pos {
+            return false
+        }
+        return !pco_block_slice_clobbers(
+            f, prov, dom_bb, dom_pos + 1, use_pos, load_base, load_off, load_w
+        )
+    }
+    // Check suffix of `dom_bb` strictly after `dom_pos`
+    if pco_block_slice_clobbers(
+        f, prov, dom_bb, dom_pos + 1, cfg.active_end[dom_bb], load_base, load_off, load_w
+    ) {
+        return false
+    }
+    // Check prefix of `use_bb` strictly before `use_pos`
+    if pco_block_slice_clobbers(f, prov, use_bb, 0, use_pos, load_base, load_off, load_w) {
+        return false
+    }
+    // Backward DFS from `preds[use_bb]` stopping at `dom_bb` (never marking `use_bb` visited upfront
+    // so any sub-loop back-edge reaching `use_bb` triggers a full check of `use_bb`'s suffix too!).
+    var visited = List.filled(cfg.nb, false)
+    visited[dom_bb] = true
+    var work List[Int] = []
+    var pi = 0
+    while pi < len(cfg.preds[use_bb]) {
+        let pb = cfg.preds[use_bb][pi]
+        if pb >= 0 && pb < cfg.nb && !visited[pb] {
+            visited[pb] = true
+            work.push(pb)
+        }
+        pi += 1
+    }
+    var steps = 0
+    while len(work) > 0 {
+        steps += 1
+        if steps > 4096 {
+            return false // Fail closed on huge/pathological CFG subgraphs
+        }
+        let b = work[len(work) - 1]
+        discard work.pop()
+        if b == use_bb {
+            // `use_bb` is reachable from itself without passing `dom_bb`: check suffix after `use_pos` too!
+            if pco_block_slice_clobbers(
+                f, prov, use_bb, use_pos + 1, cfg.active_end[use_bb], load_base, load_off, load_w
+            ) {
+                return false
+            }
+            continue
+        }
+        if pco_block_slice_clobbers(f, prov, b, 0, cfg.active_end[b], load_base, load_off, load_w) {
+            return false
+        }
+        var k = 0
+        while k < len(cfg.preds[b]) {
+            let pb = cfg.preds[b][k]
+            if pb >= 0 && pb < cfg.nb && !visited[pb] {
+                visited[pb] = true
+                work.push(pb)
+            }
+            k += 1
+        }
+    }
+    true
+}
+
+pure fn pco_vreg_has_live_use(f MirFunc, target MirVReg) Bool {
+    let ni = len(f.insts)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op != MirOp.Nop {
+            if ins.a0 == target || ins.a1 == target {
+                return true
+            }
+            var ai = 0
+            while ai < len(ins.args) {
+                if ins.args[ai] == target {
+                    return true
+                }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// =========================================================================
+// 3. Independent Fail-Closed Auditors
+// =========================================================================
+
+pure fn verify_single_load_cse_cert(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    has_setjmp Bool,
+    cert LoadCseCert
+) Result[Bool, Text] {
+    if has_setjmp {
+        return Err(f"E_CERT_LOAD_CSE: LoadCseCert forbidden in SetJmp function @{f.name}")
+    }
+    let ni = cfg.ni
+    if cert.dom_load_id.is_none() || cert.dom_load_id.idx() >= ni
+        || cert.killed_load_id.is_none() || cert.killed_load_id.idx() >= ni
+        || cert.dom_load_id == cert.killed_load_id
+    {
+        return Err(f"E_CERT_LOAD_CSE: invalid vreg ids in @{f.name}")
+    }
+    let dom_ins = f.insts[cert.dom_load_id.idx()]
+    let kill_ins = f.insts[cert.killed_load_id.idx()]
+    if dom_ins.op != MirOp.Load {
+        return Err(f"E_CERT_LOAD_CSE: dom %v{cert.dom_load_id.raw()} is not live Load in @{f.name}")
+    }
+    if kill_ins.op != MirOp.Nop {
+        return Err(f"E_CERT_LOAD_CSE: killed %v{cert.killed_load_id.raw()} is not Nop in @{f.name}")
+    }
+    if pco_vreg_has_live_use(f, cert.killed_load_id) {
+        return Err(f"E_CERT_LOAD_CSE: killed %v{cert.killed_load_id.raw()} still has live uses in @{f.name}")
+    }
+    let dw = if dom_ins.aux > 0 { dom_ins.aux } else { 8 }
+    if dw != cert.byte_width || dom_ins.int_val != cert.is_signed || !dw.match(1 | 2 | 4 | 8) {
+        return Err(f"E_CERT_LOAD_CSE: load width/sign mismatch in @{f.name}")
+    }
+    let (dbase, doff) = pco_resolve_ptr_base(f, dom_ins.a0)
+    if dbase != cert.base_vreg || doff != cert.byte_off {
+        return Err(f"E_CERT_LOAD_CSE: dom load base/offset mismatch in @{f.name}")
+    }
+    let dom_bb = cfg.inst_bb[cert.dom_load_id.idx()]
+    let use_bb = cfg.inst_bb[cert.killed_load_id.idx()]
+    if dom_bb < 0 || use_bb < 0 {
+        return Err(f"E_CERT_LOAD_CSE: unreachable block for cert in @{f.name}")
+    }
+    let dom_pos = cfg.inst_pos[cert.dom_load_id.idx()]
+    let use_pos = cfg.inst_pos[cert.killed_load_id.idx()]
+    if dom_pos < 0 || use_pos < 0 {
+        return Err(f"E_CERT_LOAD_CSE: missing instruction position in @{f.name}")
+    }
+    if !pco_path_is_alias_free(
+        f, cfg, prov, dom_bb, dom_pos, use_bb, use_pos, cert.base_vreg, cert.byte_off, cert.byte_width
+    ) {
+        return Err(
+            f"E_CERT_LOAD_CSE: unverified alias-free path from %v{cert.dom_load_id.raw()} to %v{cert.killed_load_id.raw()} in @{f.name}"
+        )
+    }
+    Ok(true)
+}
+
+pure fn verify_dom_mem_access(
+    f MirFunc,
+    cfg GcShadowCfg,
+    witness MirVReg,
+    use_bb Int,
+    use_pos Int
+) Option[(MirVReg, Int, Int)] {
+    if witness.is_none() || witness.idx() >= cfg.ni {
+        return None
+    }
+    let wi = f.insts[witness.idx()]
+    if wi.op != MirOp.Load && wi.op != MirOp.Store {
+        return None
+    }
+    let w_bb = cfg.inst_bb[witness.idx()]
+    if w_bb < 0 || !blk_dominates(cfg.idom, w_bb, use_bb) {
+        return None
+    }
+    if w_bb == use_bb {
+        let w_pos = cfg.inst_pos[witness.idx()]
+        if w_pos < 0 || w_pos >= use_pos {
+            return None
+        }
+    }
+    let (wb, woff) = pco_resolve_ptr_base(f, wi.a0)
+    let ww = if wi.aux > 0 { wi.aux } else { 8 }
+    Some((wb, woff, ww))
+}
+
+pure fn verify_single_dead_load_cert(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    has_setjmp Bool,
+    cert DeadLoadCert
+) Result[Bool, Text] {
+    if has_setjmp {
+        return Err(f"E_CERT_DEAD_LOAD: DeadLoadCert forbidden in SetJmp function @{f.name}")
+    }
+    let ni = cfg.ni
+    if cert.killed_load_id.is_none() || cert.killed_load_id.idx() >= ni {
+        return Err(f"E_CERT_DEAD_LOAD: invalid killed_load_id in @{f.name}")
+    }
+    if !cert.byte_width.match(1 | 2 | 4 | 8) {
+        return Err(f"E_CERT_DEAD_LOAD: invalid load width {cert.byte_width} in @{f.name}")
+    }
+    let kill_ins = f.insts[cert.killed_load_id.idx()]
+    if kill_ins.op != MirOp.Nop {
+        return Err(f"E_CERT_DEAD_LOAD: %v{cert.killed_load_id.raw()} is not Nop in @{f.name}")
+    }
+    if pco_vreg_has_live_use(f, cert.killed_load_id) {
+        return Err(f"E_CERT_DEAD_LOAD: %v{cert.killed_load_id.raw()} still has live uses in @{f.name}")
+    }
+    let use_bb = cfg.inst_bb[cert.killed_load_id.idx()]
+    if use_bb < 0 {
+        return Err(f"E_CERT_DEAD_LOAD: unreachable block in @{f.name}")
+    }
+    let use_pos = cfg.inst_pos[cert.killed_load_id.idx()]
+    if use_pos < 0 {
+        return Err(f"E_CERT_DEAD_LOAD: missing inst position in @{f.name}")
+    }
+    match cert.reason {
+        DeadLoadReason.NonEscapingAlloca => {
+            if cert.base_vreg.is_none() || cert.base_vreg.idx() >= ni {
+                return Err(f"E_CERT_DEAD_LOAD: invalid alloca base in @{f.name}")
+            }
+            let r = cert.base_vreg.idx()
+            let a_ins = f.insts[r]
+            if a_ins.op != MirOp.Alloca || prov.escapes[r] {
+                return Err(f"E_CERT_DEAD_LOAD: base %v{r} is not non-escaping Alloca in @{f.name}")
+            }
+            if cert.byte_off < 0 || cert.byte_off + cert.byte_width > a_ins.int_val {
+                return Err(f"E_CERT_DEAD_LOAD: out-of-bounds offset {cert.byte_off}+{cert.byte_width} > {a_ins.int_val} in @{f.name}")
+            }
+            Ok(true)
+        }
+        DeadLoadReason.DomSameAddr => {
+            match verify_dom_mem_access(f, cfg, cert.witness_lo_id, use_bb, use_pos) {
+                Some((wb, woff, ww)) if wb == cert.base_vreg
+                    && woff <= cert.byte_off
+                    && cert.byte_off + cert.byte_width <= woff + ww => Ok(true)
+                _ => Err(f"E_CERT_DEAD_LOAD: unverified DomSameAddr witness in @{f.name}")
+            }
+        }
+        DeadLoadReason.DomBracketedBase => {
+            match (
+                verify_dom_mem_access(f, cfg, cert.witness_lo_id, use_bb, use_pos),
+                verify_dom_mem_access(f, cfg, cert.witness_hi_id, use_bb, use_pos)
+            ) {
+                (Some((wb1, lo1, _)), Some((wb2, lo2, w2))) if wb1 == cert.base_vreg
+                    && wb2 == cert.base_vreg
+                    && lo1 >= 0
+                    && lo1 <= cert.byte_off
+                    && cert.byte_off + cert.byte_width <= lo2 + w2
+                    && (lo2 + w2) - lo1 <= 4096 => Ok(true)
+                _ => Err(f"E_CERT_DEAD_LOAD: unverified DomBracketedBase witness in @{f.name}")
+            }
+        }
+    }
+}
+
+impl MirFunc {
+    pub pure fn verify_load_cse_certs_live(self) Result[Int, Text] {
+        if len(self.load_cse_certs) == 0 {
+            return Ok(0)
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        let prov = analyze_alloca_provenance(self, cfg)
+        var has_sj = false
+        var i = 0
+        while i < cfg.ni {
+            if self.insts[i].op == MirOp.SetJmp {
+                has_sj = true
+                break
+            }
+            i += 1
+        }
+        var ci = 0
+        while ci < len(self.load_cse_certs) {
+            discard verify_single_load_cse_cert(self, cfg, prov, has_sj, self.load_cse_certs[ci])?
+            ci += 1
+        }
+        Ok(len(self.load_cse_certs))
+    }
+
+    pub pure fn verify_dead_load_certs_live(self) Result[Int, Text] {
+        if len(self.dead_load_certs) == 0 {
+            return Ok(0)
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        let prov = analyze_alloca_provenance(self, cfg)
+        var has_sj = false
+        var i = 0
+        while i < cfg.ni {
+            if self.insts[i].op == MirOp.SetJmp {
+                has_sj = true
+                break
+            }
+            i += 1
+        }
+        var ci = 0
+        while ci < len(self.dead_load_certs) {
+            discard verify_single_dead_load_cert(self, cfg, prov, has_sj, self.dead_load_certs[ci])?
+            ci += 1
+        }
+        Ok(len(self.dead_load_certs))
+    }
+}
+
+impl MirModule {
+    /// Independent fail-closed auditor for every `CallDepthCert` on the module.
+    pub pure fn verify_call_depth_certs(self) Result[Int, Text] {
+        if len(self.call_depth_certs) == 0 {
+            return Ok(0)
+        }
+        let ana = self.compute_may_recover_analysis()
+        var fn_map = collections.Map[Text, Int].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            fn_map.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+        var total = 0
+        var ci = 0
+        while ci < len(self.call_depth_certs) {
+            let cert = self.call_depth_certs[ci]
+            if cert.closed_world && !ana.closed_world {
+                return Err(f"E_CERT_CALL_DEPTH: closed_world claimed on open-world module for @{cert.func_name}")
+            }
+            if ana.may_recover.contains(cert.func_name) {
+                return Err(f"E_CERT_CALL_DEPTH: @{cert.func_name} may transitively reach recover()/defer_push")
+            }
+            match fn_map.get(cert.func_name) {
+                Some(idx) => {
+                    let f = self.funcs[idx]
+                    if cert.enter_inst_id.is_valid() {
+                        if cert.enter_inst_id.idx() >= len(f.insts) {
+                            return Err(f"E_CERT_CALL_DEPTH: invalid enter_inst_id in @{cert.func_name}")
+                        }
+                        if f.insts[cert.enter_inst_id.idx()].op != MirOp.Nop {
+                            return Err(f"E_CERT_CALL_DEPTH: enter_inst_id not Nop in @{cert.func_name}")
+                        }
+                        if pco_vreg_has_live_use(f, cert.enter_inst_id) {
+                            return Err(f"E_CERT_CALL_DEPTH: enter_inst_id still used in @{cert.func_name}")
+                        }
+                    }
+                    var i = 0
+                    while i < len(f.insts) {
+                        let ins = f.insts[i]
+                        if ins.op == MirOp.Call
+                            && (ins.sym_name == "gantry_rt_call_enter" || ins.sym_name == "gantry_rt_call_leave")
+                        {
+                            return Err(f"E_CERT_CALL_DEPTH: residual {ins.sym_name} in @{cert.func_name}")
+                        }
+                        i += 1
+                    }
+                    total += 1
+                }
+                None => {
+                    // Function was inlined and pruned by dead-function elimination after elision
+                    total += 1
+                }
+            }
+            ci += 1
+        }
+        Ok(total)
+    }
+
+    pub pure fn verify_load_cse_certs(self) Result[Int, Text] {
+        var total = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            total += self.funcs[fi].verify_load_cse_certs_live()?
+            fi += 1
+        }
+        Ok(total)
+    }
+
+    pub pure fn verify_dead_load_certs(self) Result[Int, Text] {
+        var total = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            total += self.funcs[fi].verify_dead_load_certs_live()?
+            fi += 1
+        }
+        Ok(total)
+    }
+}
+
+// =========================================================================
+// 4. Modular Masked Sub-Slice Helpers & Independent Auditor (`MaskedSubSliceConstLen`)
+// =========================================================================
+
+/// Peels an outer `BitAnd(..., mask)` wrapping up to 6 nested `Add(cur, c_j)` / `BitAnd(..., mask)`
+/// operations (both raw `(((pc + 3) & 0xffffffff) + 1) & 0xffffffff` AND demanded-bits-simplified
+/// `((pc + 3) + 1) & 0xffffffff`), returning `(base_vreg, total_c)` with `0 < total_c <= 65536`.
+/// Sound by `bitand32_add_reassoc_sound` in `proofs/lean4/GantryMetatheory.lean`.
+pure fn prove_peel_masked_add_const(f MirFunc, v MirVReg, mask Int) Option[(MirVReg, Int)] {
+    let ni = len(f.insts)
+    if mask <= 0 || ((mask + 1) & mask) != 0 {
+        return None
+    }
+    if v.is_none() || v.idx() >= ni {
+        return None
+    }
+    let root = f.insts[v.idx()]
+    if root.op != MirOp.BitAnd || root.a0.is_none() || root.a1.is_none()
+        || root.a0.idx() >= ni || root.a1.idx() >= ni
+    {
+        return None
+    }
+    var cur = VNONE
+    if f.insts[root.a1.idx()].op == MirOp.ConstInt && f.insts[root.a1.idx()].int_val == mask {
+        cur = root.a0
+    } else if f.insts[root.a0.idx()].op == MirOp.ConstInt && f.insts[root.a0.idx()].int_val == mask {
+        cur = root.a1
+    } else {
+        return None
+    }
+    var acc = 0
+    var hops = 0
+    var add_hops = 0
+    while hops < 8 && cur.is_valid() && cur.idx() < ni {
+        let ins = f.insts[cur.idx()]
+        if ins.op == MirOp.BitAnd && ins.a0.is_valid() && ins.a1.is_valid()
+            && ins.a0.idx() < ni && ins.a1.idx() < ni
+        {
+            if f.insts[ins.a1.idx()].op == MirOp.ConstInt && f.insts[ins.a1.idx()].int_val == mask {
+                cur = ins.a0
+                hops += 1
+            } else if f.insts[ins.a0.idx()].op == MirOp.ConstInt && f.insts[ins.a0.idx()].int_val == mask {
+                cur = ins.a1
+                hops += 1
+            } else {
+                break
+            }
+        } else if ins.op == MirOp.Add && ins.a0.is_valid() && ins.a1.is_valid()
+            && ins.a0.idx() < ni && ins.a1.idx() < ni
+        {
+            if f.insts[ins.a1.idx()].op == MirOp.ConstInt {
+                let cv = f.insts[ins.a1.idx()].int_val
+                if cv <= 0 || cv > 65536 || acc + cv > 65536 {
+                    break
+                }
+                acc += cv
+                cur = ins.a0
+                hops += 1
+                add_hops += 1
+            } else if f.insts[ins.a0.idx()].op == MirOp.ConstInt {
+                let cv = f.insts[ins.a0.idx()].int_val
+                if cv <= 0 || cv > 65536 || acc + cv > 65536 {
+                    break
+                }
+                acc += cv
+                cur = ins.a1
+                hops += 1
+                add_hops += 1
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if add_hops > 0 && acc > 0 && acc <= 65536 {
+        Some((cur, acc))
+    } else {
+        None
+    }
+}
+
+/// Extracts all false-edge `Cmp*` conjuncts from `br (BitOr(a, b)), _, succ_bb` (where `a == 0 && b == 0`).
+pure fn prove_edge_bitor_false_conds(
+    f MirFunc,
+    cfg GcShadowCfg,
+    pbb Int,
+    succ_bb Int
+) List[(MirOp, MirVReg, MirVReg)] {
+    var out List[(MirOp, MirVReg, MirVReg)] = []
+    if pbb < 0 || pbb >= cfg.nb || succ_bb < 0 || succ_bb >= cfg.nb {
+        return out
+    }
+    if len(cfg.preds[succ_bb]) != 1 || cfg.preds[succ_bb][0] != pbb {
+        return out
+    }
+    let aend = cfg.active_end[pbb]
+    if aend <= 0 { return out }
+    let tid = f.blocks[pbb].insts[aend - 1]
+    if tid.is_none() || tid.idx() >= cfg.ni { return out }
+    let term = f.insts[tid.idx()]
+    if term.op != MirOp.Branch || term.a0.is_none() || term.a0.idx() >= cfg.ni {
+        return out
+    }
+    if term.false_bb.idx() != succ_bb || term.target_bb.idx() == succ_bb {
+        return out
+    }
+    let root = f.insts[term.a0.idx()]
+    if root.op != MirOp.BitOr {
+        return out
+    }
+    var stk List[MirVReg] = [root.a0, root.a1]
+    var steps = 0
+    while len(stk) > 0 && steps < 8 {
+        steps += 1
+        let v = stk[len(stk) - 1]
+        discard stk.pop()
+        if v.is_none() || v.idx() >= cfg.ni { continue }
+        let ins = f.insts[v.idx()]
+        if ins.op == MirOp.BitOr {
+            stk.push(ins.a0)
+            stk.push(ins.a1)
+        } else if ins.op.match(MirOp.CmpUgt | MirOp.CmpUge | MirOp.CmpUlt | MirOp.CmpUle)
+            && ins.a0.is_valid() && ins.a1.is_valid()
+        {
+            out.push((ins.op, ins.a0, ins.a1))
+        }
+    }
+    out
+}
+
+/// Checks whether `a <=u b` is established by a dominating single branch OR `BitOr` false-edge guard.
+pure fn audit_dom_ule_incl_bitor(
+    f MirFunc,
+    cfg GcShadowCfg,
+    a MirVReg,
+    b MirVReg,
+    use_bb Int
+) Bool {
+    if audit_dom_ult_or_ule(f, cfg, a, b, use_bb, false) {
+        return true
+    }
+    var cur = use_bb
+    var steps = 0
+    while cur > 0 && steps < 4096 {
+        let pbb = cfg.idom[cur]
+        if pbb < 0 || pbb == cur { break }
+        let conds = prove_edge_bitor_false_conds(f, cfg, pbb, cur)
+        var ci = 0
+        while ci < len(conds) {
+            let (cop, lhs, rhs) = conds[ci]
+            // On false edge of `BitOr`, `cop(lhs, rhs) == 0`!
+            if (cop == MirOp.CmpUgt || cop == MirOp.CmpUge)
+                && prove_vregs_equiv_at(f, cfg, lhs, a, use_bb)
+                && prove_vregs_equiv_at(f, cfg, rhs, b, use_bb)
+            {
+                return true
+            }
+            if (cop == MirOp.CmpUlt || cop == MirOp.CmpUle)
+                && prove_vregs_equiv_at(f, cfg, rhs, a, use_bb)
+                && prove_vregs_equiv_at(f, cfg, lhs, b, use_bb)
+            {
+                return true
+            }
+            ci += 1
+        }
+        cur = pbb
+        steps += 1
+    }
+    false
+}
+
+/// Independent fail-closed auditor for `ProveBceKind.MaskedSubSliceConstLen`:
+/// verifies `len_v = Sub(hi, lo)` where `lo in [0, 0xffffffff]`, `hi = (lo + K) & 0xffffffff`,
+/// dominating `lo <=u hi` (no uint32 wrap => `hi - lo == K`), and `0 <= idx_lo <= idx_hi < K`.
+pure fn verify_masked_subslice_bce(
+    f MirFunc,
+    cfg GcShadowCfg,
+    br_bb Int,
+    cert ProveBceCert
+) Result[Bool, Text] {
+    if !bce_range_is_safe(cert.idx_lo, cert.idx_hi, cert.len_const) || cert.len_const > 65536 {
+        return Err(
+            f"E_CERT_PROVE_BCE: unsafe masked subslice [{cert.idx_lo}, {cert.idx_hi}] / {cert.len_const} in @{f.name}"
+        )
+    }
+    if cert.len_vreg.is_none() || cert.len_vreg.idx() >= cfg.ni {
+        return Err(f"E_CERT_PROVE_BCE: invalid masked subslice len_vreg in @{f.name}")
+    }
+    let li = f.insts[cert.len_vreg.idx()]
+    if li.op != MirOp.Sub || li.a0.is_none() || li.a1.is_none()
+        || li.a0.idx() >= cfg.ni || li.a1.idx() >= cfg.ni
+    {
+        return Err(f"E_CERT_PROVE_BCE: masked subslice len is not Sub(hi, lo) in @{f.name}")
+    }
+    let hi_v = li.a0
+    let lo_v = li.a1
+    match prove_peel_masked_add_const(f, hi_v, 4294967295) {
+        Some((base_lo, k_val)) if k_val == cert.len_const
+            && prove_vregs_equiv_at(f, cfg, base_lo, lo_v, br_bb) => {
+            // Verify `lo_v` is strictly bounded in `[0, 0xffffffff]`
+            let lo_in_u32 = match audit_dom_interval(f, cfg, lo_v, br_bb, 0) {
+                Some((llo, lhi)) => llo >= 0 && lhi <= 4294967295
+                None => false
+            }
+            if !lo_in_u32 {
+                return Err(f"E_CERT_PROVE_BCE: masked subslice lo %v{lo_v.raw()} not bounded in uint32 in @{f.name}")
+            }
+            // Verify dominating `lo_v <=u hi_v` (rules out mod-2^32 wrap!)
+            if !audit_dom_ule_incl_bitor(f, cfg, lo_v, hi_v, br_bb) {
+                return Err(f"E_CERT_PROVE_BCE: missing dominating lo <=u hi for masked subslice in @{f.name}")
+            }
+            // Verify index lies in `[0, len_const)`
+            match audit_dom_interval(f, cfg, cert.idx_vreg, br_bb, 0) {
+                Some((ilo, ihi)) if bce_range_is_safe(ilo, ihi, cert.len_const) => Ok(true)
+                _ => Err(
+                    f"E_CERT_PROVE_BCE: masked subslice idx %v{cert.idx_vreg.raw()} unverified against {cert.len_const} in @{f.name}"
+                )
+            }
+        }
+        _ => Err(f"E_CERT_PROVE_BCE: masked subslice hi %v{hi_v.raw()} does not match (lo + {cert.len_const}) & u32 in @{f.name}")
+    }
+}

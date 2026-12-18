@@ -1,0 +1,987 @@
+// mir/opt_callgraph.taut — Closed-World Interprocedural Call-Graph Analyses (`MayGc`, `MayRecover`)
+//
+// Extracted from `mir/passes.taut` for strict modularity (`<= 1,500` LOC) and extended with
+// Proof-Carrying Closed-World Call-Depth Elision (`CallDepthCert`):
+//   - `MayGcAnalysis`: split `normal` vs `unwind` GC safepoint reachability with closed-world
+//     arity-bucketed indirect-call resolution (fail-closed on open-world / C-export modules).
+//   - `MayRecoverAnalysis`: matching closed-world arity-bucketed `recover()`/`defer_push`
+//     reachability — eliminates spurious `gantry_rt_call_enter`/`call_leave` in recover-free
+//     functions containing indirect calls (`CallDepthCert`, independently audited fail-closed in
+//     `mir/cert_pco.taut` and proved in `proofs/lean4/GantryMetatheory.lean`).
+
+import layout
+import std.collections
+
+/// Strictly audited zero-GC-allocation & zero-GC-triggering runtime helpers (`0` calls to
+/// `rt_gc_alloc` AND `0` calls to `rt_gc_alloc_nogc`!). Exhaustively matches on
+/// `classify_rt_helper(sym)` under `@deny(wildcard_match)` (`DEF-210`).
+@deny(wildcard_match)
+pub pure fn is_non_gc_rt_helper(sym Text) Bool {
+    match classify_rt_helper(sym) {
+        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
+            | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf | RtHelperClass.NonGcGeneral
+            | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp | RtHelperClass.DeferPushOrRecover
+            | RtHelperClass.PanicRaise => true
+        RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr | RtHelperClass.CoroSuspend
+            | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking | RtHelperClass.GoroutineSpawn
+            | RtHelperClass.CoroSafeNoSuspend | RtHelperClass.GcAllocPrim
+            | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
+            | RtHelperClass.General => false
+    }
+}
+
+/// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that establish an unwind / defer handler.
+@deny(wildcard_match)
+pure fn is_unwind_handler_rt_helper(sym Text) Bool {
+    match classify_rt_helper(sym) {
+        RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp | RtHelperClass.DeferPushOrRecover => true
+        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
+            | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf | RtHelperClass.NonGcGeneral
+            | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
+            | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
+            | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
+            | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
+            | RtHelperClass.General => false
+    }
+}
+
+/// Exhaustive `@deny(wildcard_match)` predicate for runtime helpers that may invoke dynamic `defer` or `recover()`.
+/// Note: static OpenDefer frames (`DeferPanicFrame`/`SetJmp`) directly consume `call_enter`'s result `enter_id`,
+/// so `elide_leaf_call_depth` already preserves `call_enter`/`call_leave` in those frames without poisoning
+/// recover-free callers!
+@deny(wildcard_match)
+pure fn is_may_recover_rt_helper(sym Text) Bool {
+    match classify_rt_helper(sym) {
+        RtHelperClass.DeferPushOrRecover => true
+        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
+            | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf | RtHelperClass.NonGcGeneral
+            | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp
+            | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
+            | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
+            | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
+            | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
+            | RtHelperClass.General => false
+    }
+}
+
+/// Fail-closed backward call-graph reachability fixpoint (`caller <- callee` along `edges`).
+pure fn propagate_callgraph_fixpoint(
+    funcs List[MirFunc],
+    edges collections.Map[Text, List[Text]],
+    inout set collections.Set[Text]
+) {
+    let max_rounds = len(funcs) + 2
+    var changed = true
+    var rounds = 0
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        var fi = 0
+        while fi < len(funcs) {
+            let fname = funcs[fi].name
+            if !set.contains(fname) {
+                match edges.get(fname) {
+                    Some(cs) => {
+                        var ci = 0
+                        while ci < len(cs) {
+                            if set.contains(cs[ci]) {
+                                set.insert(fname)
+                                changed = true
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+    }
+    if changed {
+        var fi = 0
+        while fi < len(funcs) {
+            let fname = funcs[fi].name
+            if edges.has(fname) {
+                set.insert(fname)
+            }
+            fi += 1
+        }
+    }
+}
+
+/// Pure zero-callback OS kernel / libc leaf primitives that can NEVER invoke Go callbacks,
+/// register Go function pointers, or call `gantry_rt_panic_recover` / `gantry_rt_defer_push`.
+pub pure fn is_non_recover_os_syscall(sym Text) Bool {
+    sym.match(
+        "open" | "close" | "read" | "write" | "lseek" | "mmap" | "munmap" | "mprotect" | "madvise"
+        | "dup" | "dup2" | "fstat" | "stat" | "lstat" | "pipe" | "fcntl" | "ioctl" | "getrlimit"
+        | "setrlimit" | "sysctl" | "execve" | "getpid" | "getppid" | "getuid" | "geteuid"
+        | "getgid" | "getegid" | "clock_gettime" | "gettimeofday" | "nanosleep" | "sched_yield"
+        | "getcwd" | "chdir" | "mkdir" | "unlink" | "rmdir" | "rename" | "chmod" | "fchmod"
+        | "chown" | "access" | "isatty" | "getenv" | "setenv" | "unsetenv" | "malloc" | "calloc"
+        | "realloc" | "free" | "memcpy" | "memmove" | "memset" | "memcmp" | "strlen" | "abort"
+        | "_exit" | "exit"
+    )
+}
+
+pure fn is_known_runtime_data_sym(sym Text) Bool {
+    sym.match("gantry_rt_state" | "__gantry_rtti_table" | "__gantry_ksm0_table")
+        || sym.starts_with("__gantry_str_")
+        || sym.starts_with("__gantry_ls_")
+}
+
+/// Shared closed-world pure-Go module metadata (reused by both `MayGcAnalysis` and `MayRecoverAnalysis`).
+record ClosedWorldInfo {
+    defined             collections.Set[Text]
+    closed_world        Bool
+    itab_closed         Bool
+    addr_taken_by_arity collections.Map[Int, List[Text]]
+    itab_by_mh          collections.Map[Int, List[Text]]
+}
+
+pure fn match_const_int_val(f MirFunc, v MirVReg) Option[Int] {
+    if v.is_valid() && v.idx() < len(f.insts) && f.insts[v.idx()].op == MirOp.ConstInt {
+        return Some(f.insts[v.idx()].int_val)
+    }
+    None
+}
+
+pure fn match_itab_cache_entry_ptr(f MirFunc, entry_v MirVReg) Bool {
+    if entry_v.is_none() || entry_v.idx() >= len(f.insts) {
+        return false
+    }
+    let eins = f.insts[entry_v.idx()]
+    if eins.op != MirOp.PtrAdd || eins.a0.is_none() || eins.a0.idx() >= len(f.insts) {
+        return false
+    }
+    let base_ins = f.insts[eins.a0.idx()]
+    base_ins.op == MirOp.PtrAddImm
+        && base_ins.int_val == 4160
+        && base_ins.a0.is_valid()
+        && base_ins.a0.idx() < len(f.insts)
+        && f.insts[base_ins.a0.idx()].op == MirOp.SymAddr
+        && f.insts[base_ins.a0.idx()].sym_name == "gantry_rt_state"
+}
+
+pure fn cond_checks_itab_entry_mh(f MirFunc, cond_v MirVReg, entry_v MirVReg, mh Int, depth Int) Bool {
+    if depth > 4 || cond_v.is_none() || cond_v.idx() >= len(f.insts) {
+        return false
+    }
+    let ins = f.insts[cond_v.idx()]
+    if ins.op == MirOp.BitAnd {
+        return cond_checks_itab_entry_mh(f, ins.a0, entry_v, mh, depth + 1)
+            || cond_checks_itab_entry_mh(f, ins.a1, entry_v, mh, depth + 1)
+    }
+    if ins.op != MirOp.CmpEq {
+        return false
+    }
+    var ld_v = VNONE
+    match match_const_int_val(f, ins.a0) {
+        Some(c) if c == mh => { ld_v = ins.a1 }
+        _ => {
+            match match_const_int_val(f, ins.a1) {
+                Some(c) if c == mh => { ld_v = ins.a0 }
+                _ => return false
+            }
+        }
+    }
+    if ld_v.is_none() || ld_v.idx() >= len(f.insts) {
+        return false
+    }
+    let lins = f.insts[ld_v.idx()]
+    if lins.op != MirOp.Load || lins.aux != 8 || lins.a0.is_none() || lins.a0.idx() >= len(f.insts) {
+        return false
+    }
+    let pins = f.insts[lins.a0.idx()]
+    pins.op == MirOp.PtrAddImm && pins.a0 == entry_v && pins.int_val == 8
+}
+
+/// Fail-closed provenance matcher for itab-dispatched `CallIndirect` function pointers.
+/// Matches BOTH direct `Call(@gantry_rt_itab_lookup, [st, tag, ConstInt(mh)])` AND the
+/// 2-store inline itab-cache diamond (`slot = Alloca(8)` stored only by `itab_lookup(..., mh)`
+/// on the miss edge and `[entry_ptr + 16]` on the `entry_ptr[+8] == mh` guarded hit edge).
+pure fn match_call_indirect_itab_method_hash_impl(f MirFunc, fn_ptr MirVReg) Option[Int] {
+    let ni = len(f.insts)
+    if fn_ptr.is_none() || fn_ptr.idx() >= ni {
+        return None
+    }
+    let ins = f.insts[fn_ptr.idx()]
+    if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_itab_lookup" && len(ins.args) == 3 {
+        return match_const_int_val(f, ins.args[2])
+    }
+    if ins.op != MirOp.Load || ins.aux != 8 || ins.a0.is_none() || ins.a0.idx() >= ni {
+        return None
+    }
+    let slot = ins.a0
+    let slot_ins = f.insts[slot.idx()]
+    if slot_ins.op != MirOp.Alloca || slot_ins.int_val != 8 {
+        return None
+    }
+    // Fail-closed non-escaping check on `slot` + collect ALL stores into `slot`.
+    var st_ids List[MirVReg] = []
+    var i = 0
+    while i < ni {
+        let u = f.insts[i]
+        if u.op != MirOp.Nop {
+            if u.op == MirOp.Store && u.a0 == slot {
+                if u.a1 == slot {
+                    return None
+                }
+                st_ids.push(u.id)
+            } else if u.op == MirOp.Load && u.a0 == slot {
+                // Direct load from `slot` is safe.
+            } else {
+                if u.a0 == slot || u.a1 == slot {
+                    return None
+                }
+                var ai = 0
+                while ai < len(u.args) {
+                    if u.args[ai] == slot {
+                        return None
+                    }
+                    ai += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if len(st_ids) == 0 || len(st_ids) > 2 {
+        return None
+    }
+    var mh = 0
+    var has_miss = false
+    var hit_store_id = VNONE
+    var hit_val_id = VNONE
+    var si = 0
+    while si < len(st_ids) {
+        let st = f.insts[st_ids[si].idx()]
+        if st.a1.is_none() || st.a1.idx() >= ni {
+            return None
+        }
+        let sv = f.insts[st.a1.idx()]
+        if sv.op == MirOp.Call && sv.sym_name == "gantry_rt_itab_lookup" && len(sv.args) == 3 {
+            match match_const_int_val(f, sv.args[2]) {
+                Some(m) => {
+                    if has_miss && mh != m {
+                        return None
+                    }
+                    mh = m
+                    has_miss = true
+                }
+                None => return None
+            }
+        } else {
+            if hit_store_id.is_valid() {
+                return None
+            }
+            hit_store_id = st.id
+            hit_val_id = sv.id
+        }
+        si += 1
+    }
+    if !has_miss {
+        return None
+    }
+    if hit_store_id.is_none() {
+        return Some(mh)
+    }
+    // Verify the second store comes from `[itab_cache_entry + 16]` strictly guarded by `entry[+8] == mh`.
+    let hv = f.insts[hit_val_id.idx()]
+    if hv.op != MirOp.Load || hv.aux != 8 || hv.a0.is_none() || hv.a0.idx() >= ni {
+        return None
+    }
+    let hptr = f.insts[hv.a0.idx()]
+    if hptr.op != MirOp.PtrAddImm || hptr.int_val != 16 || !match_itab_cache_entry_ptr(f, hptr.a0) {
+        return None
+    }
+    let entry_v = hptr.a0
+    // Locate `hit_bb` containing `hit_store_id` and verify its SOLE predecessor branches TRUE on `entry[+8] == mh`.
+    var hit_bb = -1
+    var bi = 0
+    while bi < len(f.blocks) {
+        let bis = f.blocks[bi].insts
+        var k = 0
+        while k < len(bis) {
+            if bis[k] == hit_store_id {
+                hit_bb = bi
+                break
+            }
+            k += 1
+        }
+        if hit_bb >= 0 {
+            break
+        }
+        bi += 1
+    }
+    if hit_bb <= 0 {
+        return None
+    }
+    var pred_cnt = 0
+    var guard_ok = false
+    bi = 0
+    while bi < len(f.blocks) {
+        let bis = f.blocks[bi].insts
+        var term_idx = -1
+        var k = 0
+        while k < len(bis) {
+            let iid = bis[k]
+            if iid.is_valid() && iid.idx() < ni && f.insts[iid.idx()].op.is_terminator() {
+                term_idx = iid.idx()
+                break
+            }
+            k += 1
+        }
+        if term_idx >= 0 {
+            let term = f.insts[term_idx]
+            if term.op == MirOp.Jump && term.target_bb.idx() == hit_bb {
+                pred_cnt += 1
+            } else if term.op == MirOp.Branch {
+                if term.target_bb.idx() == hit_bb {
+                    pred_cnt += 1
+                    if term.false_bb.idx() != hit_bb
+                        && cond_checks_itab_entry_mh(f, term.a0, entry_v, mh, 0) {
+                        guard_ok = true
+                    }
+                }
+                if term.false_bb.idx() == hit_bb {
+                    pred_cnt += 1
+                }
+            } else if term.op == MirOp.Switch {
+                if term.target_bb.idx() == hit_bb {
+                    pred_cnt += 1
+                }
+                var sk = 1
+                while sk < len(term.arg_w) {
+                    if term.arg_w[sk] == hit_bb {
+                        pred_cnt += 1
+                    }
+                    sk += 2
+                }
+            }
+        }
+        bi += 1
+    }
+    if pred_cnt == 1 && guard_ok {
+        return Some(mh)
+    }
+    None
+}
+
+impl MirFunc {
+    pub pure fn match_call_indirect_itab_method_hash(self, fn_ptr MirVReg) Option[Int] {
+        match_call_indirect_itab_method_hash_impl(self, fn_ptr)
+    }
+}
+
+pure fn is_internal_runtime_c_thunk(name Text) Bool {
+    name.starts_with("__gantry_go_thunk_")
+        || name.starts_with("__gantry_go_print_")
+        || name.starts_with("__gantry_defer_thunk_")
+        || name.starts_with("__gantry_darwin_var_")
+        || name.ends_with("__coro_resume_c")
+        || name.match("__gantry_time_worker" | "__gantry_sigfault_handler")
+}
+
+pure fn compute_closed_world_info(m MirModule) ClosedWorldInfo {
+    var defined = collections.Set[Text].new()
+    var fn_arity = collections.Map[Text, Int].new()
+    var has_main = false
+    var any_c_export = false
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        defined.insert(f.name)
+        fn_arity.set(f.name, f.param_count)
+        if f.name == "main" {
+            has_main = true
+        } else if f.cc != layout.CallConv.Go && !is_internal_runtime_c_thunk(f.name) {
+            any_c_export = true
+        }
+        fi += 1
+    }
+    var known_data_syms = collections.Set[Text].new()
+    var di = 0
+    while di < len(m.rodata) {
+        known_data_syms.insert(m.rodata[di].sym_name)
+        di += 1
+    }
+    var gi = 0
+    while gi < len(m.globals) {
+        known_data_syms.insert(m.globals[gi].name)
+        gi += 1
+    }
+    var addr_taken_by_arity = collections.Map[Int, List[Text]].new()
+    var addr_taken_seen = collections.Set[Text].new()
+    var itab_by_mh = collections.Map[Int, List[Text]].new()
+    var itab_seen = collections.Set[Text].new()
+    var itab_closed = !any_c_export
+    var any_extern_addr_taken = false
+    var any_foreign_extern_call = false
+    di = 0
+    while di < len(m.rodata) {
+        let blob = m.rodata[di]
+        var ri = 0
+        while ri < len(blob.relocs) {
+            let sym = blob.relocs[ri].target_sym
+            if defined.contains(sym) {
+                if !addr_taken_seen.contains(sym) {
+                    addr_taken_seen.insert(sym)
+                    let ar = fn_arity.get(sym).unwrap_or(-1)
+                    var lst = addr_taken_by_arity.get(ar).unwrap_or([])
+                    lst.push(sym)
+                    addr_taken_by_arity.set(ar, lst)
+                }
+            } else if !known_data_syms.contains(sym) && !is_known_runtime_data_sym(sym)
+                && !is_non_gc_rt_helper(sym) {
+                any_extern_addr_taken = true
+            }
+            ri += 1
+        }
+        di += 1
+    }
+    fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+                let sym = ins.sym_name
+                if defined.contains(sym) {
+                    if !addr_taken_seen.contains(sym) {
+                        addr_taken_seen.insert(sym)
+                        let ar = fn_arity.get(sym).unwrap_or(-1)
+                        var lst = addr_taken_by_arity.get(ar).unwrap_or([])
+                        lst.push(sym)
+                        addr_taken_by_arity.set(ar, lst)
+                    }
+                } else if !known_data_syms.contains(sym) && !is_known_runtime_data_sym(sym)
+                    && !is_non_gc_rt_helper(sym) {
+                    any_extern_addr_taken = true
+                }
+            } else if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                if ins.sym_name == "gantry_rt_itab_register" {
+                    if len(ins.args) == 4 {
+                        match match_const_int_val(f, ins.args[2]) {
+                            Some(mh) if ins.args[3].is_valid() && ins.args[3].idx() < len(f.insts)
+                                && f.insts[ins.args[3].idx()].op == MirOp.SymAddr => {
+                                let tgt = f.insts[ins.args[3].idx()].sym_name
+                                if defined.contains(tgt) {
+                                    let ikey = f"{mh}:{tgt}"
+                                    if !itab_seen.contains(ikey) {
+                                        itab_seen.insert(ikey)
+                                        var ilst = itab_by_mh.get(mh).unwrap_or([])
+                                        ilst.push(tgt)
+                                        itab_by_mh.set(mh, ilst)
+                                    }
+                                } else {
+                                    itab_closed = false
+                                }
+                            }
+                            _ => { itab_closed = false }
+                        }
+                    } else {
+                        itab_closed = false
+                    }
+                } else if !defined.contains(ins.sym_name) {
+                    if !is_known_pure_go_rt_symbol(ins.sym_name)
+                        && !is_non_recover_os_syscall(ins.sym_name)
+                        && ins.sym_name != "_setjmp"
+                        && ins.sym_name != "setjmp" {
+                        any_foreign_extern_call = true
+                    }
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
+    if !itab_closed {
+        itab_by_mh = collections.Map[Int, List[Text]].new()
+    }
+    ClosedWorldInfo {
+        defined,
+        closed_world = has_main && !any_c_export && !any_extern_addr_taken && !any_foreign_extern_call,
+        itab_closed,
+        addr_taken_by_arity,
+        itab_by_mh,
+    }
+}
+
+/// Split interprocedural safepoint sets:
+///   - `normal`: functions that can reach a real collecting GC safepoint on a normal execution path
+///               (or have a `SetJmp`/`defer`/`recover` unwind handler that can catch an unwind panic).
+///   - `unwind`: functions that can reach any panic unwind (`PanicRterr`/`PanicRaise`) or normal GC safepoint.
+pub record MayGcAnalysis {
+    pub normal              collections.Set[Text]
+    pub unwind              collections.Set[Text]
+    pub defined             collections.Set[Text]
+    pub closed_world        Bool
+    pub itab_closed         Bool
+    pub addr_taken_by_arity collections.Map[Int, List[Text]]
+    pub itab_by_mh          collections.Map[Int, List[Text]]
+}
+
+/// Interprocedural `recover()` / dynamic `defer_push` reachability analysis (closed-world + itab method-hash).
+pub record MayRecoverAnalysis {
+    pub may_recover         collections.Set[Text]
+    pub defined             collections.Set[Text]
+    pub closed_world        Bool
+    pub itab_closed         Bool
+    pub addr_taken_by_arity collections.Map[Int, List[Text]]
+    pub itab_by_mh          collections.Map[Int, List[Text]]
+}
+
+impl MayGcAnalysis {
+    /// Authoritative single-source check: returns `true` iff `ins` in `SetJmp`-free function `f`
+    /// may trigger a GC collection on a normal execution path.
+    pub pure fn inst_is_normal_safepoint(self, f MirFunc, ins MirInst) Bool {
+        if ins.op == MirOp.Call {
+            match classify_rt_safepoint(ins.sym_name) {
+                RtSafepointKind.NoNormalSafepoint | RtSafepointKind.UnwindOnly => false
+                RtSafepointKind.NormalSafepoint => {
+                    if self.defined.contains(ins.sym_name) {
+                        self.normal.contains(ins.sym_name)
+                    } else {
+                        true
+                    }
+                }
+            }
+        } else if ins.op == MirOp.CallIndirect {
+            if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                && f.insts[ins.a0.idx()].op == MirOp.SymAddr
+                && self.defined.contains(f.insts[ins.a0.idx()].sym_name) {
+                return self.normal.contains(f.insts[ins.a0.idx()].sym_name)
+            }
+            if self.itab_closed {
+                match f.match_call_indirect_itab_method_hash(ins.a0) {
+                    Some(mh) => {
+                        match self.itab_by_mh.get(mh) {
+                            Some(tgts) if len(tgts) > 0 => {
+                                var ti = 0
+                                while ti < len(tgts) {
+                                    if self.normal.contains(tgts[ti]) {
+                                        return true
+                                    }
+                                    ti += 1
+                                }
+                                return false
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if self.closed_world {
+                match self.addr_taken_by_arity.get(len(ins.args)) {
+                    Some(tgts) if len(tgts) > 0 => {
+                        var ti = 0
+                        while ti < len(tgts) {
+                            if self.normal.contains(tgts[ti]) {
+                                return true
+                            }
+                            ti += 1
+                        }
+                        return false
+                    }
+                    _ => return true
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` iff `ins` invokes a runtime C helper or external/C-ABI target that does
+    /// NOT push its own Go `GcShadowFrame` for pointer arguments (so caller must keep arg roots live!).
+    pub pure fn call_needs_arg_rooting(self, ins MirInst) Bool {
+        if ins.op == MirOp.Call {
+            !self.defined.contains(ins.sym_name)
+        } else if ins.op == MirOp.CallIndirect {
+            ins.int_val != 0
+        } else {
+            false
+        }
+    }
+}
+
+impl MirModule {
+    pub pure fn compute_may_gc_funcs(self) collections.Set[Text] {
+        self.compute_may_gc_analysis().normal
+    }
+
+    pub pure fn compute_may_gc_analysis(self) MayGcAnalysis {
+        let cw = compute_closed_world_info(self)
+        var may_gc_normal = collections.Set[Text].new()
+        var may_gc_unwind = collections.Set[Text].new()
+        var unwind_handlers = collections.Set[Text].new()
+        var edges = collections.Map[Text, List[Text]].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var local_normal = false
+            var local_unwind = false
+            var has_handler = false
+            var callees List[Text] = []
+            var i = 0
+            while i < len(f.insts) {
+                let ins = f.insts[i]
+                if ins.op == MirOp.SetJmp {
+                    has_handler = true
+                } else if ins.op == MirOp.CallIndirect {
+                    if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                        && f.insts[ins.a0.idx()].op == MirOp.SymAddr
+                        && cw.defined.contains(f.insts[ins.a0.idx()].sym_name) {
+                        callees.push(f.insts[ins.a0.idx()].sym_name)
+                    } else {
+                        var resolved_itab = false
+                        if cw.itab_closed {
+                            match f.match_call_indirect_itab_method_hash(ins.a0) {
+                                Some(mh) => {
+                                    match cw.itab_by_mh.get(mh) {
+                                        Some(tgts) if len(tgts) > 0 => {
+                                            var ti = 0
+                                            while ti < len(tgts) {
+                                                callees.push(tgts[ti])
+                                                ti += 1
+                                            }
+                                            resolved_itab = true
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if !resolved_itab {
+                            if cw.closed_world {
+                                match cw.addr_taken_by_arity.get(len(ins.args)) {
+                                    Some(tgts) if len(tgts) > 0 => {
+                                        var ti = 0
+                                        while ti < len(tgts) {
+                                            callees.push(tgts[ti])
+                                            ti += 1
+                                        }
+                                    }
+                                    _ => {
+                                        local_normal = true
+                                        local_unwind = true
+                                    }
+                                }
+                            } else {
+                                local_normal = true
+                                local_unwind = true
+                            }
+                        }
+                    }
+                } else if ins.op == MirOp.Call {
+                    let s = ins.sym_name
+                    if is_unwind_handler_rt_helper(s) {
+                        has_handler = true
+                    }
+                    match classify_rt_safepoint(s) {
+                        RtSafepointKind.NoNormalSafepoint => {}
+                        RtSafepointKind.UnwindOnly => {
+                            local_unwind = true
+                        }
+                        RtSafepointKind.NormalSafepoint => {
+                            if cw.defined.contains(s) {
+                                callees.push(s)
+                            } else {
+                                local_normal = true
+                                local_unwind = true
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            if has_handler {
+                unwind_handlers.insert(f.name)
+            }
+            if local_normal {
+                may_gc_normal.insert(f.name)
+                may_gc_unwind.insert(f.name)
+            } else if local_unwind {
+                may_gc_unwind.insert(f.name)
+            }
+            if len(callees) > 0 {
+                edges.set(f.name, callees)
+            }
+            fi += 1
+        }
+        propagate_callgraph_fixpoint(self.funcs, edges, may_gc_unwind)
+        fi = 0
+        while fi < len(self.funcs) {
+            let fname = self.funcs[fi].name
+            if unwind_handlers.contains(fname) && may_gc_unwind.contains(fname) {
+                may_gc_normal.insert(fname)
+            }
+            fi += 1
+        }
+        propagate_callgraph_fixpoint(self.funcs, edges, may_gc_normal)
+        MayGcAnalysis {
+            normal = may_gc_normal,
+            unwind = may_gc_unwind,
+            defined = cw.defined,
+            closed_world = cw.closed_world,
+            itab_closed = cw.itab_closed,
+            addr_taken_by_arity = cw.addr_taken_by_arity,
+            itab_by_mh = cw.itab_by_mh,
+        }
+    }
+
+    /// Closed-world & itab method-hash interprocedural `recover()` / dynamic `defer_push` reachability.
+    /// Fail-closed: any indirect call without a proven closed itab `method_hash` bucket (or arity bucket
+    /// in a closed-world module) or calling an unknown foreign C extern marks the caller as `may_recover`.
+    pub pure fn compute_may_recover_analysis(self) MayRecoverAnalysis {
+        let cw = compute_closed_world_info(self)
+        var may_rec = collections.Set[Text].new()
+        var edges = collections.Map[Text, List[Text]].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var local_rec = false
+            var callees List[Text] = []
+            var i = 0
+            while i < len(f.insts) {
+                let ins = f.insts[i]
+                if ins.op == MirOp.CallIndirect {
+                    if ins.a0.is_valid() && ins.a0.idx() < len(f.insts)
+                        && f.insts[ins.a0.idx()].op == MirOp.SymAddr
+                        && cw.defined.contains(f.insts[ins.a0.idx()].sym_name) {
+                        callees.push(f.insts[ins.a0.idx()].sym_name)
+                    } else {
+                        var resolved_itab = false
+                        if cw.itab_closed {
+                            match f.match_call_indirect_itab_method_hash(ins.a0) {
+                                Some(mh) => {
+                                    match cw.itab_by_mh.get(mh) {
+                                        Some(tgts) if len(tgts) > 0 => {
+                                            var ti = 0
+                                            while ti < len(tgts) {
+                                                callees.push(tgts[ti])
+                                                ti += 1
+                                            }
+                                            resolved_itab = true
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if !resolved_itab {
+                            if cw.closed_world {
+                                match cw.addr_taken_by_arity.get(len(ins.args)) {
+                                    Some(tgts) if len(tgts) > 0 => {
+                                        var ti = 0
+                                        while ti < len(tgts) {
+                                            callees.push(tgts[ti])
+                                            ti += 1
+                                        }
+                                    }
+                                    _ => {
+                                        local_rec = true
+                                    }
+                                }
+                            } else {
+                                local_rec = true
+                            }
+                        }
+                    }
+                } else if ins.op == MirOp.Call {
+                    let s = ins.sym_name
+                    if is_may_recover_rt_helper(s) {
+                        local_rec = true
+                    } else if !s.starts_with("gantry_rt_") && !s.starts_with("gantry_hw_")
+                        && !is_non_recover_os_syscall(s) && s != "_setjmp" && s != "setjmp" {
+                        if cw.defined.contains(s) {
+                            callees.push(s)
+                        } else {
+                            local_rec = true
+                        }
+                    }
+                }
+                i += 1
+            }
+            if local_rec {
+                may_rec.insert(f.name)
+            } else if len(callees) > 0 {
+                edges.set(f.name, callees)
+            }
+            fi += 1
+        }
+        propagate_callgraph_fixpoint(self.funcs, edges, may_rec)
+        MayRecoverAnalysis {
+            may_recover = may_rec,
+            defined = cw.defined,
+            closed_world = cw.closed_world,
+            itab_closed = cw.itab_closed,
+            addr_taken_by_arity = cw.addr_taken_by_arity,
+            itab_by_mh = cw.itab_by_mh,
+        }
+    }
+
+    /// Proof-Carrying Call-Depth Elision: elides `gantry_rt_call_enter` / `gantry_rt_call_leave`
+    /// in every Go function proved outside `may_recover` (whose `enter_id` has 0 uses) and records
+    /// a `CallDepthCert` audited fail-closed by `verify_call_depth_certs()`.
+    pub pure fn elide_call_depth_with_certs(inout self) Int {
+        let ana = self.compute_may_recover_analysis()
+        var elided_fns = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            var f = self.funcs[fi]
+            if !ana.may_recover.contains(f.name) {
+                match elide_leaf_call_depth_cert(f, ana.closed_world) {
+                    Some(cert) => {
+                        self.call_depth_certs.push(cert)
+                        self.funcs[fi] = f
+                        elided_fns += 1
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+        elided_fns
+    }
+}
+
+/// Elides `gantry_rt_call_enter` / `gantry_rt_call_leave` in a single recover-free function `f`
+/// and returns its `CallDepthCert` when at least one call-depth op was elided.
+pure fn elide_leaf_call_depth_cert(inout f MirFunc, closed_world Bool) Option[CallDepthCert] {
+    var enter_ids List[MirVReg] = []
+    var leave_cnt = 0
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Call {
+            if ins.sym_name == "gantry_rt_call_enter" {
+                enter_ids.push(ins.id)
+            } else if ins.sym_name == "gantry_rt_call_leave" {
+                leave_cnt += 1
+            }
+        }
+        i += 1
+    }
+    if len(enter_ids) == 0 && leave_cnt == 0 {
+        return None
+    }
+    // Fail-closed: verify EVERY `enter_id` has zero uses before eliding!
+    var ei = 0
+    while ei < len(enter_ids) {
+        let eid = enter_ids[ei]
+        i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op != MirOp.Nop {
+                if ins.a0 == eid || ins.a1 == eid {
+                    return None
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai] == eid {
+                        return None
+                    }
+                    ai += 1
+                }
+            }
+            i += 1
+        }
+        ei += 1
+    }
+    let enter_id = if len(enter_ids) > 0 { enter_ids[0] } else { VNONE }
+    i = 0
+    while i < len(f.insts) {
+        var ins = f.insts[i]
+        if ins.op == MirOp.Call && (ins.sym_name == "gantry_rt_call_enter" || ins.sym_name == "gantry_rt_call_leave") {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+    Some(CallDepthCert {
+            func_name = f.name,
+            enter_inst_id = enter_id,
+            leave_count = leave_cnt,
+            closed_world,
+    })
+}
+
+/// Dead GC Shadow-Stack Frame Elision (runs before inlining & SSA promotion):
+/// A function needs a GC shadow-stack frame ONLY if BOTH:
+///   (1) it has at least one registered pointer-bearing root slot (`PtrAddImm` into `frame_id`), AND
+///   (2) it is in `may_gc` (can transitively reach a GC safepoint).
+pure fn elide_dead_gc_frames(inout f MirFunc, may_gc collections.Set[Text]) {
+    let has_real_call = may_gc.contains(f.name)
+    if !has_real_call && len(f.gc_roots) > 0 {
+        f.gc_roots = []
+    }
+    var frame_id = VNONE
+    let ni = len(f.insts)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
+            frame_id = ins.args[1]
+            break
+        }
+        i += 1
+    }
+    if frame_id.is_none() {
+        return
+    }
+    var is_frame_ptr = List.filled(ni, false)
+    var frame_ptr_cnt = 0
+    var max_off = 24
+    i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.PtrAddImm && ins.a0 == frame_id {
+            is_frame_ptr[i] = true
+            frame_ptr_cnt += 1
+            if ins.int_val + 8 > max_off {
+                max_off = ins.int_val + 8
+            }
+        }
+        i += 1
+    }
+    let has_gc_slots = frame_ptr_cnt > 0
+    if has_real_call && has_gc_slots {
+        let exact_sz = ((max_off + 15) / 16) * 16
+        if frame_id.is_valid() && frame_id.idx() < ni && f.insts[frame_id.idx()].op == MirOp.Alloca
+            && exact_sz >= 32 && exact_sz < f.insts[frame_id.idx()].int_val {
+            f.insts[frame_id.idx()].int_val = exact_sz
+        }
+        return
+    }
+    i = 0
+    while i < ni {
+        var ins = f.insts[i]
+        let a0_is_fp = ins.a0.is_valid() && ins.a0.idx() < ni && is_frame_ptr[ins.a0.idx()]
+        let kill = ins.id == frame_id
+            || is_frame_ptr[i]
+            || (ins.op == MirOp.Store && (ins.a0 == frame_id || a0_is_fp))
+            || (ins.op == MirOp.Call
+            && (ins.sym_name == "gantry_rt_gc_push_frame" || ins.sym_name == "gantry_rt_gc_pop_frame"))
+        if kill {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[i] = ins
+        }
+        i += 1
+    }
+}

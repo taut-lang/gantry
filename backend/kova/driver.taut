@@ -7,11 +7,13 @@
 
 import std.os.env
 import std.os.fs
+import std.os.io
 import std.os.process
 import std.text
 import std.time
 import taut_kit.kova_sdk as ksdk
 import layout
+import mir
 
 pub record BuildOptions {
     pub target       layout.TargetSpec
@@ -20,6 +22,8 @@ pub record BuildOptions {
     pub emit_kir     Text
     pub verify_certs Bool
     pub stdlib_dir   Text
+    pub jobs         Int  // 0 = auto (`min(ncpu, 4)` or `GANTRY_JOBS`)
+    pub no_cache     Bool // true = bypass content-addressed SHA-256 `.o` cache
 }
 
 pub record KovaDriver {
@@ -201,6 +205,260 @@ impl KovaDriver {
         }
     }
 
+    /// Returns a fail-closed toolchain fingerprint (ABI version + Kova binary size) for `.o` cache keys.
+    pub fn toolchain_fingerprint(self) Text {
+        match self.libkova {
+            Some(lk) => {
+                let lsz = fs.stat(lk.lib_path()).size
+                f"libkova_abi{lk.abi_ver().raw()}_sz{lsz}"
+            }
+            None => {
+                let ksz = fs.stat(self.kova_bin).size
+                f"kova_cli_sz{ksz}"
+            }
+        }
+    }
+
+    /// Ensures the precompiled Pure-Taut runtime `.o`/`.obj` exists for `opts.target` (atomic write).
+    pub fn ensure_rt_obj(self, out_path Text, opts BuildOptions) Result[Text, Text] {
+        let obj_ext = if opts.target.is_windows { "obj" } else { "o" }
+        let rt_sz = fs.stat(self.runtime_lto).size
+        let rt_obj = f"{self.runtime_lto}.{rt_sz}.{opts.target.kova_target}.{obj_ext}"
+        if !fs.exists(rt_obj) {
+            let rt_opts = BuildOptions {
+                target = opts.target,
+                opt_flag = "-O2",
+                emit_mir = "",
+                emit_kir = "",
+                verify_certs = false,
+                stdlib_dir = "",
+                jobs = 1,
+                no_cache = false,
+            }
+            let rt_tmp = f"{rt_obj}.{time.monotonic_ns()}_{driver_path_hash(out_path)}.tmp.{obj_ext}"
+            discard self.compile_object(self.runtime_lto, rt_tmp, rt_opts)?
+            if !fs.rename(rt_tmp, rt_obj) {
+                discard fs.remove_file(rt_tmp)
+            }
+        }
+        Ok(rt_obj)
+    }
+
+    /// Links one or more compiled `.o`/`.obj` files together with `rt_obj` into `out_path`.
+    pub fn link_native_objects(
+        self,
+        obj_paths List[Text],
+        rt_obj Text,
+        out_path Text,
+        opts BuildOptions
+    ) Result[Bool, Text] {
+        let is_darwin = opts.target.id == layout.TargetId.DarwinArm64
+            || opts.target.id == layout.TargetId.DarwinAmd64
+        let link_res = if opts.target.is_windows {
+            var a1 List[Text] = ["-O2"]
+            for _, op in obj_paths { a1.push(op) }
+            a1.push(rt_obj)
+            a1.push("-llegacy_stdio_definitions")
+            a1.push("-Wl,/OPT:REF")
+            a1.push("-o")
+            a1.push(out_path)
+            let r1 = process.Process.spawn_capture("clang", a1)
+            if r1.is_ok() {
+                r1
+            } else {
+                var a2 List[Text] = ["-O2"]
+                for _, op in obj_paths { a2.push(op) }
+                a2.push(rt_obj)
+                a2.push("-o")
+                a2.push(out_path)
+                let r2 = process.Process.spawn_capture("clang", a2)
+                if r2.is_ok() {
+                    r2
+                } else {
+                    process.Process.spawn_capture("gcc", a2)
+                }
+            }
+        } else if is_darwin {
+            var ad List[Text] = ["-O2"]
+            for _, op in obj_paths { ad.push(op) }
+            ad.push(rt_obj)
+            ad.push("-Wl,-dead_strip")
+            ad.push("-Wl,-stack_size,0x4000000")
+            ad.push("-framework")
+            ad.push("Security")
+            ad.push("-framework")
+            ad.push("CoreFoundation")
+            ad.push("-o")
+            ad.push(out_path)
+            process.Process.spawn_capture("cc", ad)
+        } else {
+            var al List[Text] = ["-O2"]
+            for _, op in obj_paths { al.push(op) }
+            al.push(rt_obj)
+            al.push("-Wl,--gc-sections")
+            al.push("-o")
+            al.push(out_path)
+            let r1 = process.Process.spawn_capture("cc", al)
+            if r1.is_ok() {
+                r1
+            } else {
+                process.Process.spawn_capture("clang", al)
+            }
+        }
+        if !link_res.is_ok() {
+            return Err(
+                f"native link failed (code={link_res.exit_code}):\n{link_res.stderr}\n{link_res.stdout}"
+            )
+        }
+        Ok(true)
+    }
+
+    /// Direct Go-MIR -> binary `.kbc` v1 + SHA-256 per-package `.o` cache + parallel `-j` build pipeline.
+    /// Keeps `--emit-kir` working identically and delegates Plan 9 `.s` modules to the KIR pipeline.
+    pub fn build_executable_mir(
+        self,
+        m mir.MirModule,
+        out_path Text,
+        opts BuildOptions
+    ) Result[Text, Text] {
+        let prof = env_get_gantry_drv("GANTRY_PROFILE", "PLUMB_PROFILE") == "1"
+        if !opts.emit_kir.is_empty() || has_active_p9_asm(m) {
+            let tk0 = time.monotonic_ns()
+            let kir_text = emit_kir_module_full(m)?
+            if prof {
+                io.eprintln(f"[prof] kir: {((time.monotonic_ns() - tk0).as(Float)) / 1000000.0:.2f}ms bytes={kir_text.len()}")
+            }
+            if !opts.emit_kir.is_empty() {
+                match fs.write(opts.emit_kir, kir_text) {
+                    Ok(_) => {}
+                    Err(e) => { return Err(f"writing `{opts.emit_kir}` failed: {e.message()}") }
+                }
+            }
+            if has_active_p9_asm(m) {
+                let tmp_kir = if !opts.emit_kir.is_empty() { opts.emit_kir } else { f"{out_path}.gantry.kir" }
+                if opts.emit_kir.is_empty() {
+                    match fs.write(tmp_kir, kir_text) {
+                        Ok(_) => {}
+                        Err(e) => { return Err(f"writing `{tmp_kir}` failed: {e.message()}") }
+                    }
+                }
+                if kir_text.len() <= 524288 {
+                    discard self.verify_kir_text(kir_text, tmp_kir)?
+                }
+                let res = self.build_executable(kir_text, tmp_kir, out_path, opts)
+                if opts.emit_kir.is_empty() {
+                    discard fs.remove_file(tmp_kir)
+                }
+                return res
+            }
+        }
+
+        // Compute module scale & SJLJ presence in one fast pass
+        var total_insts = 0
+        var has_sjlj = false
+        var fi = 0
+        while fi < len(m.funcs) {
+            let f = m.funcs[fi]
+            total_insts += len(f.insts)
+            if !has_sjlj {
+                var ii = 0
+                while ii < len(f.insts) {
+                    let ins = f.insts[ii]
+                    if ins.op == mir.MirOp.SetJmp
+                        || (ins.op == mir.MirOp.Call && (ins.sym_name == "_setjmp" || ins.sym_name == "setjmp"))
+                    {
+                        has_sjlj = true
+                        break
+                    }
+                    ii += 1
+                }
+            }
+            fi += 1
+        }
+
+        let link_mode = env_get_gantry_drv("GANTRY_LINK_MODE", "PLUMB_LINK_MODE")
+        let is_host = opts.target.id == layout.host_target_id()
+        let use_obj_link = is_host && link_mode != "kova-exe"
+
+        if use_obj_link {
+            let tk0 = time.monotonic_ns()
+            let can_split = (len(m.funcs) > 24 || total_insts > 4000)
+                && opts.target.id != layout.TargetId.WindowsArm64
+            let units = if can_split {
+                emit_kbc_units(m, 48, 24000)?
+            } else {
+                let single_kbc = emit_kbc_module(m)?
+                [KbcUnit { name = m.name, kbc = single_kbc, fn_count = len(m.funcs), has_sjlj }]
+            }
+            let tk1 = time.monotonic_ns()
+            if prof {
+                var kbc_bytes = 0
+                for _, u in units { kbc_bytes += u.kbc.len() }
+                io.eprintln(
+                    f"[prof] kbc: {((tk1 - tk0).as(Float)) / 1000000.0:.2f}ms units={len(units)} bytes={kbc_bytes}"
+                )
+            }
+            let csum = self.compile_units_cached(units, out_path, opts)?
+            let tk2 = time.monotonic_ns()
+            if prof {
+                io.eprintln(
+                    f"[prof] kova_units: {((tk2 - tk1).as(Float)) / 1000000.0:.2f}ms hits={csum.cache_hits}/{csum.total_units} compiled={csum.compiled_units} j={csum.jobs_used}"
+                )
+            }
+            let rt_obj = self.ensure_rt_obj(out_path, opts)?
+            let lres = self.link_native_objects(csum.obj_paths, rt_obj, out_path, opts)
+            for _, tp in csum.temp_paths {
+                discard fs.remove_file(tp)
+            }
+            discard lres?
+            let tk3 = time.monotonic_ns()
+            if prof {
+                io.eprintln(f"[prof] link: {((tk3 - tk2).as(Float)) / 1000000.0:.2f}ms")
+            }
+            return Ok(
+                f"KOVA-KBC+CACHE {opts.target.kova_target} -> {out_path} (units={csum.total_units}, hits={csum.cache_hits}, compiled={csum.compiled_units}, j={csum.jobs_used})"
+            )
+        }
+
+        // Cross-target or explicit `GANTRY_LINK_MODE=kova-exe`: emit single-unit `.kbc` -> `kova exe --dynamic --lto`
+        let tk0 = time.monotonic_ns()
+        let kbc_bytes = emit_kbc_module(m)?
+        let tmp_kbc = f"{out_path}.gantry.kbc"
+        match fs.write_bytes(tmp_kbc, kbc_bytes) {
+            Ok(_) => {}
+            Err(e) => { return Err(f"writing `{tmp_kbc}` failed: {e.message()}") }
+        }
+        if prof {
+            io.eprintln(
+                f"[prof] kbc: {((time.monotonic_ns() - tk0).as(Float)) / 1000000.0:.2f}ms units=1 bytes={kbc_bytes.len()}"
+            )
+        }
+        var args List[Text] = [
+            "exe",
+            tmp_kbc,
+            opts.target.kova_target,
+            out_path,
+            "--dynamic",
+            "--lto",
+            self.runtime_lto,
+            "--entry",
+            "main",
+        ]
+        if opts.target.is_windows {
+            args.push("--dll")
+            args.push("msvcrt.dll")
+        }
+        if !opts.opt_flag.is_empty() {
+            args.push(opts.opt_flag)
+        }
+        let res = process.Process.spawn_capture(self.kova_bin, args)
+        discard fs.remove_file(tmp_kbc)
+        if !res.is_ok() {
+            return Err(f"kova exe failed (code={res.exit_code}):\n{res.stderr}\n{res.stdout}")
+        }
+        Ok(res.stdout.trim())
+    }
+
     /// Verifies KIR in-process via `libkova` (`kova_verify_kir_cstr`, <0.5ms, ZERO subprocess!)
     /// when available, falling back cleanly to `kova check <kir_path>`.
     pub fn verify_kir_text(self, kir_text Text, kir_path Text) Result[Text, Text] {
@@ -242,81 +500,16 @@ impl KovaDriver {
         if use_obj_link {
             let obj_ext = if opts.target.is_windows { "obj" } else { "o" }
             let user_obj = f"{out_path}.gantry_user.{obj_ext}"
-            let rt_sz = fs.stat(self.runtime_lto).size
-            let rt_obj = f"{self.runtime_lto}.{rt_sz}.{opts.target.kova_target}.{obj_ext}"
             // For large >1MB modules, use out-of-process `kova compile` so peak RSS stays bounded!
             let obj_msg = if kir_text.len() > 1048576 {
                 self.compile_object(kir_path, user_obj, opts)?
             } else {
                 self.compile_object_text(kir_text, kir_path, user_obj, opts)?
             }
-            if !fs.exists(rt_obj) {
-                let rt_opts = BuildOptions {
-                    target = opts.target,
-                    opt_flag = "-O2",
-                    emit_mir = "",
-                    emit_kir = "",
-                    verify_certs = false,
-                    stdlib_dir = "",
-                }
-                let rt_tmp = f"{rt_obj}.{time.monotonic_ns()}_{driver_path_hash(out_path)}.tmp.{obj_ext}"
-                discard self.compile_object(self.runtime_lto, rt_tmp, rt_opts)?
-                if !fs.rename(rt_tmp, rt_obj) {
-                    discard fs.remove_file(rt_tmp)
-                }
-            }
-            let link_res = if opts.target.is_windows {
-                let r1 = process.Process.spawn_capture(
-                    "clang",
-                    ["-O2", user_obj, rt_obj, "-llegacy_stdio_definitions", "-Wl,/OPT:REF", "-o", out_path],
-                )
-                if r1.is_ok() {
-                    r1
-                } else {
-                    let r2 = process.Process.spawn_capture("clang", ["-O2", user_obj, rt_obj, "-o", out_path])
-                    if r2.is_ok() {
-                        r2
-                    } else {
-                        process.Process.spawn_capture("gcc", ["-O2", user_obj, rt_obj, "-o", out_path])
-                    }
-                }
-            } else if is_darwin {
-                process.Process.spawn_capture(
-                    "cc",
-                    [
-                        "-O2",
-                        user_obj,
-                        rt_obj,
-                        "-Wl,-dead_strip",
-                        "-Wl,-stack_size,0x4000000",
-                        "-framework",
-                        "Security",
-                        "-framework",
-                        "CoreFoundation",
-                        "-o",
-                        out_path,
-                    ],
-                )
-            } else {
-                let r1 = process.Process.spawn_capture(
-                    "cc",
-                    ["-O2", user_obj, rt_obj, "-Wl,--gc-sections", "-o", out_path],
-                )
-                if r1.is_ok() {
-                    r1
-                } else {
-                    process.Process.spawn_capture(
-                        "clang",
-                        ["-O2", user_obj, rt_obj, "-Wl,--gc-sections", "-o", out_path],
-                    )
-                }
-            }
+            let rt_obj = self.ensure_rt_obj(out_path, opts)?
+            let lres = self.link_native_objects([user_obj], rt_obj, out_path, opts)
             discard fs.remove_file(user_obj)
-            if !link_res.is_ok() {
-                return Err(
-                    f"native link failed (code={link_res.exit_code}):\n{link_res.stderr}\n{link_res.stdout}"
-                )
-            }
+            discard lres?
             return Ok(f"KOVA-OBJ+LINK {opts.target.kova_target} -> {out_path} ({obj_msg})")
         }
         var args List[Text] = [
