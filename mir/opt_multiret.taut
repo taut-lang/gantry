@@ -1,0 +1,790 @@
+// mir/opt_multiret.taut — Native Multi-Register Return ABI Promotion Pass (`A5`)
+//
+// Promotes non-address-taken internal Go functions returning small `gantry_rt_ret_buf`
+// aggregates / multi-value tuples (e.g. `(Status, uint64)`, `(uint64, uint64)`, `error`,
+// `string`, `value.Value`, `(value.Value, TrapCode)` [3 regs], `([]byte, bool)` [4 regs])
+// into first-class Kova multi-value register returns (`ret %r0, %r1, ...` + `ret_val.i64`),
+// retiring `___gantry_fast_ret_buf` / `gantry_rt_ret_buf` completely on promoted calls!
+//
+// Target-bounded & fail-closed (`MultiRetCert` audited by `mir/cert_prove.taut`):
+//   - ARM64 (`aarch64-macos`, `aarch64-linux`, `aarch64-windows`): up to 4 GPR return regs (`x0..x3`)
+//   - x86_64 (`x86_64-linux`, `x86_64-windows`, `x86_64-macos`): up to 2 GPR return regs (`rax, rdx`)
+//   - Address-taken functions (`SymAddr` / `MirDataReloc`), C-ABI/stdcall, `main`, `asm_bridges`,
+//     and escaping return pointers conservatively stay on the single-word `ret_buf` ABI.
+
+import layout
+import std.collections
+
+record MultiRetSitePlan {
+    ret_id   MirVReg
+    buf_id   MirVReg
+    kill_ids List[MirVReg]
+    reg_vals List[MirVReg]
+}
+
+record MultiRetSchema {
+    total_sz      Int
+    n_slots       Int
+    reg_count     Int
+    slot_self_rel List[Int] // >= 0: self-relative byte offset into buf; -1: payload register
+    slot_reg_idx  List[Int] // 0..reg_count-1 for payload slots; -1 for self-rel slots
+    ret_plans     List[MultiRetSitePlan]
+}
+
+record MultiRetCallRewrite {
+    call_id    MirVReg
+    load_ids   List[MirVReg]
+    load_ridx  List[Int] // 0..reg_count-1 for payload loads; -1 for dead SelfRel loads / PtrAddImm
+    kill_ids   List[MirVReg]
+}
+
+/// Analyzes whether `f` cleanly returns a uniform `gantry_rt_ret_buf` layout fitting in `2..=cap`
+/// GPR return registers on EVERY reachable `MirOp.Ret` with zero escaping uses of the scratch buffer.
+pure fn analyze_multiret_callee(f MirFunc, cap Int) Option[MultiRetSchema] {
+    if f.cc != layout.CallConv.Go || f.is_cabi_tramp || f.name == "main" || f.name == "__gantry_go_main"
+        || f.ret_w != 8 || len(f.ret_ws) != 0 || len(f.blocks) == 0 || len(f.insts) == 0 {
+        return None
+    }
+    // Fast pre-scan: skip functions with zero `gantry_rt_ret_buf` calls
+    let ni = len(f.insts)
+    var has_rb = false
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_ret_buf" {
+            has_rb = true
+            break
+        }
+        i += 1
+    }
+    if !has_rb {
+        return None
+    }
+
+    let cfg = build_gc_shadow_cfg(f)
+    // Collect reachable `MirOp.Ret` instructions
+    var ret_ids List[MirVReg] = []
+    var ri = 0
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        let aend = cfg.active_end[bb]
+        if aend > 0 {
+            let tid = f.blocks[bb].insts[aend - 1]
+            if tid.is_valid() && tid.idx() < ni && f.insts[tid.idx()].op == MirOp.Ret {
+                ret_ids.push(tid)
+            }
+        }
+        ri += 1
+    }
+    if len(ret_ids) == 0 {
+        return None
+    }
+
+    // Build reverse use lists? Faster: track `buf_id` ownership per instruction in one scan per Ret
+    // (typical function has 1..8 Ret sites). For large functions, pre-index `buf_root` in O(ni)!
+    var ret_buf_of = List.filled(ni, -1) // maps vreg -> owning `ret_buf` inst idx (if derived)
+    var ret_off_of = List.filled(ni, 0)
+    var buf_ret_idx = List.filled(ni, -1) // maps `ret_buf` inst idx -> index in `ret_ids`
+    var ret_sz = -1
+    var k = 0
+    while k < len(ret_ids) {
+        let rid = ret_ids[k]
+        let rins = f.insts[rid.idx()]
+        let buf_v = rins.a0
+        if buf_v.is_none() || buf_v.idx() >= ni {
+            return None
+        }
+        let bins = f.insts[buf_v.idx()]
+        if bins.op != MirOp.Call || bins.sym_name != "gantry_rt_ret_buf" || len(bins.args) != 2 {
+            return None
+        }
+        if cfg.inst_bb[buf_v.idx()] != cfg.inst_bb[rid.idx()] || buf_ret_idx[buf_v.idx()] >= 0 {
+            return None
+        }
+        let sz_v = bins.args[1]
+        if sz_v.is_none() || sz_v.idx() >= ni || f.insts[sz_v.idx()].op != MirOp.ConstInt {
+            return None
+        }
+        let sz = f.insts[sz_v.idx()].int_val
+        if sz < 16 || sz > 64 || (sz % 8) != 0 {
+            return None
+        }
+        if ret_sz < 0 {
+            ret_sz = sz
+        } else if ret_sz != sz {
+            return None
+        }
+        buf_ret_idx[buf_v.idx()] = k
+        ret_buf_of[buf_v.idx()] = buf_v.idx()
+        ret_off_of[buf_v.idx()] = 0
+        k += 1
+    }
+    let n_slots = ret_sz / 8
+
+    // Propagate `PtrAddImm` derivations from each `ret_buf` (bounded 6 hops)
+    var round = 0
+    while round < 6 {
+        var chg = false
+        i = 0
+        while i < ni {
+            if ret_buf_of[i] < 0 && cfg.inst_bb[i] >= 0 {
+                let ins = f.insts[i]
+                if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let rb = ret_buf_of[ins.a0.idx()]
+                    if rb >= 0 {
+                        if cfg.inst_bb[i] != cfg.inst_bb[rb] {
+                            return None
+                        }
+                        let noff = ret_off_of[ins.a0.idx()] + ins.int_val
+                        if noff < 0 || noff >= ret_sz {
+                            return None
+                        }
+                        ret_buf_of[i] = rb
+                        ret_off_of[i] = noff
+                        chg = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if !chg { break }
+        round += 1
+    }
+
+    // Per-Ret slot tables (flattened `len(ret_ids) * n_slots`)
+    let nr = len(ret_ids)
+    var written = List.filled(nr * n_slots, false)
+    var self_rel = List.filled(nr * n_slots, -1)
+    var slot_val = List.filled(nr * n_slots, VNONE)
+    var kills List[List[MirVReg]] = []
+    k = 0
+    while k < nr {
+        kills.push([])
+        k += 1
+    }
+
+    // Audit EVERY reachable instruction in `f`: ensure zero escaping uses of any `ret_buf`!
+    i = 0
+    while i < ni {
+        if cfg.inst_bb[i] < 0 {
+            i += 1
+            continue
+        }
+        let ins = f.insts[i]
+        match ins.op {
+            MirOp.Nop | MirOp.Alloca | MirOp.ConstInt | MirOp.ConstStr
+                | MirOp.SymAddr | MirOp.Param | MirOp.Jump | MirOp.Unreachable => {}
+            MirOp.PtrAddImm => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && ret_buf_of[ins.a1.idx()] >= 0 {
+                    return None
+                }
+                if ret_buf_of[i] >= 0 {
+                    let r_k = buf_ret_idx[ret_buf_of[i]]
+                    kills[r_k].push(ins.id)
+                }
+            }
+            MirOp.Store => {
+                let dst_rb = if ins.a0.is_valid() && ins.a0.idx() < ni { ret_buf_of[ins.a0.idx()] } else { -1 }
+                let val_rb = if ins.a1.is_valid() && ins.a1.idx() < ni { ret_buf_of[ins.a1.idx()] } else { -1 }
+                if dst_rb < 0 {
+                    // Fail closed: storing a `ret_buf` address into any other memory!
+                    if val_rb >= 0 {
+                        return None
+                    }
+                } else {
+                    if cfg.inst_bb[i] != cfg.inst_bb[dst_rb] || ins.aux != 8 {
+                        return None
+                    }
+                    let off = ret_off_of[ins.a0.idx()]
+                    if off < 0 || off >= ret_sz || (off % 8) != 0 {
+                        return None
+                    }
+                    let slot = off / 8
+                    let r_k = buf_ret_idx[dst_rb]
+                    let idx_s = r_k * n_slots + slot
+                    if written[idx_s] || ins.a1.is_none() || ins.a1.idx() >= ni {
+                        return None
+                    }
+                    written[idx_s] = true
+                    if val_rb >= 0 {
+                        if val_rb != dst_rb {
+                            return None
+                        }
+                        let toff = ret_off_of[ins.a1.idx()]
+                        if toff < 0 || toff >= ret_sz || (toff % 8) != 0 {
+                            return None
+                        }
+                        self_rel[idx_s] = toff
+                    } else {
+                        self_rel[idx_s] = -1
+                        slot_val[idx_s] = ins.a1
+                    }
+                    kills[r_k].push(ins.id)
+                }
+            }
+            MirOp.Ret => {
+                // Must be one of our tracked `ret_ids` with `a0 == buf_v`
+                if ins.a0.is_valid() && ins.a0.idx() < ni && ret_buf_of[ins.a0.idx()] >= 0 {
+                    if buf_ret_idx[ins.a0.idx()] < 0 {
+                        return None
+                    }
+                }
+            }
+            _ => {
+                if ins.a0.is_valid() && ins.a0.idx() < ni && ret_buf_of[ins.a0.idx()] >= 0 {
+                    return None
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && ret_buf_of[ins.a1.idx()] >= 0 {
+                    return None
+                }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < ni && ret_buf_of[av.idx()] >= 0 {
+                        return None
+                    }
+                    ak += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Verify all `Ret` sites cover all slots with identical `(slot_self_rel)` layout!
+    var canon_self_rel List[Int] = []
+    var canon_reg_idx List[Int] = []
+    var reg_count = 0
+    var s = 0
+    while s < n_slots {
+        if !written[s] {
+            return None
+        }
+        let sr = self_rel[s]
+        canon_self_rel.push(sr)
+        if sr < 0 {
+            canon_reg_idx.push(reg_count)
+            reg_count += 1
+        } else {
+            canon_reg_idx.push(-1)
+        }
+        s += 1
+    }
+    if reg_count < 2 || reg_count > cap {
+        return None
+    }
+    var plans List[MultiRetSitePlan] = []
+    k = 0
+    while k < nr {
+        var rvals List[MirVReg] = []
+        s = 0
+        while s < n_slots {
+            let idx_s = k * n_slots + s
+            if !written[idx_s] || self_rel[idx_s] != canon_self_rel[s] {
+                return None
+            }
+            if canon_self_rel[s] < 0 {
+                let sv = slot_val[idx_s]
+                if sv.is_none() || sv.idx() >= ni {
+                    return None
+                }
+                rvals.push(sv)
+            }
+            s += 1
+        }
+        let rid = ret_ids[k]
+        let bid = f.insts[rid.idx()].a0
+        plans.push(MultiRetSitePlan {
+                ret_id = rid,
+                buf_id = bid,
+                kill_ids = kills[k],
+                reg_vals = rvals,
+        })
+        k += 1
+    }
+    Some(MultiRetSchema {
+            total_sz = ret_sz,
+            n_slots,
+            reg_count,
+            slot_self_rel = canon_self_rel,
+            slot_reg_idx = canon_reg_idx,
+            ret_plans = plans,
+    })
+}
+
+/// Verifies all direct call sites to `callee_name` in `caller` and plans exact SSA register replacement.
+/// Returns `None` (fail closed!) if ANY call site escapes the returned buffer pointer or performs
+/// an unaligned / non-8-byte load on it.
+pure fn plan_multiret_caller_rewrites(
+    caller MirFunc,
+    callee_name Text,
+    callee_params Int,
+    schema MultiRetSchema
+) Option[List[MultiRetCallRewrite]] {
+    let ni = len(caller.insts)
+    // Fast pre-scan
+    var call_ids List[MirVReg] = []
+    var i = 0
+    while i < ni {
+        let ins = caller.insts[i]
+        if ins.op == MirOp.Call && ins.sym_name == callee_name {
+            if ins.aux != 8 || len(ins.args) != callee_params {
+                return None
+            }
+            call_ids.push(ins.id)
+        }
+        i += 1
+    }
+    if len(call_ids) == 0 {
+        return Some([])
+    }
+    let cfg = build_gc_shadow_cfg(caller)
+    // Keep only reachable calls
+    var live_calls List[MirVReg] = []
+    var ci = 0
+    while ci < len(call_ids) {
+        if cfg.inst_bb[call_ids[ci].idx()] >= 0 {
+            live_calls.push(call_ids[ci])
+        }
+        ci += 1
+    }
+    if len(live_calls) == 0 {
+        return Some([])
+    }
+    // Fail closed if any `call_id` itself is directly a boxed `gc_root`
+    var gri = 0
+    while gri < len(caller.gc_roots) {
+        let gr = caller.gc_roots[gri]
+        if gr.is_boxed && gr.vreg.is_valid() {
+            ci = 0
+            while ci < len(live_calls) {
+                if gr.vreg == live_calls[ci] {
+                    return None
+                }
+                ci += 1
+            }
+        }
+        gri += 1
+    }
+
+    let nc = len(live_calls)
+    // Track pointer provenance from each call site:
+    //   `owner[v]` = index in `live_calls` (`-1` = none)
+    //   `pkind[v]` = 1 (DirectBuf), 2 (SelfRelPtr), 0 (none)
+    //   `poff[v]`  = byte offset inside buffer (`0..total_sz-1`)
+    var owner = List.filled(ni, -1)
+    var pkind = List.filled(ni, 0)
+    var poff = List.filled(ni, 0)
+    ci = 0
+    while ci < nc {
+        let cid = live_calls[ci].idx()
+        owner[cid] = ci
+        pkind[cid] = 1
+        poff[cid] = 0
+        ci += 1
+    }
+
+    // Propagate `PtrAddImm` and `SelfRel` `Load`s (bounded 8 rounds)
+    var round = 0
+    while round < 8 {
+        var chg = false
+        i = 0
+        while i < ni {
+            if owner[i] < 0 && cfg.inst_bb[i] >= 0 {
+                let ins = caller.insts[i]
+                if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let ow = owner[ins.a0.idx()]
+                    if ow >= 0 {
+                        let noff = poff[ins.a0.idx()] + ins.int_val
+                        if noff < 0 || noff >= schema.total_sz {
+                            return None
+                        }
+                        owner[i] = ow
+                        pkind[i] = pkind[ins.a0.idx()]
+                        poff[i] = noff
+                        chg = true
+                    }
+                } else if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let ow = owner[ins.a0.idx()]
+                    if ow >= 0 && pkind[ins.a0.idx()] == 1 {
+                        let o = poff[ins.a0.idx()]
+                        if o >= 0 && o < schema.total_sz && (o % 8) == 0 {
+                            let sr = schema.slot_self_rel[o / 8]
+                            if sr >= 0 {
+                                owner[i] = ow
+                                pkind[i] = 2
+                                poff[i] = sr
+                                chg = true
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if !chg { break }
+        round += 1
+    }
+
+    var rewrites List[MultiRetCallRewrite] = []
+    ci = 0
+    while ci < nc {
+        rewrites.push(MultiRetCallRewrite {
+                call_id = live_calls[ci],
+                load_ids = [],
+                load_ridx = [],
+                kill_ids = [],
+        })
+        ci += 1
+    }
+
+    // Audit EVERY reachable instruction in `caller`: allow ONLY aligned 8B loads on `owner >= 0`!
+    i = 0
+    while i < ni {
+        if cfg.inst_bb[i] < 0 {
+            i += 1
+            continue
+        }
+        let ins = caller.insts[i]
+        match ins.op {
+            MirOp.Nop | MirOp.Alloca | MirOp.ConstInt | MirOp.ConstStr
+                | MirOp.SymAddr | MirOp.Param | MirOp.Jump | MirOp.Unreachable => {}
+            MirOp.PtrAddImm => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    return None
+                }
+                if owner[i] >= 0 {
+                    var rw = rewrites[owner[i]]
+                    rw.kill_ids.push(ins.id)
+                    rewrites[owner[i]] = rw
+                }
+            }
+            MirOp.Load => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    return None
+                }
+                if ins.a0.is_valid() && ins.a0.idx() < ni && owner[ins.a0.idx()] >= 0 {
+                    let ow = owner[ins.a0.idx()]
+                    let o = poff[ins.a0.idx()]
+                    if ins.aux != 8 || o < 0 || o >= schema.total_sz || (o % 8) != 0 {
+                        return None
+                    }
+                    let slot = o / 8
+                    if pkind[ins.a0.idx()] == 1 && schema.slot_self_rel[slot] >= 0 {
+                        // Self-relative pointer load (`owner[i]` was already marked `pkind == 2`)
+                        var rw = rewrites[ow]
+                        rw.kill_ids.push(ins.id)
+                        rewrites[ow] = rw
+                    } else {
+                        let ridx = schema.slot_reg_idx[slot]
+                        if ridx < 0 {
+                            return None
+                        }
+                        var rw = rewrites[ow]
+                        rw.load_ids.push(ins.id)
+                        rw.load_ridx.push(ridx)
+                        rewrites[ow] = rw
+                    }
+                }
+            }
+            _ => {
+                if ins.a0.is_valid() && ins.a0.idx() < ni && owner[ins.a0.idx()] >= 0 {
+                    return None
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    return None
+                }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < ni && owner[av.idx()] >= 0 {
+                        return None
+                    }
+                    ak += 1
+                }
+            }
+        }
+        i += 1
+    }
+    Some(rewrites)
+}
+
+/// Applies planned multi-register call rewrites in `caller`, inserting `MirOp.RetVal` immediately
+/// after each promoted `Call` and substituting all resolved payload loads via dense SSA mapping.
+pure fn apply_multiret_caller_rewrites(
+    inout caller MirFunc,
+    reg_count Int,
+    rewrites List[MultiRetCallRewrite]
+) {
+    if len(rewrites) == 0 {
+        return
+    }
+    let orig_ni = len(caller.insts)
+    // Emit `RetVal` instructions for each call site and build dense `rep` + `call_rvs` index
+    var call_to_rw = List.filled(orig_ni, -1)
+    var call_rvs List[List[MirVReg]] = []
+    var rep = List.filled(orig_ni, VNONE)
+    var kill = List.filled(orig_ni, false)
+    var has_rep = false
+
+    var ri = 0
+    while ri < len(rewrites) {
+        let rw = rewrites[ri]
+        let cid = rw.call_id
+        call_to_rw[cid.idx()] = ri
+        // Mark `Call` with multi-ret word count
+        var cins = caller.insts[cid.idx()]
+        cins.int_val = reg_count
+        caller.insts[cid.idx()] = cins
+
+        var rvs List[MirVReg] = [cid]
+        var k = 1
+        while k < reg_count {
+            let rv_id = MirVReg.from(len(caller.insts))
+            var rv_ins = MirInst.new(MirOp.RetVal, cid, VNONE, 8, k, "")
+            rv_ins.id = rv_id
+            caller.insts.push(rv_ins)
+            rvs.push(rv_id)
+            k += 1
+        }
+        call_rvs.push(rvs)
+
+        var li = 0
+        while li < len(rw.load_ids) {
+            let lid = rw.load_ids[li]
+            let ridx = rw.load_ridx[li]
+            rep[lid.idx()] = rvs[ridx]
+            kill[lid.idx()] = true
+            has_rep = true
+            li += 1
+        }
+        var ki = 0
+        while ki < len(rw.kill_ids) {
+            kill[rw.kill_ids[ki].idx()] = true
+            ki += 1
+        }
+        ri += 1
+    }
+
+    // Splice `RetVal` instructions immediately after each promoted `Call` in its basic block
+    var bi = 0
+    while bi < len(caller.blocks) {
+        let old_bis = caller.blocks[bi].insts
+        var needs_splice = false
+        var k = 0
+        while k < len(old_bis) {
+            let id = old_bis[k]
+            if id.is_valid() && id.idx() < orig_ni && call_to_rw[id.idx()] >= 0 {
+                needs_splice = true
+                break
+            }
+            k += 1
+        }
+        if needs_splice {
+            var nbis List[MirVReg] = []
+            k = 0
+            while k < len(old_bis) {
+                let id = old_bis[k]
+                nbis.push(id)
+                if id.is_valid() && id.idx() < orig_ni && call_to_rw[id.idx()] >= 0 {
+                    let rvs = call_rvs[call_to_rw[id.idx()]]
+                    var rj = 1
+                    while rj < len(rvs) {
+                        nbis.push(rvs[rj])
+                        rj += 1
+                    }
+                }
+                k += 1
+            }
+            var blk = caller.blocks[bi]
+            blk.insts = nbis
+            caller.blocks[bi] = blk
+        }
+        bi += 1
+    }
+
+    // NOP killed loads/ptrs and apply dense SSA substitution across ALL instructions (including `Ret.args`!)
+    let total_ni = len(caller.insts)
+    var i = 0
+    while i < total_ni {
+        var ins = caller.insts[i]
+        if i < orig_ni && kill[i] {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            caller.insts[i] = ins
+        } else if has_rep && ins.op != MirOp.Nop && ins.op != MirOp.Jump && ins.op != MirOp.Unreachable {
+            var mod_any = false
+            if ins.a0.is_valid() && ins.a0.idx() < orig_ni && rep[ins.a0.idx()].is_valid() {
+                ins.a0 = resolve_ssa_rep_dense(rep, ins.a0)
+                mod_any = true
+            }
+            if ins.a1.is_valid() && ins.a1.idx() < orig_ni && rep[ins.a1.idx()].is_valid() {
+                ins.a1 = resolve_ssa_rep_dense(rep, ins.a1)
+                mod_any = true
+            }
+            if len(ins.args) > 0 {
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < orig_ni && rep[av.idx()].is_valid() {
+                        ins.args[ak] = resolve_ssa_rep_dense(rep, av)
+                        mod_any = true
+                    }
+                    ak += 1
+                }
+            }
+            if mod_any {
+                caller.insts[i] = ins
+            }
+        }
+        i += 1
+    }
+    if has_rep {
+        rewrite_bce_certs_with_dense_rep(caller, rep)
+        var gri = 0
+        while gri < len(caller.gc_roots) {
+            var gr = caller.gc_roots[gri]
+            if gr.is_boxed && gr.vreg.is_valid() && gr.vreg.idx() < orig_ni && rep[gr.vreg.idx()].is_valid() {
+                gr.vreg = resolve_ssa_rep_dense(rep, gr.vreg)
+                caller.gc_roots[gri] = gr
+            }
+            gri += 1
+        }
+    }
+}
+
+/// Promotes eligible non-address-taken internal Go functions across `self` to native Kova
+/// multi-register returns (`A5`), emitting `MultiRetCert` for independent audit.
+impl MirModule {
+    pub pure fn promote_multi_reg_returns(inout self) Int {
+        let cap = target_max_ret_regs(self.target)
+        if cap < 2 || len(self.funcs) == 0 {
+            return 0
+        }
+        // 1. Collect all address-taken symbols (`SymAddr`, `MirDataReloc`, `MirAsmBridge`)
+        var addr_taken = collections.Set[Text].new()
+        var di = 0
+        while di < len(self.rodata) {
+            var ri = 0
+            while ri < len(self.rodata[di].relocs) {
+                addr_taken.insert(self.rodata[di].relocs[ri].target_sym)
+                ri += 1
+            }
+            di += 1
+        }
+        var abi = 0
+        while abi < len(self.asm_bridges) {
+            addr_taken.insert(self.asm_bridges[abi].go_sym)
+            abi += 1
+        }
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var i = 0
+            while i < len(f.insts) {
+                let ins = f.insts[i]
+                if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+                    addr_taken.insert(ins.sym_name)
+                }
+                i += 1
+            }
+            fi += 1
+        }
+
+        // 2. Analyze & promote eligible callees (verified across ALL call sites before committing!)
+        var promoted = 0
+        fi = 0
+        while fi < len(self.funcs) {
+            let fname = self.funcs[fi].name
+            if addr_taken.contains(fname) {
+                fi += 1
+                continue
+            }
+            match analyze_multiret_callee(self.funcs[fi], cap) {
+                Some(schema) => {
+                    let pcnt = self.funcs[fi].param_count
+                    // Check ALL callers in the module before modifying any function
+                    var all_ok = true
+                    var caller_idx List[Int] = []
+                    var caller_rws List[List[MultiRetCallRewrite]] = []
+                    var ci = 0
+                    while ci < len(self.funcs) {
+                        match plan_multiret_caller_rewrites(self.funcs[ci], fname, pcnt, schema) {
+                            Some(rws) => {
+                                if len(rws) > 0 {
+                                    caller_idx.push(ci)
+                                    caller_rws.push(rws)
+                                }
+                            }
+                            None => {
+                                all_ok = false
+                                break
+                            }
+                        }
+                        ci += 1
+                    }
+                    if all_ok {
+                        // Step A: Rewrite callee signature & all `Ret` sites
+                        var callee = self.funcs[fi]
+                        callee.ret_ws = List.filled(schema.reg_count, 8)
+                        var pi = 0
+                        while pi < len(schema.ret_plans) {
+                            let plan = schema.ret_plans[pi]
+                            var rins = callee.insts[plan.ret_id.idx()]
+                            rins.a0 = VNONE
+                            rins.args = plan.reg_vals
+                            callee.insts[plan.ret_id.idx()] = rins
+
+                            var bins = callee.insts[plan.buf_id.idx()]
+                            bins.op = MirOp.Nop
+                            bins.a0 = VNONE
+                            bins.a1 = VNONE
+                            bins.args = []
+                            bins.arg_w = []
+                            bins.sym_name = ""
+                            callee.insts[plan.buf_id.idx()] = bins
+
+                            var ki = 0
+                            while ki < len(plan.kill_ids) {
+                                let kid = plan.kill_ids[ki]
+                                var kins = callee.insts[kid.idx()]
+                                kins.op = MirOp.Nop
+                                kins.a0 = VNONE
+                                kins.a1 = VNONE
+                                kins.args = []
+                                kins.arg_w = []
+                                kins.sym_name = ""
+                                callee.insts[kid.idx()] = kins
+                                ki += 1
+                            }
+                            pi += 1
+                        }
+                        self.funcs[fi] = callee
+
+                        // Step B: Rewrite all callers (including self-recursion if `fi` is in `caller_idx`)
+                        var cj = 0
+                        while cj < len(caller_idx) {
+                            let cidx = caller_idx[cj]
+                            var cf = self.funcs[cidx]
+                            apply_multiret_caller_rewrites(cf, schema.reg_count, caller_rws[cj])
+                            self.funcs[cidx] = cf
+                            cj += 1
+                        }
+                        self.multiret_certs.push(MultiRetCert {
+                                fn_name = fname,
+                                ret_words = schema.reg_count,
+                                max_abi_regs = cap,
+                        })
+                        promoted += 1
+                    }
+                }
+                None => {}
+            }
+            fi += 1
+        }
+        promoted
+    }
+}
