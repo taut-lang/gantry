@@ -116,11 +116,13 @@ func (e *OpError) Error() string {
 }
 func (e *OpError) Timeout() bool {
 	if e == nil || e.Err == nil { return false }
+	if e.Err == os.ErrDeadlineExceeded || e.Err.Error() == "i/o timeout" { return true }
 	if t, ok := e.Err.(interface{ Timeout() bool }); ok { return t.Timeout() }
 	return false
 }
 func (e *OpError) Temporary() bool {
 	if e == nil || e.Err == nil { return false }
+	if e.Err == os.ErrDeadlineExceeded || e.Err.Error() == "i/o timeout" { return true }
 	if t, ok := e.Err.(interface{ Temporary() bool }); ok { return t.Temporary() }
 	return false
 }
@@ -1079,6 +1081,11 @@ func Listen(network, address string) (Listener, error) {
 	}
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+	}
+	if address != "" {
+		if _, err := ResolveTCPAddr(network, address); err != nil {
+			return nil, &OpError{Op: "listen", Net: network, Err: err}
+		}
 	}
 	fd := gantryNetRt.Listen(address)
 	if fd < 0 { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("listen failed")} }

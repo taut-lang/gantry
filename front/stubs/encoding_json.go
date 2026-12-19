@@ -423,19 +423,28 @@ func NewDecoder(r {{IO_READER}}) *Decoder { return &Decoder{r: r} }
 func (dec *Decoder) DisallowUnknownFields() { dec.disallowUnknown = true }
 func (dec *Decoder) UseNumber() { dec.useNumber = true }
 func (dec *Decoder) InputOffset() int64 { return int64(dec.pos) }
+func (dec *Decoder) readMore() error {
+	if dec.loaded || dec.r == nil {
+		dec.loaded = true
+		return {{IO_EOF}}
+	}
+	var tmp [512]byte
+	n, err := dec.r.Read(tmp[:])
+	if n > 0 {
+		dec.buf = append(dec.buf, tmp[:n]...)
+	}
+	if err != nil {
+		dec.loaded = true
+	}
+	return err
+}
 func (dec *Decoder) ensureLoaded() {
 	if dec.loaded { return }
-	dec.loaded = true
-	if dec.r == nil { return }
-	var tmp [512]byte
-	for {
-		n, err := dec.r.Read(tmp[:])
-		if n > 0 { dec.buf = append(dec.buf, tmp[:n]...) }
-		if err != nil { break }
+	for !dec.loaded {
+		if dec.readMore() != nil { break }
 	}
 }
 func (dec *Decoder) Buffered() {{IO_READER}} {
-	dec.ensureLoaded()
 	return &sliceReader{b: dec.buf[dec.pos:]}
 }
 func (dec *Decoder) skipDelimWS() {
@@ -445,46 +454,76 @@ func (dec *Decoder) skipDelimWS() {
 	}
 }
 func (dec *Decoder) More() bool {
-	dec.ensureLoaded()
-	p := dec.pos
-	for p < len(dec.buf) {
-		c := dec.buf[p]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ':' { p++ } else { break }
+	for {
+		p := dec.pos
+		for p < len(dec.buf) {
+			c := dec.buf[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ':' { p++ } else { break }
+		}
+		if p < len(dec.buf) {
+			c := dec.buf[p]
+			return c != ']' && c != '}'
+		}
+		if dec.loaded { return false }
+		_ = dec.readMore()
 	}
-	if p >= len(dec.buf) { return false }
-	c := dec.buf[p]
-	return c != ']' && c != '}'
 }
 func (dec *Decoder) Decode(v any) error {
-	dec.ensureLoaded()
-	dec.skipDelimWS()
-	if dec.pos >= len(dec.buf) {
-		return {{IO_EOF}}
+	for {
+		dec.skipDelimWS()
+		if dec.pos < len(dec.buf) {
+			end := gantryJsonRt.ScanOne(dec.buf, dec.pos)
+			if end >= 0 {
+				c0 := dec.buf[dec.pos]
+				// If a bare number runs to the exact end of the currently buffered chunk and
+				// the reader has not hit EOF yet, read once more to avoid splitting digits.
+				if end == len(dec.buf) && !dec.loaded && (c0 == '-' || (c0 >= '0' && c0 <= '9')) {
+					_ = dec.readMore()
+					continue
+				}
+				chunk := dec.buf[dec.pos:end]
+				dec.pos = end
+				flags := 0
+				if dec.disallowUnknown { flags |= 1 }
+				if dec.useNumber { flags |= 2 }
+				return unmarshalWithOpts(chunk, v, flags)
+			}
+			if dec.loaded {
+				if end == -2 {
+					return {{IO_EOF}}
+				}
+				return &SyntaxError{msg: "invalid JSON", Offset: int64(dec.pos + 1)}
+			}
+		} else if dec.loaded {
+			return {{IO_EOF}}
+		}
+		err := dec.readMore()
+		if err != nil && dec.pos >= len(dec.buf) {
+			if err == {{IO_EOF}} { return {{IO_EOF}} }
+			return err
+		}
 	}
-	end := gantryJsonRt.ScanOne(dec.buf, dec.pos)
-	if end == -2 {
-		return {{IO_EOF}}
-	}
-	if end < 0 { return &SyntaxError{msg: "invalid JSON", Offset: int64(dec.pos + 1)} }
-	chunk := dec.buf[dec.pos:end]
-	dec.pos = end
-	flags := 0
-	if dec.disallowUnknown { flags |= 1 }
-	if dec.useNumber { flags |= 2 }
-	return unmarshalWithOpts(chunk, v, flags)
 }
 func (dec *Decoder) Token() (Token, error) {
-	dec.ensureLoaded()
-	dec.skipDelimWS()
-	if dec.pos >= len(dec.buf) {
-		return nil, {{IO_EOF}}
+	for {
+		dec.skipDelimWS()
+		if dec.pos < len(dec.buf) {
+			c := dec.buf[dec.pos]
+			if c == '{' || c == '}' || c == '[' || c == ']' {
+				dec.pos++
+				return Delim(c), nil
+			}
+			var val any
+			if err := dec.Decode(&val); err != nil { return nil, err }
+			return val, nil
+		}
+		if dec.loaded {
+			return nil, {{IO_EOF}}
+		}
+		err := dec.readMore()
+		if err != nil && dec.pos >= len(dec.buf) {
+			if err == {{IO_EOF}} { return nil, {{IO_EOF}} }
+			return nil, err
+		}
 	}
-	c := dec.buf[dec.pos]
-	if c == '{' || c == '}' || c == '[' || c == ']' {
-		dec.pos++
-		return Delim(c), nil
-	}
-	var val any
-	if err := dec.Decode(&val); err != nil { return nil, err }
-	return val, nil
 }
