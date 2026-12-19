@@ -18,7 +18,7 @@ impl MirBuilder {
                 && (front.canon_builtin_pkg(lhs_e.text) == "gantry"
                 || (!self.prog.gantry_pkg_alias.is_empty() && lhs_e.text == self.prog.gantry_pkg_alias))
             {
-                if cn.text.match("Func" | "Stdcall" | "Fn" | "StdcallFn") {
+                if cn.text.match("Func" | "Stdcall" | "Fn" | "StdcallFn" | "Blocking" | "BlockingFn") {
                     return cn.text
                 }
             }
@@ -29,9 +29,19 @@ impl MirBuilder {
     }
 
     pure fn make_cfunc_sem_ty(inout self, base_sig_tid front.GoTypeId, cc layout.CallConv) front.GoTypeId {
+        self.make_cfunc_sem_ty_ex(base_sig_tid, cc, false)
+    }
+
+    pure fn make_cfunc_sem_ty_ex(
+        inout self,
+        base_sig_tid front.GoTypeId,
+        cc layout.CallConv,
+        is_blocking Bool
+    ) front.GoTypeId {
         var nst = self.prog.sem_types[base_sig_tid.idx()]
         nst.kind = layout.GoKind.Func
         nst.cc = cc
+        nst.is_blocking = is_blocking
         nst.type_layout = layout.TypeLayout.func_value(cc, self.prog.target)
         let id = len(self.prog.sem_types)
         nst.type_id_tag = layout.TypeTag.from(500 + id)
@@ -48,29 +58,34 @@ impl MirBuilder {
         if len(args) != 1 {
             return Err(f"gantry.{helper} expects exactly 1 argument")
         }
-        if helper == "Fn" || helper == "StdcallFn" {
-            // `gantry.Fn(cb)` / `gantry.StdcallFn(cb)`: unwrap to 1-word native fn ptr + C/Stdcall Func SemType
-            // so outer `gantry.Fn(cb)(args...)` lowers directly to zero-overhead `OP_CALL_INDIRECT`!
+        if helper.match("Fn" | "StdcallFn" | "BlockingFn") {
+            // `gantry.Fn(cb)` / `gantry.StdcallFn(cb)` / `gantry.BlockingFn(cb)`: unwrap to 1-word native fn ptr.
+            // `Fn`/`StdcallFn` remain zero-overhead non-blocking; `BlockingFn` forces `is_blocking = true`.
             let (cb_val, cb_ty) = self.lower_expr(args[0])?
             let st = self.prog.sem_types[cb_ty.idx()]
-            if st.kind == layout.GoKind.Func && (st.cc == layout.CallConv.C || st.cc == layout.CallConv.Stdcall) {
+            let want_blk = helper == "BlockingFn" || st.is_blocking
+            if st.kind == layout.GoKind.Func
+                && (st.cc == layout.CallConv.C || st.cc == layout.CallConv.Stdcall)
+                && st.is_blocking == want_blk
+            {
                 return Ok((cb_val, cb_ty))
             }
             let cc = if helper == "StdcallFn" { layout.CallConv.Stdcall } else { layout.CallConv.C }
-            let cty = self.make_cfunc_sem_ty(cb_ty, cc)
+            let cty = self.make_cfunc_sem_ty_ex(cb_ty, cc, want_blk)
             return Ok((cb_val, cty))
         }
-        // `gantry.Func(fn)` / `gantry.Stdcall(fn)` -> 1-word native C-ABI / stdcall function pointer!
+        // `gantry.Func(fn)` / `gantry.Stdcall(fn)` / `gantry.Blocking(fn)` -> 1-word native C-ABI / stdcall fn ptr!
         let cc = if helper == "Stdcall" { layout.CallConv.Stdcall } else { layout.CallConv.C }
+        let is_blk = helper == "Blocking"
         let arg_e = self.prog.file.exprs[args[0].idx()]
         if arg_e.kind == front.ExprKind.Ident {
             if arg_e.text == "nil" {
-                let cty = if hint_ty.is_valid() { hint_ty } else { self.make_cfunc_sem_ty(front.TY_VOID, cc) }
+                let cty = if hint_ty.is_valid() { hint_ty } else { self.make_cfunc_sem_ty_ex(front.TY_VOID, cc, is_blk) }
                 return Ok((self.emit_const(0), cty))
             }
             match self.prog.fn_sigs.get(arg_e.text) {
                 Some(sig_tid) => {
-                    let cty = self.make_cfunc_sem_ty(sig_tid, cc)
+                    let cty = self.make_cfunc_sem_ty_ex(sig_tid, cc, is_blk)
                     match self.prog.linknames.get(arg_e.text) {
                         Some(ln) => {
                             let sym = if ln.is_c_export {
@@ -91,10 +106,10 @@ impl MirBuilder {
                 None => {}
             }
         }
-        // Non-capturing anonymous FuncLit passed directly to `gantry.Func(func(...) ...)`
+        // Non-capturing anonymous FuncLit passed directly to `gantry.Func(func(...) ...)` / `gantry.Blocking(...)`
         if arg_e.kind == front.ExprKind.FuncLit {
             let (clos_ptr, clos_sig_tid) = self.lower_func_lit(args[0], arg_e)?
-            let cty = self.make_cfunc_sem_ty(clos_sig_tid, cc)
+            let cty = self.make_cfunc_sem_ty_ex(clos_sig_tid, cc, is_blk)
             let sig = self.prog.sem_types[clos_sig_tid.idx()]
             let tsym = f"__gantry_cabi_lit_{self.next_id}"
             self.next_id += 1
@@ -406,14 +421,24 @@ impl MirBuilder {
                     }
                     let rw = if len(sig.result_tys) > 0 { cabi_kir_width(self.prog, sig.result_tys[0]) } else { 0 }
                     let rty = if len(sig.result_tys) > 0 { sig.result_tys[0] } else { front.TY_VOID }
-                    // Lightweight foreign-call boundary (`enter_c` / `exit_c`) around C ABI calls
+                    // Scheduler-safe `entersyscall`/`exitsyscall` for `import "C"` cgo calls;
+                    // lightweight `enter_c`/`exit_c` fast-path for low-level `//go:linkname ... C.*`!
                     let st_ptr = self.emit_rt_state_ptr()
-                    discard self.emit_rt_call("gantry_rt_enter_c", [st_ptr], 0)
+                    if ln.is_blocking {
+                        self.uses_blocking_c_call = true
+                        discard self.emit_rt_call("gantry_rt_entersyscall", [st_ptr], 0)
+                    } else {
+                        discard self.emit_rt_call("gantry_rt_enter_c", [st_ptr], 0)
+                    }
                     var ci = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, ln.target_sym)
                     ci.args = cargs
                     ci.arg_w = cw
                     let rv = self.emit(ci)
-                    discard self.emit_rt_call("gantry_rt_exit_c", [st_ptr], 0)
+                    if ln.is_blocking {
+                        discard self.emit_rt_call("gantry_rt_exitsyscall", [st_ptr], 0)
+                    } else {
+                        discard self.emit_rt_call("gantry_rt_exit_c", [st_ptr], 0)
+                    }
                     return Ok((rv, rty))
                 }
                 _ => {}
@@ -594,6 +619,14 @@ impl MirBuilder {
         var ci = MirInst.new(MirOp.CallIndirect, fn_ptr, VNONE, rw, 1, "")
         ci.args = cargs
         ci.arg_w = cw
+        if fst.is_blocking {
+            self.uses_blocking_c_call = true
+            let st_ptr = self.emit_rt_state_ptr()
+            discard self.emit_rt_call("gantry_rt_entersyscall", [st_ptr], 0)
+            let rv = self.emit(ci)
+            discard self.emit_rt_call("gantry_rt_exitsyscall", [st_ptr], 0)
+            return Ok((rv, rty))
+        }
         Ok((self.emit(ci), rty))
     }
 
