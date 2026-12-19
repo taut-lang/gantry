@@ -600,7 +600,7 @@ pure fn materialize_gc_shadow(
         let orig_bis = f.blocks[orig_bb].insts
         let aend = cfg.active_end[orig_bb]
         let needs_rw = bb_has_act_sp[orig_bb]
-            || (cfg.term_op[orig_bb] == MirOp.Ret
+            || ((cfg.term_op[orig_bb] == MirOp.Ret || cfg.term_op[orig_bb] == MirOp.Nop)
             && (mode == GcShrinkWrapMode.EagerPrologue
                 || (mode == GcShrinkWrapMode.LazyPush && may_in[orig_bb])))
         if !needs_rw {
@@ -776,9 +776,47 @@ pure fn materialize_gc_shadow(
             k += 1
         }
         if cur_bb >= 0 {
-            var fin_blk = f.blocks[cur_bb]
-            fin_blk.insts = cur_bis
-            f.blocks[cur_bb] = fin_blk
+            if cfg.term_op[orig_bb] == MirOp.Nop {
+                // Reachable unterminated block falls into backend synthetic `ret`: pop any live GC frame!
+                match mode {
+                    GcShrinkWrapMode.EagerPrologue => {
+                        append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], cur_bis)
+                    }
+                    GcShrinkWrapMode.ScopedPushPop => {}
+                    GcShrinkWrapMode.LazyPush => {
+                        if cur_must {
+                            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], cur_bis)
+                        } else if cur_may {
+                            let pop_bb = f.add_block("gc_lazy_pop")
+                            let ret_bb = f.add_block("gc_lazy_ret")
+                            let ld_p = emit_detached(f, MirInst.new(MirOp.Load, pushed_slot, VNONE, 8, 0, ""))
+                            let c0 = emit_detached(f, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                            let cmp = emit_detached(f, MirInst.new(MirOp.CmpNe, ld_p, c0, 0, 0, ""))
+                            let br = emit_detached(f, MirInst.branch(cmp, pop_bb, ret_bb))
+                            cur_bis.push(ld_p)
+                            cur_bis.push(c0)
+                            cur_bis.push(cmp)
+                            cur_bis.push(br)
+                            var cblk = f.blocks[cur_bb]
+                            cblk.insts = cur_bis
+                            f.blocks[cur_bb] = cblk
+
+                            var pop_bis List[MirVReg] = []
+                            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], pop_bis)
+                            pop_bis.push(emit_detached(f, MirInst.jump(ret_bb)))
+                            var pop_blk = f.blocks[pop_bb.idx()]
+                            pop_blk.insts = pop_bis
+                            f.blocks[pop_bb.idx()] = pop_blk
+                            cur_bb = -1
+                        }
+                    }
+                }
+            }
+            if cur_bb >= 0 {
+                var fin_blk = f.blocks[cur_bb]
+                fin_blk.insts = cur_bis
+                f.blocks[cur_bb] = fin_blk
+            }
         }
         ri += 1
     }
@@ -800,8 +838,49 @@ pure fn materialize_gc_shadow(
     insert_bb0_prologue(f, pro_ids)
 }
 
+/// Ensures functions with a pre-built `bb0` `gantry_rt_gc_push_frame(st, gcf)` (e.g. `defer`/`SetJmp`
+/// functions) also pop `gcf` on any reachable unterminated block that falls into a backend synthetic `ret`.
+pure fn pop_prebuilt_gc_frame_on_fallthrough(inout f MirFunc) {
+    if len(f.blocks) == 0 || len(f.insts) == 0 {
+        return
+    }
+    var st_ptr = VNONE
+    var gcf = VNONE
+    let b0 = f.blocks[0].insts
+    var k0 = 0
+    while k0 < len(b0) {
+        let iid = b0[k0]
+        if iid.is_valid() && iid.idx() < len(f.insts) {
+            let ins = f.insts[iid.idx()]
+            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
+                st_ptr = ins.args[0]
+                gcf = ins.args[1]
+                break
+            }
+        }
+        k0 += 1
+    }
+    if st_ptr.is_none() || gcf.is_none() {
+        return
+    }
+    let cfg = build_gc_shadow_cfg(f)
+    var ri = 0
+    while ri < len(cfg.rpo) {
+        let bb = cfg.rpo[ri]
+        if cfg.term_op[bb] == MirOp.Nop {
+            var bis = f.blocks[bb].insts
+            append_rt_call_to(f, "gantry_rt_gc_pop_frame", [st_ptr, gcf], bis)
+            var blk = f.blocks[bb]
+            blk.insts = bis
+            f.blocks[bb] = blk
+        }
+        ri += 1
+    }
+}
+
 pure fn lower_func_gc_shadow(inout f MirFunc, ana MayGcAnalysis) Int {
     if len(f.gc_roots) == 0 {
+        pop_prebuilt_gc_frame_on_fallthrough(f)
         return 0
     }
     if len(f.blocks) == 0 || len(f.insts) == 0 {
@@ -809,6 +888,7 @@ pure fn lower_func_gc_shadow(inout f MirFunc, ana MayGcAnalysis) Int {
         return 0
     }
     if !ana.normal.contains(f.name) {
+        pop_prebuilt_gc_frame_on_fallthrough(f)
         f.gc_roots = []
         return 0
     }
@@ -825,6 +905,7 @@ pure fn lower_func_gc_shadow(inout f MirFunc, ana MayGcAnalysis) Int {
         ii += 1
     }
     if has_existing_gcf {
+        pop_prebuilt_gc_frame_on_fallthrough(f)
         f.gc_roots = []
         return 0
     }
@@ -915,6 +996,13 @@ impl MirModule {
                 var f = self.funcs[fi]
                 lowered += lower_func_gc_shadow(f, ana)
                 self.funcs[fi] = f
+            } else if len(self.funcs[fi].blocks) > 0 && len(self.funcs[fi].insts) > 0 {
+                var f = self.funcs[fi]
+                let prev_ni = len(f.insts)
+                pop_prebuilt_gc_frame_on_fallthrough(f)
+                if len(f.insts) != prev_ni {
+                    self.funcs[fi] = f
+                }
             }
             fi += 1
         }

@@ -955,6 +955,13 @@ impl MirModule {
 /// Skipped conservatively on functions containing `MirOp.SetJmp` (`defer`/`recover`).
 impl MirFunc {
     pub pure fn forward_local_alloca_loads(inout self) Int {
+        self.forward_local_alloca_loads_with_ro(collections.Map[Text, Int].new())
+    }
+
+    pub pure fn forward_local_alloca_loads_with_ro(
+        inout self,
+        ro_params collections.Map[Text, Int]
+    ) Int {
         let ni = len(self.insts)
         let nb = len(self.blocks)
         if ni == 0 || nb == 0 {
@@ -1013,9 +1020,10 @@ impl MirFunc {
 
         // Escape & store-count scan
         var bb0_has_pred = false
-        var bb0_store_cnt = collections.Map[Int, Int].new()
-        var bb0_store_val = collections.Map[Int, MirVReg].new()
+        var single_store_bb = collections.Map[Int, Int].new()
+        var single_store_val = collections.Map[Int, MirVReg].new()
         var any_store_cnt = collections.Map[Int, Int].new()
+        var has_non_bb0_single = false
         i = 0
         while i < ni {
             let ins = self.insts[i]
@@ -1048,14 +1056,16 @@ impl MirFunc {
                         any_store_cnt.set(key, prev_any + 1)
                         if ins.aux != 8 || (off & 7) != 0 {
                             slot_clobbered[bs] = true
-                        } else if inst_bb[i] == 0 && ins.a1.is_valid() && ins.a1.idx() < ni
-                            && inst_bb[ins.a1.idx()] == 0 {
-                            let prev_b0 = bb0_store_cnt.get(key).unwrap_or(0)
-                            bb0_store_cnt.set(key, prev_b0 + 1)
-                            bb0_store_val.set(key, ins.a1)
+                        } else if prev_any == 0 && inst_bb[i] >= 0 && ins.a1.is_valid() && ins.a1.idx() < ni
+                            && inst_bb[ins.a1.idx()] >= 0 {
+                            let sbb = inst_bb[i]
+                            single_store_bb.set(key, sbb)
+                            single_store_val.set(key, ins.a1)
+                            if sbb != 0 {
+                                has_non_bb0_single = true
+                            }
                         } else {
-                            // Store outside `bb0` disqualifies cross-block single-bb0 forwarding
-                            bb0_store_cnt.set(key, 99)
+                            single_store_bb.set(key, -1)
                         }
                     }
                 }
@@ -1092,6 +1102,24 @@ impl MirFunc {
                     }
                     ai += 1
                 }
+            } else if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                let ro_mask = ro_params.get(ins.sym_name) ?? 0
+                if ins.a0.is_valid() && ins.a0.idx() < ni && base_slot[ins.a0.idx()] >= 0 {
+                    slot_ok[base_slot[ins.a0.idx()]] = false
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && base_slot[ins.a1.idx()] >= 0 {
+                    slot_ok[base_slot[ins.a1.idx()]] = false
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    if ins.args[ai].is_valid() && ins.args[ai].idx() < ni && base_slot[ins.args[ai].idx()] >= 0 {
+                        let is_ro_arg = ai < 62 && ((ro_mask >> ai) & 1) != 0
+                        if !is_ro_arg {
+                            slot_ok[base_slot[ins.args[ai].idx()]] = false
+                        }
+                    }
+                    ai += 1
+                }
             } else {
                 if ins.a0.is_valid() && ins.a0.idx() < ni && base_slot[ins.a0.idx()] >= 0 {
                     slot_ok[base_slot[ins.a0.idx()]] = false
@@ -1110,10 +1138,18 @@ impl MirFunc {
             i += 1
         }
 
+        var dom_idom List[Int] = []
+        var dom_in_loop List[Bool] = []
+        if has_non_bb0_single {
+            let cfg = build_gc_shadow_cfg(self)
+            dom_idom = cfg.idom
+            dom_in_loop = cfg.in_loop
+        }
+
         var rep = List.filled(ni, VNONE)
         var forwarded = 0
 
-        // Pass 1 & 2 combined per basic block: cross-block single-bb0-store + intra-block forwarding/CSE
+        // Pass 1 & 2 combined per basic block: cross-block dominating single-store + intra-block forwarding/CSE
         bi = 0
         while bi < nb {
             let bis = self.blocks[bi].insts
@@ -1134,13 +1170,36 @@ impl MirFunc {
                         let off = base_off[ins.a0.idx()]
                         let key = (bs << 16) | (off & 65535)
                         var hit = VNONE
-                        // Check cross-block single-bb0-store read-only forwarding first
-                        if bi != 0 && !bb0_has_pred && ins.aux == 8 && !slot_clobbered[bs]
-                            && any_store_cnt.get(key).unwrap_or(0) == 1
-                            && bb0_store_cnt.get(key).unwrap_or(0) == 1 {
-                            match bb0_store_val.get(key) {
-                                Some(sv) => { hit = resolve_ssa_rep_dense(rep, sv) }
-                                None => {}
+                        // Check cross-block single-dominating-store read-only forwarding first
+                        if ins.aux == 8 && !slot_clobbered[bs] && any_store_cnt.get(key).unwrap_or(0) == 1 {
+                            let sbb = single_store_bb.get(key).unwrap_or(-1)
+                            if sbb >= 0 && sbb != bi {
+                                let dom_ok = if sbb == 0 {
+                                    !bb0_has_pred
+                                } else if sbb < len(dom_in_loop) && !dom_in_loop[sbb] && bi < len(dom_idom) {
+                                    blk_dominates(dom_idom, sbb, bi)
+                                } else {
+                                    false
+                                }
+                                if dom_ok {
+                                    match single_store_val.get(key) {
+                                        Some(sv) => {
+                                            let rsv = resolve_ssa_rep_dense(rep, sv)
+                                            let def_bb = if rsv.is_valid()
+                                                && rsv.idx() < ni { inst_bb[rsv.idx()] } else { -1 }
+                                            let def_ok = if sbb == 0 {
+                                                def_bb == 0
+                                            } else {
+                                                def_bb >= 0
+                                                    && (def_bb == sbb || (def_bb < len(dom_idom) && blk_dominates(dom_idom, def_bb, sbb)))
+                                            }
+                                            if def_ok {
+                                                hit = rsv
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
                             }
                         }
                         // Otherwise check intra-block cache
