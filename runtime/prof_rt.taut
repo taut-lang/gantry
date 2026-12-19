@@ -3,6 +3,8 @@
 // ZERO `.c` files! Passes unified D-08 checked arithmetic with 0 `.ovf` ops.
 // Zero overhead on non-profiling programs (guarded by `RT_OFF_MEM_PROF_RATE > 0`).
 
+import std.ffi
+
 // Synthetic encoded PC layout: bit 62 = 1, bits 24..47 = 1-based `func_id`, bits 0..23 = source line
 const PROF_SYNTH_PC_BIT Int = 4611686018427387904 // 1 << 62
 
@@ -127,14 +129,14 @@ impl RtStateHandle {
             }
             return 0
         }
-        // Real code PC lookup: match nearest entry with `addr <= pc < addr + 64` (bounded below next entry)
+        // Real code PC lookup: match nearest preceding entry `addr <= pc < addr + 65536`
         var best = 0
         var best_addr = 0
         var i = 0
         while i < cnt {
             let ep = tbl.wrapping_add(i.wrapping_mul(FT_STRIDE))
             let a = rt_read_i64(ep, FT_OFF_ADDR)
-            if a != 0 && pc >= a && pc < a.wrapping_add(64) {
+            if a != 0 && pc >= a && pc.wrapping_sub(a) < 65536 {
                 if best == 0 || a >= best_addr {
                     best = ep
                     best_addr = a
@@ -184,9 +186,10 @@ impl RtStateHandle {
         let dlen = rt_read_i64(pcs_sl, 8)
         if dst == 0 || dlen <= 0 { return 0 }
         let sk = if skip < 0 { 0 } else { skip }
-        // Prefer recent panic snapshot ONLY while unwinding a panic (`defer recover()`)
+        // Prefer recent panic snapshot while unwinding OR inside a recovering `defer`
+        // (cleared automatically when the recovering function's epilogue completes).
         let snap_n = self.read_i64(RT_OFF_PANIC_SNAP_LEN)
-        if snap_n > 0 && self.panic_is_active() != 0 {
+        if snap_n > 0 {
             var out = 0
             var i = sk
             while i < snap_n && out < dlen {
@@ -477,5 +480,348 @@ impl RtStateHandle {
         }
         rt_write_i64(out_pair, 0, out_i)
         rt_write_i64(out_pair, 8, 1)
+    }
+}
+
+// =========================================================================
+// 4. `runtime/trace` Stream State Machine (`StartTrace`/`ReadTrace`/`StopTrace`/`traceAdvance`)
+// =========================================================================
+@ffi.repr("C")
+pub record TraceStateLayout {
+    mtx         [UInt8; 64]
+    cond        [UInt8; 64]
+    active      Int // 0=idle, 1=running, 2=stopping
+    hdr_sent    Int
+    pending_eog Int
+    eog_seq     Int
+    eog_emitted Int
+    eog_acked   Int
+    reader_done Int
+}
+
+const TR_OFF_MTX         Int = TraceStateLayout.type.offset_of(mtx)
+const TR_OFF_COND        Int = TraceStateLayout.type.offset_of(cond)
+const TR_OFF_ACTIVE      Int = TraceStateLayout.type.offset_of(active)
+const TR_OFF_HDR_SENT    Int = TraceStateLayout.type.offset_of(hdr_sent)
+const TR_OFF_PENDING_EOG Int = TraceStateLayout.type.offset_of(pending_eog)
+const TR_OFF_EOG_SEQ     Int = TraceStateLayout.type.offset_of(eog_seq)
+const TR_OFF_EOG_EMITTED Int = TraceStateLayout.type.offset_of(eog_emitted)
+const TR_OFF_EOG_ACKED   Int = TraceStateLayout.type.offset_of(eog_acked)
+const TR_OFF_READER_DONE Int = TraceStateLayout.type.offset_of(reader_done)
+const TR_STRUCT_BYTES    Int = TraceStateLayout.type.size
+
+fn rt_ensure_trace_state(state RtStateHandle) Int {
+    let slot = state.raw().wrapping_add(RT_OFF_TRACE_STATE_PTR)
+    let cur = unsafe { gantry_hw_atomic_load_i64(slot) }
+    if cur != 0 { return cur }
+    let fresh = rt_alloc_zero(TR_STRUCT_BYTES)
+    MutexPtr.from(fresh.wrapping_add(TR_OFF_MTX)).init()
+    CondPtr.from(fresh.wrapping_add(TR_OFF_COND)).init()
+    let prev = unsafe { gantry_hw_atomic_cas_i64(slot, 0, fresh) }
+    if prev != 0 {
+        rt_free_raw(fresh)
+        return prev
+    }
+    fresh
+}
+
+impl RtStateHandle {
+    pub fn trace_start(self) Int {
+        if self.is_null() { return 1 }
+        let ts = rt_ensure_trace_state(self)
+        let mtx = MutexPtr.from(ts.wrapping_add(TR_OFF_MTX))
+        let cond = CondPtr.from(ts.wrapping_add(TR_OFF_COND))
+        mtx.lock()
+        let act = rt_read_i64(ts, TR_OFF_ACTIVE)
+        if act != 0 {
+            mtx.unlock()
+            return 1
+        }
+        rt_write_i64(ts, TR_OFF_ACTIVE, 1)
+        rt_write_i64(ts, TR_OFF_HDR_SENT, 0)
+        rt_write_i64(ts, TR_OFF_PENDING_EOG, 0)
+        rt_write_i64(ts, TR_OFF_EOG_SEQ, 0)
+        rt_write_i64(ts, TR_OFF_EOG_EMITTED, 0)
+        rt_write_i64(ts, TR_OFF_EOG_ACKED, 0)
+        rt_write_i64(ts, TR_OFF_READER_DONE, 0)
+        cond.broadcast()
+        mtx.unlock()
+        0
+    }
+
+    pub fn trace_read(self, out_sl Int) {
+        if out_sl != 0 {
+            rt_write_i64(out_sl, 0, 0)
+            rt_write_i64(out_sl, 8, 0)
+            rt_write_i64(out_sl, 16, 0)
+        }
+        if self.is_null() || out_sl == 0 { return }
+        let ts = rt_ensure_trace_state(self)
+        let mtx = MutexPtr.from(ts.wrapping_add(TR_OFF_MTX))
+        let cond = CondPtr.from(ts.wrapping_add(TR_OFF_COND))
+        mtx.lock()
+        // Any previously returned EvEndOfGeneration batch has now been written by the reader goroutine.
+        let em = rt_read_i64(ts, TR_OFF_EOG_EMITTED)
+        if em > rt_read_i64(ts, TR_OFF_EOG_ACKED) {
+            rt_write_i64(ts, TR_OFF_EOG_ACKED, em)
+            cond.broadcast()
+        }
+        if rt_read_i64(ts, TR_OFF_ACTIVE) == 0 {
+            mtx.unlock()
+            return
+        }
+        if rt_read_i64(ts, TR_OFF_HDR_SENT) == 0 {
+            rt_write_i64(ts, TR_OFF_HDR_SENT, 1)
+            mtx.unlock()
+            // Go 1.25 execution trace 16-byte header: "go 1.25 trace\x00\x00\x00"
+            let hdr = self.gc_alloc(16, 0, 2)
+            let lit = c"go 1.25 trace"
+            discard rt_copy_bytes(hdr, lit.as(Int), 13)
+            rt_write_u8(hdr, 13, 0)
+            rt_write_u8(hdr, 14, 0)
+            rt_write_u8(hdr, 15, 0)
+            rt_write_i64(out_sl, 0, hdr)
+            rt_write_i64(out_sl, 8, 16)
+            rt_write_i64(out_sl, 16, 16)
+            return
+        }
+        while rt_read_i64(ts, TR_OFF_ACTIVE) == 1 && rt_read_i64(ts, TR_OFF_PENDING_EOG) == 0 {
+            cond.wait(mtx)
+        }
+        let pend = rt_read_i64(ts, TR_OFF_PENDING_EOG)
+        if pend > 0 {
+            rt_write_i64(ts, TR_OFF_PENDING_EOG, pend.wrapping_sub(1))
+            rt_write_i64(ts, TR_OFF_EOG_EMITTED, rt_read_i64(ts, TR_OFF_EOG_EMITTED).wrapping_add(1))
+            mtx.unlock()
+            // `internal/trace/tracev2.EvEndOfGeneration == 52`
+            let eog = self.gc_alloc(8, 0, 2)
+            rt_write_u8(eog, 0, 52)
+            rt_write_i64(out_sl, 0, eog)
+            rt_write_i64(out_sl, 8, 1)
+            rt_write_i64(out_sl, 16, 1)
+            return
+        }
+        // Stopping and drained: signal reader completion and return nil slice (EOF).
+        rt_write_i64(ts, TR_OFF_ACTIVE, 0)
+        rt_write_i64(ts, TR_OFF_READER_DONE, 1)
+        cond.broadcast()
+        mtx.unlock()
+    }
+
+    pub fn trace_stop(self) {
+        if self.is_null() { return }
+        let ts = rt_ensure_trace_state(self)
+        let mtx = MutexPtr.from(ts.wrapping_add(TR_OFF_MTX))
+        let cond = CondPtr.from(ts.wrapping_add(TR_OFF_COND))
+        mtx.lock()
+        let act = rt_read_i64(ts, TR_OFF_ACTIVE)
+        if act == 0 {
+            mtx.unlock()
+            return
+        }
+        if act == 1 {
+            rt_write_i64(ts, TR_OFF_PENDING_EOG, rt_read_i64(ts, TR_OFF_PENDING_EOG).wrapping_add(1))
+            rt_write_i64(ts, TR_OFF_EOG_SEQ, rt_read_i64(ts, TR_OFF_EOG_SEQ).wrapping_add(1))
+            rt_write_i64(ts, TR_OFF_ACTIVE, 2)
+            cond.broadcast()
+        }
+        while rt_read_i64(ts, TR_OFF_READER_DONE) == 0 && rt_read_i64(ts, TR_OFF_ACTIVE) != 0 {
+            cond.wait(mtx)
+        }
+        mtx.unlock()
+    }
+
+    pub fn trace_advance(self, stop_trace Int) {
+        if stop_trace != 0 {
+            self.trace_stop()
+            return
+        }
+        if self.is_null() { return }
+        let ts = rt_ensure_trace_state(self)
+        let mtx = MutexPtr.from(ts.wrapping_add(TR_OFF_MTX))
+        let cond = CondPtr.from(ts.wrapping_add(TR_OFF_COND))
+        mtx.lock()
+        if rt_read_i64(ts, TR_OFF_ACTIVE) != 1 {
+            mtx.unlock()
+            return
+        }
+        let target = rt_read_i64(ts, TR_OFF_EOG_SEQ).wrapping_add(1)
+        rt_write_i64(ts, TR_OFF_EOG_SEQ, target)
+        rt_write_i64(ts, TR_OFF_PENDING_EOG, rt_read_i64(ts, TR_OFF_PENDING_EOG).wrapping_add(1))
+        cond.broadcast()
+        while rt_read_i64(ts, TR_OFF_ACTIVE) != 0 && rt_read_i64(ts, TR_OFF_EOG_ACKED) < target {
+            cond.wait(mtx)
+        }
+        mtx.unlock()
+    }
+}
+
+// =========================================================================
+// 5. Real `SIGPROF` 100 Hz CPU Profiler (`runtime.SetCPUProfileRate` + `readProfile`)
+// =========================================================================
+const CP_RING_CAP  Int = 2048
+const CP_RING_MASK Int = 2047
+
+@ffi.repr("C")
+pub record CpuProfStateLayout {
+    mtx      [UInt8; 64]
+    cond     [UInt8; 64]
+    active   Int // 0=idle, 1=running, 2=stopping (atomic)
+    hz       Int
+    hdr_sent Int
+    head     Int // atomic write index (SIGPROF handler)
+    tail     Int // atomic read index (readProfile)
+    ring     [Int; 2048]
+}
+
+const CP_OFF_MTX      Int = CpuProfStateLayout.type.offset_of(mtx)
+const CP_OFF_COND     Int = CpuProfStateLayout.type.offset_of(cond)
+const CP_OFF_ACTIVE   Int = CpuProfStateLayout.type.offset_of(active)
+const CP_OFF_HZ       Int = CpuProfStateLayout.type.offset_of(hz)
+const CP_OFF_HDR_SENT Int = CpuProfStateLayout.type.offset_of(hdr_sent)
+const CP_OFF_HEAD     Int = CpuProfStateLayout.type.offset_of(head)
+const CP_OFF_TAIL     Int = CpuProfStateLayout.type.offset_of(tail)
+const CP_OFF_RING     Int = CpuProfStateLayout.type.offset_of(ring)
+const CP_STRUCT_BYTES Int = CpuProfStateLayout.type.size
+
+fn rt_ensure_cpu_prof_state(state RtStateHandle) Int {
+    let slot = state.raw().wrapping_add(RT_OFF_CPU_PROF_PTR)
+    let cur = unsafe { gantry_hw_atomic_load_i64(slot) }
+    if cur != 0 { return cur }
+    let fresh = rt_alloc_zero(CP_STRUCT_BYTES)
+    MutexPtr.from(fresh.wrapping_add(CP_OFF_MTX)).init()
+    CondPtr.from(fresh.wrapping_add(CP_OFF_COND)).init()
+    let prev = unsafe { gantry_hw_atomic_cas_i64(slot, 0, fresh) }
+    if prev != 0 {
+        rt_free_raw(fresh)
+        return prev
+    }
+    fresh
+}
+
+impl RtStateHandle {
+    pub fn cpu_prof_set_rate(self, hz Int, handler_fn Int) {
+        if self.is_null() { return }
+        let cp = rt_ensure_cpu_prof_state(self)
+        let mtx = MutexPtr.from(cp.wrapping_add(CP_OFF_MTX))
+        let cond = CondPtr.from(cp.wrapping_add(CP_OFF_COND))
+        if hz > 0 {
+            mtx.lock()
+            rt_write_i64(cp, CP_OFF_HZ, hz)
+            rt_write_i64(cp, CP_OFF_HDR_SENT, 0)
+            unsafe {
+                gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_HEAD), 0)
+                gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_TAIL), 0)
+                gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_ACTIVE), 1)
+            }
+            mtx.unlock()
+            rt_sigprof_configure(hz, handler_fn)
+        } else {
+            rt_sigprof_configure(0, 0)
+            mtx.lock()
+            let act = unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_ACTIVE)) }
+            if act == 1 {
+                unsafe { gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_ACTIVE), 2) }
+            }
+            cond.broadcast()
+            mtx.unlock()
+        }
+    }
+
+    /// Async-signal-safe `SIGPROF` sample recorder (zero malloc, zero locks!).
+    pub fn cpu_prof_sample(self, uctx Int) {
+        if self.is_null() { return }
+        let cp = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_CPU_PROF_PTR)) }
+        if cp == 0 { return }
+        if unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_ACTIVE)) } != 1 { return }
+        let pc = rt_uctx_get_pc(uctx)
+        if pc == 0 { return }
+        let head_addr = cp.wrapping_add(CP_OFF_HEAD)
+        let tail_addr = cp.wrapping_add(CP_OFF_TAIL)
+        let head = unsafe { gantry_hw_atomic_load_i64(head_addr) }
+        let tail = unsafe { gantry_hw_atomic_load_i64(tail_addr) }
+        if head.wrapping_sub(tail) >= CP_RING_CAP { return }
+        let prev = unsafe { gantry_hw_atomic_cas_i64(head_addr, head, head.wrapping_add(1)) }
+        if prev != head { return }
+        let idx = head & CP_RING_MASK
+        rt_write_i64(cp, CP_OFF_RING.wrapping_add(idx.wrapping_mul(8)), pc)
+    }
+
+    /// Implements Go `runtime/pprof.readProfile() (data []uint64, tags []unsafe.Pointer, eof bool)`.
+    /// Writes `{ data_slice_hdr_ptr, tags_slice_hdr_ptr, eof_bool }` into 24B `out_tup`.
+    pub fn cpu_prof_read(self, out_tup Int) {
+        if out_tup == 0 { return }
+        let s1 = rt_alloc_zero(24)
+        let s2 = rt_alloc_zero(24)
+        rt_write_i64(out_tup, 0, s1)
+        rt_write_i64(out_tup, 8, s2)
+        rt_write_i64(out_tup, 16, 1)
+        if self.is_null() { return }
+        let cp = rt_ensure_cpu_prof_state(self)
+        let mtx = MutexPtr.from(cp.wrapping_add(CP_OFF_MTX))
+        mtx.lock()
+        let act = unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_ACTIVE)) }
+        let hz = rt_read_i64(cp, CP_OFF_HZ)
+        let eff_hz = if hz > 0 { hz } else { 100 }
+        let need_hdr = if rt_read_i64(cp, CP_OFF_HDR_SENT) == 0 { 1 } else { 0 }
+        let head = unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_HEAD)) }
+        let tail = unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_TAIL)) }
+        var avail = head.wrapping_sub(tail)
+        if avail < 0 { avail = 0 }
+        if avail > 512 { avail = 512 }
+        let n_words = (if need_hdr != 0 { 3 } else { 0 }).wrapping_add(avail.wrapping_mul(4))
+        let n_tags = need_hdr.wrapping_add(avail)
+        var dbuf = 0
+        var tbuf = 0
+        if n_words > 0 {
+            dbuf = rt_alloc_zero(n_words.wrapping_mul(8))
+            tbuf = rt_alloc_zero(n_tags.wrapping_mul(8))
+            var wp = 0
+            var tp = 0
+            if need_hdr != 0 {
+                rt_write_i64(dbuf, 0, 3)
+                rt_write_i64(dbuf, 8, 0)
+                rt_write_i64(dbuf, 16, eff_hz)
+                wp = 3
+                tp = 1
+                rt_write_i64(cp, CP_OFF_HDR_SENT, 1)
+            }
+            var i = 0
+            while i < avail {
+                let idx = tail.wrapping_add(i) & CP_RING_MASK
+                let slot_off = CP_OFF_RING.wrapping_add(idx.wrapping_mul(8))
+                let pc = rt_read_i64(cp, slot_off)
+                rt_write_i64(cp, slot_off, 0)
+                if pc != 0 {
+                    let off = wp.wrapping_mul(8)
+                    rt_write_i64(dbuf, off, 4)
+                    rt_write_i64(dbuf, off.wrapping_add(8), 0)
+                    rt_write_i64(dbuf, off.wrapping_add(16), 1)
+                    // Add 1 so Go's `pprof` (`pc - 1` call-site adjustment) lands cleanly inside the sampled function!
+                    rt_write_i64(dbuf, off.wrapping_add(24), pc.wrapping_add(1))
+                    wp = wp.wrapping_add(4)
+                    tp = tp.wrapping_add(1)
+                }
+                i = i.wrapping_add(1)
+            }
+            unsafe { gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_TAIL), tail.wrapping_add(avail)) }
+            rt_write_i64(s1, 0, dbuf)
+            rt_write_i64(s1, 8, wp)
+            rt_write_i64(s1, 16, n_words)
+            rt_write_i64(s2, 0, tbuf)
+            rt_write_i64(s2, 8, tp)
+            rt_write_i64(s2, 16, n_tags)
+        }
+        let rem = unsafe { gantry_hw_atomic_load_i64(cp.wrapping_add(CP_OFF_HEAD)) }.wrapping_sub(tail.wrapping_add(avail))
+        var eof = 0
+        if act == 0 || (act == 2 && rem <= 0) {
+            unsafe { gantry_hw_atomic_store_i64(cp.wrapping_add(CP_OFF_ACTIVE), 0) }
+            eof = 1
+        }
+        mtx.unlock()
+        if eof == 0 && n_words == 0 {
+            rt_time_sleep_ns(10_000_000)
+        }
+        rt_write_i64(out_tup, 16, eof)
     }
 }
