@@ -113,18 +113,23 @@ impl MirBuilder {
             let sig = self.prog.sem_types[clos_sig_tid.idx()]
             let tsym = f"__gantry_cabi_lit_{self.next_id}"
             self.next_id += 1
-            let pcnt = len(sig.param_tys)
-            let rw = if len(sig.result_tys) > 0 { cabi_kir_width(self.prog, sig.result_tys[0]) } else { 0 }
-            var tf = MirFunc.new(tsym, cc, pcnt, rw)
-            tf.is_cabi_tramp = true
-            var pw List[Int] = []
-            var pi = 0
-            while pi < pcnt {
-                pw.push(cabi_kir_width(self.prog, sig.param_tys[pi]))
-                pi += 1
-            }
+            let (pw, pattrs, rw, has_cabi_ret, ret_sz, _) = self.build_cabi_sig_spec(
+                sig.param_tys,
+                sig.result_tys,
+                false,
+                -1
+            )
+            var tf = MirFunc.new(tsym, cc, len(pw), rw)
             tf.param_w = pw
+            tf.param_attrs = pattrs
+            tf.is_cabi_tramp = true
             let bb = tf.add_block("entry")
+            var c_pi = 0
+            var ret_out_ptr = VNONE
+            if has_cabi_ret {
+                ret_out_ptr = tf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, pw[0], 0, ""))
+                c_pi = 1
+            }
             let st_ptr = tf.emit(bb, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, RT_STATE_SYM))
             var ent = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_callback_enter")
             ent.args = [st_ptr]
@@ -134,10 +139,15 @@ impl MirBuilder {
             let env0 = tf.emit(bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
             var gargs List[MirVReg] = [env0]
             var gw List[Int] = [8]
-            pi = 0
-            while pi < pcnt {
-                let pv = tf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, pi, 0, ""))
-                gargs.push(pv)
+            var pi = 0
+            while pi < len(sig.param_tys) {
+                if is_cabi_empty_agg(self.prog, sig.param_tys[pi]) {
+                    gargs.push(tf.emit_const(bb, 0))
+                } else {
+                    let pv = tf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, pw[c_pi], c_pi, ""))
+                    gargs.push(pv)
+                    c_pi += 1
+                }
                 gw.push(8)
                 pi += 1
             }
@@ -150,12 +160,15 @@ impl MirBuilder {
             ci.args = gargs
             ci.arg_w = gw
             let rv = tf.emit(bb, ci)
+            if has_cabi_ret && ret_sz > 0 {
+                self.emit_cabi_copy_bytes_in_func(tf, bb, ret_out_ptr, rv, ret_sz)
+            }
             var ext = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_callback_exit")
             ext.args = [st_ptr]
             ext.arg_w = [8]
             discard tf.emit(bb, ext)
             if rw != 0 {
-                discard tf.emit(bb, MirInst.new(MirOp.Ret, rv, VNONE, 0, 0, ""))
+                discard tf.emit(bb, MirInst.new(MirOp.Ret, rv, VNONE, rw, 0, ""))
             } else {
                 discard tf.emit(bb, MirInst.new(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
             }
@@ -173,7 +186,10 @@ impl MirBuilder {
         hint_ty front.GoTypeId
     ) Result[(MirVReg, front.GoTypeId), Text] {
         self.prof.cur_expr_line = e.line
-        let cn = self.prog.file.exprs[e.lhs.idx()]
+        var cn = self.prog.file.exprs[e.lhs.idx()]
+        while cn.kind == front.ExprKind.Paren && cn.lhs.is_valid() {
+            cn = self.prog.file.exprs[cn.lhs.idx()]
+        }
 
         // 0. Gantry C-interop intrinsics: `gantry.Func(fn)`, `gantry.Stdcall(fn)`, `gantry.Fn(cb)`, `gantry.StdcallFn(cb)`
         let gantry_helper = self.extract_gantry_helper_name(cn)
@@ -391,8 +407,33 @@ impl MirBuilder {
                 Some(ln) if !ln.is_c_export && (ln.cc == layout.CallConv.C || ln.cc == layout.CallConv.Stdcall) => {
                     let sig_tid = self.prog.fn_sigs.get(name).unwrap_or(front.TY_VOID)
                     let sig = self.prog.sem_types[sig_tid.idx()]
+                    let rty = if len(sig.result_tys) > 0 { sig.result_tys[0] } else { front.TY_VOID }
+                    let (sig_pw, sig_pattrs, call_rw, has_cabi_ret, ret_sz, eff_fixed) = self.build_cabi_sig_spec(
+                        sig.param_tys,
+                        sig.result_tys,
+                        ln.is_c_variadic,
+                        ln.fixed_param_count
+                    )
+                    // Ensure extern carries declarative `cabi(@S)` / `cabi_ret(@S)` attrs even if declared lazily
+                    self.mod.ensure_extern(MirExternFn {
+                            name = ln.target_sym,
+                            cc = ln.cc,
+                            param_w = sig_pw,
+                            ret_w = call_rw,
+                            ret_twice = false,
+                            fixed_param_count = eff_fixed,
+                            param_attrs = sig_pattrs,
+                    })
                     var cargs List[MirVReg] = []
                     var cw List[Int] = []
+                    var ret_slot = VNONE
+                    if has_cabi_ret {
+                        let ral = self.prog.sem_types[rty.idx()].type_layout.align
+                        let eff_al = if ral > 0 { ral } else { 8 }
+                        ret_slot = self.emit_alloca(if ret_sz > 0 { ret_sz } else { 8 }, eff_al)
+                        cargs.push(ret_slot)
+                        cw.push(9)
+                    }
                     let fixed_n = if ln.is_c_variadic && ln.fixed_param_count >= 0 {
                         ln.fixed_param_count
                     } else {
@@ -403,24 +444,21 @@ impl MirBuilder {
                         if i < fixed_n {
                             let pty = if i < len(sig.param_tys) { sig.param_tys[i] } else { front.TY_INT }
                             let (av, _) = self.lower_expr_with_hint(e.args[i], pty)?
-                            cargs.push(av)
-                            cw.push(cabi_kir_width(self.prog, pty))
-                        } else {
-                            // C variadic argument: standard ISO C default argument promotion (zero Go `[]any` alloc!)
-                            let (av, av_ty) = self.lower_expr(e.args[i])?
-                            let promoted = layout.promote_c_vararg_kind(self.prog.sem_types[av_ty.idx()].kind)
-                            let w = match promoted {
-                                layout.GoKind.Int32 | layout.GoKind.Uint32 => 4
-                                layout.GoKind.Pointer | layout.GoKind.UnsafePointer => 9
-                                _ => 8
+                            if is_cabi_agg_type(self.prog, pty) {
+                                cargs.push(av)
+                                cw.push(9)
+                            } else if !is_cabi_empty_agg(self.prog, pty) {
+                                cargs.push(av)
+                                cw.push(cabi_kir_width(self.prog, pty))
                             }
+                        } else {
+                            // C variadic argument: delegate ISO C11 6.5.2.2p6 promotion to Kova's C-ABI engine!
+                            let (av, av_ty) = self.lower_expr(e.args[i])?
                             cargs.push(av)
-                            cw.push(w)
+                            cw.push(cabi_vararg_kir_width(self.prog, av_ty))
                         }
                         i += 1
                     }
-                    let rw = if len(sig.result_tys) > 0 { cabi_kir_width(self.prog, sig.result_tys[0]) } else { 0 }
-                    let rty = if len(sig.result_tys) > 0 { sig.result_tys[0] } else { front.TY_VOID }
                     // Scheduler-safe `entersyscall`/`exitsyscall` for `import "C"` cgo calls;
                     // lightweight `enter_c`/`exit_c` fast-path for low-level `//go:linkname ... C.*`!
                     let st_ptr = self.emit_rt_state_ptr()
@@ -430,7 +468,7 @@ impl MirBuilder {
                     } else {
                         discard self.emit_rt_call("gantry_rt_enter_c", [st_ptr], 0)
                     }
-                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, ln.target_sym)
+                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, call_rw, 0, ln.target_sym)
                     ci.args = cargs
                     ci.arg_w = cw
                     let rv = self.emit(ci)
@@ -438,6 +476,12 @@ impl MirBuilder {
                         discard self.emit_rt_call("gantry_rt_exitsyscall", [st_ptr], 0)
                     } else {
                         discard self.emit_rt_call("gantry_rt_exit_c", [st_ptr], 0)
+                    }
+                    if has_cabi_ret {
+                        return Ok((ret_slot, rty))
+                    }
+                    if is_cabi_empty_agg(self.prog, rty) {
+                        return Ok((self.emit_const(0), rty))
                     }
                     return Ok((rv, rty))
                 }
@@ -604,19 +648,43 @@ impl MirBuilder {
         arg_exprs List[front.ExprId]
     ) Result[(MirVReg, front.GoTypeId), Text] {
         let fst = self.prog.sem_types[fty.idx()]
+        let rty = if len(fst.result_tys) > 0 { fst.result_tys[0] } else { front.TY_VOID }
+        let (sig_pw, sig_pattrs, call_rw, has_cabi_ret, ret_sz, _) = self.build_cabi_sig_spec(
+            fst.param_tys,
+            fst.result_tys,
+            false,
+            -1
+        )
         var cargs List[MirVReg] = []
         var cw List[Int] = []
+        var ret_slot = VNONE
+        if has_cabi_ret {
+            let ral = self.prog.sem_types[rty.idx()].type_layout.align
+            let eff_al = if ral > 0 { ral } else { 8 }
+            ret_slot = self.emit_alloca(if ret_sz > 0 { ret_sz } else { 8 }, eff_al)
+            cargs.push(ret_slot)
+            cw.push(9)
+        }
         var i = 0
         while i < len(arg_exprs) {
             let pty = if i < len(fst.param_tys) { fst.param_tys[i] } else { front.TY_INT }
             let (av, _) = self.lower_expr_with_hint(arg_exprs[i], pty)?
-            cargs.push(av)
-            cw.push(cabi_kir_width(self.prog, pty))
+            if is_cabi_agg_type(self.prog, pty) {
+                cargs.push(av)
+                cw.push(9)
+            } else if !is_cabi_empty_agg(self.prog, pty) {
+                cargs.push(av)
+                cw.push(cabi_kir_width(self.prog, pty))
+            }
             i += 1
         }
-        let rw = if len(fst.result_tys) > 0 { cabi_kir_width(self.prog, fst.result_tys[0]) } else { 0 }
-        let rty = if len(fst.result_tys) > 0 { fst.result_tys[0] } else { front.TY_VOID }
-        var ci = MirInst.new(MirOp.CallIndirect, fn_ptr, VNONE, rw, 1, "")
+        let sig_name = if len(sig_pattrs) > 0 {
+            let (_, nm) = self.mod.intern_cabi_sig(fst.cc, sig_pw, sig_pattrs, call_rw, -1)
+            nm
+        } else {
+            ""
+        }
+        var ci = MirInst.new(MirOp.CallIndirect, fn_ptr, VNONE, call_rw, 1, sig_name)
         ci.args = cargs
         ci.arg_w = cw
         if fst.is_blocking {
@@ -625,9 +693,19 @@ impl MirBuilder {
             discard self.emit_rt_call("gantry_rt_entersyscall", [st_ptr], 0)
             let rv = self.emit(ci)
             discard self.emit_rt_call("gantry_rt_exitsyscall", [st_ptr], 0)
+            if has_cabi_ret {
+                return Ok((ret_slot, rty))
+            }
             return Ok((rv, rty))
         }
-        Ok((self.emit(ci), rty))
+        let rv = self.emit(ci)
+        if has_cabi_ret {
+            return Ok((ret_slot, rty))
+        }
+        if is_cabi_empty_agg(self.prog, rty) {
+            return Ok((self.emit_const(0), rty))
+        }
+        Ok((rv, rty))
     }
 
     pure fn lower_closure_indirect_call(
