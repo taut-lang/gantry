@@ -1,0 +1,1068 @@
+// front/types2_bridge.taut — Stage-1 Self-Hosted Official Go `syntax` + `types2` Frontend Bridge
+//
+// Zero local `go` binary dependency!
+// Gantry itself compiles untouched GOROOT `cmd/compile/internal/syntax` + `cmd/compile/internal/types2`
+// + `go/build/constraint` into a cached standalone native binary (`~/.gantry/cache/gantry-types2-*`)
+// using Gantry's own MIR + Kova backend, then runs it during `gantry check` (~5ms/file) for full
+// Go 1.24-1.27 multi-error specification conformance.
+
+import std.os.env
+import std.os.fs
+import std.os.process
+import std.text
+import layout
+import toolchain
+
+pub const TYPES2_HARNESS_TAG Text = "v4"
+
+pub record Types2CheckPlan {
+    pub enabled        Bool
+    pub stdlib_src_dir Text
+    pub goos           Text
+    pub goarch         Text
+    pub go_version     Text
+    pub mod_root       Text
+    pub mod_path       Text
+    pub replace_args   List[Text]
+    pub file_paths     List[Text]
+}
+
+pure fn strip_trailing_slashes(p Text) Text {
+    var s = p
+    while s.len() > 1 && (s.ends_with("/") || s.ends_with("\\")) {
+        s = s[..s.len() - 1]
+    }
+    s
+}
+
+pure fn fnv_hash_hex(s Text) Text {
+    var h = 1469598103934665603
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i).as(Int)
+        h = wrapping { (h ^ b) * 1099511628211 }
+        i += 1
+    }
+    let pos_h = h & 9223372036854775807
+    f"{pos_h}"
+}
+
+pure fn raw_src_imports_cgo(src Text) Bool {
+    let lines = src.split("\n")
+    var in_import_block = false
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.starts_with("import \"C\"") || ln.starts_with("import `C`") {
+            return true
+        }
+        if ln.starts_with("import (") || ln == "import(" {
+            in_import_block = true
+        } else if in_import_block {
+            if ln.starts_with(")") {
+                in_import_block = false
+            } else if ln == "\"C\"" || ln == "`C`" || ln.starts_with("\"C\" ") || ln.starts_with("\"C\"//") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn resolve_replace_dir(mod_root Text, new_path Text) Text {
+    if new_path.starts_with("/")
+        || new_path.starts_with("\\")
+        || (new_path.len() >= 2 && new_path.byte_at(1).as(Int) == 58)
+    {
+        return strip_trailing_slashes(new_path)
+    }
+    if mod_root.is_empty() {
+        return strip_trailing_slashes(new_path)
+    }
+    if new_path == "." {
+        return strip_trailing_slashes(mod_root)
+    }
+    var rel = new_path
+    while rel.starts_with("./") {
+        rel = rel[2..]
+    }
+    strip_trailing_slashes(f"{mod_root}/{rel}")
+}
+
+fn cache_base_dir() Text {
+    match env.Env.get("HOME") {
+        Some(h) if !h.is_empty() => f"{strip_trailing_slashes(h)}/.gantry/cache"
+        _ => match env.Env.get("USERPROFILE") {
+            Some(u) if !u.is_empty() => f"{strip_trailing_slashes(u)}/.gantry/cache"
+            _ => {
+                let tmp = env.Env.get("TMPDIR").unwrap_or(env.Env.get("TEMP").unwrap_or("/tmp"))
+                f"{strip_trailing_slashes(tmp)}/gantry-cache"
+            }
+        }
+    }
+}
+
+impl Types2CheckPlan {
+    pub pure fn disabled() Types2CheckPlan {
+        Types2CheckPlan {
+            enabled = false,
+            stdlib_src_dir = "",
+            goos = "",
+            goarch = "",
+            go_version = "",
+            mod_root = "",
+            mod_path = "",
+            replace_args = [],
+            file_paths = [],
+        }
+    }
+
+    pub fn build(raw_path Text, target layout.TargetSpec, explicit_stdlib Text) Types2CheckPlan {
+        if env.Env.get("GANTRY_DISABLE_TYPES2").unwrap_or("") == "1" {
+            return Types2CheckPlan.disabled()
+        }
+        let clean = strip_trailing_slashes(raw_path)
+        let is_dir = fs.is_dir(clean)
+        if !is_dir && !fs.is_file(clean) {
+            return Types2CheckPlan.disabled()
+        }
+        let search_dir = if is_dir { clean } else { parent_dir_of(clean) }
+
+        let stdlib_src_dir = match toolchain.ToolchainManager.new().resolve_stdlib_for_dir(search_dir, explicit_stdlib) {
+            Ok(s) => strip_trailing_slashes(s.src_dir)
+            Err(_) => ""
+        }
+        if stdlib_src_dir.is_empty() {
+            return Types2CheckPlan.disabled()
+        }
+        if !fs.is_file(f"{stdlib_src_dir}/cmd/compile/internal/types2/api.go")
+            || !fs.is_file(f"{stdlib_src_dir}/cmd/compile/internal/syntax/parser.go")
+        {
+            return Types2CheckPlan.disabled()
+        }
+
+        let goroot_ver = detect_goroot_version(stdlib_src_dir)
+        let go_minor = goroot_ver.minor
+        let go_version = f"go1.{go_minor}"
+
+        var mod_root = ""
+        var mod_path = ""
+        var rep_args List[Text] = []
+        match toolchain.ToolchainManager.find_gomod_upwards(search_dir) {
+            Some((mr, gm)) => {
+                mod_root = strip_trailing_slashes(mr)
+                mod_path = gm.module_path
+                var ri = 0
+                while ri < len(gm.replaces) {
+                    let rep = gm.replaces[ri]
+                    if !rep.old_path.is_empty() && !rep.new_path.is_empty() {
+                        let resolved = resolve_replace_dir(mod_root, rep.new_path)
+                        if fs.is_dir(resolved) {
+                            rep_args.push(f"-replace={rep.old_path}={resolved}")
+                        }
+                    }
+                    ri += 1
+                }
+            }
+            None => {}
+        }
+
+        var files List[Text] = []
+        if is_dir {
+            let bctx = toolchain.BuildContext.new(target.goos, target.goarch, go_minor, false)
+            let entries = sort_texts(fs.read_dir(clean))
+            var i = 0
+            while i < len(entries) {
+                let nm = entries[i]
+                if bctx.matches_go_filename(nm) {
+                    let fp = f"{clean}/{nm}"
+                    if fs.is_file(fp) {
+                        let src = fs.read(fp).unwrap_or("")
+                        let keep = match asm_source_matches_build(src, bctx) {
+                            Ok(k) => k
+                            Err(_) => true
+                        }
+                        if keep {
+                            if raw_src_imports_cgo(src) {
+                                return Types2CheckPlan.disabled()
+                            }
+                            files.push(fp)
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else {
+            let src = fs.read(clean).unwrap_or("")
+            if raw_src_imports_cgo(src) {
+                return Types2CheckPlan.disabled()
+            }
+            files.push(clean)
+        }
+        if len(files) == 0 {
+            return Types2CheckPlan.disabled()
+        }
+
+        Types2CheckPlan {
+            enabled = true,
+            stdlib_src_dir,
+            goos = target.goos,
+            goarch = target.goarch,
+            go_version,
+            mod_root,
+            mod_path,
+            replace_args = rep_args,
+            file_paths = files,
+        }
+    }
+
+    pub fn cache_dir(self) Text {
+        cache_base_dir()
+    }
+
+    pub fn cache_bin_path(self, host layout.TargetSpec) Text {
+        let dir = cache_base_dir()
+        let exe_ext = if host.is_windows { ".exe" } else { "" }
+        let tag_h = fnv_hash_hex(f"{TYPES2_HARNESS_TAG}:{self.stdlib_src_dir}")
+        f"{dir}/gantry-types2-{TYPES2_HARNESS_TAG}-{host.goos}-{host.goarch}-{tag_h}{exe_ext}"
+    }
+
+    pub fn run_checker(self, bin_path Text) Result[Bool, Text] {
+        var argv List[Text] = [
+            self.stdlib_src_dir,
+            self.goos,
+            self.goarch,
+            self.go_version,
+            self.mod_root,
+            self.mod_path,
+        ]
+        var ri = 0
+        while ri < len(self.replace_args) {
+            argv.push(self.replace_args[ri])
+            ri += 1
+        }
+        var fi = 0
+        while fi < len(self.file_paths) {
+            argv.push(self.file_paths[fi])
+            fi += 1
+        }
+        let out = process.Process.spawn_capture(bin_path, argv)
+        if out.exit_code == 0 {
+            return Ok(true)
+        }
+        let msg = if !out.stderr.is_empty() { out.stderr } else { out.stdout }
+        Err(msg)
+    }
+}
+
+pub record Types2Harness {
+    pub tag Text
+}
+
+impl Types2Harness {
+    pub pure fn source() Text {
+        let lines List[Text] = [
+            "package main",
+            "",
+            "import (",
+            "	\"cmd/compile/internal/syntax\"",
+            "	\"cmd/compile/internal/types2\"",
+            "	\"fmt\"",
+            "	\"go/build/constraint\"",
+            "	\"os\"",
+            "	\"path\"",
+            "	\"strings\"",
+            ")",
+            "",
+            "func baseName(p string) string {",
+            "	idx := strings.LastIndexByte(p, '/')",
+            "	if idx >= 0 {",
+            "		return p[idx+1:]",
+            "	}",
+            "	idx = strings.LastIndexByte(p, '\\\\')",
+            "	if idx >= 0 {",
+            "		return p[idx+1:]",
+            "	}",
+            "	return p",
+            "}",
+            "",
+            "func formatPos(p syntax.Pos) string {",
+            "	if !p.IsKnown() {",
+            "		return \"<unknown>:0:0\"",
+            "	}",
+            "	fn := baseName(p.RelFilename())",
+            "	if p.RelCol() > 0 {",
+            "		return fmt.Sprintf(\"%s:%d:%d\", fn, p.RelLine(), p.RelCol())",
+            "	}",
+            "	return fmt.Sprintf(\"%s:%d\", fn, p.RelLine())",
+            "}",
+            "",
+            "func flattenMsg(s string) string {",
+            "	s = strings.ReplaceAll(s, \"\\n\\t\", \" \")",
+            "	s = strings.ReplaceAll(s, \"\\n\", \" \")",
+            "	return s",
+            "}",
+            "",
+            "type diagEmitter struct {",
+            "	errs        []string",
+            "	lastSynFile string",
+            "	lastSynLine uint",
+            "	lastErrFile string",
+            "	lastErrLine uint",
+            "	lastErrMsg  string",
+            "}",
+            "",
+            "func (de *diagEmitter) addSyntax(p syntax.Pos, msg string) {",
+            "	fn := baseName(p.RelFilename())",
+            "	ln := p.RelLine()",
+            "	flat := flattenMsg(msg)",
+            "	if strings.HasPrefix(flat, \"syntax error:\") {",
+            "		if de.lastSynFile == fn && de.lastSynLine == ln {",
+            "			return",
+            "		}",
+            "		de.lastSynFile = fn",
+            "		de.lastSynLine = ln",
+            "	} else {",
+            "		if de.lastErrFile == fn && de.lastErrLine == ln && de.lastErrMsg == flat {",
+            "			return",
+            "		}",
+            "		de.lastErrFile = fn",
+            "		de.lastErrLine = ln",
+            "		de.lastErrMsg = flat",
+            "	}",
+            "	de.errs = append(de.errs, fmt.Sprintf(\"%s: %s\", formatPos(p), flat))",
+            "}",
+            "",
+            "func (de *diagEmitter) addType(p syntax.Pos, msg string) {",
+            "	fn := baseName(p.RelFilename())",
+            "	ln := p.RelLine()",
+            "	flat := flattenMsg(msg)",
+            "	if de.lastErrFile == fn && de.lastErrLine == ln && de.lastErrMsg == flat {",
+            "		return",
+            "	}",
+            "	de.lastErrFile = fn",
+            "	de.lastErrLine = ln",
+            "	de.lastErrMsg = flat",
+            "	de.errs = append(de.errs, fmt.Sprintf(\"%s: %s\", formatPos(p), flat))",
+            "}",
+            "",
+            "type srcImporter struct {",
+            "	stdlibDir string",
+            "	modRoot   string",
+            "	modPath   string",
+            "	replaces  map[string]string",
+            "	goos      string",
+            "	goarch    string",
+            "	goVersion string",
+            "	ctxt      *types2.Context",
+            "	sizes     types2.Sizes",
+            "	cache     map[string]*types2.Package",
+            "	loading   map[string]bool",
+            "}",
+            "",
+            "func knownOS(s string) bool {",
+            "	switch s {",
+            "	case \"aix\", \"android\", \"darwin\", \"dragonfly\", \"freebsd\", \"hurd\", \"illumos\",",
+            "		\"ios\", \"js\", \"linux\", \"nacl\", \"netbsd\", \"openbsd\", \"plan9\", \"solaris\",",
+            "		\"wasip1\", \"windows\", \"zos\":",
+            "		return true",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func knownArch(s string) bool {",
+            "	switch s {",
+            "	case \"386\", \"amd64\", \"amd64p32\", \"arm\", \"armbe\", \"arm64\", \"arm64be\",",
+            "		\"loong64\", \"mips\", \"mipsle\", \"mips64\", \"mips64le\", \"mips64p32\",",
+            "		\"mips64p32le\", \"ppc\", \"ppc64\", \"ppc64le\", \"riscv\", \"riscv64\",",
+            "		\"s390\", \"s390x\", \"sparc\", \"sparc64\", \"wasm\":",
+            "		return true",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func (imp *srcImporter) matchFilename(name string) bool {",
+            "	if !strings.HasSuffix(name, \".go\") || strings.HasSuffix(name, \"_test.go\") {",
+            "		return false",
+            "	}",
+            "	base := name[:len(name)-3]",
+            "	parts := strings.Split(base, \"_\")",
+            "	n := len(parts)",
+            "	if n >= 3 && knownOS(parts[n-2]) && knownArch(parts[n-1]) {",
+            "		return parts[n-2] == imp.goos && parts[n-1] == imp.goarch",
+            "	}",
+            "	if n >= 2 {",
+            "		last := parts[n-1]",
+            "		if knownOS(last) {",
+            "			return last == imp.goos",
+            "		}",
+            "		if knownArch(last) {",
+            "			return last == imp.goarch",
+            "		}",
+            "	}",
+            "	return true",
+            "}",
+            "",
+            "func (imp *srcImporter) evalTag(tag string) bool {",
+            "	if tag == imp.goos || tag == imp.goarch || tag == \"gc\" || tag == \"purego\" {",
+            "		return true",
+            "	}",
+            "	if tag == \"unix\" {",
+            "		switch imp.goos {",
+            "		case \"aix\", \"android\", \"darwin\", \"dragonfly\", \"freebsd\", \"hurd\", \"illumos\",",
+            "			\"ios\", \"linux\", \"netbsd\", \"openbsd\", \"solaris\":",
+            "			return true",
+            "		}",
+            "		return false",
+            "	}",
+            "	if strings.HasPrefix(tag, \"go1.\") {",
+            "		return true",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func (imp *srcImporter) matchBuildTags(src string) bool {",
+            "	lines := strings.Split(src, \"\\n\")",
+            "	var goBuild constraint.Expr",
+            "	var plusBuilds []constraint.Expr",
+            "	for _, raw := range lines {",
+            "		ln := strings.TrimSpace(raw)",
+            "		if strings.HasPrefix(ln, \"package \") {",
+            "			break",
+            "		}",
+            "		if strings.HasPrefix(ln, \"//go:build \") || ln == \"//go:build\" {",
+            "			e, err := constraint.Parse(ln)",
+            "			if err == nil {",
+            "				goBuild = e",
+            "			}",
+            "		} else if strings.HasPrefix(ln, \"// +build \") {",
+            "			e, err := constraint.Parse(ln)",
+            "			if err == nil {",
+            "				plusBuilds = append(plusBuilds, e)",
+            "			}",
+            "		}",
+            "	}",
+            "	if goBuild != nil {",
+            "		return goBuild.Eval(imp.evalTag)",
+            "	}",
+            "	for _, pb := range plusBuilds {",
+            "		if !pb.Eval(imp.evalTag) {",
+            "			return false",
+            "		}",
+            "	}",
+            "	return true",
+            "}",
+            "",
+            "func (imp *srcImporter) resolveDir(pkgPath string) string {",
+            "	for oldMod, newDir := range imp.replaces {",
+            "		if pkgPath == oldMod {",
+            "			return newDir",
+            "		}",
+            "		pfx := oldMod + \"/\"",
+            "		if strings.HasPrefix(pkgPath, pfx) {",
+            "			return newDir + \"/\" + pkgPath[len(pfx):]",
+            "		}",
+            "	}",
+            "	if imp.modPath != \"\" && imp.modRoot != \"\" {",
+            "		if pkgPath == imp.modPath {",
+            "			return imp.modRoot",
+            "		}",
+            "		pfx := imp.modPath + \"/\"",
+            "		if strings.HasPrefix(pkgPath, pfx) {",
+            "			return imp.modRoot + \"/\" + pkgPath[len(pfx):]",
+            "		}",
+            "	}",
+            "	if imp.stdlibDir != \"\" {",
+            "		d := imp.stdlibDir + \"/\" + pkgPath",
+            "		if fi, err := os.Stat(d); err == nil && fi.IsDir() {",
+            "			return d",
+            "		}",
+            "		vd := imp.stdlibDir + \"/vendor/\" + pkgPath",
+            "		if fi, err := os.Stat(vd); err == nil && fi.IsDir() {",
+            "			return vd",
+            "		}",
+            "	}",
+            "	return \"\"",
+            "}",
+            "",
+            "func fileImportsC(f *syntax.File) bool {",
+            "	for _, d := range f.DeclList {",
+            "		if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {",
+            "			p := strings.Trim(id.Path.Value, \"\\\"`\")",
+            "			if p == \"C\" {",
+            "				return true",
+            "			}",
+            "		}",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func (imp *srcImporter) Import(pkgPath string) (*types2.Package, error) {",
+            "	if pkgPath == \"unsafe\" {",
+            "		return types2.Unsafe, nil",
+            "	}",
+            "	if pkgPath == \"C\" {",
+            "		return types2.NewPackage(\"C\", \"C\"), nil",
+            "	}",
+            "	if strings.HasPrefix(pkgPath, \"/\") {",
+            "		return nil, fmt.Errorf(\"import path cannot be absolute path\")",
+            "	}",
+            "	if !strings.HasPrefix(pkgPath, \"./\") && !strings.HasPrefix(pkgPath, \"../\") && pkgPath != \".\" && pkgPath != \"..\" {",
+            "		cleaned := path.Clean(pkgPath)",
+            "		if cleaned != pkgPath {",
+            "			return nil, fmt.Errorf(\"non-canonical import path %q (should be %q)\", pkgPath, cleaned)",
+            "		}",
+            "	}",
+            "	if pkg, ok := imp.cache[pkgPath]; ok {",
+            "		return pkg, nil",
+            "	}",
+            "	if imp.loading[pkgPath] {",
+            "		return nil, fmt.Errorf(\"import cycle not allowed: %s\", pkgPath)",
+            "	}",
+            "	dir := imp.resolveDir(pkgPath)",
+            "	if dir == \"\" {",
+            "		return nil, fmt.Errorf(\"could not import %s (package not found)\", pkgPath)",
+            "	}",
+            "	entries, err := os.ReadDir(dir)",
+            "	if err != nil {",
+            "		return nil, fmt.Errorf(\"could not import %s: %v\", pkgPath, err)",
+            "	}",
+            "	imp.loading[pkgPath] = true",
+            "	defer delete(imp.loading, pkgPath)",
+            "",
+            "	var files []*syntax.File",
+            "	for _, e := range entries {",
+            "		if e.IsDir() {",
+            "			continue",
+            "		}",
+            "		name := e.Name()",
+            "		if !imp.matchFilename(name) {",
+            "			continue",
+            "		}",
+            "		full := dir + \"/\" + name",
+            "		data, rerr := os.ReadFile(full)",
+            "		if rerr != nil {",
+            "			continue",
+            "		}",
+            "		src := string(data)",
+            "		if !imp.matchBuildTags(src) {",
+            "			continue",
+            "		}",
+            "		f, perr := syntax.Parse(syntax.NewFileBase(name), strings.NewReader(src), nil, nil, 0)",
+            "		if perr == nil && f != nil {",
+            "			if f.PkgName != nil && strings.HasSuffix(f.PkgName.Value, \"_test\") {",
+            "				continue",
+            "			}",
+            "			if pkgPath != \"runtime/cgo\" && fileImportsC(f) {",
+            "				continue",
+            "			}",
+            "			files = append(files, f)",
+            "		}",
+            "	}",
+            "	if len(files) == 0 {",
+            "		return nil, fmt.Errorf(\"could not import %s (no Go files in %s)\", pkgPath, dir)",
+            "	}",
+            "	conf := types2.Config{",
+            "		Context:                  imp.ctxt,",
+            "		GoVersion:                imp.goVersion,",
+            "		IgnoreFuncBodies:         true,",
+            "		DisableUnusedImportCheck: true,",
+            "		Importer:                 imp,",
+            "		Sizes:                    imp.sizes,",
+            "		Error:                    func(error) {},",
+            "	}",
+            "	pkg, _ := conf.Check(pkgPath, files, nil)",
+            "	if pkg == nil {",
+            "		return nil, fmt.Errorf(\"could not import %s\", pkgPath)",
+            "	}",
+            "	imp.cache[pkgPath] = pkg",
+            "	return pkg, nil",
+            "}",
+            "",
+            "type cycleFinder struct {",
+            "	cyclic map[*types2.Interface]bool",
+            "}",
+            "",
+            "func (f *cycleFinder) hasCycle(typ *types2.Interface) bool {",
+            "	for i := 0; i < typ.NumMethods(); i++ {",
+            "		if f.visit(typ.Method(i).Type()) {",
+            "			return true",
+            "		}",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func (f *cycleFinder) visit(typ0 types2.Type) bool {",
+            "	for {",
+            "		switch typ := types2.Unalias(typ0).(type) {",
+            "		default:",
+            "			return false",
+            "		case *types2.Basic, *types2.Named, *types2.TypeParam:",
+            "			return false",
+            "		case *types2.Pointer:",
+            "			typ0 = typ.Elem()",
+            "		case *types2.Array:",
+            "			typ0 = typ.Elem()",
+            "		case *types2.Chan:",
+            "			typ0 = typ.Elem()",
+            "		case *types2.Map:",
+            "			if f.visit(typ.Key()) {",
+            "				return true",
+            "			}",
+            "			typ0 = typ.Elem()",
+            "		case *types2.Slice:",
+            "			typ0 = typ.Elem()",
+            "		case *types2.Struct:",
+            "			for i := 0; i < typ.NumFields(); i++ {",
+            "				if f.visit(typ.Field(i).Type()) {",
+            "					return true",
+            "				}",
+            "			}",
+            "			return false",
+            "		case *types2.Interface:",
+            "			if typ.NumExplicitMethods() == 0 && typ.NumEmbeddeds() == 0 {",
+            "				return false",
+            "			}",
+            "			if x, ok := f.cyclic[typ]; ok {",
+            "				return x",
+            "			}",
+            "			if f.cyclic == nil {",
+            "				f.cyclic = make(map[*types2.Interface]bool)",
+            "			}",
+            "			f.cyclic[typ] = true",
+            "			if f.hasCycle(typ) {",
+            "				return true",
+            "			}",
+            "			f.cyclic[typ] = false",
+            "			return false",
+            "		case *types2.Signature:",
+            "			return f.visit(typ.Params()) || f.visit(typ.Results())",
+            "		case *types2.Tuple:",
+            "			for i := 0; i < typ.Len(); i++ {",
+            "				if f.visit(typ.At(i).Type()) {",
+            "					return true",
+            "				}",
+            "			}",
+            "			return false",
+            "		}",
+            "	}",
+            "}",
+            "",
+            "type pragmaRec struct {",
+            "	pos  syntax.Pos",
+            "	text string",
+            "}",
+            "",
+            "type pragmaBox struct {",
+            "	items []pragmaRec",
+            "}",
+            "",
+            "func isNotInHeapType(t types2.Type, localNIH map[*types2.TypeName]bool, depth int) bool {",
+            "	if t == nil || depth > 16 {",
+            "		return false",
+            "	}",
+            "	switch u := types2.Unalias(t).(type) {",
+            "	case *types2.Named:",
+            "		obj := u.Obj()",
+            "		if obj != nil {",
+            "			if localNIH[obj] {",
+            "				return true",
+            "			}",
+            "			if obj.Pkg() != nil {",
+            "				pp := obj.Pkg().Path()",
+            "				if (pp == \"internal/runtime/sys\" || pp == \"runtime/internal/sys\") && obj.Name() == \"NotInHeap\" {",
+            "					return true",
+            "				}",
+            "				if pp == \"runtime/cgo\" && obj.Name() == \"Incomplete\" {",
+            "					return true",
+            "				}",
+            "			}",
+            "		}",
+            "		return isNotInHeapType(u.Underlying(), localNIH, depth+1)",
+            "	case *types2.Struct:",
+            "		for i := 0; i < u.NumFields(); i++ {",
+            "			if isNotInHeapType(u.Field(i).Type(), localNIH, depth+1) {",
+            "				return true",
+            "			}",
+            "		}",
+            "	case *types2.Array:",
+            "		return isNotInHeapType(u.Elem(), localNIH, depth+1)",
+            "	}",
+            "	return false",
+            "}",
+            "",
+            "func fullPkgQual(p *types2.Package) string {",
+            "	if p == nil {",
+            "		return \"\"",
+            "	}",
+            "	return p.Path()",
+            "}",
+            "",
+            "func safeTypeSize(sizes types2.Sizes, t types2.Type, depth int) (int64, bool) {",
+            "	if t == nil || depth > 24 {",
+            "		return 0, false",
+            "	}",
+            "	switch u := types2.Unalias(t).(type) {",
+            "	case *types2.Named:",
+            "		return safeTypeSize(sizes, u.Underlying(), depth+1)",
+            "	case *types2.Array:",
+            "		n := u.Len()",
+            "		if n < 0 {",
+            "			return 0, false",
+            "		}",
+            "		es, ov := safeTypeSize(sizes, u.Elem(), depth+1)",
+            "		if ov {",
+            "			return 0, true",
+            "		}",
+            "		if n == 0 || es == 0 {",
+            "			return 0, false",
+            "		}",
+            "		const maxInt64 = 1<<62 - 1",
+            "		if n > maxInt64/es {",
+            "			return 0, true",
+            "		}",
+            "		return n * es, false",
+            "	case *types2.Struct:",
+            "		var total int64",
+            "		for i := 0; i < u.NumFields(); i++ {",
+            "			fs, ov := safeTypeSize(sizes, u.Field(i).Type(), depth+1)",
+            "			if ov {",
+            "				return 0, true",
+            "			}",
+            "			const maxInt64 = 1<<62 - 1",
+            "			if total > maxInt64-fs {",
+            "				return 0, true",
+            "			}",
+            "			total += fs",
+            "		}",
+            "		return total, false",
+            "	case *types2.Basic:",
+            "		if u.Kind() == types2.Invalid || u.Kind() >= types2.UntypedBool {",
+            "			return 0, false",
+            "		}",
+            "		return sizes.Sizeof(u), false",
+            "	case *types2.Pointer, *types2.Map, *types2.Chan, *types2.Signature:",
+            "		return sizes.Sizeof(types2.Typ[types2.Uintptr]), false",
+            "	case *types2.Interface:",
+            "		return 2 * sizes.Sizeof(types2.Typ[types2.Uintptr]), false",
+            "	case *types2.Slice:",
+            "		return 3 * sizes.Sizeof(types2.Typ[types2.Uintptr]), false",
+            "	default:",
+            "		return 0, false",
+            "	}",
+            "}",
+            "",
+            "func main() {",
+            "	if len(os.Args) < 8 {",
+            "		fmt.Fprintf(os.Stderr, \"usage: gantry-types2 <stdlib> <goos> <goarch> <goversion> <modroot> <modpath> <file.go>...\\n\")",
+            "		os.Exit(2)",
+            "	}",
+            "	stdlibDir := os.Args[1]",
+            "	goos := os.Args[2]",
+            "	goarch := os.Args[3]",
+            "	goVersion := os.Args[4]",
+            "	modRoot := os.Args[5]",
+            "	modPath := os.Args[6]",
+            "	replaces := make(map[string]string)",
+            "	var filePaths []string",
+            "	for i := 7; i < len(os.Args); i++ {",
+            "		arg := os.Args[i]",
+            "		if strings.HasPrefix(arg, \"-replace=\") {",
+            "			kv := arg[len(\"-replace=\"):]",
+            "			if eq := strings.IndexByte(kv, '='); eq > 0 {",
+            "				replaces[kv[:eq]] = kv[eq+1:]",
+            "			}",
+            "		} else {",
+            "			filePaths = append(filePaths, arg)",
+            "		}",
+            "	}",
+            "",
+            "	var de diagEmitter",
+            "	var files []*syntax.File",
+            "	fileBaseMap := make(map[*syntax.PosBase]*syntax.File)",
+            "	var allPragmas []pragmaRec",
+            "",
+            "	for _, fp := range filePaths {",
+            "		data, err := os.ReadFile(fp)",
+            "		if err != nil {",
+            "			fmt.Fprintf(os.Stderr, \"%s:0:0: %v\\n\", baseName(fp), err)",
+            "			os.Exit(1)",
+            "		}",
+            "		f, _ := syntax.Parse(",
+            "			syntax.NewFileBase(baseName(fp)),",
+            "			strings.NewReader(string(data)),",
+            "			func(err error) {",
+            "				if se, ok := err.(syntax.Error); ok {",
+            "					de.addSyntax(se.Pos, se.Msg)",
+            "				} else {",
+            "					de.errs = append(de.errs, flattenMsg(err.Error()))",
+            "				}",
+            "			},",
+            "			func(pos syntax.Pos, blank bool, text string, old syntax.Pragma) syntax.Pragma {",
+            "				if strings.HasPrefix(text, \"go:\") {",
+            "					rec := pragmaRec{pos: pos, text: text}",
+            "					allPragmas = append(allPragmas, rec)",
+            "					pb, _ := old.(*pragmaBox)",
+            "					if pb == nil {",
+            "						pb = &pragmaBox{}",
+            "					}",
+            "					pb.items = append(pb.items, rec)",
+            "					return pb",
+            "				}",
+            "				return old",
+            "			},",
+            "			syntax.CheckBranches,",
+            "		)",
+            "		if f != nil {",
+            "			files = append(files, f)",
+            "			fileBaseMap[f.Pos().FileBase()] = f",
+            "		}",
+            "	}",
+            "	if len(de.errs) > 0 {",
+            "		for _, e := range de.errs {",
+            "			fmt.Fprintf(os.Stderr, \"%s\\n\", e)",
+            "		}",
+            "		os.Exit(1)",
+            "	}",
+            "",
+            "	ctxt := types2.NewContext()",
+            "	sizes := types2.SizesFor(\"gc\", goarch)",
+            "	imp := &srcImporter{",
+            "		stdlibDir: stdlibDir,",
+            "		modRoot:   modRoot,",
+            "		modPath:   modPath,",
+            "		replaces:  replaces,",
+            "		goos:      goos,",
+            "		goarch:    goarch,",
+            "		goVersion: goVersion,",
+            "		ctxt:      ctxt,",
+            "		sizes:     sizes,",
+            "		cache:     make(map[string]*types2.Package),",
+            "		loading:   make(map[string]bool),",
+            "	}",
+            "	info := &types2.Info{",
+            "		StoreTypesInSyntax: true,",
+            "		Defs:               make(map[*syntax.Name]types2.Object),",
+            "		Instances:          make(map[*syntax.Name]types2.Instance),",
+            "		FileVersions:       make(map[*syntax.PosBase]string),",
+            "	}",
+            "	conf := types2.Config{",
+            "		Context:            ctxt,",
+            "		GoVersion:          goVersion,",
+            "		IgnoreBranchErrors: true,",
+            "		Importer:           imp,",
+            "		Sizes:              sizes,",
+            "		Error: func(err error) {",
+            "			if terr, ok := err.(types2.Error); ok {",
+            "				msg := terr.Msg",
+            "				if strings.Contains(msg, \"requires go\") && strings.Contains(msg, \" or later\") {",
+            "					fb := terr.Pos.FileBase()",
+            "					fv := info.FileVersions[fb]",
+            "					if file := fileBaseMap[fb]; file != nil && file.GoVersion == fv && fv != \"\" {",
+            "						msg = fmt.Sprintf(\"%s (file declares //go:build %s)\", msg, fv)",
+            "					}",
+            "				}",
+            "				de.addType(terr.Pos, msg)",
+            "			} else {",
+            "				de.errs = append(de.errs, flattenMsg(err.Error()))",
+            "			}",
+            "		},",
+            "	}",
+            "	pkgName := \"main\"",
+            "	if len(files) > 0 && files[0].PkgName != nil {",
+            "		pkgName = files[0].PkgName.Value",
+            "	}",
+            "	_, _ = conf.Check(pkgName, files, info)",
+            "	if len(de.errs) > 0 {",
+            "		for _, e := range de.errs {",
+            "			fmt.Fprintf(os.Stderr, \"%s\\n\", e)",
+            "		}",
+            "		os.Exit(1)",
+            "	}",
+            "",
+            "	var cf cycleFinder",
+            "	for _, file := range files {",
+            "		syntax.Inspect(file, func(n syntax.Node) bool {",
+            "			if it, ok := n.(*syntax.InterfaceType); ok {",
+            "				ti := it.GetTypeInfo()",
+            "				if ti.Type != nil {",
+            "					if iface, ok2 := types2.Unalias(ti.Type).(*types2.Interface); ok2 {",
+            "						if cf.hasCycle(iface) {",
+            "							de.addType(it.Pos(), \"invalid recursive type: anonymous interface refers to itself\")",
+            "							for typ := range cf.cyclic {",
+            "								cf.cyclic[typ] = false",
+            "							}",
+            "						}",
+            "					}",
+            "				}",
+            "				return false",
+            "			}",
+            "			return true",
+            "		})",
+            "	}",
+            "",
+            "	localNIH := make(map[*types2.TypeName]bool)",
+            "	isRuntimePkg := pkgName == \"runtime\" || strings.HasPrefix(pkgName, \"runtime/\")",
+            "	for _, file := range files {",
+            "		hasEmbedImport := false",
+            "		for _, d := range file.DeclList {",
+            "			if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {",
+            "				if strings.Trim(id.Path.Value, \"\\\"`\") == \"embed\" {",
+            "					hasEmbedImport = true",
+            "				}",
+            "			}",
+            "		}",
+            "		for _, d := range file.DeclList {",
+            "			switch d := d.(type) {",
+            "			case *syntax.TypeDecl:",
+            "				if pb, ok := d.Pragma.(*pragmaBox); ok && pb != nil {",
+            "					for _, pr := range pb.items {",
+            "						if pr.text == \"go:notinheap\" {",
+            "							if obj, ok2 := info.Defs[d.Name].(*types2.TypeName); ok2 {",
+            "								localNIH[obj] = true",
+            "							}",
+            "						}",
+            "					}",
+            "				}",
+            "			case *syntax.VarDecl:",
+            "				if pb, ok := d.Pragma.(*pragmaBox); ok && pb != nil {",
+            "					for _, pr := range pb.items {",
+            "						if strings.HasPrefix(pr.text, \"go:embed\") && !hasEmbedImport {",
+            "							de.addType(pr.pos, `//go:embed only allowed in Go files that import \"embed\"`)",
+            "						}",
+            "					}",
+            "				}",
+            "			case *syntax.FuncDecl:",
+            "				if pb, ok := d.Pragma.(*pragmaBox); ok && pb != nil {",
+            "					hasNosplit := false",
+            "					for _, pr := range pb.items {",
+            "						if pr.text == \"go:nosplit\" {",
+            "							hasNosplit = true",
+            "						}",
+            "					}",
+            "					for _, pr := range pb.items {",
+            "						fields := strings.Fields(pr.text)",
+            "						if len(fields) == 0 {",
+            "							continue",
+            "						}",
+            "						switch fields[0] {",
+            "						case \"go:wasmexport\":",
+            "							if d.Recv != nil {",
+            "								de.addType(d.Pos(), \"cannot use //go:wasmexport on a method\")",
+            "							}",
+            "						case \"go:nowritebarrier\", \"go:nowritebarrierrec\", \"go:yeswritebarrierrec\":",
+            "							if !isRuntimePkg {",
+            "								de.addType(pr.pos, fmt.Sprintf(\"//%s only allowed in runtime\", fields[0]))",
+            "							}",
+            "						case \"go:uintptrkeepalive\":",
+            "							if !hasNosplit {",
+            "								de.addType(d.Pos(), \"go:uintptrkeepalive requires go:nosplit\")",
+            "							}",
+            "						case \"go:cgo_ldflag\":",
+            "							if len(fields) < 2 {",
+            "								de.addType(pr.pos, \"usage: //go:cgo_ldflag arg...\")",
+            "							}",
+            "						}",
+            "					}",
+            "				}",
+            "				if d.Body != nil {",
+            "					syntax.Inspect(d.Body, func(n syntax.Node) bool {",
+            "						if vd, ok := n.(*syntax.VarDecl); ok {",
+            "							if pb, ok2 := vd.Pragma.(*pragmaBox); ok2 && pb != nil {",
+            "								for _, pr := range pb.items {",
+            "									if strings.HasPrefix(pr.text, \"go:embed\") {",
+            "										de.addType(pr.pos, \"go:embed cannot apply to var inside func\")",
+            "									}",
+            "								}",
+            "							}",
+            "						}",
+            "						return true",
+            "					})",
+            "				}",
+            "			}",
+            "		}",
+            "	}",
+            "	for _, pr := range allPragmas {",
+            "		fields := strings.Fields(pr.text)",
+            "		if len(fields) == 0 {",
+            "			continue",
+            "		}",
+            "		if fields[0] == \"go:cgo_ldflag\" && len(fields) < 2 {",
+            "			de.addType(pr.pos, \"usage: //go:cgo_ldflag arg...\")",
+            "		}",
+            "	}",
+            "",
+            "	for name, inst := range info.Instances {",
+            "		for i := 0; i < inst.TypeArgs.Len(); i++ {",
+            "			if targ := inst.TypeArgs.At(i); isNotInHeapType(targ, localNIH, 0) {",
+            "				tstr := types2.TypeString(targ, fullPkgQual)",
+            "				de.addType(name.Pos(), fmt.Sprintf(\"cannot use incomplete (or unallocatable) type as a type argument: %s\", tstr))",
+            "			}",
+            "		}",
+            "	}",
+            "",
+            "	var maxTypeBytes int64 = 1 << 50",
+            "	if sizes.Sizeof(types2.Typ[types2.Uintptr]) == 4 {",
+            "		maxTypeBytes = 1 << 30",
+            "	}",
+            "	for _, file := range files {",
+            "		syntax.Inspect(file, func(n syntax.Node) bool {",
+            "			switch n := n.(type) {",
+            "			case *syntax.ChanType:",
+            "				ti := n.GetTypeInfo()",
+            "				if ti.Type != nil {",
+            "					if ct, ok := types2.Unalias(ti.Type).(*types2.Chan); ok {",
+            "						if isNotInHeapType(ct.Elem(), localNIH, 0) {",
+            "							de.addType(n.Pos(), \"chan of incomplete (or unallocatable) type not allowed\")",
+            "						} else if sz, ov := safeTypeSize(sizes, ct.Elem(), 0); ov || sz >= 65536 {",
+            "							de.addType(n.Pos(), \"channel element type too large (>64KB)\")",
+            "						}",
+            "					}",
+            "				}",
+            "			case *syntax.MapType:",
+            "				ti := n.GetTypeInfo()",
+            "				if ti.Type != nil {",
+            "					if mt, ok := types2.Unalias(ti.Type).(*types2.Map); ok {",
+            "						if isNotInHeapType(mt.Key(), localNIH, 0) {",
+            "							de.addType(n.Pos(), \"incomplete (or unallocatable) map key not allowed\")",
+            "						} else if sz, ov := safeTypeSize(sizes, mt.Key(), 0); ov || sz >= (1<<31) {",
+            "							de.addType(n.Pos(), \"map key type too large\")",
+            "						}",
+            "						if isNotInHeapType(mt.Elem(), localNIH, 0) {",
+            "							de.addType(n.Pos(), \"incomplete (or unallocatable) map value not allowed\")",
+            "						} else if sz, ov := safeTypeSize(sizes, mt.Elem(), 0); ov || sz >= (1<<31) {",
+            "							de.addType(n.Pos(), \"map element type too large\")",
+            "						}",
+            "					}",
+            "				}",
+            "			case *syntax.ArrayType:",
+            "				ti := n.GetTypeInfo()",
+            "				if ti.Type != nil {",
+            "					if sz, ov := safeTypeSize(sizes, ti.Type, 0); ov || sz >= maxTypeBytes {",
+            "						de.addType(n.Pos(), fmt.Sprintf(\"type %v larger than address space\", ti.Type))",
+            "					}",
+            "				}",
+            "			}",
+            "			return true",
+            "		})",
+            "	}",
+            "",
+            "	if len(de.errs) > 0 {",
+            "		for _, e := range de.errs {",
+            "			fmt.Fprintf(os.Stderr, \"%s\\n\", e)",
+            "		}",
+            "		os.Exit(1)",
+            "	}",
+            "}",
+        ]
+        let tb = text.TextBuilder.new()
+        var i = 0
+        while i < len(lines) {
+            tb.push(lines[i])
+            tb.push("\n")
+            i += 1
+        }
+        tb.finish()
+    }
+}
