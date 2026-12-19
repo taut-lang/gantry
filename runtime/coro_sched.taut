@@ -19,6 +19,15 @@ pub const RT_OFF_MT_EVER          Int = 202512 // 8B -> monotonic 0->1 set befor
 pub const RT_OFF_SYSCALL_ACTIVE   Int = 220464 // 8B -> atomic count of goroutines blocked in C/cgo syscalls
 pub const RT_OFF_SYSCALL_HELPER   Int = 220472 // 8B -> atomic flag (0/1) when detached coro-handoff worker is active
 pub const RT_OFF_SYSCALL_WORKERFN Int = 220480 // 8B -> address of detached C-ABI coro syscall worker thunk
+pub const RT_OFF_CORO_MT_WORKERFN Int = 221032 // 8B -> address of detached C-ABI persistent MT coro driver thunk
+
+// Reserved `CoroFrameHeader.meta` bits 17..18 for MT park/resume ownership handoff (`coro_park_handoff_safe`):
+//   bit 17: `running`      (1 while `coro_drive_one` owns `frame` inside `rfn(frame)`)
+//   bit 18: `pending_wake` (1 when `coro_wake_one_locked` woke `frame` while `running == 1`)
+const CORO_META_RUNNING_BIT         Int = 131072
+const CORO_META_PENDING_WAKE_BIT    Int = 262144
+const CORO_META_RUN_FLAGS_MASK      Int = 393216
+const CORO_META_CLEAR_RUN_FLAGS     Int = comptime { -1 - CORO_META_RUN_FLAGS_MASK }
 
 @ffi.repr(C)
 pub record WaitNodeLayout {
@@ -33,15 +42,17 @@ pub record WaitNodeLayout {
 
 @ffi.repr(C)
 pub record CoroSchedLayout {
-    ring_ptr RawMemPtr
-    ring_cap Int
-    head     Int
-    tail     Int
-    wn_free  WaitNodePtr
-    driving  Int
-    sel_seed Int
-    state    RtStateHandle
-    mtx      [UInt8; 96]
+    ring_ptr  RawMemPtr
+    ring_cap  Int
+    head      Int
+    tail      Int
+    wn_free   WaitNodePtr
+    driving   Int
+    sel_seed  Int
+    state     RtStateHandle
+    mt_worker Int
+    mtx       [UInt8; 96]
+    cond      [UInt8; 96]
 }
 
 // Single-authority `CoroFrameHeader` offsets live in `kernels/coro/coro_abi.taut` (32B header, 16B aligned).
@@ -77,6 +88,29 @@ impl CoroFramePtr {
         let q_c = if queued { 1 } else { 0 }
         self.write_i64(coro_abi.CF_OFF_META, coro_abi.rt_coro_meta_with_queued(m, q_c))
     }
+
+    pub fn is_running(self) Bool {
+        (self.read_i64(coro_abi.CF_OFF_META) & CORO_META_RUNNING_BIT) != 0
+    }
+
+    pub fn is_pending_wake(self) Bool {
+        (self.read_i64(coro_abi.CF_OFF_META) & CORO_META_PENDING_WAKE_BIT) != 0
+    }
+
+    pub fn set_running_fresh(self) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        self.write_i64(coro_abi.CF_OFF_META, (m & CORO_META_CLEAR_RUN_FLAGS) | CORO_META_RUNNING_BIT)
+    }
+
+    pub fn set_pending_wake(self) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        self.write_i64(coro_abi.CF_OFF_META, m | CORO_META_PENDING_WAKE_BIT)
+    }
+
+    pub fn clear_run_flags(self) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        self.write_i64(coro_abi.CF_OFF_META, m & CORO_META_CLEAR_RUN_FLAGS)
+    }
 }
 
 // `WaitNode` offsets (56 bytes, recycled via intrusive freelist `CS_OFF_WN_FREE`)
@@ -89,26 +123,29 @@ const WN_OFF_SIB     Int = WaitNodeLayout.type.offset_of(sib)
 const WN_OFF_OUT_PTR Int = WaitNodeLayout.type.offset_of(out_ptr)
 pub const WN_BYTES   Int = WaitNodeLayout.type.size
 
-// `CoroSched` header offsets (160 bytes)
-const CS_OFF_RING_PTR Int = CoroSchedLayout.type.offset_of(ring_ptr)
-const CS_OFF_RING_CAP Int = CoroSchedLayout.type.offset_of(ring_cap)
-const CS_OFF_HEAD     Int = CoroSchedLayout.type.offset_of(head)
-const CS_OFF_TAIL     Int = CoroSchedLayout.type.offset_of(tail)
-const CS_OFF_WN_FREE  Int = CoroSchedLayout.type.offset_of(wn_free)
-const CS_OFF_DRIVING  Int = CoroSchedLayout.type.offset_of(driving)
-const CS_OFF_SEL_SEED Int = CoroSchedLayout.type.offset_of(sel_seed)
-const CS_OFF_STATE    Int = CoroSchedLayout.type.offset_of(state)
-const CS_OFF_MTX      Int = CoroSchedLayout.type.offset_of(mtx)
+// `CoroSched` header offsets (264 bytes)
+const CS_OFF_RING_PTR  Int = CoroSchedLayout.type.offset_of(ring_ptr)
+const CS_OFF_RING_CAP  Int = CoroSchedLayout.type.offset_of(ring_cap)
+const CS_OFF_HEAD      Int = CoroSchedLayout.type.offset_of(head)
+const CS_OFF_TAIL      Int = CoroSchedLayout.type.offset_of(tail)
+const CS_OFF_WN_FREE   Int = CoroSchedLayout.type.offset_of(wn_free)
+const CS_OFF_DRIVING   Int = CoroSchedLayout.type.offset_of(driving)
+const CS_OFF_SEL_SEED  Int = CoroSchedLayout.type.offset_of(sel_seed)
+const CS_OFF_STATE     Int = CoroSchedLayout.type.offset_of(state)
+const CS_OFF_MT_WORKER Int = CoroSchedLayout.type.offset_of(mt_worker)
+const CS_OFF_MTX       Int = CoroSchedLayout.type.offset_of(mtx)
+const CS_OFF_COND      Int = CoroSchedLayout.type.offset_of(cond)
 pub const CS_HDR_BYTES Int = CoroSchedLayout.type.size
 
 impl RtStateHandle {
     pub fn coro_ensure_sched(self) CoroSchedHandle {
         if self.is_null() { return CoroSchedHandle.null() }
-        let existing = CoroSchedHandle.from(self.read_i64(RT_OFF_CORO_SCHED_PTR))
+        let slot_addr = self.field_addr(RT_OFF_CORO_SCHED_PTR).raw()
+        let existing = CoroSchedHandle.from(unsafe { gantry_hw_atomic_load_i64(slot_addr) })
         if !existing.is_null() { return existing }
         let has_sel_mtx = self.read_i64(RT_OFF_CONC_INIT) != 0
         if has_sel_mtx { self.mutex_at(RT_OFF_SEL_MTX).lock() }
-        let existing2 = CoroSchedHandle.from(self.read_i64(RT_OFF_CORO_SCHED_PTR))
+        let existing2 = CoroSchedHandle.from(unsafe { gantry_hw_atomic_load_i64(slot_addr) })
         if !existing2.is_null() {
             if has_sel_mtx { self.mutex_at(RT_OFF_SEL_MTX).unlock() }
             return existing2
@@ -124,8 +161,10 @@ impl RtStateHandle {
         cs.write_i64(CS_OFF_DRIVING, 0)
         cs.write_i64(CS_OFF_SEL_SEED, 0x9e3779b97f4a7c15)
         cs.write_i64(CS_OFF_STATE, self.raw())
+        cs.write_i64(CS_OFF_MT_WORKER, 0)
         cs.mutex_at(CS_OFF_MTX).init()
-        self.write_i64(RT_OFF_CORO_SCHED_PTR, cs.raw())
+        cs.cond_at(CS_OFF_COND).init()
+        unsafe { gantry_hw_atomic_store_i64(slot_addr, cs.raw()) }
         if has_sel_mtx { self.mutex_at(RT_OFF_SEL_MTX).unlock() }
         cs
     }
@@ -147,6 +186,26 @@ fn coro_wn_free(cs CoroSchedHandle, wn WaitNodePtr) {
     if cs.is_null() || wn.is_null() { return }
     wn.write_i64(WN_OFF_NEXT, cs.read_i64(CS_OFF_WN_FREE))
     cs.write_i64(CS_OFF_WN_FREE, wn.raw())
+}
+
+/// Ensures the dedicated MT coroutine driver is started/awake whenever `RT_OFF_MT_EVER != 0`
+/// and runnable coroutines are pushed onto `coro_ring` (`coro_lost_driver_safe`).
+/// Caller MUST hold `CS_OFF_MTX`.
+fn coro_mt_driver_notify_locked(cs CoroSchedHandle, st RtStateHandle) {
+    let wst = cs.read_i64(CS_OFF_MT_WORKER)
+    if wst == 2 {
+        cs.write_i64(CS_OFF_MT_WORKER, 1)
+        cs.cond_at(CS_OFF_COND).signal()
+    } else if wst == 0 {
+        let wfn = st.read_i64(RT_OFF_CORO_MT_WORKERFN)
+        if wfn != 0 {
+            cs.write_i64(CS_OFF_MT_WORKER, 1)
+            let rc = rt_os_spawn_detached(wfn, st.raw())
+            if rc != 0 {
+                cs.write_i64(CS_OFF_MT_WORKER, 0)
+            }
+        }
+    }
 }
 
 fn coro_ring_push(cs CoroSchedHandle, frame CoroFramePtr) {
@@ -180,12 +239,16 @@ fn coro_ring_push(cs CoroSchedHandle, frame CoroFramePtr) {
         rt_write_i64(ring, idx0.wrapping_mul(8), frame.raw())
         cs.write_i64(CS_OFF_TAIL, count.wrapping_add(1))
         frame.set_queued(true)
-        return
+    } else {
+        let idx = tail & cap.wrapping_sub(1)
+        rt_write_i64(ring, idx.wrapping_mul(8), frame.raw())
+        cs.write_i64(CS_OFF_TAIL, tail.wrapping_add(1))
+        frame.set_queued(true)
     }
-    let idx = tail & cap.wrapping_sub(1)
-    rt_write_i64(ring, idx.wrapping_mul(8), frame.raw())
-    cs.write_i64(CS_OFF_TAIL, tail.wrapping_add(1))
-    frame.set_queued(true)
+    let st = RtStateHandle.from(cs.read_i64(CS_OFF_STATE))
+    if !st.is_null() && st.read_i64(RT_OFF_MT_EVER) != 0 {
+        coro_mt_driver_notify_locked(cs, st)
+    }
 }
 
 fn coro_ring_pop(cs CoroSchedHandle) CoroFramePtr {
@@ -308,6 +371,8 @@ fn coro_chan_has_waiter(state RtStateHandle, ch ChanPtr, is_snd Int, use_lock Bo
 }
 
 /// Wakes ONE parked stackless coroutine with `cs.CS_OFF_MTX` ALREADY HELD (or single-threaded).
+/// Enforces `coro_park_handoff_safe`: if `frame` is still returning out of `rfn(frame)` on another
+/// thread (`is_running() == true`), records `pending_wake` instead of pushing prematurely.
 fn coro_wake_one_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int) Int {
     if cs.is_null() || ch.is_null() { return 0 }
     let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
@@ -315,7 +380,11 @@ fn coro_wake_one_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int) Int {
     if head_wn.is_null() { return 0 }
     let frame = CoroFramePtr.from(head_wn.read_i64(WN_OFF_FRAME))
     coro_unlink_all_waiters(cs, frame)
-    coro_ring_push(cs, frame)
+    if frame.is_running() {
+        frame.set_pending_wake()
+    } else {
+        coro_ring_push(cs, frame)
+    }
     1
 }
 
@@ -378,6 +447,7 @@ impl RtStateHandle {
 }
 
 /// Executes ONE ready stackless coroutine step directly on the current OS thread (zero context switch!).
+/// Enforces `coro_park_handoff_safe` via `running` / `pending_wake` bits under `CS_OFF_MTX`.
 impl RtStateHandle {
     pub fn coro_drive_one(self) Int {
         if self.is_null() { return 0 }
@@ -386,6 +456,9 @@ impl RtStateHandle {
         let use_lock = self.read_i64(RT_OFF_MT_EVER) != 0
         if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
         let frame = coro_ring_pop(cs)
+        if !frame.is_null() {
+            frame.set_running_fresh()
+        }
         if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
         if frame.is_null() { return 0 }
         let rfn = frame.read_i64(coro_abi.CF_OFF_RESUME_FN)
@@ -399,6 +472,7 @@ impl RtStateHandle {
                 // CORO_DONE: unlink any leftover waiters, free frame, decrement active count
                 let ul2 = self.read_i64(RT_OFF_MT_EVER) != 0
                 if ul2 { cs.mutex_at(CS_OFF_MTX).lock() }
+                frame.clear_run_flags()
                 coro_unlink_all_waiters(cs, frame)
                 let act = self.read_i64(RT_OFF_CORO_ACTIVE)
                 if act > 0 { self.write_i64(RT_OFF_CORO_ACTIVE, act.wrapping_sub(1)) }
@@ -409,12 +483,65 @@ impl RtStateHandle {
                 // CORO_YIELD: reschedule at back of ring deque
                 let ul2 = self.read_i64(RT_OFF_MT_EVER) != 0
                 if ul2 { cs.mutex_at(CS_OFF_MTX).lock() }
+                frame.clear_run_flags()
                 coro_ring_push(cs, frame)
                 if ul2 { cs.mutex_at(CS_OFF_MTX).unlock() }
             }
-            CoroPollStatus.Parked => {}
+            CoroPollStatus.Parked => {
+                let ul2 = self.read_i64(RT_OFF_MT_EVER) != 0
+                if ul2 {
+                    cs.mutex_at(CS_OFF_MTX).lock()
+                    let pw = frame.is_pending_wake()
+                    frame.clear_run_flags()
+                    if pw {
+                        coro_ring_push(cs, frame)
+                    }
+                    cs.mutex_at(CS_OFF_MTX).unlock()
+                } else {
+                    let pw = frame.is_pending_wake()
+                    frame.clear_run_flags()
+                    if pw {
+                        coro_ring_push(cs, frame)
+                    }
+                }
+            }
         }
         1
+    }
+
+    /// Starts or wakes the dedicated MT coroutine driver if any runnable coroutines exist.
+    pub fn coro_ensure_mt_driver(self) {
+        if self.is_null() { return }
+        let cs = CoroSchedHandle.from(self.read_i64(RT_OFF_CORO_SCHED_PTR))
+        if cs.is_null() { return }
+        cs.mutex_at(CS_OFF_MTX).lock()
+        if cs.read_i64(CS_OFF_TAIL) > cs.read_i64(CS_OFF_HEAD) {
+            coro_mt_driver_notify_locked(cs, self)
+        }
+        cs.mutex_at(CS_OFF_MTX).unlock()
+    }
+
+    /// Persistent detached MT coroutine driver (`coro_lost_driver_safe`): drains `coro_ring`
+    /// whenever `RT_OFF_MT_EVER != 0` and sleeps with 0% CPU on `CS_OFF_COND` when empty.
+    pub fn coro_mt_worker(self) Int {
+        if self.is_null() { return 0 }
+        let cs = self.coro_ensure_sched()
+        if cs.is_null() { return 0 }
+        let mtx = cs.mutex_at(CS_OFF_MTX)
+        let cnd = cs.cond_at(CS_OFF_COND)
+        while true {
+            if self.coro_drive_one() != 0 {
+                continue
+            }
+            mtx.lock()
+            while cs.read_i64(CS_OFF_TAIL) <= cs.read_i64(CS_OFF_HEAD) {
+                cs.write_i64(CS_OFF_MT_WORKER, 2)
+                cnd.wait(mtx)
+            }
+            cs.write_i64(CS_OFF_MT_WORKER, 1)
+            mtx.unlock()
+        }
+        0
     }
 }
 

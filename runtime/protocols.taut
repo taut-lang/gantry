@@ -1373,3 +1373,333 @@ impl StateMachine for Mutex3State {
         }
     }
 }
+
+// =========================================================================
+// 12. MT Stackless-Coro Park/Resume Ownership Handoff (`coro_drive_one` / `coro_wake_one`)
+//     Models the exact race where T0 links `frame` onto `ch.CORO_SND_HEAD` inside
+//     `rfn(frame)` before returning `Parked`. With `running` + `pending_wake` bits under
+//     `CS_OFF_MTX`, T1 defers re-enqueue until T0 exits `rfn`, proving zero UAF/double-exec.
+// =========================================================================
+
+pub enum CoroParkHandoffEvent {
+    T0PopRun
+    T0LinkWaiter
+    T1WakeSafe
+    T0FinishParked
+    T1PopRun
+    T1FinishDone
+    ResetCycle
+    FaultWakePushWhileRunning
+}
+
+pub record CoroParkHandoffState {
+    frame_state      Int // 0 = queued, 1 = running_on_t0, 2 = parked_clean, 3 = freed
+    linked_on_chan   Bool
+    pending_wake     Bool
+    t0_in_rfn        Bool
+    t1_running_frame Bool
+    uaf_or_race      Bool
+    where 0 <= self.frame_state && self.frame_state <= 3
+}
+
+pub pure fn init_coro_park_handoff() CoroParkHandoffState {
+    CoroParkHandoffState {
+        frame_state = 0,
+        linked_on_chan = false,
+        pending_wake = false,
+        t0_in_rfn = false,
+        t1_running_frame = false,
+        uaf_or_race = false,
+    }
+}
+
+pure fn coro_park_handoff_safe_events(s CoroParkHandoffState) List[CoroParkHandoffEvent] {
+    [T0PopRun, T0LinkWaiter, T1WakeSafe, T0FinishParked, T1PopRun, T1FinishDone, ResetCycle]
+}
+
+pure fn coro_park_handoff_fault_events(s CoroParkHandoffState) List[CoroParkHandoffEvent] {
+    [
+        T0PopRun,
+        T0LinkWaiter,
+        T1WakeSafe,
+        T0FinishParked,
+        T1PopRun,
+        T1FinishDone,
+        ResetCycle,
+        FaultWakePushWhileRunning,
+    ]
+}
+
+pure fn inv_coro_park_handoff_no_uaf(s CoroParkHandoffState) Bool {
+    !s.uaf_or_race && !(s.t0_in_rfn && s.t1_running_frame) && !(s.t0_in_rfn && s.frame_state == 3)
+        && !(s.t0_in_rfn && s.frame_state == 0)
+}
+
+@verify.model_check(
+    name = "coro_park_handoff_safe",
+    init = init_coro_park_handoff,
+    events = coro_park_handoff_safe_events,
+    invariants = [inv_coro_park_handoff_no_uaf],
+    deadlock_free = true,
+    max_states = 512
+)
+@verify.model_check(
+    name = "coro_park_handoff_fault",
+    baseline = coro_park_handoff_safe,
+    fault_action = FaultWakePushWhileRunning,
+    init = init_coro_park_handoff,
+    events = coro_park_handoff_fault_events,
+    invariants = [inv_coro_park_handoff_no_uaf],
+    expect_violation = "inv_coro_park_handoff_no_uaf",
+    max_states = 512
+)
+impl StateMachine for CoroParkHandoffState {
+    type Event = CoroParkHandoffEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev CoroParkHandoffEvent) Result[CoroParkHandoffState, ProtoReject] {
+        match ev {
+            T0PopRun => {
+                if self.frame_state == 0 && !self.t0_in_rfn && !self.t1_running_frame {
+                    Ok(CoroParkHandoffState {
+                            ..self,
+                            frame_state = 1,
+                            pending_wake = false,
+                            t0_in_rfn = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            T0LinkWaiter => {
+                if self.t0_in_rfn && self.frame_state == 1 && !self.linked_on_chan {
+                    Ok(CoroParkHandoffState { ..self, linked_on_chan = true })
+                } else { Err(Disabled) }
+            }
+            T1WakeSafe => {
+                if self.linked_on_chan {
+                    if self.frame_state == 1 {
+                        // T0 is still inside `rfn(frame)`: record `pending_wake` instead of pushing!
+                        Ok(CoroParkHandoffState {
+                                ..self,
+                                linked_on_chan = false,
+                                pending_wake = true,
+                        })
+                    } else if self.frame_state == 2 {
+                        // T0 already exited `rfn(frame)` cleanly: safe to re-enqueue onto `coro_ring`.
+                        Ok(CoroParkHandoffState {
+                                ..self,
+                                linked_on_chan = false,
+                                frame_state = 0,
+                        })
+                    } else { Err(Disabled) }
+                } else { Err(Disabled) }
+            }
+            T0FinishParked => {
+                if self.t0_in_rfn && self.frame_state == 1 && (self.linked_on_chan || self.pending_wake) {
+                    if self.pending_wake {
+                        // Transfer ownership cleanly by re-enqueueing AFTER `rfn(frame)` exited.
+                        Ok(CoroParkHandoffState {
+                                ..self,
+                                frame_state = 0,
+                                pending_wake = false,
+                                t0_in_rfn = false,
+                        })
+                    } else {
+                        Ok(CoroParkHandoffState {
+                                ..self,
+                                frame_state = 2,
+                                t0_in_rfn = false,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            T1PopRun => {
+                if self.frame_state == 0 && !self.t1_running_frame {
+                    let bad = self.t0_in_rfn
+                    Ok(CoroParkHandoffState {
+                            ..self,
+                            frame_state = 2,
+                            t1_running_frame = true,
+                            uaf_or_race = self.uaf_or_race || bad,
+                    })
+                } else { Err(Disabled) }
+            }
+            T1FinishDone => {
+                if self.t1_running_frame {
+                    let bad = self.t0_in_rfn
+                    Ok(CoroParkHandoffState {
+                            ..self,
+                            frame_state = 3,
+                            t1_running_frame = false,
+                            uaf_or_race = self.uaf_or_race || bad,
+                    })
+                } else { Err(Disabled) }
+            }
+            ResetCycle => {
+                if self.frame_state == 3 && !self.t0_in_rfn && !self.t1_running_frame {
+                    Ok(init_coro_park_handoff())
+                } else { Err(Disabled) }
+            }
+            FaultWakePushWhileRunning => {
+                // Negative control: pushing `frame` onto `coro_ring` immediately while T0 is still
+                // inside `rfn(frame)` allows T1 to pop, resume, and free `frame` concurrently (UAF!).
+                if self.linked_on_chan && self.frame_state == 1 {
+                    Ok(CoroParkHandoffState {
+                            ..self,
+                            linked_on_chan = false,
+                            frame_state = 0,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 13. Mixed MT+Coro Lost-Driver Wakeup Protocol (`coro_mt_worker` + `CS_OFF_COND`)
+//     Models OS threads sleeping on channel/WaitGroup condvars while a producer pushes a
+//     stackless coroutine onto `coro_ring` and exits. Under `CS_OFF_MTX`, every push ensures
+//     the dedicated MT driver is started/signaled, proving deadlock-freedom and zero stranded work.
+// =========================================================================
+
+pub enum CoroLostDriverEvent {
+    WaiterSleep
+    WaiterComplete
+    SpawnerPushSafe
+    DriverCheckEmptySleep
+    DriverPopAndComplete
+    ResetDriverCycle
+    FaultPushNoDriverSignal
+}
+
+pub record CoroLostDriverState {
+    ring_count     Int  // 0..=2 runnable coroutines in `coro_ring`
+    waiter_state   Int  // 0 = active, 1 = sleeping_on_chan_or_wg, 2 = completed
+    coro_completed Bool
+    driver_state   Int  // 0 = unstarted, 1 = running_or_woken, 2 = sleeping_on_cs_cond
+    spawner_done   Bool
+    where 0 <= self.ring_count && self.ring_count <= 2
+    where 0 <= self.waiter_state && self.waiter_state <= 2
+    where 0 <= self.driver_state && self.driver_state <= 2
+}
+
+pub pure fn init_coro_lost_driver() CoroLostDriverState {
+    CoroLostDriverState {
+        ring_count = 0,
+        waiter_state = 0,
+        coro_completed = false,
+        driver_state = 0,
+        spawner_done = false,
+    }
+}
+
+pure fn coro_lost_driver_safe_events(s CoroLostDriverState) List[CoroLostDriverEvent] {
+    [
+        WaiterSleep,
+        WaiterComplete,
+        SpawnerPushSafe,
+        DriverCheckEmptySleep,
+        DriverPopAndComplete,
+        ResetDriverCycle,
+    ]
+}
+
+pure fn coro_lost_driver_fault_events(s CoroLostDriverState) List[CoroLostDriverEvent] {
+    [
+        WaiterSleep,
+        WaiterComplete,
+        SpawnerPushSafe,
+        DriverCheckEmptySleep,
+        DriverPopAndComplete,
+        ResetDriverCycle,
+        FaultPushNoDriverSignal,
+    ]
+}
+
+pure fn inv_coro_no_lost_driver(s CoroLostDriverState) Bool {
+    !(s.ring_count > 0 && s.driver_state != 1)
+}
+
+@verify.model_check(
+    name = "coro_lost_driver_safe",
+    init = init_coro_lost_driver,
+    events = coro_lost_driver_safe_events,
+    invariants = [inv_coro_no_lost_driver],
+    deadlock_free = true,
+    max_states = 512
+)
+@verify.model_check(
+    name = "coro_lost_driver_fault",
+    baseline = coro_lost_driver_safe,
+    fault_action = FaultPushNoDriverSignal,
+    init = init_coro_lost_driver,
+    events = coro_lost_driver_fault_events,
+    invariants = [inv_coro_no_lost_driver],
+    expect_violation = "inv_coro_no_lost_driver",
+    max_states = 512
+)
+impl StateMachine for CoroLostDriverState {
+    type Event = CoroLostDriverEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev CoroLostDriverEvent) Result[CoroLostDriverState, ProtoReject] {
+        match ev {
+            WaiterSleep => {
+                if self.waiter_state == 0 && !self.coro_completed {
+                    Ok(CoroLostDriverState { ..self, waiter_state = 1 })
+                } else { Err(Disabled) }
+            }
+            WaiterComplete => {
+                if (self.waiter_state == 0 || self.waiter_state == 1) && self.coro_completed {
+                    Ok(CoroLostDriverState { ..self, waiter_state = 2 })
+                } else { Err(Disabled) }
+            }
+            SpawnerPushSafe => {
+                if !self.spawner_done && self.ring_count < 2 {
+                    // Under `CS_OFF_MTX`: push to `coro_ring` AND ensure driver is started/signaled!
+                    Ok(CoroLostDriverState {
+                            ..self,
+                            ring_count = self.ring_count + 1,
+                            driver_state = 1,
+                            spawner_done = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            DriverCheckEmptySleep => {
+                if self.driver_state == 1 && self.ring_count == 0 {
+                    Ok(CoroLostDriverState { ..self, driver_state = 2 })
+                } else { Err(Disabled) }
+            }
+            DriverPopAndComplete => {
+                if self.driver_state == 1 && self.ring_count > 0 {
+                    Ok(CoroLostDriverState {
+                            ..self,
+                            ring_count = self.ring_count - 1,
+                            coro_completed = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            ResetDriverCycle => {
+                if self.waiter_state == 2 && self.spawner_done && self.ring_count == 0 {
+                    Ok(CoroLostDriverState {
+                            ring_count = 0,
+                            waiter_state = 0,
+                            coro_completed = false,
+                            driver_state = self.driver_state,
+                            spawner_done = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultPushNoDriverSignal => {
+                // Negative control: pushing a coroutine onto `coro_ring` while all OS waiters
+                // are asleep on channel/WaitGroup condvars WITHOUT waking a coroutine driver!
+                if !self.spawner_done && self.ring_count < 2 && self.waiter_state == 1 && self.driver_state != 1 {
+                    Ok(CoroLostDriverState {
+                            ..self,
+                            ring_count = self.ring_count + 1,
+                            spawner_done = true,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
