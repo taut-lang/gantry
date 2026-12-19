@@ -559,6 +559,19 @@ theorem taut_obl_tlab_next_cursor_ensures_0 (cur : Int) (stride : Int) (limit : 
   dsimp only [tlab_next_cursor] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
+def tlab_slab_slot_off (rel : Int) (stride : Int) : Int :=
+  (if (stride = 48) then ((rel / 48) * 48) else (if (stride = 64) then ((rel / 64) * 64) else (if (stride = 96) then ((rel / 96) * 96) else (if (stride = 160) then ((rel / 160) * 160) else ((rel / 288) * 288)))))
+
+-- Taut Obligation: tlab_slab_slot_off::ensures_0 [ensures] sha256=6591d4f90be8b3a4
+theorem taut_obl_tlab_slab_slot_off_ensures_0 (rel : Int) (stride : Int) (h_ref_rel : ((0 ≤ rel) ∧ (rel < TLAB_SLAB_BYTES))) (h_ref_stride : ((48 ≤ stride) ∧ (stride ≤ 288))) (h_req_0 : (((((stride = 48) ∨ (stride = 64)) ∨ (stride = 96)) ∨ (stride = 160)) ∨ (stride = 288))) : (let result := (tlab_slab_slot_off rel stride); ((((0 ≤ result) ∧ (result ≤ rel)) ∧ (rel < (result + stride))) ∧ (result < TLAB_SLAB_BYTES))) := by
+  dsimp only [tlab_slab_slot_off] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [TLAB_SLAB_BYTES] at * | intro _h | trivial)
+
+-- Taut Obligation: tlab_slab_slot_off::ensures_1 [ensures] sha256=c929c6474ece52d8
+theorem taut_obl_tlab_slab_slot_off_ensures_1 (rel : Int) (stride : Int) (h_ref_rel : ((0 ≤ rel) ∧ (rel < TLAB_SLAB_BYTES))) (h_ref_stride : ((48 ≤ stride) ∧ (stride ≤ 288))) (h_req_0 : (((((stride = 48) ∨ (stride = 64)) ∨ (stride = 96)) ∨ (stride = 160)) ∨ (stride = 288))) : (let result := (tlab_slab_slot_off rel stride); ((result % stride) = 0)) := by
+  dsimp only [tlab_slab_slot_off]
+  rcases h_req_0 with ((((_heq | _heq) | _heq) | _heq) | _heq) <;> subst _heq <;> repeat (first | omega | split | decide)
+
 def chan_needs_wake (waiters : Int) : Bool :=
   (decide (waiters > 0))
 
