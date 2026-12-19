@@ -594,4 +594,11 @@ theorem taut_obl_chan_waitq_count_after_ensures_0 (cur : Int) (delta : Int) (h_r
   dsimp only [chan_waitq_count_after] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
+def atomic_effective_addr_aligned (base : Int) (field_off : Int) (width : Int) : Bool :=
+  (((base + field_off) % width) == 0)
+
+-- Taut Obligation: atomic_effective_addr_aligned::ensures_0 [ensures] sha256=64548d55952dd6be
+theorem taut_obl_atomic_effective_addr_aligned_ensures_0 (base : Int) (field_off : Int) (width : Int) (h_ref_base : ((0 ≤ base) ∧ (base ≤ 4611686018427387903))) (h_ref_field_off : ((0 ≤ field_off) ∧ (field_off ≤ 1073741824))) (h_req_0 : ((width = 4) ∨ (width = 8))) : (let result := (atomic_effective_addr_aligned base field_off width); (result = (((base + field_off) % width) == 0))) := by
+  first | rfl | (dsimp only [atomic_effective_addr_aligned]; rfl)
+
 end rt_kernels
