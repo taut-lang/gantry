@@ -59,7 +59,153 @@ pub const RT_OFF_RTERR_TAG     Int = 202384 // registered `runtime.errorString` 
 pub const RT_OFF_NAN_NONCE     Int = 202392 // monotonic nonce for distinct `NaN` map keys
 pub const RT_OFF_JMP_GC_HEADS  Int = 203376 // 64 * 8B = 512B saved `GcShadowFrame` head per jmp_buf
 pub const RT_OFF_JMP_CS_LENS   Int = 220504 // 64 * 8B = 512B saved `RT_OFF_CALL_STACK_LEN` per jmp_buf
+pub const RT_OFF_MAIN_TID      Int = 221016 // 8B main OS thread ID (owns inline panic/jmp/defer slots)
+pub const RT_OFF_PTHREAD_TBL   Int = 221024 // 8B lock-free 256-slot per-thread panic/jmp/defer table
 pub const RT_PSTACK_MAX        Int = 32
+
+// Per-thread panic / recover / jmp_buf / defer context layout (4672B, 8-byte aligned).
+// Offsets `0..2599` reuse `RT_OFF_PANIC_*`, `RT_OFF_JMP_DEPTH`, `RT_OFF_JMP_PTRS`, and `RT_OFF_DEFER_*`
+// identically; only the tail fields below differ from `@gantry_rt_state`.
+pub const PTX_OFF_PSTACK_DEPTH Int = 2600 // 8B
+pub const PTX_OFF_PSTACK_DATA  Int = 2616 // 32 * 32B = 1024B
+pub const PTX_OFF_JMP_GC_HEADS Int = 3640 // 64 * 8B = 512B
+pub const PTX_OFF_JMP_CS_LENS  Int = 4152 // 64 * 8B = 512B
+
+pub const PANIC_CTX_BYTES Int = 4672 // >= 4664, 8-byte aligned
+pub const PANIC_TBL_SLOTS Int = 256
+
+impl RtStateHandle {
+    /// Records the main thread ID once before `RT_OFF_MT_EVER` transitions `0 -> 1` so
+    /// the main thread retains its pre-existing inline `jmp_buf`/defer/panic stack cleanly.
+    pub fn record_main_tid_before_mt(self) {
+        if self.is_null() { return }
+        let addr = self.raw().wrapping_add(RT_OFF_MAIN_TID)
+        if unsafe { gantry_hw_atomic_load_i64(addr) } == 0 {
+            discard unsafe { gantry_hw_atomic_cas_i64(addr, 0, rt_cur_thread_id()) }
+        }
+    }
+}
+
+/// Returns `0` for the single-threaded fast path or the main OS thread (meaning: use
+/// inline `RtStateHandle` slots directly), or a thread-private `PTX_SIZE`-byte context
+/// pointer for every spawned worker goroutine OS thread.
+fn rt_panic_ctx_for_cur_thread(state RtStateHandle, create Bool) Int {
+    if state.is_null() || state.read_i64(RT_OFF_MT_EVER) == 0 {
+        return 0
+    }
+    let tid = rt_cur_thread_id()
+    let main_tid_addr = state.raw().wrapping_add(RT_OFF_MAIN_TID)
+    var main_tid = unsafe { gantry_hw_atomic_load_i64(main_tid_addr) }
+    if main_tid == 0 {
+        let prev = unsafe { gantry_hw_atomic_cas_i64(main_tid_addr, 0, tid) }
+        main_tid = if prev == 0 { tid } else { prev }
+    }
+    if tid == main_tid {
+        return 0
+    }
+    let tbl_addr = state.raw().wrapping_add(RT_OFF_PTHREAD_TBL)
+    var tbl = unsafe { gantry_hw_atomic_load_i64(tbl_addr) }
+    if tbl == 0 {
+        if !create { return 0 }
+        let fresh = rt_alloc_zero(PANIC_TBL_SLOTS.wrapping_mul(16))
+        if fresh == 0 { return 0 }
+        let prev_tbl = unsafe { gantry_hw_atomic_cas_i64(tbl_addr, 0, fresh) }
+        if prev_tbl != 0 {
+            rt_free_raw(fresh)
+            tbl = prev_tbl
+        } else {
+            tbl = fresh
+        }
+    }
+    let start = ((tid >> 4) ^ (tid >> 12)) & 255
+    var first_empty = -1
+    var step = 0
+    while step < PANIC_TBL_SLOTS {
+        let idx = start.wrapping_add(step) & 255
+        let slot_tid_addr = tbl.wrapping_add(idx.wrapping_mul(16))
+        let stid = unsafe { gantry_hw_atomic_load_i64(slot_tid_addr) }
+        if stid == tid {
+            let ctx_addr = slot_tid_addr.wrapping_add(8)
+            var ctx = unsafe { gantry_hw_atomic_load_i64(ctx_addr) }
+            if ctx == 0 && create {
+                ctx = rt_alloc_zero(PANIC_CTX_BYTES)
+                if ctx != 0 {
+                    unsafe { gantry_hw_atomic_store_i64(ctx_addr, ctx) }
+                }
+            }
+            return ctx
+        }
+        if stid == 0 && first_empty < 0 {
+            first_empty = idx
+        }
+        step = step.wrapping_add(1)
+    }
+    if !create {
+        return 0
+    }
+    let claim_start = if first_empty >= 0 { first_empty } else { start }
+    var cstep = 0
+    while cstep < PANIC_TBL_SLOTS {
+        let idx = claim_start.wrapping_add(cstep) & 255
+        let slot_tid_addr = tbl.wrapping_add(idx.wrapping_mul(16))
+        let stid = unsafe { gantry_hw_atomic_load_i64(slot_tid_addr) }
+        if stid == 0 {
+            if unsafe { gantry_hw_atomic_cas_i64(slot_tid_addr, 0, tid) } == 0 {
+                let ctx_addr = slot_tid_addr.wrapping_add(8)
+                var ctx = unsafe { gantry_hw_atomic_load_i64(ctx_addr) }
+                if ctx == 0 {
+                    ctx = rt_alloc_zero(PANIC_CTX_BYTES)
+                    if ctx != 0 {
+                        unsafe { gantry_hw_atomic_store_i64(ctx_addr, ctx) }
+                    }
+                }
+                return ctx
+            }
+        }
+        cstep = cstep.wrapping_add(1)
+    }
+    0
+}
+
+fn ptx_read_i64(state RtStateHandle, ctx Int, rt_off Int, ptx_off Int) Int {
+    if ctx != 0 { rt_read_i64(ctx, ptx_off) } else { state.read_i64(rt_off) }
+}
+
+fn ptx_write_i64(state RtStateHandle, ctx Int, rt_off Int, ptx_off Int, val Int) {
+    if ctx != 0 {
+        rt_write_i64(ctx, ptx_off, val)
+    } else {
+        state.write_i64(rt_off, val)
+    }
+}
+
+impl RtStateHandle {
+    /// Releases the current worker thread's panic/jmp/defer slot on goroutine exit,
+    /// zeroing its context buffer first so future goroutines reuse it with zero leaks.
+    pub fn panic_thread_release(self) {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return }
+        let tid = rt_cur_thread_id()
+        let main_tid = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_MAIN_TID)) }
+        if tid == main_tid { return }
+        let tbl = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_PTHREAD_TBL)) }
+        if tbl == 0 { return }
+        let start = ((tid >> 4) ^ (tid >> 12)) & 255
+        var step = 0
+        while step < PANIC_TBL_SLOTS {
+            let idx = start.wrapping_add(step) & 255
+            let slot_tid_addr = tbl.wrapping_add(idx.wrapping_mul(16))
+            if unsafe { gantry_hw_atomic_load_i64(slot_tid_addr) } == tid {
+                let ctx = unsafe { gantry_hw_atomic_load_i64(slot_tid_addr.wrapping_add(8)) }
+                if ctx != 0 {
+                    rt_zero_bytes(ctx, PANIC_CTX_BYTES)
+                }
+                unsafe { gantry_hw_atomic_store_i64(slot_tid_addr, 0) }
+                return
+            }
+            step = step.wrapping_add(1)
+        }
+    }
+}
 
 // =========================================================================
 // 4. Lightweight Foreign-Call & C-Callback Boundary Guards (Zero-Alloc)
@@ -106,15 +252,23 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_push_jmp(self, jmp_buf Int) Int {
         if self.is_null() { return 0 }
-        let d = self.read_i64(RT_OFF_JMP_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, true)
+        let d = ptx_read_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH)
         if d >= 0 && d < 64 {
             let slot = JmpSlotIdx.from(d)
             let slot_off = slot.word_off()
-            self.write_i64(RT_OFF_JMP_PTRS + slot_off, jmp_buf)
-            self.write_i64(RT_OFF_JMP_GC_HEADS + slot_off, self.gc_peek_frame_head().raw())
-            self.write_i64(RT_OFF_JMP_CS_LENS + slot_off, self.read_i64(RT_OFF_CALL_STACK_LEN))
+            ptx_write_i64(self, ctx, RT_OFF_JMP_PTRS + slot_off, RT_OFF_JMP_PTRS + slot_off, jmp_buf)
+            ptx_write_i64(
+                self,
+                ctx,
+                RT_OFF_JMP_GC_HEADS + slot_off,
+                PTX_OFF_JMP_GC_HEADS + slot_off,
+                self.gc_peek_frame_head().raw()
+            )
+            let cs_len = if ctx == 0 { self.read_i64(RT_OFF_CALL_STACK_LEN) } else { 0 }
+            ptx_write_i64(self, ctx, RT_OFF_JMP_CS_LENS + slot_off, PTX_OFF_JMP_CS_LENS + slot_off, cs_len)
             let nd = slot.raw() + 1
-            self.write_i64(RT_OFF_JMP_DEPTH, nd)
+            ptx_write_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH, nd)
             return nd
         }
         d
@@ -124,9 +278,10 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_pop_jmp(self) {
         if self.is_null() { return }
-        let d = self.read_i64(RT_OFF_JMP_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        let d = ptx_read_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH)
         if d > 0 {
-            self.write_i64(RT_OFF_JMP_DEPTH, d - 1)
+            ptx_write_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH, d - 1)
         }
     }
 }
@@ -157,34 +312,37 @@ impl RtStateHandle {
     }
 }
 
-fn rt_panic_sync_legacy_top(state RtStateHandle) {
-    let pd = state.read_i64(RT_OFF_PSTACK_DEPTH)
+fn rt_panic_sync_legacy_top(state RtStateHandle, ctx Int) {
+    let pd = ptx_read_i64(state, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
     if pd > 0 && pd <= RT_PSTACK_MAX {
         let slot = PanicSlotIdx.from(pd - 1)
         let eoff = slot.entry_off()
-        let off = RT_OFF_PSTACK_DATA + eoff
-        state.write_i64(RT_OFF_PANIC_ACTIVE, 1)
-        state.write_i64(RT_OFF_PANIC_TYPE, state.read_i64(off))
-        state.write_i64(RT_OFF_PANIC_DATA, state.read_i64(off + 8))
+        let r_off = RT_OFF_PSTACK_DATA + eoff
+        let p_off = PTX_OFF_PSTACK_DATA + eoff
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_ACTIVE, RT_OFF_PANIC_ACTIVE, 1)
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_TYPE, RT_OFF_PANIC_TYPE, ptx_read_i64(state, ctx, r_off, p_off))
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_DATA, RT_OFF_PANIC_DATA, ptx_read_i64(state, ctx, r_off + 8, p_off + 8))
     } else {
-        state.write_i64(RT_OFF_PANIC_ACTIVE, 0)
-        state.write_i64(RT_OFF_PANIC_TYPE, 0)
-        state.write_i64(RT_OFF_PANIC_DATA, 0)
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_ACTIVE, RT_OFF_PANIC_ACTIVE, 0)
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_TYPE, RT_OFF_PANIC_TYPE, 0)
+        ptx_write_i64(state, ctx, RT_OFF_PANIC_DATA, RT_OFF_PANIC_DATA, 0)
     }
 }
 
-fn rt_panic_unwind_or_die(state RtStateHandle) {
+fn rt_panic_unwind_or_die(state RtStateHandle, ctx Int) {
     if !state.is_null() {
-        let d = state.read_i64(RT_OFF_JMP_DEPTH)
+        let d = ptx_read_i64(state, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH)
         if d > 0 && d <= 64 {
             let slot = JmpSlotIdx.from(d - 1)
             let slot_off = slot.word_off()
-            let jb = state.read_i64(RT_OFF_JMP_PTRS + slot_off)
-            let saved_gc_head = GcFramePtr.from(state.read_i64(RT_OFF_JMP_GC_HEADS + slot_off))
-            let saved_cs_len = state.read_i64(RT_OFF_JMP_CS_LENS + slot_off)
-            state.write_i64(RT_OFF_JMP_DEPTH, slot.raw())
+            let jb = ptx_read_i64(state, ctx, RT_OFF_JMP_PTRS + slot_off, RT_OFF_JMP_PTRS + slot_off)
+            let saved_gc_head = GcFramePtr.from(ptx_read_i64(state, ctx, RT_OFF_JMP_GC_HEADS + slot_off, PTX_OFF_JMP_GC_HEADS + slot_off))
+            let saved_cs_len = ptx_read_i64(state, ctx, RT_OFF_JMP_CS_LENS + slot_off, PTX_OFF_JMP_CS_LENS + slot_off)
+            ptx_write_i64(state, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH, slot.raw())
             if jb != 0 {
-                state.write_i64(RT_OFF_CALL_STACK_LEN, saved_cs_len)
+                if ctx == 0 {
+                    state.write_i64(RT_OFF_CALL_STACK_LEN, saved_cs_len)
+                }
                 state.gc_unwind_frames_to(saved_gc_head, jb)
                 rt_os_longjmp(JmpBufPtr.from_int(jb), 1i32)
             }
@@ -192,8 +350,8 @@ fn rt_panic_unwind_or_die(state RtStateHandle) {
     }
     // Unhandled panic: write panic message (if Go `string` or `runtime.errorString`) and exit(2)
     if !state.is_null() {
-        let ptype = state.read_i64(RT_OFF_PANIC_TYPE)
-        let pdata = state.read_i64(RT_OFF_PANIC_DATA)
+        let ptype = ptx_read_i64(state, ctx, RT_OFF_PANIC_TYPE, RT_OFF_PANIC_TYPE)
+        let pdata = ptx_read_i64(state, ctx, RT_OFF_PANIC_DATA, RT_OFF_PANIC_DATA)
         let rterr_tag = state.read_i64(RT_OFF_RTERR_TAG)
         if pdata != 0 && (ptype == 16 || (rterr_tag != 0 && ptype == rterr_tag)) {
             let sp = rt_read_i64(pdata, 0)
@@ -215,23 +373,26 @@ fn rt_panic_unwind_or_die(state RtStateHandle) {
 
 impl RtStateHandle {
     pub fn panic_raise(self, type_id Int, data Int) {
+        var ctx = 0
         if !self.is_null() {
+            ctx = rt_panic_ctx_for_cur_thread(self, true)
             let cdepth = self.read_i64(RT_OFF_CALL_DEPTH)
-            let pd = self.read_i64(RT_OFF_PSTACK_DEPTH)
+            let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
             let slot = PanicSlotIdx.from(if pd >= 0 && pd < RT_PSTACK_MAX { pd } else { RT_PSTACK_MAX - 1 })
             let eoff = slot.entry_off()
-            let off = RT_OFF_PSTACK_DATA + eoff
-            self.write_i64(off, type_id)
-            self.write_i64(off + 8, data)
-            self.write_i64(off + 16, cdepth)
+            let r_off = RT_OFF_PSTACK_DATA + eoff
+            let p_off = PTX_OFF_PSTACK_DATA + eoff
+            ptx_write_i64(self, ctx, r_off, p_off, type_id)
+            ptx_write_i64(self, ctx, r_off + 8, p_off + 8, data)
+            ptx_write_i64(self, ctx, r_off + 16, p_off + 16, cdepth)
             // If call-depth tracking is inactive (`cdepth == 0`), keep `target_depth == 0` for legacy compat
-            self.write_i64(off + 24, if cdepth == 0 { 0 } else { -1 })
+            ptx_write_i64(self, ctx, r_off + 24, p_off + 24, if cdepth == 0 { 0 } else { -1 })
             if pd >= 0 && pd < RT_PSTACK_MAX {
-                self.write_i64(RT_OFF_PSTACK_DEPTH, pd + 1)
+                ptx_write_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH, pd + 1)
             }
-            rt_panic_sync_legacy_top(self)
+            rt_panic_sync_legacy_top(self, ctx)
         }
-        rt_panic_unwind_or_die(self)
+        rt_panic_unwind_or_die(self, ctx)
     }
 }
 
@@ -239,15 +400,17 @@ impl RtStateHandle {
     pub fn panic_epilogue_begin(self, frame_depth Int, is_unw Int) {
         if self.is_null() { return }
         if frame_depth > 0 {
+            let ctx = rt_panic_ctx_for_cur_thread(self, true)
             self.write_i64(RT_OFF_CALL_DEPTH, frame_depth)
             if is_unw != 0 {
-                let pd = self.read_i64(RT_OFF_PSTACK_DEPTH)
+                let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
                 if pd > 0 && pd <= RT_PSTACK_MAX {
                     let slot = PanicSlotIdx.from(pd - 1)
                     let eoff = slot.entry_off()
-                    let off = RT_OFF_PSTACK_DATA + eoff
-                    self.write_i64(off + 16, frame_depth)
-                    self.write_i64(off + 24, frame_depth.wrapping_add(1))
+                    let r_off = RT_OFF_PSTACK_DATA + eoff
+                    let p_off = PTX_OFF_PSTACK_DATA + eoff
+                    ptx_write_i64(self, ctx, r_off + 16, p_off + 16, frame_depth)
+                    ptx_write_i64(self, ctx, r_off + 24, p_off + 24, frame_depth.wrapping_add(1))
                 }
             }
         }
@@ -257,31 +420,32 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_should_reraise(self, frame_depth Int, is_unw Int) Int {
         if self.is_null() || is_unw == 0 { return 0 }
-        let pd = self.read_i64(RT_OFF_PSTACK_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
         if pd <= 0 || pd > RT_PSTACK_MAX { return 0 }
         let slot = PanicSlotIdx.from(pd - 1)
         if frame_depth <= 0 {
             return 1
         }
         let eoff = slot.entry_off()
-        let off = RT_OFF_PSTACK_DATA + eoff
-        let owner = self.read_i64(off + 16)
+        let owner = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DATA + eoff + 16, PTX_OFF_PSTACK_DATA + eoff + 16)
         if owner == frame_depth { 1 } else { 0 }
     }
 }
 
 impl RtStateHandle {
     pub fn panic_reraise(self) {
+        var ctx = 0
         if !self.is_null() {
-            let pd = self.read_i64(RT_OFF_PSTACK_DEPTH)
+            ctx = rt_panic_ctx_for_cur_thread(self, false)
+            let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
             if pd > 0 && pd <= RT_PSTACK_MAX {
                 let slot = PanicSlotIdx.from(pd - 1)
                 let eoff = slot.entry_off()
-                let off = RT_OFF_PSTACK_DATA + eoff
-                self.write_i64(off + 24, -1)
+                ptx_write_i64(self, ctx, RT_OFF_PSTACK_DATA + eoff + 24, PTX_OFF_PSTACK_DATA + eoff + 24, -1)
             }
         }
-        rt_panic_unwind_or_die(self)
+        rt_panic_unwind_or_die(self, ctx)
     }
 }
 
@@ -306,18 +470,20 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_recover(self, out_iface Int) Int {
         if self.is_null() { return 0 }
-        let pd = self.read_i64(RT_OFF_PSTACK_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
         if pd > 0 && pd <= RT_PSTACK_MAX {
             let slot = PanicSlotIdx.from(pd - 1)
             let eoff = slot.entry_off()
-            let off = RT_OFF_PSTACK_DATA + eoff
+            let r_off = RT_OFF_PSTACK_DATA + eoff
+            let p_off = PTX_OFF_PSTACK_DATA + eoff
             let cdepth = self.read_i64(RT_OFF_CALL_DEPTH)
-            let target = self.read_i64(off + 24)
+            let target = ptx_read_i64(self, ctx, r_off + 24, p_off + 24)
             if cdepth == target {
-                let tid = self.read_i64(off)
-                let dat = self.read_i64(off + 8)
-                self.write_i64(RT_OFF_PSTACK_DEPTH, slot.raw())
-                rt_panic_sync_legacy_top(self)
+                let tid = ptx_read_i64(self, ctx, r_off, p_off)
+                let dat = ptx_read_i64(self, ctx, r_off + 8, p_off + 8)
+                ptx_write_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH, slot.raw())
+                rt_panic_sync_legacy_top(self, ctx)
                 if out_iface != 0 {
                     rt_write_i64(out_iface, 0, tid)
                     rt_write_i64(out_iface, 8, dat)
@@ -336,7 +502,8 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_is_active(self) Int {
         if self.is_null() { return 0 }
-        if self.read_i64(RT_OFF_PSTACK_DEPTH) > 0 { 1 } else { 0 }
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        if ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH) > 0 { 1 } else { 0 }
     }
 }
 
@@ -346,21 +513,23 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn defer_mark(self) Int {
         if self.is_null() { return 0 }
-        self.read_i64(RT_OFF_DEFER_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
     }
 }
 
 impl RtStateHandle {
     pub fn defer_push(self, fn_ptr Int, arg_val Int) {
         if self.is_null() { return }
-        let d = self.read_i64(RT_OFF_DEFER_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, true)
+        let d = ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
         if d >= 0 && d < 128 {
             let slot = DeferStackIdx.from(d)
             let eoff = slot.entry_off()
-            let off = RT_OFF_DEFER_ITEMS + eoff
-            self.write_i64(off, fn_ptr)
-            self.write_i64(off + 8, arg_val)
-            self.write_i64(RT_OFF_DEFER_DEPTH, slot.raw() + 1)
+            let r_off = RT_OFF_DEFER_ITEMS + eoff
+            ptx_write_i64(self, ctx, r_off, r_off, fn_ptr)
+            ptx_write_i64(self, ctx, r_off + 8, r_off + 8, arg_val)
+            ptx_write_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH, slot.raw() + 1)
         }
     }
 }
@@ -370,17 +539,18 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn defer_pop_above(self, mark Int, out_pair Int) Int {
         if self.is_null() { return 0 }
-        let d = self.read_i64(RT_OFF_DEFER_DEPTH)
+        let ctx = rt_panic_ctx_for_cur_thread(self, false)
+        let d = ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
         if d <= mark || d <= 0 || d > 128 {
             return 0
         }
         let slot = DeferStackIdx.from(d - 1)
-        self.write_i64(RT_OFF_DEFER_DEPTH, slot.raw())
+        ptx_write_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH, slot.raw())
         let eoff = slot.entry_off()
-        let off = RT_OFF_DEFER_ITEMS + eoff
+        let r_off = RT_OFF_DEFER_ITEMS + eoff
         if out_pair != 0 {
-            rt_write_i64(out_pair, 0, self.read_i64(off))
-            rt_write_i64(out_pair, 8, self.read_i64(off + 8))
+            rt_write_i64(out_pair, 0, ptx_read_i64(self, ctx, r_off, r_off))
+            rt_write_i64(out_pair, 8, ptx_read_i64(self, ctx, r_off + 8, r_off + 8))
         }
         1
     }

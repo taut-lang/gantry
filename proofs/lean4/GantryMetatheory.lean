@@ -1670,6 +1670,121 @@ theorem coro_frame_layout_bounds_sound (frameBytes slotOff slotSz : Nat)
   have hnotlt : ¬ (frameBytes < 32) := by omega
   simp [hnotlt, hvalid.2.2]
 
+-- ============================================================================
+-- 31. Effective-Address Alignment for Atomic Primitives (`w ∈ {4, 8}`)
+-- ============================================================================
+
+/-- Executable specification matching `kernels/rt/rt_kernels.taut::atomic_effective_addr_aligned`. -/
+def atomicEffectiveAddrAligned (base fieldOff width : Nat) : Bool :=
+  if width == 4 then
+    (base + fieldOff) % 4 == 0
+  else
+    (base + fieldOff) % 8 == 0
+
+/-- Soundness of effective-address alignment for atomic primitives of width `w ∈ {4, 8}`:
+    (1) exact equivalence `atomicEffectiveAddrAligned base fieldOff w = true ↔ (base + fieldOff) % w = 0`,
+    (2) positive composition: aligned base + aligned field offset -> aligned effective address,
+    (3) sound boundary mod-8 reduction: `((base % 8) + fieldOff) % w = (base + fieldOff) % w`. -/
+theorem atomic_effective_addr_align_sound (base fieldOff w : Nat) (hw : w = 4 ∨ w = 8) :
+    (atomicEffectiveAddrAligned base fieldOff w = true ↔ (base + fieldOff) % w = 0) ∧
+    (base % w = 0 → fieldOff % w = 0 → (base + fieldOff) % w = 0) ∧
+    (((base % 8) + fieldOff) % w = (base + fieldOff) % w) := by
+  rcases hw with rfl | rfl
+  · refine ⟨?_, ?_, ?_⟩
+    · simp [atomicEffectiveAddrAligned]
+    · intro hb ho; omega
+    · omega
+  · refine ⟨?_, ?_, ?_⟩
+    · simp [atomicEffectiveAddrAligned]
+    · intro hb ho; omega
+    · omega
+
+/-- Negative + positive witness for embedded 4-byte-offset fields inside an 8-byte-aligned object:
+    an 8-aligned `base` plus `fieldOff = 4` has `(base + 4) % 8 = 4 ≠ 0` (UNSAFE for 8-byte atomics,
+    must take the striped fallback path), while `(base + 4) % 4 = 0` (SAFE for 4-byte atomics). -/
+theorem atomic_base8_off4_misaligned_for_8_safe_for_4 (base : Nat) (hbase : base % 8 = 0) :
+    (base + 4) % 8 = 4 ∧
+    (base + 4) % 8 ≠ 0 ∧
+    (base + 4) % 4 = 0 ∧
+    atomicEffectiveAddrAligned base 4 8 = false ∧
+    atomicEffectiveAddrAligned base 4 4 = true := by
+  refine ⟨by omega, by omega, by omega, ?_, ?_⟩
+  · simp [atomicEffectiveAddrAligned]; omega
+  · simp [atomicEffectiveAddrAligned]; omega
+
+/-- Exact 64-bit two's-complement hardware pointer wrapping equivalence (`BitVec 64`):
+    bridges mathematical modular alignment to `base.wrapping_add(field_off)` & low-bit masking
+    used at the foreign-pointer boundary (`AlignedAtomicAddr8.try_at`). -/
+theorem atomic_effective_addr_bw64_mask_equiv (base off : BitVec 64) :
+    (((base + off) &&& 7#64) == 0#64) = ((((base &&& 7#64) + (off &&& 7#64)) &&& 7#64) == 0#64) ∧
+    (((base + off) &&& 3#64) == 0#64) = ((((base &&& 7#64) + (off &&& 7#64)) &&& 3#64) == 0#64) ∧
+    (base &&& 7#64 = 0#64 →
+      ((base + 4#64) &&& 7#64 = 4#64 ∧
+       (base + 4#64) &&& 7#64 ≠ 0#64 ∧
+       (base + 4#64) &&& 3#64 = 0#64)) := by
+  have hmod8 : ∀ x : BitVec 64, (x &&& 7#64).toNat = x.toNat % 8 := by
+    intro x
+    have h7 : (7#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 3 - 1) := by decide
+    rw [h7, BitVec.toNat_and, BitVec.toNat_ofNat]
+    simpa using Nat.and_two_pow_sub_one_eq_mod x.toNat 3
+  have hmod4 : ∀ x : BitVec 64, (x &&& 3#64).toNat = x.toNat % 4 := by
+    intro x
+    have h3 : (3#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 2 - 1) := by decide
+    rw [h3, BitVec.toNat_and, BitVec.toNat_ofNat]
+    simpa using Nat.and_two_pow_sub_one_eq_mod x.toNat 2
+  have hadd : (base + off).toNat = (base.toNat + off.toNat) % 2 ^ 64 := BitVec.toNat_add base off
+  have hadd_lo : ((base &&& 7#64) + (off &&& 7#64)).toNat =
+      ((base &&& 7#64).toNat + (off &&& 7#64).toNat) % 2 ^ 64 :=
+    BitVec.toNat_add (base &&& 7#64) (off &&& 7#64)
+  refine ⟨?_, ?_, ?_⟩
+  · apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq]
+    constructor <;> intro h
+    · apply BitVec.eq_of_toNat_eq
+      have h1 : ((base + off) &&& 7#64).toNat = 0 := by rw [h]; decide
+      rw [hmod8, hadd] at h1
+      rw [hmod8, hadd_lo, hmod8, hmod8]
+      change (((base.toNat % 8 + off.toNat % 8) % 2 ^ 64) % 8) = 0
+      omega
+    · apply BitVec.eq_of_toNat_eq
+      have h1 : (((base &&& 7#64) + (off &&& 7#64)) &&& 7#64).toNat = 0 := by rw [h]; decide
+      rw [hmod8, hadd_lo, hmod8, hmod8] at h1
+      rw [hmod8, hadd]
+      change (((base.toNat + off.toNat) % 2 ^ 64) % 8) = 0
+      omega
+  · apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq]
+    constructor <;> intro h
+    · apply BitVec.eq_of_toNat_eq
+      have h1 : ((base + off) &&& 3#64).toNat = 0 := by rw [h]; decide
+      rw [hmod4, hadd] at h1
+      rw [hmod4, hadd_lo, hmod8, hmod8]
+      change (((base.toNat % 8 + off.toNat % 8) % 2 ^ 64) % 4) = 0
+      omega
+    · apply BitVec.eq_of_toNat_eq
+      have h1 : (((base &&& 7#64) + (off &&& 7#64)) &&& 3#64).toNat = 0 := by rw [h]; decide
+      rw [hmod4, hadd_lo, hmod8, hmod8] at h1
+      rw [hmod4, hadd]
+      change (((base.toNat + off.toNat) % 2 ^ 64) % 4) = 0
+      omega
+  · intro hbase
+    have hb0 : base.toNat % 8 = 0 := by
+      have h1 : (base &&& 7#64).toNat = 0 := by rw [hbase]; decide
+      rwa [hmod8] at h1
+    have hadd4 : (base + 4#64).toNat = (base.toNat + 4) % 2 ^ 64 := by
+      simp [BitVec.toNat_add]
+    have heq4 : (base + 4#64) &&& 7#64 = 4#64 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [hmod8, hadd4]
+      change ((base.toNat + 4) % 2 ^ 64) % 8 = 4
+      omega
+    refine ⟨heq4, ?_, ?_⟩
+    · rw [heq4]; decide
+    · apply BitVec.eq_of_toNat_eq
+      rw [hmod4, hadd4]
+      change ((base.toNat + 4) % 2 ^ 64) % 4 = 0
+      omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1734,5 +1849,8 @@ theorem coro_frame_layout_bounds_sound (frameBytes slotOff slotSz : Nat)
 #print axioms coro_frame_meta_with_state_id_preserves
 #print axioms coro_frame_meta_with_queued_preserves
 #print axioms coro_frame_layout_bounds_sound
+#print axioms atomic_effective_addr_align_sound
+#print axioms atomic_base8_off4_misaligned_for_8_safe_for_4
+#print axioms atomic_effective_addr_bw64_mask_equiv
 
 end GantryMetatheory
