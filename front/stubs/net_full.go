@@ -410,6 +410,23 @@ func ParseCIDR(s string) (IP, *IPNet, error) {
 func ParseMAC(s string) (HardwareAddr, error) {
 	if len(s) < 14 { return nil, &AddrError{Err: "invalid MAC address", Addr: s} }
 	var out HardwareAddr
+	if len(s) >= 5 && s[4] == '.' {
+		if (len(s)+1)%5 != 0 { return nil, &AddrError{Err: "invalid MAC address", Addr: s} }
+		n := (len(s) + 1) / 5
+		if n != 3 && n != 4 && n != 10 { return nil, &AddrError{Err: "invalid MAC address", Addr: s} }
+		for i := 0; i < len(s); {
+			v1, err1 := strconv.ParseUint(s[i:i+2], 16, 8)
+			v2, err2 := strconv.ParseUint(s[i+2:i+4], 16, 8)
+			if err1 != nil || err2 != nil { return nil, &AddrError{Err: "invalid MAC address", Addr: s} }
+			out = append(out, byte(v1), byte(v2))
+			i += 4
+			if i < len(s) {
+				if s[i] != '.' { return nil, &AddrError{Err: "invalid MAC address", Addr: s} }
+				i++
+			}
+		}
+		return out, nil
+	}
 	sep := byte(0)
 	if len(s) >= 3 && (s[2] == ':' || s[2] == '-') { sep = s[2] }
 	if sep != 0 {
@@ -624,6 +641,7 @@ func (c *TCPConn) ReadFrom(r io.Reader) (int64, error) { return io.Copy(c, r) }
 func (c *TCPConn) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, c) }
 func (c *TCPConn) File() (*os.File, error) { return nil, errors.New("not supported") }
 func (c *TCPConn) SyscallConn() (syscall.RawConn, error) { return nil, syscall.EINVAL }
+func (c *TCPConn) MultipathTCP() (bool, error) { return false, nil }
 
 type TCPListener struct { fd int; addr *TCPAddr; closed bool }
 func (l *TCPListener) AcceptTCP() (*TCPConn, error) {
@@ -727,29 +745,56 @@ type Dialer struct {
 	Cancel <-chan struct{}
 	Control func(network, address string, c any) error
 	ControlContext func(ctx context.Context, network, address string, c any) error
+	mptcp bool
 }
+func (d *Dialer) MultipathTCP() bool { return d.mptcp }
+func (d *Dialer) SetMultipathTCP(use bool) { d.mptcp = use }
 func (d *Dialer) Dial(network, address string) (Conn, error) { return d.DialContext(context.Background(), network, address) }
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (Conn, error) {
 	if ctx != nil { if err := ctx.Err(); err != nil { return nil, &OpError{Op: "dial", Net: network, Err: err} } }
 	return Dial(network, address)
 }
-func (d *Dialer) DialTCP(ctx context.Context, network string, laddr, raddr *TCPAddr) (*TCPConn, error) {
+func (d *Dialer) DialTCP(ctx context.Context, network string, laddr, raddr netip.AddrPort) (*TCPConn, error) {
 	if ctx != nil { if err := ctx.Err(); err != nil { return nil, &OpError{Op: "dial", Net: network, Err: err} } }
-	return DialTCP(network, laddr, raddr)
+	var la, ra *TCPAddr
+	if laddr.IsValid() { la = TCPAddrFromAddrPort(laddr) }
+	if raddr.IsValid() { ra = TCPAddrFromAddrPort(raddr) }
+	return DialTCP(network, la, ra)
 }
-func (d *Dialer) DialUDP(ctx context.Context, network string, laddr, raddr *UDPAddr) (*UDPConn, error) { return DialUDP(network, laddr, raddr) }
-func (d *Dialer) DialIP(ctx context.Context, network string, laddr, raddr *IPAddr) (*IPConn, error) { return DialIP(network, laddr, raddr) }
-func (d *Dialer) DialUnix(ctx context.Context, network string, laddr, raddr *UnixAddr) (*UnixConn, error) { return DialUnix(network, laddr, raddr) }
+func (d *Dialer) DialUDP(ctx context.Context, network string, laddr, raddr netip.AddrPort) (*UDPConn, error) {
+	if ctx != nil { if err := ctx.Err(); err != nil { return nil, &OpError{Op: "dial", Net: network, Err: err} } }
+	var la, ra *UDPAddr
+	if laddr.IsValid() { la = UDPAddrFromAddrPort(laddr) }
+	if raddr.IsValid() { ra = UDPAddrFromAddrPort(raddr) }
+	return DialUDP(network, la, ra)
+}
+func (d *Dialer) DialIP(ctx context.Context, network string, laddr, raddr netip.Addr) (*IPConn, error) {
+	if ctx != nil { if err := ctx.Err(); err != nil { return nil, &OpError{Op: "dial", Net: network, Err: err} } }
+	var la, ra *IPAddr
+	if laddr.IsValid() { la = &IPAddr{IP: laddr.AsSlice(), Zone: laddr.Zone()} }
+	if raddr.IsValid() { ra = &IPAddr{IP: raddr.AsSlice(), Zone: raddr.Zone()} }
+	return DialIP(network, la, ra)
+}
+func (d *Dialer) DialUnix(ctx context.Context, network string, laddr, raddr *UnixAddr) (*UnixConn, error) {
+	if ctx != nil { if err := ctx.Err(); err != nil { return nil, &OpError{Op: "dial", Net: network, Err: err} } }
+	return DialUnix(network, laddr, raddr)
+}
 
 type ListenConfig struct {
 	Control func(network, address string, c any) error
 	KeepAlive time.Duration
 	KeepAliveConfig KeepAliveConfig
+	mptcp bool
 }
+func (lc *ListenConfig) MultipathTCP() bool { return lc.mptcp }
+func (lc *ListenConfig) SetMultipathTCP(use bool) { lc.mptcp = use }
 func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (Listener, error) { return Listen(network, address) }
 func (lc *ListenConfig) ListenPacket(ctx context.Context, network, address string) (PacketConn, error) { return ListenPacket(network, address) }
 
 func Listen(network, address string) (Listener, error) {
+	if network == "unix" || network == "unixpacket" {
+		return ListenUnix(network, &UnixAddr{Name: address, Net: network})
+	}
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
 	}
@@ -766,6 +811,14 @@ func ListenTCP(network string, laddr *TCPAddr) (*TCPListener, error) {
 	return ln.(*TCPListener), nil
 }
 func Dial(network, address string) (Conn, error) {
+	if network == "udp" || network == "udp4" || network == "udp6" {
+		ua, err := ResolveUDPAddr(network, address)
+		if err != nil { return nil, err }
+		return DialUDP(network, nil, ua)
+	}
+	if network == "unix" || network == "unixgram" || network == "unixpacket" {
+		return DialUnix(network, nil, &UnixAddr{Name: address, Net: network})
+	}
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, &OpError{Op: "dial", Net: network, Err: UnknownNetworkError(network)}
 	}
@@ -786,85 +839,537 @@ func DialTCP(network string, laddr, raddr *TCPAddr) (*TCPConn, error) {
 	return c.(*TCPConn), nil
 }
 
-type UDPConn struct { laddr *UDPAddr; raddr *UDPAddr }
-func (c *UDPConn) Read(b []byte) (int, error) { return 0, io.EOF }
-func (c *UDPConn) Write(b []byte) (int, error) { return len(b), nil }
-func (c *UDPConn) ReadFrom(b []byte) (int, Addr, error) { return 0, c.raddr, io.EOF }
-func (c *UDPConn) ReadFromUDP(b []byte) (int, *UDPAddr, error) { return 0, c.raddr, io.EOF }
-func (c *UDPConn) WriteTo(b []byte, addr Addr) (int, error) { return len(b), nil }
-func (c *UDPConn) WriteToUDP(b []byte, addr *UDPAddr) (int, error) { return len(b), nil }
-func (c *UDPConn) Close() error { return nil }
-func (c *UDPConn) LocalAddr() Addr { return c.laddr }
-func (c *UDPConn) RemoteAddr() Addr { return c.raddr }
-func (c *UDPConn) SetDeadline(t time.Time) error { return nil }
-func (c *UDPConn) SetReadDeadline(t time.Time) error { return nil }
-func (c *UDPConn) SetWriteDeadline(t time.Time) error { return nil }
+type udpPkt struct {
+	data []byte
+	from *UDPAddr
+}
+var (
+	udpMu       sync.Mutex
+	udpByPort   = map[int]*UDPConn{}
+	udpNextPort = 41000
+)
+type UDPConn struct {
+	laddr     *UDPAddr
+	raddr     *UDPAddr
+	inbox     chan udpPkt
+	done      chan struct{}
+	once      sync.Once
+	closed    bool
+	mu        sync.Mutex
+	rdeadline time.Time
+}
+func (c *UDPConn) recvPkt() (udpPkt, error) {
+	if c == nil || c.inbox == nil { return udpPkt{}, syscall.EINVAL }
+	c.mu.Lock()
+	dl := c.rdeadline
+	closed := c.closed
+	c.mu.Unlock()
+	if closed { return udpPkt{}, &OpError{Op: "read", Net: "udp", Err: ErrClosed} }
+	if !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			select {
+			case p := <-c.inbox:
+				return p, nil
+			default:
+				return udpPkt{}, &OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+			}
+		}
+		tm := time.NewTimer(rem)
+		defer tm.Stop()
+		select {
+		case p := <-c.inbox:
+			return p, nil
+		case <-c.done:
+			return udpPkt{}, &OpError{Op: "read", Net: "udp", Err: ErrClosed}
+		case <-tm.C:
+			return udpPkt{}, &OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+		}
+	}
+	select {
+	case p := <-c.inbox:
+		return p, nil
+	case <-c.done:
+		return udpPkt{}, &OpError{Op: "read", Net: "udp", Err: ErrClosed}
+	}
+}
+func (c *UDPConn) sendPkt(b []byte, dst *UDPAddr) (int, error) {
+	if c == nil || c.inbox == nil { return 0, syscall.EINVAL }
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed { return 0, &OpError{Op: "write", Net: "udp", Err: ErrClosed} }
+	if dst == nil { return 0, &OpError{Op: "write", Net: "udp", Err: errors.New("missing address")} }
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	var fromCopy *UDPAddr
+	if c.laddr != nil {
+		ipCp := make(IP, len(c.laddr.IP))
+		copy(ipCp, c.laddr.IP)
+		fromCopy = &UDPAddr{IP: ipCp, Port: c.laddr.Port, Zone: c.laddr.Zone}
+	}
+	udpMu.Lock()
+	peer := udpByPort[dst.Port]
+	udpMu.Unlock()
+	if peer != nil && peer.inbox != nil {
+		select {
+		case peer.inbox <- udpPkt{data: cp, from: fromCopy}:
+		default:
+		}
+	}
+	return len(b), nil
+}
+func (c *UDPConn) Read(b []byte) (int, error) {
+	p, err := c.recvPkt()
+	if err != nil { return 0, err }
+	return copy(b, p.data), nil
+}
+func (c *UDPConn) Write(b []byte) (int, error) {
+	if c == nil || c.raddr == nil { return 0, &OpError{Op: "write", Net: "udp", Err: errors.New("not connected")} }
+	return c.sendPkt(b, c.raddr)
+}
+func (c *UDPConn) ReadFrom(b []byte) (int, Addr, error) {
+	n, ua, err := c.ReadFromUDP(b)
+	if err != nil { return 0, nil, err }
+	return n, ua, nil
+}
+func (c *UDPConn) ReadFromUDP(b []byte) (int, *UDPAddr, error) {
+	p, err := c.recvPkt()
+	if err != nil { return 0, nil, err }
+	return copy(b, p.data), p.from, nil
+}
+func (c *UDPConn) WriteTo(b []byte, addr Addr) (int, error) {
+	if c != nil && c.raddr != nil { return 0, &OpError{Op: "write", Net: "udp", Err: ErrWriteToConnected} }
+	ua, ok := addr.(*UDPAddr)
+	if !ok || ua == nil { return 0, &OpError{Op: "write", Net: "udp", Err: errors.New("invalid UDP address")} }
+	return c.sendPkt(b, ua)
+}
+func (c *UDPConn) WriteToUDP(b []byte, addr *UDPAddr) (int, error) {
+	if c != nil && c.raddr != nil { return 0, &OpError{Op: "write", Net: "udp", Err: ErrWriteToConnected} }
+	return c.sendPkt(b, addr)
+}
+func (c *UDPConn) Close() error {
+	if c == nil || c.inbox == nil { return syscall.EINVAL }
+	c.mu.Lock()
+	already := c.closed
+	c.closed = true
+	c.mu.Unlock()
+	if already { return &OpError{Op: "close", Net: "udp", Err: ErrClosed} }
+	c.once.Do(func() { close(c.done) })
+	if c.laddr != nil {
+		udpMu.Lock()
+		if udpByPort[c.laddr.Port] == c { delete(udpByPort, c.laddr.Port) }
+		udpMu.Unlock()
+	}
+	return nil
+}
+func (c *UDPConn) LocalAddr() Addr { if c == nil || c.laddr == nil { return nil }; return c.laddr }
+func (c *UDPConn) RemoteAddr() Addr { if c == nil || c.raddr == nil { return nil }; return c.raddr }
+func (c *UDPConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *UDPConn) SetReadDeadline(t time.Time) error {
+	if c == nil || c.inbox == nil { return syscall.EINVAL }
+	c.mu.Lock()
+	c.rdeadline = t
+	c.mu.Unlock()
+	return nil
+}
+func (c *UDPConn) SetWriteDeadline(t time.Time) error {
+	if c == nil || c.inbox == nil { return syscall.EINVAL }
+	return nil
+}
 func (c *UDPConn) SetReadBuffer(bytes int) error { return nil }
 func (c *UDPConn) SetWriteBuffer(bytes int) error { return nil }
-func (c *UDPConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) { return 0, netip.AddrPort{}, io.EOF }
-func (c *UDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) { return len(b), nil }
-func (c *UDPConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *UDPAddr, err error) { return 0, 0, 0, c.raddr, io.EOF }
-func (c *UDPConn) WriteMsgUDP(b, oob []byte, addr *UDPAddr) (n, oobn int, err error) { return len(b), len(oob), nil }
+func (c *UDPConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	n, ua, err := c.ReadFromUDP(b)
+	if err != nil { return 0, netip.AddrPort{}, err }
+	if ua == nil { return n, netip.AddrPort{}, nil }
+	return n, ua.AddrPort(), nil
+}
+func (c *UDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return c.WriteToUDP(b, UDPAddrFromAddrPort(addr))
+}
+func (c *UDPConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *UDPAddr, err error) {
+	n, addr, err = c.ReadFromUDP(b)
+	return n, 0, 0, addr, err
+}
+func (c *UDPConn) WriteMsgUDP(b, oob []byte, addr *UDPAddr) (n, oobn int, err error) {
+	dst := addr
+	if dst == nil && c != nil { dst = c.raddr }
+	n, err = c.sendPkt(b, dst)
+	return n, 0, err
+}
+func (c *UDPConn) ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error) {
+	n, ua, err := c.ReadFromUDP(b)
+	if err != nil { return 0, 0, 0, netip.AddrPort{}, err }
+	if ua == nil { return n, 0, 0, netip.AddrPort{}, nil }
+	return n, 0, 0, ua.AddrPort(), nil
+}
+func (c *UDPConn) WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error) {
+	var dst *UDPAddr
+	if addr.IsValid() { dst = UDPAddrFromAddrPort(addr) } else if c != nil { dst = c.raddr }
+	n, err = c.sendPkt(b, dst)
+	return n, 0, err
+}
 func (c *UDPConn) File() (*os.File, error) { return nil, errors.New("not supported") }
 func (c *UDPConn) SyscallConn() (syscall.RawConn, error) { return nil, syscall.EINVAL }
-type IPConn struct { laddr *IPAddr; raddr *IPAddr }
-func (c *IPConn) Read(b []byte) (int, error) { return 0, io.EOF }
-func (c *IPConn) Write(b []byte) (int, error) { return len(b), nil }
-func (c *IPConn) ReadFrom(b []byte) (int, Addr, error) { return 0, c.raddr, io.EOF }
-func (c *IPConn) ReadFromIP(b []byte) (int, *IPAddr, error) { return 0, c.raddr, io.EOF }
-func (c *IPConn) WriteTo(b []byte, addr Addr) (int, error) { return len(b), nil }
-func (c *IPConn) WriteToIP(b []byte, addr *IPAddr) (int, error) { return len(b), nil }
-func (c *IPConn) ReadMsgIP(b, oob []byte) (n, oobn, flags int, addr *IPAddr, err error) { return 0, 0, 0, c.raddr, io.EOF }
-func (c *IPConn) WriteMsgIP(b, oob []byte, addr *IPAddr) (n, oobn int, err error) { return len(b), len(oob), nil }
-func (c *IPConn) Close() error { return nil }
-func (c *IPConn) LocalAddr() Addr { return c.laddr }
-func (c *IPConn) RemoteAddr() Addr { return c.raddr }
-func (c *IPConn) SetDeadline(t time.Time) error { return nil }
-func (c *IPConn) SetReadDeadline(t time.Time) error { return nil }
-func (c *IPConn) SetWriteDeadline(t time.Time) error { return nil }
-func (c *IPConn) SetReadBuffer(bytes int) error { return nil }
-func (c *IPConn) SetWriteBuffer(bytes int) error { return nil }
-func (c *IPConn) File() (*os.File, error) { return nil, errors.New("not supported") }
+
+type IPConn struct { valid bool; laddr *IPAddr; raddr *IPAddr }
+func (c *IPConn) Read(b []byte) (int, error) { return 0, syscall.EINVAL }
+func (c *IPConn) Write(b []byte) (int, error) { return 0, syscall.EINVAL }
+func (c *IPConn) ReadFrom(b []byte) (int, Addr, error) { return 0, nil, syscall.EINVAL }
+func (c *IPConn) ReadFromIP(b []byte) (int, *IPAddr, error) { return 0, nil, syscall.EINVAL }
+func (c *IPConn) WriteTo(b []byte, addr Addr) (int, error) { return 0, syscall.EINVAL }
+func (c *IPConn) WriteToIP(b []byte, addr *IPAddr) (int, error) { return 0, syscall.EINVAL }
+func (c *IPConn) ReadMsgIP(b, oob []byte) (n, oobn, flags int, addr *IPAddr, err error) { return 0, 0, 0, nil, syscall.EINVAL }
+func (c *IPConn) WriteMsgIP(b, oob []byte, addr *IPAddr) (n, oobn int, err error) { return 0, 0, syscall.EINVAL }
+func (c *IPConn) Close() error { return syscall.EINVAL }
+func (c *IPConn) LocalAddr() Addr { if c == nil || !c.valid || c.laddr == nil { return nil }; return c.laddr }
+func (c *IPConn) RemoteAddr() Addr { if c == nil || !c.valid || c.raddr == nil { return nil }; return c.raddr }
+func (c *IPConn) SetDeadline(t time.Time) error { return syscall.EINVAL }
+func (c *IPConn) SetReadDeadline(t time.Time) error { return syscall.EINVAL }
+func (c *IPConn) SetWriteDeadline(t time.Time) error { return syscall.EINVAL }
+func (c *IPConn) SetReadBuffer(bytes int) error { return syscall.EINVAL }
+func (c *IPConn) SetWriteBuffer(bytes int) error { return syscall.EINVAL }
+func (c *IPConn) File() (*os.File, error) {
+	if c == nil || !c.valid { panic("invalid IPConn") }
+	return nil, errors.New("not supported")
+}
 func (c *IPConn) SyscallConn() (syscall.RawConn, error) { return nil, syscall.EINVAL }
-type UnixConn struct { laddr *UnixAddr; raddr *UnixAddr }
-func (c *UnixConn) Read(b []byte) (int, error) { return 0, io.EOF }
-func (c *UnixConn) Write(b []byte) (int, error) { return len(b), nil }
-func (c *UnixConn) ReadFrom(b []byte) (int, Addr, error) { return 0, c.raddr, io.EOF }
-func (c *UnixConn) ReadFromUnix(b []byte) (int, *UnixAddr, error) { return 0, c.raddr, io.EOF }
-func (c *UnixConn) WriteTo(b []byte, addr Addr) (int, error) { return len(b), nil }
-func (c *UnixConn) WriteToUnix(b []byte, addr *UnixAddr) (int, error) { return len(b), nil }
-func (c *UnixConn) ReadMsgUnix(b, oob []byte) (n, oobn, flags int, addr *UnixAddr, err error) { return 0, 0, 0, c.raddr, io.EOF }
-func (c *UnixConn) WriteMsgUnix(b, oob []byte, addr *UnixAddr) (n, oobn int, err error) { return len(b), len(oob), nil }
-func (c *UnixConn) Close() error { return nil }
+
+type unixPkt struct {
+	data []byte
+	from *UnixAddr
+}
+var (
+	unixMu        sync.Mutex
+	unixListeners = map[string]*UnixListener{}
+	unixGrams     = map[string]*UnixConn{}
+)
+type UnixConn struct {
+	laddr     *UnixAddr
+	raddr     *UnixAddr
+	stream    Conn
+	inbox     chan unixPkt
+	done      chan struct{}
+	once      sync.Once
+	closed    bool
+	mu        sync.Mutex
+	rdeadline time.Time
+}
+func (c *UnixConn) recvUnixPkt() (unixPkt, error) {
+	if c == nil || c.inbox == nil { return unixPkt{}, syscall.EINVAL }
+	c.mu.Lock()
+	dl := c.rdeadline
+	closed := c.closed
+	c.mu.Unlock()
+	if closed { return unixPkt{}, &OpError{Op: "read", Net: "unixgram", Err: ErrClosed} }
+	if !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			select {
+			case p := <-c.inbox:
+				return p, nil
+			default:
+				return unixPkt{}, &OpError{Op: "read", Net: "unixgram", Err: os.ErrDeadlineExceeded}
+			}
+		}
+		tm := time.NewTimer(rem)
+		defer tm.Stop()
+		select {
+		case p := <-c.inbox:
+			return p, nil
+		case <-c.done:
+			return unixPkt{}, &OpError{Op: "read", Net: "unixgram", Err: ErrClosed}
+		case <-tm.C:
+			return unixPkt{}, &OpError{Op: "read", Net: "unixgram", Err: os.ErrDeadlineExceeded}
+		}
+	}
+	select {
+	case p := <-c.inbox:
+		return p, nil
+	case <-c.done:
+		return unixPkt{}, &OpError{Op: "read", Net: "unixgram", Err: ErrClosed}
+	}
+}
+func (c *UnixConn) sendUnixPkt(b []byte, dst *UnixAddr) (int, error) {
+	if c == nil || c.inbox == nil { return 0, syscall.EINVAL }
+	if dst == nil || dst.Name == "" { return 0, &OpError{Op: "write", Net: "unixgram", Err: errors.New("missing address")} }
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	var fromCopy *UnixAddr
+	if c.laddr != nil { fromCopy = &UnixAddr{Name: c.laddr.Name, Net: c.laddr.Net} }
+	unixMu.Lock()
+	peer := unixGrams[dst.Name]
+	unixMu.Unlock()
+	if peer == nil || peer.inbox == nil {
+		return 0, &OpError{Op: "write", Net: "unixgram", Err: errors.New("no such unixgram peer")}
+	}
+	select {
+	case peer.inbox <- unixPkt{data: cp, from: fromCopy}:
+	default:
+	}
+	return len(b), nil
+}
+func (c *UnixConn) Read(b []byte) (int, error) {
+	if c == nil { return 0, syscall.EINVAL }
+	if c.stream != nil { return c.stream.Read(b) }
+	p, err := c.recvUnixPkt()
+	if err != nil { return 0, err }
+	return copy(b, p.data), nil
+}
+func (c *UnixConn) Write(b []byte) (int, error) {
+	if c == nil { return 0, syscall.EINVAL }
+	if c.stream != nil { return c.stream.Write(b) }
+	return c.sendUnixPkt(b, c.raddr)
+}
+func (c *UnixConn) ReadFrom(b []byte) (int, Addr, error) {
+	n, ua, err := c.ReadFromUnix(b)
+	if err != nil { return 0, nil, err }
+	return n, ua, nil
+}
+func (c *UnixConn) ReadFromUnix(b []byte) (int, *UnixAddr, error) {
+	p, err := c.recvUnixPkt()
+	if err != nil { return 0, nil, err }
+	return copy(b, p.data), p.from, nil
+}
+func (c *UnixConn) WriteTo(b []byte, addr Addr) (int, error) {
+	ua, ok := addr.(*UnixAddr)
+	if !ok || ua == nil { return 0, &OpError{Op: "write", Net: "unixgram", Err: errors.New("invalid Unix address")} }
+	return c.sendUnixPkt(b, ua)
+}
+func (c *UnixConn) WriteToUnix(b []byte, addr *UnixAddr) (int, error) {
+	return c.sendUnixPkt(b, addr)
+}
+func (c *UnixConn) ReadMsgUnix(b, oob []byte) (n, oobn, flags int, addr *UnixAddr, err error) {
+	n, addr, err = c.ReadFromUnix(b)
+	return n, 0, 0, addr, err
+}
+func (c *UnixConn) WriteMsgUnix(b, oob []byte, addr *UnixAddr) (n, oobn int, err error) {
+	dst := addr
+	if dst == nil && c != nil { dst = c.raddr }
+	n, err = c.sendUnixPkt(b, dst)
+	return n, 0, err
+}
+func (c *UnixConn) Close() error {
+	if c == nil { return syscall.EINVAL }
+	if c.stream != nil { return c.stream.Close() }
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	if c.done != nil { c.once.Do(func() { close(c.done) }) }
+	if c.laddr != nil && c.laddr.Name != "" {
+		unixMu.Lock()
+		if unixGrams[c.laddr.Name] == c { delete(unixGrams, c.laddr.Name) }
+		unixMu.Unlock()
+	}
+	return nil
+}
 func (c *UnixConn) CloseRead() error { return nil }
 func (c *UnixConn) CloseWrite() error { return nil }
-func (c *UnixConn) LocalAddr() Addr { return c.laddr }
-func (c *UnixConn) RemoteAddr() Addr { return c.raddr }
-func (c *UnixConn) SetDeadline(t time.Time) error { return nil }
-func (c *UnixConn) SetReadDeadline(t time.Time) error { return nil }
+func (c *UnixConn) LocalAddr() Addr { if c == nil || c.laddr == nil { return nil }; return c.laddr }
+func (c *UnixConn) RemoteAddr() Addr { if c == nil || c.raddr == nil { return nil }; return c.raddr }
+func (c *UnixConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *UnixConn) SetReadDeadline(t time.Time) error {
+	if c == nil { return syscall.EINVAL }
+	c.mu.Lock()
+	c.rdeadline = t
+	c.mu.Unlock()
+	return nil
+}
 func (c *UnixConn) SetWriteDeadline(t time.Time) error { return nil }
 func (c *UnixConn) SetReadBuffer(bytes int) error { return nil }
 func (c *UnixConn) SetWriteBuffer(bytes int) error { return nil }
 func (c *UnixConn) File() (*os.File, error) { return nil, errors.New("not supported") }
 func (c *UnixConn) SyscallConn() (syscall.RawConn, error) { return nil, syscall.EINVAL }
-type UnixListener struct { addr *UnixAddr }
-func (l *UnixListener) Accept() (Conn, error) { return nil, ErrClosed }
-func (l *UnixListener) AcceptUnix() (*UnixConn, error) { return nil, ErrClosed }
-func (l *UnixListener) Close() error { return nil }
-func (l *UnixListener) Addr() Addr { return l.addr }
-func (l *UnixListener) SetUnlinkOnClose(unlink bool) {}
+
+type UnixListener struct {
+	addr          *UnixAddr
+	acceptCh      chan *UnixConn
+	done          chan struct{}
+	once          sync.Once
+	unlinkOnClose bool
+}
+func (l *UnixListener) Accept() (Conn, error) { return l.AcceptUnix() }
+func (l *UnixListener) AcceptUnix() (*UnixConn, error) {
+	if l == nil || l.acceptCh == nil { return nil, ErrClosed }
+	select {
+	case c := <-l.acceptCh:
+		return c, nil
+	case <-l.done:
+		return nil, &OpError{Op: "accept", Net: "unix", Err: ErrClosed}
+	}
+}
+func (l *UnixListener) Close() error {
+	if l == nil { return syscall.EINVAL }
+	l.once.Do(func() {
+		if l.done != nil { close(l.done) }
+		if l.addr != nil {
+			unixMu.Lock()
+			if unixListeners[l.addr.Name] == l { delete(unixListeners, l.addr.Name) }
+			unixMu.Unlock()
+			if l.unlinkOnClose && l.addr.Name != "" { _ = os.Remove(l.addr.Name) }
+		}
+	})
+	return nil
+}
+func (l *UnixListener) Addr() Addr { if l == nil || l.addr == nil { return nil }; return l.addr }
+func (l *UnixListener) SetUnlinkOnClose(unlink bool) { if l != nil { l.unlinkOnClose = unlink } }
 func (l *UnixListener) SetDeadline(t time.Time) error { return nil }
 func (l *UnixListener) File() (*os.File, error) { return nil, errors.New("not supported") }
 func (l *UnixListener) SyscallConn() (syscall.RawConn, error) { return nil, syscall.EINVAL }
-func DialUDP(network string, laddr, raddr *UDPAddr) (*UDPConn, error) { return nil, &OpError{Op: "dial", Net: network, Err: errors.New("udp unsupported")} }
-func ListenUDP(network string, laddr *UDPAddr) (*UDPConn, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("udp unsupported")} }
-func ListenMulticastUDP(network string, ifi *Interface, gaddr *UDPAddr) (*UDPConn, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("udp unsupported")} }
-func ListenPacket(network, address string) (PacketConn, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("packet unsupported")} }
-func DialIP(network string, laddr, raddr *IPAddr) (*IPConn, error) { return nil, &OpError{Op: "dial", Net: network, Err: errors.New("ip unsupported")} }
-func ListenIP(network string, laddr *IPAddr) (*IPConn, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("ip unsupported")} }
-func DialUnix(network string, laddr, raddr *UnixAddr) (*UnixConn, error) { return nil, &OpError{Op: "dial", Net: network, Err: errors.New("unix unsupported")} }
-func ListenUnix(network string, laddr *UnixAddr) (*UnixListener, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("unix unsupported")} }
-func ListenUnixgram(network string, laddr *UnixAddr) (*UnixConn, error) { return nil, &OpError{Op: "listen", Net: network, Err: errors.New("unix unsupported")} }
+
+func allocUDPConn(laddr, raddr *UDPAddr) *UDPConn {
+	udpMu.Lock()
+	port := 0
+	var ip IP
+	if laddr != nil {
+		port = laddr.Port
+		if len(laddr.IP) > 0 { ip = laddr.IP }
+	}
+	if len(ip) == 0 { ip = IPv4(127, 0, 0, 1) }
+	if port == 0 {
+		for {
+			udpNextPort++
+			if udpNextPort > 60000 { udpNextPort = 41000 }
+			if _, exists := udpByPort[udpNextPort]; !exists {
+				port = udpNextPort
+				break
+			}
+		}
+	}
+	c := &UDPConn{
+		laddr: &UDPAddr{IP: ip, Port: port},
+		raddr: raddr,
+		inbox: make(chan udpPkt, 64),
+		done:  make(chan struct{}),
+	}
+	udpByPort[port] = c
+	udpMu.Unlock()
+	return c
+}
+func DialUDP(network string, laddr, raddr *UDPAddr) (*UDPConn, error) {
+	if network != "udp" && network != "udp4" && network != "udp6" {
+		return nil, &OpError{Op: "dial", Net: network, Err: UnknownNetworkError(network)}
+	}
+	if raddr == nil { return nil, &OpError{Op: "dial", Net: network, Err: errors.New("missing address")} }
+	return allocUDPConn(laddr, raddr), nil
+}
+func ListenUDP(network string, laddr *UDPAddr) (*UDPConn, error) {
+	if network != "udp" && network != "udp4" && network != "udp6" {
+		return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+	}
+	return allocUDPConn(laddr, nil), nil
+}
+func ListenMulticastUDP(network string, ifi *Interface, gaddr *UDPAddr) (*UDPConn, error) {
+	return ListenUDP(network, gaddr)
+}
+func ListenPacket(network, address string) (PacketConn, error) {
+	if network == "udp" || network == "udp4" || network == "udp6" {
+		ua, err := ResolveUDPAddr(network, address)
+		if err != nil { return nil, err }
+		return ListenUDP(network, ua)
+	}
+	if network == "unixgram" {
+		return ListenUnixgram(network, &UnixAddr{Name: address, Net: network})
+	}
+	return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+}
+func DialIP(network string, laddr, raddr *IPAddr) (*IPConn, error) {
+	if network != "ip" && network != "ip4" && network != "ip6" && len(network) < 4 {
+		return nil, &OpError{Op: "dial", Net: network, Err: UnknownNetworkError(network)}
+	}
+	return nil, &OpError{Op: "dial", Net: network, Err: UnknownNetworkError(network)}
+}
+func ListenIP(network string, laddr *IPAddr) (*IPConn, error) {
+	return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+}
+func ListenUnix(network string, laddr *UnixAddr) (*UnixListener, error) {
+	if network != "unix" && network != "unixpacket" {
+		return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+	}
+	if laddr == nil || laddr.Name == "" {
+		return nil, &OpError{Op: "listen", Net: network, Err: errors.New("missing address")}
+	}
+	if f, ferr := os.Create(laddr.Name); ferr == nil { _ = f.Close() }
+	ln := &UnixListener{
+		addr:          &UnixAddr{Name: laddr.Name, Net: network},
+		acceptCh:      make(chan *UnixConn, 16),
+		done:          make(chan struct{}),
+		unlinkOnClose: true,
+	}
+	unixMu.Lock()
+	unixListeners[laddr.Name] = ln
+	unixMu.Unlock()
+	return ln, nil
+}
+func ListenUnixgram(network string, laddr *UnixAddr) (*UnixConn, error) {
+	if network != "unixgram" {
+		return nil, &OpError{Op: "listen", Net: network, Err: UnknownNetworkError(network)}
+	}
+	if laddr == nil || laddr.Name == "" {
+		return nil, &OpError{Op: "listen", Net: network, Err: errors.New("missing address")}
+	}
+	if f, ferr := os.Create(laddr.Name); ferr == nil { _ = f.Close() }
+	c := &UnixConn{
+		laddr: &UnixAddr{Name: laddr.Name, Net: network},
+		inbox: make(chan unixPkt, 64),
+		done:  make(chan struct{}),
+	}
+	unixMu.Lock()
+	unixGrams[laddr.Name] = c
+	unixMu.Unlock()
+	return c, nil
+}
+func DialUnix(network string, laddr, raddr *UnixAddr) (*UnixConn, error) {
+	if network == "unixgram" {
+		if raddr == nil || raddr.Name == "" {
+			return nil, &OpError{Op: "dial", Net: network, Err: errors.New("missing address")}
+		}
+		la := laddr
+		if la != nil && la.Name != "" {
+			if f, ferr := os.Create(la.Name); ferr == nil { _ = f.Close() }
+		} else {
+			la = &UnixAddr{Name: "", Net: network}
+		}
+		c := &UnixConn{
+			laddr: &UnixAddr{Name: la.Name, Net: network},
+			raddr: &UnixAddr{Name: raddr.Name, Net: network},
+			inbox: make(chan unixPkt, 64),
+			done:  make(chan struct{}),
+		}
+		if la.Name != "" {
+			unixMu.Lock()
+			unixGrams[la.Name] = c
+			unixMu.Unlock()
+		}
+		return c, nil
+	}
+	if network != "unix" && network != "unixpacket" {
+		return nil, &OpError{Op: "dial", Net: network, Err: UnknownNetworkError(network)}
+	}
+	if raddr == nil || raddr.Name == "" {
+		return nil, &OpError{Op: "dial", Net: network, Err: errors.New("missing address")}
+	}
+	unixMu.Lock()
+	ln := unixListeners[raddr.Name]
+	unixMu.Unlock()
+	if ln == nil {
+		return nil, &OpError{Op: "dial", Net: network, Err: errors.New("connection refused")}
+	}
+	c1, c2 := Pipe()
+	la := laddr
+	if la == nil { la = &UnixAddr{Name: "", Net: network} }
+	srv := &UnixConn{laddr: ln.addr, raddr: la, stream: c2}
+	cli := &UnixConn{laddr: la, raddr: &UnixAddr{Name: raddr.Name, Net: network}, stream: c1}
+	select {
+	case ln.acceptCh <- srv:
+		return cli, nil
+	case <-ln.done:
+		c1.Close()
+		c2.Close()
+		return nil, &OpError{Op: "dial", Net: network, Err: ErrClosed}
+	}
+}
 func FileConn(f *os.File) (Conn, error) { return nil, errors.New("FileConn unsupported") }
 func FileListener(f *os.File) (Listener, error) { return nil, errors.New("FileListener unsupported") }
 func FilePacketConn(f *os.File) (PacketConn, error) { return nil, errors.New("FilePacketConn unsupported") }

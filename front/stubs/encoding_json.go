@@ -11,8 +11,8 @@ type Token = any
 type Delim rune
 func (d Delim) String() string { return string(d) }
 
-type Options struct { v1 bool }
-func DefaultOptionsV1() Options { return Options{v1: true} }
+type Options = jsontext.Options
+func DefaultOptionsV1() Options { return nil }
 
 type Number string
 func (n Number) String() string { return string(n) }

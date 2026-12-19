@@ -1,0 +1,663 @@
+// front/embed_lower.taut — Standard Go `//go:embed` Directive Lowering (`string`, `[]byte`, `embed.FS`)
+//
+// Lowers package-scope `//go:embed` variable declarations into compile-time Go AST initializers:
+//   - `string`:    `"..."` literal containing exact file bytes
+//   - `[]byte`:    `[]byte("...")` allocation (fresh writable copy per variable, never aliased)
+//   - `embed.FS`:  `p_embed__FS{files: &[]p_embed__file{{name: "...", data: "..."}, ...}}`
+//                  sorted by `(dir, elem)` matching GOROOT `embed/embed.go`'s binary-search layout,
+//                  with parent directory entries, hidden `.`/`_` filtering, `*` vs `all:` semantics,
+//                  quoted/backticked patterns, and `var (...)` block directives.
+
+import std.collections
+import std.ffi
+import std.os.fs
+import std.text
+
+@ffi.repr(UInt8)
+enum EmbedTargetKind {
+    Unsupported = 0
+    String = 1
+    Bytes = 2
+    Fs = 3
+}
+
+pub record EmbedPattern {
+    pub pattern        Text
+    pub include_hidden Bool
+}
+
+record EmbedEntry {
+    name Text
+    data Text
+}
+
+/// Splits an embedded path into `(dir, elem)` matching GOROOT `embed/embed.go:split`.
+pure fn embed_split_dir_elem(raw_name Text) (Text, Text) {
+    let trimmed = if raw_name.ends_with("/") && raw_name.len() > 1 {
+        raw_name[..raw_name.len() - 1]
+    } else {
+        raw_name
+    }
+    var last_slash Option[Int] = None
+    var i = 0
+    while i < trimmed.len() {
+        if trimmed.byte_at(i).as(Int) == 47 {
+            last_slash = Some(i)
+        }
+        i += 1
+    }
+    match last_slash {
+        Some(idx) => (trimmed[..idx], trimmed[idx + 1..])
+        None => (".", trimmed)
+    }
+}
+
+/// Strict `(dir, elem)` ordering required by GOROOT `embed.FS.lookup` / `embed.FS.readDir`.
+pub pure fn embed_entry_less(a Text, b Text) Bool {
+    let (adir, aelem) = embed_split_dir_elem(a)
+    let (bdir, belem) = embed_split_dir_elem(b)
+    if adir != bdir {
+        return adir < bdir
+    }
+    aelem < belem
+}
+
+/// Parses one `//go:embed` argument string into one or more `EmbedPattern`s.
+/// Supports unquoted, double-quoted (`"..."`), backtick raw (`` `...` ``), and `all:` prefixes.
+pub pure fn parse_embed_patterns(arg Text) Result[List[EmbedPattern], Text] {
+    var out List[EmbedPattern] = []
+    let n = arg.len()
+    var i = 0
+    while i < n {
+        while i < n && (arg.byte_at(i).as(Int) == 32 || arg.byte_at(i).as(Int) == 9) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let b = arg.byte_at(i).as(Int)
+        var raw = ""
+        if b == 34 {
+            // Double-quoted Go string literal
+            i += 1
+            let tb = text.TextBuilder.new()
+            var closed = false
+            while i < n {
+                let c = arg.byte_at(i).as(Int)
+                if c == 34 {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == 92 && i + 1 < n {
+                    i += 1
+                    let esc = arg.byte_at(i).as(Int)
+                    match esc {
+                        110 => tb.push_byte(10)
+                        114 => tb.push_byte(13)
+                        116 => tb.push_byte(9)
+                        92 => tb.push_byte(92)
+                        34 => tb.push_byte(34)
+                        _ => tb.push_byte(esc)
+                    }
+                    i += 1
+                } else {
+                    tb.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed {
+                return Err(f"unterminated quoted //go:embed pattern in `{arg}`")
+            }
+            raw = tb.finish()
+        } else if b == 96 {
+            // Raw backtick Go string literal
+            i += 1
+            let st = i
+            while i < n && arg.byte_at(i).as(Int) != 96 {
+                i += 1
+            }
+            if i >= n {
+                return Err(f"unterminated raw //go:embed pattern in `{arg}`")
+            }
+            raw = arg[st..i]
+            i += 1
+        } else {
+            let st = i
+            while i < n && arg.byte_at(i).as(Int) != 32 && arg.byte_at(i).as(Int) != 9 {
+                i += 1
+            }
+            raw = arg[st..i]
+        }
+        if !raw.is_empty() {
+            if raw.starts_with("all:") {
+                out.push(EmbedPattern { pattern = raw[4..], include_hidden = true })
+            } else {
+                out.push(EmbedPattern { pattern = raw, include_hidden = false })
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Go `path.Match`-compatible single path-segment glob matcher (`*`, `?`, `[...]`, `\x`).
+pub pure fn embed_glob_match(pat Text, name Text) Bool {
+    embed_glob_match_at(pat, 0, name, 0)
+}
+
+pure fn embed_glob_match_at(pat Text, pi Int, name Text, ni Int) Bool {
+    let pn = pat.len()
+    let nn = name.len()
+    var p = pi
+    var s = ni
+    while p < pn {
+        let pc = pat.byte_at(p).as(Int)
+        if pc == 42 {
+            // `*`: skip consecutive `*` and match 0..=remaining bytes
+            while p < pn && pat.byte_at(p).as(Int) == 42 {
+                p += 1
+            }
+            if p == pn {
+                return true
+            }
+            var k = s
+            while k <= nn {
+                if embed_glob_match_at(pat, p, name, k) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        if s >= nn {
+            return false
+        }
+        let sc = name.byte_at(s).as(Int)
+        if pc == 63 {
+            // `?`: matches any single byte (single segment has no `/`)
+            p += 1
+            s += 1
+        } else if pc == 91 {
+            // `[...]` character class
+            p += 1
+            var neg = false
+            if p < pn && pat.byte_at(p).as(Int) == 94 {
+                neg = true
+                p += 1
+            }
+            var matched = false
+            var closed = false
+            while p < pn {
+                let c = pat.byte_at(p).as(Int)
+                if c == 93 {
+                    p += 1
+                    closed = true
+                    break
+                }
+                if p + 2 < pn && pat.byte_at(p + 1).as(Int) == 45 && pat.byte_at(p + 2).as(Int) != 93 {
+                    let lo = c
+                    let hi = pat.byte_at(p + 2).as(Int)
+                    if sc >= lo && sc <= hi {
+                        matched = true
+                    }
+                    p += 3
+                } else {
+                    if sc == c {
+                        matched = true
+                    }
+                    p += 1
+                }
+            }
+            if !closed {
+                return false
+            }
+            if neg {
+                matched = !matched
+            }
+            if !matched {
+                return false
+            }
+            s += 1
+        } else if pc == 92 && p + 1 < pn {
+            let esc = pat.byte_at(p + 1).as(Int)
+            if sc != esc {
+                return false
+            }
+            p += 2
+            s += 1
+        } else {
+            if sc != pc {
+                return false
+            }
+            p += 1
+            s += 1
+        }
+    }
+    s == nn
+}
+
+pure fn embed_seg_has_meta(seg Text) Bool {
+    var i = 0
+    while i < seg.len() {
+        let b = seg.byte_at(i).as(Int)
+        if b.match(42 | 63 | 91 | 92) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn embed_is_hidden_name(name Text) Bool {
+    name.starts_with(".") || name.starts_with("_")
+}
+
+fn embed_walk_dir(
+    pkg_dir Text,
+    rel_dir Text,
+    allow_hidden Bool,
+    inout matched_files List[Text],
+    inout seen collections.Set[Text]
+) {
+    let full_dir = if rel_dir.is_empty() { pkg_dir } else { f"{pkg_dir}/{rel_dir}" }
+    let entries = sort_texts(fs.read_dir(full_dir))
+    var i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if !allow_hidden && embed_is_hidden_name(name) {
+            i += 1
+            continue
+        }
+        if name == ".git" {
+            i += 1
+            continue
+        }
+        let child_rel = if rel_dir.is_empty() { name } else { f"{rel_dir}/{name}" }
+        let child_full = f"{pkg_dir}/{child_rel}"
+        if fs.is_dir(child_full) {
+            // Go embed spec: skip subdirectories containing go.mod (separate module).
+            if !fs.is_file(f"{child_full}/go.mod") {
+                embed_walk_dir(pkg_dir, child_rel, allow_hidden, matched_files, seen)
+            }
+        } else if fs.is_file(child_full) {
+            if !seen.contains(child_rel) {
+                seen.insert(child_rel)
+                matched_files.push(child_rel)
+            }
+        }
+        i += 1
+    }
+}
+
+fn embed_match_segments(
+    pkg_dir Text,
+    rel_prefix Text,
+    segs List[Text],
+    seg_idx Int,
+    include_hidden Bool,
+    inout matched_files List[Text],
+    inout seen collections.Set[Text]
+) {
+    if seg_idx >= len(segs) {
+        if rel_prefix.is_empty() {
+            return
+        }
+        let full = f"{pkg_dir}/{rel_prefix}"
+        if fs.is_dir(full) {
+            if !fs.is_file(f"{full}/go.mod") {
+                embed_walk_dir(pkg_dir, rel_prefix, include_hidden, matched_files, seen)
+            }
+        } else if fs.is_file(full) {
+            if !seen.contains(rel_prefix) {
+                seen.insert(rel_prefix)
+                matched_files.push(rel_prefix)
+            }
+        }
+        return
+    }
+    let seg = segs[seg_idx]
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return
+    }
+    if !embed_seg_has_meta(seg) {
+        let next_rel = if rel_prefix.is_empty() { seg } else { f"{rel_prefix}/{seg}" }
+        let next_full = f"{pkg_dir}/{next_rel}"
+        if fs.is_file(next_full) || fs.is_dir(next_full) {
+            embed_match_segments(pkg_dir, next_rel, segs, seg_idx + 1, include_hidden, matched_files, seen)
+        }
+        return
+    }
+    let cur_dir = if rel_prefix.is_empty() { pkg_dir } else { f"{pkg_dir}/{rel_prefix}" }
+    if !fs.is_dir(cur_dir) {
+        return
+    }
+    let entries = sort_texts(fs.read_dir(cur_dir))
+    var i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if name != ".git" && embed_glob_match(seg, name) {
+            let next_rel = if rel_prefix.is_empty() { name } else { f"{rel_prefix}/{name}" }
+            embed_match_segments(pkg_dir, next_rel, segs, seg_idx + 1, include_hidden, matched_files, seen)
+        }
+        i += 1
+    }
+}
+
+fn read_file_raw_text(path Text) Result[Text, Text] {
+    match fs.read_bytes(path) {
+        Ok(bs) => {
+            let tb = text.TextBuilder.new()
+            var i = 0
+            while i < len(bs) {
+                tb.push_byte(bs[i].as(Int))
+                i += 1
+            }
+            Ok(tb.finish())
+        }
+        Err(e) => Err(f"cannot read embedded file `{path}`: {e.message()}")
+    }
+}
+
+pure fn embed_lines_only_blank_or_comment(lines List[Text], from_line Int, to_line Int) Bool {
+    // 1-based line numbers: check lines strictly between `from_line` and `to_line`.
+    var ln = from_line + 1
+    while ln < to_line {
+        let idx = ln - 1
+        if idx >= 0 && idx < len(lines) {
+            let tr = lines[idx].trim()
+            if !tr.is_empty() && !tr.starts_with("//") {
+                return false
+            }
+        }
+        ln += 1
+    }
+    true
+}
+
+pure fn sort_embed_entries(items List[EmbedEntry]) List[EmbedEntry] {
+    var out = items
+    var i = 1
+    while i < len(out) {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && embed_entry_less(key.name, out[j].name) {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+pure fn classify_embed_target_type(gf GoFile, tid AstTypeId, embed_alias Text) EmbedTargetKind {
+    if tid.is_none() || tid.idx() >= len(gf.types) {
+        return EmbedTargetKind.Unsupported
+    }
+    let tn = gf.types[tid.idx()]
+    match tn.kind {
+        TypeNodeKind.Ident => {
+            if tn.pkg_name.is_empty() && tn.name == "string" {
+                return EmbedTargetKind.String
+            }
+            if tn.name == "FS" && (tn.pkg_name == embed_alias || (embed_alias == "." && tn.pkg_name.is_empty())) {
+                return EmbedTargetKind.Fs
+            }
+            // Check local type alias / defined type in the same file
+            var ti = 0
+            while ti < len(gf.type_decls) {
+                let td = gf.type_decls[ti]
+                if td.name == tn.name && td.type_id != tid {
+                    return classify_embed_target_type(gf, td.type_id, embed_alias)
+                }
+                ti += 1
+            }
+            EmbedTargetKind.Unsupported
+        }
+        TypeNodeKind.Slice => {
+            if tn.elem_ty.is_valid() && tn.elem_ty.idx() < len(gf.types) {
+                let etn = gf.types[tn.elem_ty.idx()]
+                if etn.kind == TypeNodeKind.Ident && etn.pkg_name.is_empty()
+                    && (etn.name == "byte" || etn.name == "uint8")
+                {
+                    return EmbedTargetKind.Bytes
+                }
+            }
+            EmbedTargetKind.Unsupported
+        }
+        _ => EmbedTargetKind.Unsupported
+    }
+}
+
+pure fn build_embed_fs_expr(inout gf GoFile, entries List[EmbedEntry], ln Int) ExprId {
+    // Build `p_embed__FS{files: &[]p_embed__file{{name: "...", data: "..."}, ...}}`
+    var file_tn = TypeNode.empty(TypeNodeKind.Ident, ln)
+    file_tn.name = "p_embed__file"
+    let file_tid = gf.add_type(file_tn)
+
+    var slice_tn = TypeNode.empty(TypeNodeKind.Slice, ln)
+    slice_tn.elem_ty = file_tid
+    let slice_tid = gf.add_type(slice_tn)
+
+    var fs_tn = TypeNode.empty(TypeNodeKind.Ident, ln)
+    fs_tn.name = "p_embed__FS"
+    let fs_tid = gf.add_type(fs_tn)
+
+    var elem_eids List[ExprId] = []
+    var elem_keys List[ExprId] = []
+    var ei = 0
+    while ei < len(entries) {
+        let ent = entries[ei]
+        var k_name = ExprNode.empty(ExprKind.Ident, ln)
+        k_name.text = "name"
+        let k_name_id = gf.add_expr(k_name)
+
+        var v_name = ExprNode.empty(ExprKind.StringLit, ln)
+        v_name.text = ent.name
+        let v_name_id = gf.add_expr(v_name)
+
+        var k_data = ExprNode.empty(ExprKind.Ident, ln)
+        k_data.text = "data"
+        let k_data_id = gf.add_expr(k_data)
+
+        var v_data = ExprNode.empty(ExprKind.StringLit, ln)
+        v_data.text = ent.data
+        let v_data_id = gf.add_expr(v_data)
+
+        var fcl = ExprNode.empty(ExprKind.CompositeLit, ln)
+        fcl.type_id = file_tid
+        fcl.kv_keys = [k_name_id, k_data_id]
+        fcl.args = [v_name_id, v_data_id]
+        elem_eids.push(gf.add_expr(fcl))
+        elem_keys.push(ExprId.none())
+        ei += 1
+    }
+
+    var sl_cl = ExprNode.empty(ExprKind.CompositeLit, ln)
+    sl_cl.type_id = slice_tid
+    sl_cl.kv_keys = elem_keys
+    sl_cl.args = elem_eids
+    let sl_id = gf.add_expr(sl_cl)
+
+    var addr = ExprNode.empty(ExprKind.Unary, ln)
+    addr.op = TokKind.Amp
+    addr.lhs = sl_id
+    let addr_id = gf.add_expr(addr)
+
+    var k_files = ExprNode.empty(ExprKind.Ident, ln)
+    k_files.text = "files"
+    let k_files_id = gf.add_expr(k_files)
+
+    var fs_cl = ExprNode.empty(ExprKind.CompositeLit, ln)
+    fs_cl.type_id = fs_tid
+    fs_cl.kv_keys = [k_files_id]
+    fs_cl.args = [addr_id]
+    gf.add_expr(fs_cl)
+}
+
+/// Lowers all `//go:embed` directives in `pkg_files` relative to `pkg_dir`.
+pub fn lower_package_go_embeds(
+    pkg_dir Text,
+    inout pkg_files List[GoFile],
+    raw_sources List[Text]
+) Result[Bool, Text] {
+    var fi = 0
+    while fi < len(pkg_files) {
+        var gf = pkg_files[fi]
+        if len(gf.directives) == 0 {
+            fi += 1
+            continue
+        }
+        var embed_dirs List[Directive] = []
+        var di = 0
+        while di < len(gf.directives) {
+            if gf.directives[di].kind == DirectiveKind.Embed {
+                embed_dirs.push(gf.directives[di])
+            }
+            di += 1
+        }
+        if len(embed_dirs) == 0 {
+            fi += 1
+            continue
+        }
+        var has_embed_import = false
+        var embed_alias = "embed"
+        var ii = 0
+        while ii < len(gf.imports) {
+            if gf.imports[ii].path == "embed" {
+                has_embed_import = true
+                embed_alias = gf.imports[ii].alias
+                break
+            }
+            ii += 1
+        }
+        if !has_embed_import {
+            return Err(f"{gf.filename}: //go:embed only allowed in Go files that import \"embed\"")
+        }
+
+        let raw_src = if fi < len(raw_sources) { raw_sources[fi] } else { "" }
+        let lines = raw_src.split("\n")
+
+        var vi = 0
+        while vi < len(gf.val_decls) {
+            var vd = gf.val_decls[vi]
+            if !vd.is_top_level || vd.is_const || len(vd.names) != 1 || len(vd.values) > 0 || vd.type_id.is_none() {
+                vi += 1
+                continue
+            }
+            var pats List[EmbedPattern] = []
+            var edi = 0
+            while edi < len(embed_dirs) {
+                let d = embed_dirs[edi]
+                if d.line < vd.line && embed_lines_only_blank_or_comment(lines, d.line, vd.line) {
+                    let parsed = parse_embed_patterns(d.arg1)?
+                    var pi = 0
+                    while pi < len(parsed) {
+                        pats.push(parsed[pi])
+                        pi += 1
+                    }
+                }
+                edi += 1
+            }
+            if len(pats) == 0 {
+                vi += 1
+                continue
+            }
+
+            let target_kind = classify_embed_target_type(gf, vd.type_id, embed_alias)
+            if target_kind == EmbedTargetKind.Unsupported {
+                vi += 1
+                continue
+            }
+
+            var matched_files List[Text] = []
+            var seen_files = collections.Set[Text].new()
+            var pi = 0
+            while pi < len(pats) {
+                let ep = pats[pi]
+                let segs = ep.pattern.split("/")
+                let before_cnt = len(matched_files)
+                embed_match_segments(pkg_dir, "", segs, 0, ep.include_hidden, matched_files, seen_files)
+                if len(matched_files) == before_cnt {
+                    // Check if pattern matched files already seen by an earlier pattern
+                    var probe List[Text] = []
+                    var probe_seen = collections.Set[Text].new()
+                    embed_match_segments(pkg_dir, "", segs, 0, ep.include_hidden, probe, probe_seen)
+                    if len(probe) == 0 {
+                        return Err(f"{gf.filename}:{vd.line}: pattern {ep.pattern}: no matching files found")
+                    }
+                }
+                pi += 1
+            }
+
+            if target_kind == EmbedTargetKind.String {
+                if len(matched_files) != 1 {
+                    return Err(f"{gf.filename}:{vd.line}: //go:embed into string requires exactly 1 file")
+                }
+                let data = read_file_raw_text(f"{pkg_dir}/{matched_files[0]}")?
+                var lit = ExprNode.empty(ExprKind.StringLit, vd.line)
+                lit.text = data
+                vd.values = [gf.add_expr(lit)]
+            } else if target_kind == EmbedTargetKind.Bytes {
+                if len(matched_files) != 1 {
+                    return Err(f"{gf.filename}:{vd.line}: //go:embed into []byte requires exactly 1 file")
+                }
+                let data = read_file_raw_text(f"{pkg_dir}/{matched_files[0]}")?
+                var te = ExprNode.empty(ExprKind.TypeExpr, vd.line)
+                te.type_id = vd.type_id
+                let te_id = gf.add_expr(te)
+
+                var lit = ExprNode.empty(ExprKind.StringLit, vd.line)
+                lit.text = data
+                let lit_id = gf.add_expr(lit)
+
+                var conv = ExprNode.empty(ExprKind.Call, vd.line)
+                conv.lhs = te_id
+                conv.args = [lit_id]
+                vd.values = [gf.add_expr(conv)]
+            } else {
+                // `embed.FS`: collect all matched files + non-empty ancestor dirs, sorted by `(dir, elem)`
+                var entries List[EmbedEntry] = []
+                var added_dirs = collections.Set[Text].new()
+                var mi = 0
+                while mi < len(matched_files) {
+                    let rel = matched_files[mi]
+                    let data = read_file_raw_text(f"{pkg_dir}/{rel}")?
+                    entries.push(EmbedEntry { name = rel, data })
+                    // Register all ancestor directories with trailing `/`
+                    var cur = rel
+                    while true {
+                        var last_sl Option[Int] = None
+                        var ci = 0
+                        while ci < cur.len() {
+                            if cur.byte_at(ci).as(Int) == 47 {
+                                last_sl = Some(ci)
+                            }
+                            ci += 1
+                        }
+                        match last_sl {
+                            Some(sidx) if sidx > 0 => {
+                                cur = cur[..sidx]
+                                let dkey = f"{cur}/"
+                                if !added_dirs.contains(dkey) {
+                                    added_dirs.insert(dkey)
+                                    entries.push(EmbedEntry { name = dkey, data = "" })
+                                }
+                            }
+                            _ => { break }
+                        }
+                    }
+                    mi += 1
+                }
+                let sorted_entries = sort_embed_entries(entries)
+                let init_eid = build_embed_fs_expr(gf, sorted_entries, vd.line)
+                vd.values = [init_eid]
+            }
+            gf.val_decls[vi] = vd
+            vi += 1
+        }
+        pkg_files[fi] = gf
+        fi += 1
+    }
+    Ok(true)
+}
