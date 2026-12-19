@@ -25,3 +25,19 @@ func Fn[F any](p CFunc[F]) F { var z F; return z }
 
 // StdcallFn returns a strongly-typed callable view for Windows stdcall indirect calls (`gantry.StdcallFn(cb)(...)`).
 func StdcallFn[F any](p StdcallFunc[F]) F { var z F; return z }
+
+// BlockingFunc marks a 1-word native C-ABI function pointer whose calls may block the
+// current OS thread (e.g. C sleep, blocking I/O, or slow FFI calls). Uses `*[0]F` so it
+// is 100% legal standard Go (1.20-1.28) with zero non-standard comment directives.
+// Gantry wraps `gantry.BlockingFn(cb)(...)` calls with `entersyscall`/`exitsyscall`
+// scheduler handoff hooks so other goroutines never starve while the C call executes.
+type BlockingFunc[F any] *[0]F
+
+// Blocking converts a non-capturing Go function or //go:linkname C.* extern into a
+// 1-word BlockingFunc[F]. Capturing closures are rejected statically (`E_CFUNC_CLOSURE`).
+func Blocking[F any](fn F) BlockingFunc[F] { return nil }
+
+// BlockingFn returns a strongly-typed callable view for blocking-safe C-ABI indirect calls
+// (`gantry.BlockingFn(cb)(...)`). Unlike zero-overhead non-blocking `gantry.Fn(cb)(...)`,
+// `BlockingFn` detaches/notifies the goroutine scheduler before entering C and re-acquires on return.
+func BlockingFn[F any](p BlockingFunc[F]) F { var z F; return z }

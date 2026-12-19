@@ -14,8 +14,11 @@ import kernels.rt as rt_kernels
 // Shared runtime state offsets (inside `@gantry_rt_state`, after `RT_OFF_NAN_NONCE = 202392`)
 pub const RT_OFF_CORO_SCHED_PTR Int = 202400 // 8B -> `CoroSched*`
 pub const RT_OFF_CORO_ACTIVE    Int = 202408 // 8B -> live stackless coroutine count
-pub const RT_OFF_GC_MTX         Int = 202416 // 96B -> reserved GC lock slot
-pub const RT_OFF_MT_EVER        Int = 202512 // 8B -> monotonic 0->1 set before first OS thread spawn (never reset!)
+pub const RT_OFF_GC_MTX           Int = 202416 // 96B -> reserved GC lock slot
+pub const RT_OFF_MT_EVER          Int = 202512 // 8B -> monotonic 0->1 set before first OS thread spawn (never reset!)
+pub const RT_OFF_SYSCALL_ACTIVE   Int = 220464 // 8B -> atomic count of goroutines blocked in C/cgo syscalls
+pub const RT_OFF_SYSCALL_HELPER   Int = 220472 // 8B -> atomic flag (0/1) when detached coro-handoff worker is active
+pub const RT_OFF_SYSCALL_WORKERFN Int = 220480 // 8B -> address of detached C-ABI coro syscall worker thunk
 
 @ffi.repr(C)
 pub record WaitNodeLayout {
@@ -428,6 +431,85 @@ impl RtStateHandle {
         }
         cs.write_i64(CS_OFF_DRIVING, 0)
         steps
+    }
+
+    /// Multi-thread-safe coroutine drain loop used by the detached syscall-handoff worker.
+    /// Each `coro_drive_one()` pops a single frame exclusively under `CS_OFF_MTX`.
+    pub fn coro_drive_mt(self) Int {
+        if self.is_null() { return 0 }
+        var steps = 0
+        while self.coro_drive_one() != 0 {
+            steps = steps.wrapping_add(1)
+        }
+        steps
+    }
+
+    /// Detached OS-thread worker body: keeps driving runnable stackless coroutines while
+    /// one or more goroutines are blocked inside `entersyscall` -> C/cgo -> `exitsyscall`.
+    pub fn coro_syscall_worker(self) Int {
+        if self.is_null() { return 0 }
+        let act_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        let hlp_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_HELPER)
+        while true {
+            discard self.coro_drive_mt()
+            if self.coro_has_runnable() != 0 {
+                continue
+            }
+            if unsafe { gantry_hw_atomic_load_i64(act_addr) } <= 0 {
+                break
+            }
+            rt_time_sleep_ns(100000)
+            if self.coro_has_runnable() == 0 && unsafe { gantry_hw_atomic_load_i64(act_addr) } <= 0 {
+                break
+            }
+        }
+        unsafe { gantry_hw_atomic_store_i64(hlp_addr, 0) }
+        // Final double-check to close the tiny race window where a coroutine became runnable
+        // just before clearing `RT_OFF_SYSCALL_HELPER`.
+        if self.coro_has_runnable() != 0 {
+            discard self.coro_drive_mt()
+        }
+        0
+    }
+
+    /// Scheduler boundary hook called before entering a blocking C / `import "C"` call.
+    /// Atomically records the caller in syscall state and, if stackless coroutines are active
+    /// or runnable, promotes MT synchronization and hands off coroutine driving to a detached
+    /// OS helper thread so other goroutines keep running with zero starvation.
+    pub fn entersyscall(self) {
+        if self.is_null() { return }
+        let act_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        discard unsafe { gantry_hw_atomic_add_i64(act_addr, 1) }
+        self.enter_c()
+        if self.read_i64(RT_OFF_CORO_ACTIVE) > 0 || self.coro_has_runnable() != 0 {
+            if self.read_i64(RT_OFF_CONC_INIT) == 0 {
+                self.conc_init()
+            }
+            unsafe { gantry_hw_atomic_store_i64(self.raw().wrapping_add(RT_OFF_MT_EVER), 1) }
+            let hlp_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_HELPER)
+            if unsafe { gantry_hw_atomic_cas_i64(hlp_addr, 0, 1) } == 0 {
+                let wfn = self.read_i64(RT_OFF_SYSCALL_WORKERFN)
+                if wfn != 0 {
+                    let rc = rt_os_spawn_detached(wfn, self.raw())
+                    if rc != 0 {
+                        unsafe { gantry_hw_atomic_store_i64(hlp_addr, 0) }
+                    }
+                } else {
+                    unsafe { gantry_hw_atomic_store_i64(hlp_addr, 0) }
+                }
+            }
+        }
+    }
+
+    /// Scheduler re-entry hook called immediately after returning from a blocking C / `import "C"` call.
+    pub fn exitsyscall(self) {
+        if self.is_null() { return }
+        self.exit_c()
+        let act_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        let prev = unsafe { gantry_hw_atomic_add_i64(act_addr, -1) }
+        if prev <= 0 {
+            unsafe { gantry_hw_atomic_store_i64(act_addr, 0) }
+        }
     }
 }
 
