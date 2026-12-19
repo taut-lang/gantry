@@ -1001,6 +1001,52 @@ theorem tlab_bump_in_slab_bounds_and_aligned
   · omega
   · omega
 
+def tlabSlabSlotAlign (p slabBase stride : Nat) : Nat :=
+  slabBase + ((p - slabBase) / stride) * stride
+
+theorem tlab_slab_slot_align_sound
+    (p slabBase slabEnd stride : Nat)
+    (hstride : 0 < stride)
+    (hin : slabBase ≤ p ∧ p < slabEnd) :
+    let slot := tlabSlabSlotAlign p slabBase stride
+    -- 1. Exact stride alignment relative to slabBase
+    (slot - slabBase) % stride = 0 ∧
+    -- 2. Strictly in-bounds [slabBase, slabEnd)
+    slabBase ≤ slot ∧ slot < slabEnd ∧
+    -- 3. Interior pointer coverage: slot ≤ p < slot + stride
+    slot ≤ p ∧ p < slot + stride ∧
+    -- 4. Idempotence: aligning an already-aligned slot returns the same slot
+    tlabSlabSlotAlign slot slabBase stride = slot ∧
+    -- 5. Uniqueness: any slot index k covering p equals the aligned slot
+    (∀ k : Nat, slabBase + k * stride ≤ p → p < slabBase + (k + 1) * stride →
+      slot = slabBase + k * stride) := by
+  dsimp only [tlabSlabSlotAlign]
+  have hdiv : ((p - slabBase) / stride) * stride + (p - slabBase) % stride = p - slabBase := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod (p - slabBase) stride
+  have hmod : (p - slabBase) % stride < stride := Nat.mod_lt _ hstride
+  have hsub : slabBase + ((p - slabBase) / stride) * stride - slabBase =
+      ((p - slabBase) / stride) * stride := Nat.add_sub_cancel_left _ _
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hsub]
+    exact Nat.mul_mod_left _ _
+  · omega
+  · omega
+  · omega
+  · omega
+  · rw [hsub, Nat.mul_div_cancel _ hstride]
+  · intro k hk_lo hk_hi
+    have hmul_eq : (p - slabBase) / stride = k := by
+      have h1 : k * stride ≤ p - slabBase := by omega
+      have h2 : p - slabBase < (k + 1) * stride := by omega
+      have hge : k ≤ (p - slabBase) / stride := by
+        rw [← Nat.mul_div_cancel k hstride]
+        exact Nat.div_le_div_right h1
+      have hlt : (p - slabBase) / stride < k + 1 := by
+        exact (Nat.div_lt_iff_lt_mul hstride).mpr h2
+      omega
+    rw [hmul_eq]
+
 def coroFrameAlign (rawBytes : Nat) : Nat :=
   let base := if rawBytes < 32 then 32 else rawBytes
   let rem := base % 16
@@ -1656,6 +1702,7 @@ theorem coro_frame_layout_bounds_sound (frameBytes slotOff slotSz : Nat)
 #print axioms dead_gc_frame_elision_sound
 #print axioms go_sdiv_m1_guard_sound
 #print axioms tlab_bump_in_slab_bounds_and_aligned
+#print axioms tlab_slab_slot_align_sound
 #print axioms coro_frame_align_sound
 #print axioms chan_waiter_guarded_wake_sound
 #print axioms finalizer_twopass_parent_before_child
