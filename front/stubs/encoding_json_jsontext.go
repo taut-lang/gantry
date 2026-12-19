@@ -1,6 +1,11 @@
 package jsontext
 
-{{IO_DECLS}}type Encoder struct { w {{IO_WRITER}} }
+{{IO_DECLS}}type Options any
+type Pointer string
+type Kind byte
+type Value []byte
+func (v Value) IsValid() bool { return len(v) > 0 }
+type Encoder struct { w {{IO_WRITER}} }
 type Decoder struct { r {{IO_READER}} }
 
 func NewEncoder(w {{IO_WRITER}}) *Encoder { return &Encoder{w: w} }
