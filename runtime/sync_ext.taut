@@ -129,24 +129,27 @@ impl RtStateHandle {
 //    Layout inside `sync.Cond.notify` (offsets 16..47):
 //      +16: wait_ticket (next ticket issued to a waiter)
 //      +24: notify_ticket (all tickets < notify_ticket have been woken)
-//      +32: synctest bubble ptr (0 when unbubbled)
-//      +40: packed `(dur_claimed << 32) | dur_parked` (guarded by `stripe`)
+//      +32: reserved
+//      +40: head pointer of parked synctest waiter list `{ next, ticket, bubble, claimed }`
+//           (guarded by `stripe` lock; strictly ticket-correlated so `Signal` ONLY unmarks
+//           parked waiters whose exact `ticket < new_notify`!)
 // =========================================================================
 const COND_OFF_WAIT    Int = 16
 const COND_OFF_NOTIFY  Int = 24
-const COND_OFF_BUBBLE  Int = 32
-const COND_OFF_BUB_DUR Int = 40
+const COND_OFF_WAITERS Int = 40
 
-fn rt_cond_claim_woken_locked(cond_ptr Int, want Int) {
-    let cb = rt_read_i64(cond_ptr, COND_OFF_BUBBLE)
-    if cb == 0 || want <= 0 { return }
-    let pk = rt_read_i64(cond_ptr, COND_OFF_BUB_DUR)
-    let parked = pk & 0xFFFFFFFF
-    if parked <= 0 { return }
-    let claimed = (pk >> 32) & 0xFFFFFFFF
-    let k = if want < parked { want } else { parked }
-    rt_write_i64(cond_ptr, COND_OFF_BUB_DUR, (claimed.wrapping_add(k) << 32) | parked.wrapping_sub(k))
-    rt_synctest_leave_durable_n(cb, k)
+fn rt_cond_claim_woken_locked(cond_ptr Int, new_notify Int) {
+    var cur = rt_read_i64(cond_ptr, COND_OFF_WAITERS)
+    while cur != 0 {
+        if rt_read_i64(cur, 24) == 0 && rt_read_i64(cur, 8) < new_notify {
+            rt_write_i64(cur, 24, 1)
+            let cb = rt_read_i64(cur, 16)
+            if cb != 0 {
+                rt_synctest_leave_durable(cb)
+            }
+        }
+        cur = rt_read_i64(cur, 0)
+    }
 }
 
 impl RtStateHandle {
@@ -168,7 +171,7 @@ impl RtStateHandle {
         let cnd = stripe.cond_after()
         stripe.lock()
         var dur_b = 0
-        var tracked_in_cond = false
+        var wnode = 0
         if rt_read_i64(cond_ptr, COND_OFF_NOTIFY) <= ticket {
             let cur_b = if self.read_i64(RT_OFF_SYNCTEST_PTR) != 0 {
                 self.synctest_cur_bubble()
@@ -176,50 +179,43 @@ impl RtStateHandle {
                 0
             }
             if cur_b != 0 {
-                let prev_b = rt_read_i64(cond_ptr, COND_OFF_BUBBLE)
-                if prev_b == 0 || prev_b == cur_b {
-                    if prev_b == 0 {
-                        rt_write_i64(cond_ptr, COND_OFF_BUBBLE, cur_b)
-                    }
-                    let pk = rt_read_i64(cond_ptr, COND_OFF_BUB_DUR)
-                    let parked = pk & 0xFFFFFFFF
-                    let claimed = (pk >> 32) & 0xFFFFFFFF
-                    rt_write_i64(
-                        cond_ptr,
-                        COND_OFF_BUB_DUR,
-                        (claimed << 32) | (parked.wrapping_add(1) & 0xFFFFFFFF)
-                    )
-                    tracked_in_cond = true
+                wnode = rt_alloc_zero(32)
+                if wnode != 0 {
+                    rt_write_i64(wnode, 0, rt_read_i64(cond_ptr, COND_OFF_WAITERS))
+                    rt_write_i64(wnode, 8, ticket)
+                    rt_write_i64(wnode, 16, cur_b)
+                    rt_write_i64(wnode, 24, 0)
+                    rt_write_i64(cond_ptr, COND_OFF_WAITERS, wnode)
                 }
                 dur_b = self.synctest_enter_durable()
             }
-            // Stay durably blocked across spurious/unsignaled broadcasts (`NOTIFY <= ticket`);
-            // NEVER consume `claimed` until this waiter is actually signaled (`NOTIFY > ticket`)!
             while rt_read_i64(cond_ptr, COND_OFF_NOTIFY) <= ticket {
                 cnd.wait(stripe)
             }
-            if dur_b != 0 {
-                if tracked_in_cond && rt_read_i64(cond_ptr, COND_OFF_BUBBLE) == dur_b {
-                    let pk = rt_read_i64(cond_ptr, COND_OFF_BUB_DUR)
-                    let parked = pk & 0xFFFFFFFF
-                    let claimed = (pk >> 32) & 0xFFFFFFFF
-                    if claimed > 0 {
-                        let rem_c = claimed.wrapping_sub(1)
-                        rt_write_i64(cond_ptr, COND_OFF_BUB_DUR, (rem_c << 32) | parked)
-                        if rem_c == 0 && parked == 0 {
-                            rt_write_i64(cond_ptr, COND_OFF_BUBBLE, 0)
+            if wnode != 0 {
+                // Unlink this waiter's exact node under `stripe` lock
+                var prev = 0
+                var cur = rt_read_i64(cond_ptr, COND_OFF_WAITERS)
+                while cur != 0 {
+                    let nxt = rt_read_i64(cur, 0)
+                    if cur == wnode {
+                        if prev == 0 {
+                            rt_write_i64(cond_ptr, COND_OFF_WAITERS, nxt)
+                        } else {
+                            rt_write_i64(prev, 0, nxt)
                         }
-                    } else if parked > 0 {
-                        let rem_p = parked.wrapping_sub(1)
-                        rt_write_i64(cond_ptr, COND_OFF_BUB_DUR, rem_p)
-                        if rem_p == 0 {
-                            rt_write_i64(cond_ptr, COND_OFF_BUBBLE, 0)
-                        }
-                        rt_synctest_leave_durable(dur_b)
+                        break
                     }
-                } else {
+                    prev = cur
+                    cur = nxt
+                }
+                let was_claimed = rt_read_i64(wnode, 24)
+                rt_free_raw(wnode)
+                if was_claimed == 0 && dur_b != 0 {
                     rt_synctest_leave_durable(dur_b)
                 }
+            } else if dur_b != 0 {
+                rt_synctest_leave_durable(dur_b)
             }
         }
         stripe.unlock()
@@ -235,8 +231,9 @@ impl RtStateHandle {
         let wt = rt_read_i64(cond_ptr, COND_OFF_WAIT)
         let nt = rt_read_i64(cond_ptr, COND_OFF_NOTIFY)
         if nt < wt {
-            rt_write_i64(cond_ptr, COND_OFF_NOTIFY, nt.wrapping_add(1))
-            rt_cond_claim_woken_locked(cond_ptr, 1)
+            let nt1 = nt.wrapping_add(1)
+            rt_write_i64(cond_ptr, COND_OFF_NOTIFY, nt1)
+            rt_cond_claim_woken_locked(cond_ptr, nt1)
             cnd.broadcast()
         }
         stripe.unlock()
@@ -253,7 +250,7 @@ impl RtStateHandle {
         let nt = rt_read_i64(cond_ptr, COND_OFF_NOTIFY)
         if nt < wt {
             rt_write_i64(cond_ptr, COND_OFF_NOTIFY, wt)
-            rt_cond_claim_woken_locked(cond_ptr, 1000000)
+            rt_cond_claim_woken_locked(cond_ptr, wt)
             cnd.broadcast()
         }
         stripe.unlock()

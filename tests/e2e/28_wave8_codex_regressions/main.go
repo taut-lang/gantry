@@ -22,10 +22,21 @@ func makeGenPair[T any](x T) (T, []T) {
 	return x, []T{x, x}
 }
 
+func makeGenMapPair[T any](m map[int]T) (int, T) {
+	return len(m), m[1]
+}
+
+type RenBox[T any] struct{ V T }
+
+func (b RenBox[U]) Split() (int, []U) { return 5, []U{b.V, b.V} }
+
 var gPairA, gPairB = makeGlobalPair()
 var gGenA, gGenB = makeGenPair(42)
+var gGenMapA, gGenMapB = makeGenMapPair(map[int][]int{1: {7, 8}})
+var gRenBox = RenBox[int]{V: 91}
+var gRenA, gRenB = gRenBox.Split()
 
-// Item 22 & R2-A22: Named map literal + elided struct literal with field sharing global var name
+// Item 22 & R2-A22 & R3-A22: Named map literal + nested elided struct literal with field sharing global var name
 type NamedMap map[int]int
 
 func initKey() int { return 7 }
@@ -36,6 +47,7 @@ var gMapKey = initKey()
 type ElidedStruct struct{ Field int }
 
 var gElidedSlice = []ElidedStruct{{Field: 123}}
+var gNestedElided = [][]ElidedStruct{{{Field: 77}}}
 var Field = 999
 
 // Item 20 & R2-A20/21: Nil receiver on `go p.M()`, `go s.M()` via nil embedded `*ValRecv`,
@@ -59,6 +71,11 @@ type GenPtrOuter[T any] struct{ *GenInner[T] }
 type GenSiblingOuter[T any] struct {
 	*ValRecv
 	*GenInner[T]
+}
+type GenBfsMid[T any] struct{ GenInner[T] }
+type GenBfsOuter[T any] struct {
+	*GenBfsMid[T]
+	GenInner[T]
 }
 
 // Item 16: Post-increment IV reload MUST still trigger bounds panic at `i == len(s)`
@@ -105,6 +122,8 @@ func mkAppendSlice() []int {
 
 func mkAppendLen() int { return 3 }
 
+func mkAppendStr() string { return "hi" }
+
 type Pair struct{ A, B int }
 
 func must(cond bool, msg string) {
@@ -114,15 +133,18 @@ func must(cond bool, msg string) {
 }
 
 func main() {
-	// 1. Item 19 & R2-A19: Multi-result global & inferred generic multi-result global GC survival
+	// 1. Item 19 & R2-A19 & R3-A19: Multi-result globals + compound generic + renamed recv GC survival
 	runtime.GC()
 	runtime.GC()
 	must(gPairA == 7 && len(gPairB) == 4 && gPairB[3] == 44, "item19 multi-result global GC")
 	must(gGenA == 42 && len(gGenB) == 2 && gGenB[1] == 42, "r2-a19 generic multi-result global GC")
+	must(gGenMapA == 1 && len(gGenMapB) == 2 && gGenMapB[1] == 8, "r3-a19 map-inferred generic multi-result global GC")
+	must(gRenA == 5 && len(gRenB) == 2 && gRenB[0] == 91, "r3-a19 renamed-recv generic multi-result global GC")
 
-	// 2. Item 22 & R2-A22: Named map literal init order + elided struct literal
+	// 2. Item 22 & R2-A22 & R3-A22: Named map literal init order + nested elided struct literal
 	must(gMapKey == 7 && gNamedMap[7] == 99 && gNamedMap[0] == 0, "item22 named map init order")
 	must(len(gElidedSlice) == 1 && gElidedSlice[0].Field == 123 && Field == 999, "r2-a22 elided struct literal")
+	must(len(gNestedElided) == 1 && len(gNestedElided[0]) == 1 && gNestedElided[0][0].Field == 77, "r3-a22 nested elided struct literal")
 
 	// 3. Item 16: Post-increment BCE panic
 	must(postIncSlicePanic([]byte{1, 2, 3, 4}), "item16 post-increment slice bounds panic")
@@ -138,6 +160,8 @@ func main() {
 	s2 := append(make([]int, mkAppendLen()))
 	s2[2] = 77
 	must(len(s2) == 3 && s2[2] == 77, "r2-a18 append(make([]int, n()))")
+	s3 := append([]byte(mkAppendStr()), '!')
+	must(string(s3) == "hi!", "r3-a18 append([]byte(str()))")
 	ps := make([]Pair, 2, 4)
 	ps[0] = Pair{1, 2}
 	ps[1] = Pair{3, 4}
@@ -200,6 +224,10 @@ func main() {
 	sib := GenSiblingOuter[int]{ValRecv: nil, GenInner: &GenInner[int]{Val: 55}}
 	sibFn := sib.Get
 	must(sibFn() == 55, "r2-a21 sibling nil embedded ptr must not panic")
+	bfs := GenBfsOuter[int]{GenBfsMid: nil, GenInner: GenInner[int]{Val: 777}}
+	must(bfs.Get() == 777, "r3-a20 bfs shallowest generic method call")
+	bfsFn := bfs.Get
+	must(bfsFn() == 777, "r3-a21 bfs shallowest generic method value")
 
 	// 9. Item 2, R2-B2 & Item 8: `os.RemoveAll(".")` rejected, POSIX `foo\.` allowed, `os.CopyFS` O_EXCL
 	must(os.RemoveAll(".") != nil, "item2 os.RemoveAll('.') must fail")
@@ -223,11 +251,24 @@ func main() {
 	kept, rerr := os.ReadFile(filepath.Join(dstDir, "a.txt"))
 	must(rerr == nil && string(kept) == "old", "item8 CopyFS must not overwrite existing file")
 
-	// 10. Item 1, 4 & R2-B4: `synctest` bubble exit with non-firing timer + 2-waiter `Cond.Signal` durable handoff
+	// 10. Item 1, 4, R2-B4 & R3-B1: `synctest` bubble exit, one-shot callback `Reset`, & 2-waiter `Cond.Signal`
 	for iter := 0; iter < 5; iter++ {
 		synctest.Test(new(testing.T), func(t *testing.T) {
 			tm := time.AfterFunc(24*time.Hour, func() {})
 			defer tm.Stop()
+			// R3-B1: One-shot timer resetting itself from inside its own callback MUST NOT hang bubble!
+			fired := 0
+			var selfReset *time.Timer
+			selfReset = time.AfterFunc(10*time.Millisecond, func() {
+				fired++
+				if fired < 4 {
+					selfReset.Reset(10 * time.Millisecond)
+				}
+			})
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			must(fired == 4, "r3-b1 one-shot timer self-reset during callback")
+
 			var mu sync.Mutex
 			cond := sync.NewCond(&mu)
 			doneCount := 0
@@ -251,6 +292,31 @@ func main() {
 			synctest.Wait()
 			must(doneCount == 2, "r2-b4 synctest Cond.Broadcast must wake remaining waiter")
 		})
+	}
+
+	// 10b. R3-B7b & R3-B8: Zero-len Read on empty pipe returns (0, nil) without blocking;
+	//      writing to read-only `/dev/null` and read-only regular file returns error!
+	pr, pw, perr := os.Pipe()
+	must(perr == nil, "r3-b7b os.Pipe")
+	zrn, zrerr := pr.Read(nil)
+	must(zrn == 0 && zrerr == nil, "r3-b7b zero-len Read(nil) on empty pipe must not block")
+	zwn, zwerr := pw.Write(nil)
+	must(zwn == 0 && zwerr == nil, "r3-b7b zero-len Write(nil) on pipe must succeed")
+	pr.Close()
+	pw.Close()
+	if runtime.GOOS != "windows" {
+		roNull, oerr := os.Open("/dev/null")
+		must(oerr == nil, "r3-b8 open /dev/null rdonly")
+		_, wnErr := roNull.Write([]byte("nope"))
+		roNull.Close()
+		must(wnErr != nil, "r3-b8 write to read-only /dev/null must return error")
+		roPath := filepath.Join(tmpDir, "ro_reg.txt")
+		must(os.WriteFile(roPath, []byte("abc"), 0644) == nil, "r3-b8 create ro_reg")
+		roReg, rerr2 := os.Open(roPath)
+		must(rerr2 == nil, "r3-b8 open ro_reg rdonly")
+		_, wrErr := roReg.Write([]byte("nope"))
+		roReg.Close()
+		must(wrErr != nil, "r3-b8 write to read-only regular file must return error")
 	}
 
 	// 11. Item 3 & 6: Concurrent unbuffered channel handoff + concurrent `runtime.Callers`

@@ -101,8 +101,14 @@ pub fn rt_os_try_read_nonreg(fp Int, dst_ptr Int, max_len Int) Int {
     if fd < 0 || fd > 2147483647 || rt_os_fd_is_regular_or_dir(fd) {
         return -99
     }
-    let got = unsafe { read(fd.as(CInt), dst_ptr.as(MutPtr[CVoid]), max_len.as(USize)) }.as(Int)
-    if got < 0 { -1 } else { got }
+    while true {
+        let got = unsafe { read(fd.as(CInt), dst_ptr.as(MutPtr[CVoid]), max_len.as(USize)) }.as(Int)
+        if got < 0 && rt_os_last_errno() == 4 {
+            continue
+        }
+        return if got < 0 { -1 } else { got }
+    }
+    -1
 }
 
 @target(os = "linux")
@@ -112,13 +118,75 @@ pub fn rt_os_try_read_nonreg(fp Int, dst_ptr Int, max_len Int) Int {
     if fd < 0 || fd > 2147483647 || rt_os_fd_is_regular_or_dir(fd) {
         return -99
     }
-    let got = unsafe { read(fd.as(CInt), dst_ptr.as(MutPtr[CVoid]), max_len.as(USize)) }.as(Int)
-    if got < 0 { -1 } else { got }
+    while true {
+        let got = unsafe { read(fd.as(CInt), dst_ptr.as(MutPtr[CVoid]), max_len.as(USize)) }.as(Int)
+        if got < 0 && rt_os_last_errno() == 4 {
+            continue
+        }
+        return if got < 0 { -1 } else { got }
+    }
+    -1
 }
 
 @target(os = "windows")
 pub fn rt_os_try_read_nonreg(_fp Int, _dst_ptr Int, _max_len Int) Int {
     -99
+}
+
+@target(os = "macos")
+fn rt_os_is_eagain(err Int) Bool {
+    err == 35
+}
+
+@target(os = "linux")
+fn rt_os_is_eagain(err Int) Bool {
+    err == 11
+}
+
+@target(os = "windows")
+fn rt_os_is_eagain(_err Int) Bool {
+    false
+}
+
+@target(os = "macos")
+fn rt_os_write_nonreg_chunk(fd Int, src_ptr Int, n Int) Int {
+    if fd < 0 || fd > 2147483647 || n <= 0 { return -1 }
+    unsafe { write(fd.as(CInt), src_ptr.as(Ptr[CVoid]), n.as(USize)) }.as(Int)
+}
+
+@target(os = "linux")
+fn rt_os_write_nonreg_chunk(fd Int, src_ptr Int, n Int) Int {
+    if fd < 0 || fd > 2147483647 || n <= 0 { return -1 }
+    unsafe { write(fd.as(CInt), src_ptr.as(Ptr[CVoid]), n.as(USize)) }.as(Int)
+}
+
+@target(os = "windows")
+fn rt_os_write_nonreg_chunk(_fd Int, _src_ptr Int, _n Int) Int {
+    -1
+}
+
+/// Direct raw POSIX `write(2)` loop for non-regular FDs (pipes/sockets/char devices) when
+/// called without deadline state (returns `-99` for regular files / Windows).
+pub fn rt_os_try_write_nonreg(fp Int, src_ptr Int, n Int) Int {
+    if n <= 0 { return 0 }
+    let fd = rt_os_file_fd(fp)
+    if fd < 0 || fd > 2147483647 || rt_os_fd_is_regular_or_dir(fd) {
+        return -99
+    }
+    var written = 0
+    while written < n {
+        let rem = n.wrapping_sub(written)
+        let w = rt_os_write_nonreg_chunk(fd, src_ptr.wrapping_add(written), rem)
+        if w > 0 {
+            written = written.wrapping_add(w)
+        } else if w == 0 {
+            break
+        } else {
+            if rt_os_last_errno() == 4 { continue }
+            return -1
+        }
+    }
+    written
 }
 
 fn rt_os_wall_now_ns() Int {
@@ -142,7 +210,13 @@ fn rt_os_poll_fd(fd Int, is_write Int, timeout_ms Int) Int {
     rt_write_u8(pfd, 4, ev & 255)
     rt_write_u8(pfd, 5, (ev >> 8) & 255)
     let rc = unsafe { poll(pfd.as(MutPtr[CVoid]), 1u32, tms.as(CInt)) }.as(Int)
+    let rev = (rt_read_u8(pfd, 6) & 255) | ((rt_read_u8(pfd, 7) & 255) << 8)
     rt_free_raw(pfd)
+    // POLLERR = 0x0008, POLLHUP = 0x0010, POLLNVAL = 0x0020 (fail closed on bad/broken fd;
+    // keep read POLLHUP ready so `read(2)` returns clean 0/EOF on closed pipe write end!).
+    if rc > 0 && ((rev & 0x28) != 0 || (is_write != 0 && (rev & 0x10) != 0)) {
+        return -2
+    }
     rc
 }
 
@@ -158,7 +232,11 @@ fn rt_os_poll_fd(fd Int, is_write Int, timeout_ms Int) Int {
     rt_write_u8(pfd, 4, ev & 255)
     rt_write_u8(pfd, 5, (ev >> 8) & 255)
     let rc = unsafe { poll(pfd.as(MutPtr[CVoid]), 1u32, tms.as(CInt)) }.as(Int)
+    let rev = (rt_read_u8(pfd, 6) & 255) | ((rt_read_u8(pfd, 7) & 255) << 8)
     rt_free_raw(pfd)
+    if rc > 0 && ((rev & 0x28) != 0 || (is_write != 0 && (rev & 0x10) != 0)) {
+        return -2
+    }
     rc
 }
 
@@ -313,25 +391,28 @@ pub fn rt_os_file_clear_deadline(state Int, fp Int) {
     st.fd_deadline_set_raw(fd, 0, 0)
 }
 
-/// Waits until `fp` is ready for read (`is_write==0`) or write (`is_write==1`), or deadline expires.
-/// Re-checks live deadline updates across 50ms poll slices (including when initially unset on
-/// non-regular FDs so concurrent `SetDeadline` aborts a blocked wait) with no arbitrary cap.
+/// Waits until `fp` is ready for read (`mode&1 == 0`) or write (`mode&1 == 1`), or deadline expires.
+/// When `(mode & 2) != 0` (zero-length I/O), checks ONLY whether a deadline is already expired
+/// without blocking on `poll(2)`. Re-checks live deadline updates across 50ms slices with no cap.
 /// Returns 0 if ready, -2 if deadline exceeded (`os.ErrDeadlineExceeded`), -1 on poll error.
-pub fn rt_os_file_wait_deadline(state Int, fp Int, is_write Int) Int {
+pub fn rt_os_file_wait_deadline(state Int, fp Int, mode Int) Int {
     let st = RtStateHandle.from(state)
     if st.is_null() { return 0 }
     let fd = rt_os_file_fd(fp)
     if fd < 0 { return 0 }
+    let is_write = mode & 1
+    let nonblock_only = (mode & 2) != 0
     let is_reg = rt_os_fd_is_regular_or_dir(fd)
     while true {
         let dl = st.fd_deadline_get_raw(fd, is_write)
         if dl < 0 { return -2 }
         var rem_ms = 50
         if dl == 0 {
-            if is_reg { return 0 }
+            if is_reg || nonblock_only { return 0 }
         } else {
             let now = rt_os_wall_now_ns()
             if now >= dl { return -2 }
+            if nonblock_only { return 0 }
             let rem_ns = dl.wrapping_sub(now)
             rem_ms = rem_ns / 1000000
             if rem_ms <= 0 { rem_ms = 1 }
@@ -339,12 +420,75 @@ pub fn rt_os_file_wait_deadline(state Int, fp Int, is_write Int) Int {
         }
         let rc = rt_os_poll_fd(fd, is_write, rem_ms)
         if rc > 0 { return 0 }
+        if rc == -2 { return -1 }
         if rc < 0 {
             // Retry on `EINTR` (4 on macOS/Linux); fail closed on any other poll error!
             if rt_os_last_errno() == 4 { continue }
             return -1
         }
     }
+    0
+}
+
+/// Deadline-aware `(*os.File).Write`:
+/// - Zero-length writes check ONLY already-expired deadlines (never block on full pipes).
+/// - Non-regular FDs (pipes/sockets/char-dev) write in <=512B (`PIPE_BUF`) raw POSIX `write(2)`
+///   chunks gated by `rt_os_file_wait_deadline` so large pipe writes honor concurrent deadline updates.
+/// - Regular files write via `rt_os_write` (`fwrite` + `ferror` + `fflush`).
+/// Stores exact bytes written in `out_n_ptr`; returns `0`=ok, `-2`=deadline exceeded, `-1`=I/O error.
+pub fn rt_os_file_write(state Int, fp Int, src_ptr Int, n Int, out_n_ptr Int) Int {
+    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, 0) }
+    if n <= 0 {
+        let chk = rt_os_file_wait_deadline(state, fp, 3)
+        return if chk == -2 { -2 } else { 0 }
+    }
+    if src_ptr == 0 || n > RT_MAX_SINGLE_ALLOC {
+        return -1
+    }
+    if fp == -1 {
+        rt_os_write_stdout(src_ptr, n)
+        if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, n) }
+        return 0
+    }
+    if fp == -2 {
+        rt_os_write_stderr(src_ptr, n)
+        if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, n) }
+        return 0
+    }
+    if fp == 0 || fp == -3 {
+        return -1
+    }
+    let fd = rt_os_file_fd(fp)
+    if fd >= 0 && fd <= 2147483647 && !rt_os_fd_is_regular_or_dir(fd) {
+        var written = 0
+        while written < n {
+            let wres = rt_os_file_wait_deadline(state, fp, 1)
+            if wres != 0 {
+                if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, written) }
+                return wres
+            }
+            let rem = n.wrapping_sub(written)
+            let chunk = if rem > 512 { 512 } else { rem }
+            let w = rt_os_write_nonreg_chunk(fd, src_ptr.wrapping_add(written), chunk)
+            if w > 0 {
+                written = written.wrapping_add(w)
+            } else if w == 0 {
+                break
+            } else {
+                let err = rt_os_last_errno()
+                if err == 4 || rt_os_is_eagain(err) { continue }
+                if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, written) }
+                return -1
+            }
+        }
+        if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, written) }
+        return 0
+    }
+    let w = rt_os_write(fp, src_ptr, n)
+    if w < 0 {
+        return -1
+    }
+    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, w) }
     0
 }
 

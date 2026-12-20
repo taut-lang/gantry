@@ -192,7 +192,8 @@ impl ObjCache {
             discard fs.mkdir_all(shard_dir)
         }
         let stamp = time.monotonic_ns()
-        let tmp = f"{final_path}.{stamp}_{worker_id}.tmp"
+        let tag = f"{stamp}_{worker_id}"
+        let tmp = f"{final_path}.{tag}.tmp"
         match fs.write_bytes(tmp, data) {
             Ok(_) => {}
             Err(e) => {
@@ -201,25 +202,68 @@ impl ObjCache {
             }
         }
         let sig_hex = crypto.crypto_bytes_to_hex(fast_sha256_bytes(data))
-        let sig_path = self.sig_path_for(final_path)
-        let sig_tmp = f"{sig_path}.{stamp}_{worker_id}.tmp"
-        if fs.rename(tmp, final_path) {
+        publish_verified_obj(tmp, final_path, sig_hex, self.sig_path_for(final_path), tag, true)
+    }
+}
+
+/// Cross-platform atomic file replacement: POSIX `rename` overwrites atomically; on Windows
+/// (where CRT `rename()` returns EEXIST when `dst` exists), removes stale `dst` and retries.
+fn fs_replace_atomic(tmp Text, dst Text) Bool {
+    if fs.rename(tmp, dst) {
+        return true
+    }
+    discard fs.remove_file(dst)
+    fs.rename(tmp, dst)
+}
+
+/// Atomically publishes a compiled object + its `.sha256` sidecar, handling both POSIX
+/// atomic overwrite and Windows EEXIST against stale/unverified or concurrently-published `.obj`.
+fn publish_verified_obj(
+    tmp_obj Text,
+    obj_path Text,
+    sig_hex Text,
+    sig_path Text,
+    stamp_tag Text,
+    verify_existing Bool
+) Result[Bool, Text] {
+    let sig_tmp = f"{sig_path}.{stamp_tag}.tmp"
+    if fs.rename(tmp_obj, obj_path) {
+        if !sig_path.is_empty() {
             match fs.write(sig_tmp, f"{sig_hex}\n") {
                 Ok(_) => {
-                    if !fs.rename(sig_tmp, sig_path) {
+                    if !fs_replace_atomic(sig_tmp, sig_path) {
                         discard fs.remove_file(sig_tmp)
                     }
                 }
                 Err(_) => { discard fs.remove_file(sig_tmp) }
             }
-            return Ok(true)
         }
-        discard fs.remove_file(tmp)
-        if self.verify_cached_obj(final_path) {
-            return Ok(true)
-        }
-        Err(f"atomic cache rename failed for `{final_path}`")
+        return Ok(true)
     }
+    if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
+        discard fs.remove_file(tmp_obj)
+        return Ok(true)
+    }
+    // Windows EEXIST against stale/unverified `obj_path`: remove stale target and retry rename!
+    discard fs.remove_file(obj_path)
+    if fs.rename(tmp_obj, obj_path) {
+        if !sig_path.is_empty() {
+            match fs.write(sig_tmp, f"{sig_hex}\n") {
+                Ok(_) => {
+                    if !fs_replace_atomic(sig_tmp, sig_path) {
+                        discard fs.remove_file(sig_tmp)
+                    }
+                }
+                Err(_) => { discard fs.remove_file(sig_tmp) }
+            }
+        }
+        return Ok(true)
+    }
+    discard fs.remove_file(tmp_obj)
+    if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
+        return Ok(true)
+    }
+    Err(f"atomic rename failed for `{obj_path}`")
 }
 
 fn dir_of_path(p Text) Text {
@@ -287,23 +331,8 @@ fn compile_kbc_unit_to_path(
             }
             let sig_hex = crypto.crypto_bytes_to_hex(fast_sha256_bytes(obj_bytes))
             let sig_path = cache.sig_path_for(obj_path)
-            let sig_tmp = f"{sig_path}.{stamp}_{worker_id}.tmp"
-            if fs.rename(tmp_obj, obj_path) {
-                match fs.write(sig_tmp, f"{sig_hex}\n") {
-                    Ok(_) => {
-                        if !fs.rename(sig_tmp, sig_path) {
-                            discard fs.remove_file(sig_tmp)
-                        }
-                    }
-                    Err(_) => { discard fs.remove_file(sig_tmp) }
-                }
-                return Ok(true)
-            }
-            discard fs.remove_file(tmp_obj)
-            if cache.verify_cached_obj(obj_path) {
-                return Ok(true)
-            }
-            Err(f"atomic rename failed for `{obj_path}`")
+            let tag = f"{stamp}_{worker_id}"
+            publish_verified_obj(tmp_obj, obj_path, sig_hex, sig_path, tag, true)
         }
     }
 }
@@ -475,7 +504,7 @@ impl KovaDriver {
     }
 
     /// Compiles a standalone KIR text unit (e.g. Plan 9 `.s` asm bridge) into a content-addressed
-    /// `.o`/`.obj` file, returning `(obj_path, is_temp)`.
+    /// `.o`/`.obj` file with `.sha256` sidecar verification, returning `(obj_path, is_temp)`.
     pub fn compile_kir_unit_cached(
         self,
         kir_text Text,
@@ -489,7 +518,7 @@ impl KovaDriver {
         let obj_path = if cache.enabled {
             let key = cache.compute_key(kir_text.to_bytes(), target_triple, opts.opt_flag)
             let p = cache.obj_path_for(key, obj_ext)
-            if fs.is_file(p) && fs.stat(p).size > 0 {
+            if cache.verify_cached_obj(p) {
                 return Ok((p, false))
             }
             discard fs.mkdir_all(cache.shard_dir_for(key))
@@ -506,14 +535,27 @@ impl KovaDriver {
         }
         let res = self.compile_object_text(kir_text, tmp_kir, tmp_obj, opts)
         discard fs.remove_file(tmp_kir)
-        discard res?
-        if fs.rename(tmp_obj, obj_path) {
-            return Ok((obj_path, !cache.enabled))
+        match res {
+            Ok(_) => {}
+            Err(e) => {
+                discard fs.remove_file(tmp_obj)
+                return Err(e)
+            }
         }
-        discard fs.remove_file(tmp_obj)
-        if fs.is_file(obj_path) && fs.stat(obj_path).size > 0 {
-            return Ok((obj_path, !cache.enabled))
+        let obj_bytes = match fs.read_bytes(tmp_obj) {
+            Ok(ob) if ob.len() > 0 => ob
+            Ok(_) => {
+                discard fs.remove_file(tmp_obj)
+                return Err(f"compiled Plan 9 object `{tmp_obj}` is empty")
+            }
+            Err(e) => {
+                discard fs.remove_file(tmp_obj)
+                return Err(f"failed to hash `{tmp_obj}`: {e.message()}")
+            }
         }
-        Err(f"atomic rename failed for `{obj_path}`")
+        let sig_hex = crypto.crypto_bytes_to_hex(fast_sha256_bytes(obj_bytes))
+        let sig_path = if cache.enabled { cache.sig_path_for(obj_path) } else { "" }
+        discard publish_verified_obj(tmp_obj, obj_path, sig_hex, sig_path, f"{stamp}_p9", cache.enabled)?
+        Ok((obj_path, !cache.enabled))
     }
 }
