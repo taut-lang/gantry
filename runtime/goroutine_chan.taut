@@ -540,43 +540,52 @@ impl RtStateHandle {
     }
 }
 
+fn rt_atomic_sat_dec(addr Int) {
+    while true {
+        let cur = unsafe { gantry_hw_atomic_load_i64(addr) }
+        if cur <= 0 { return }
+        if unsafe { gantry_hw_atomic_cas_i64(addr, cur, cur.wrapping_sub(1)) } == cur {
+            return
+        }
+    }
+}
+
 // =========================================================================
-// 4b. Dekker-Free Stop-the-World (STW) GC Quiescence Coordination
+// 4b. Serialized Stop-the-World (STW) GC Quiescence Coordination
 // =========================================================================
 impl RtStateHandle {
-    /// Marks the calling goroutine as parked/quiesced for STW GC. Returns `true` iff counted.
+    /// Marks the calling goroutine as parked/quiesced under leaf lock `RT_OFF_GC_STW_MTX`.
     pub fn gc_stw_enter_parked(self) Bool {
-        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return false }
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return false
+        }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
         discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED), 1) }
+        sm.unlock()
         true
     }
 
-    /// Leaves parked/quiesced state using a Dekker-free seq-cst handshake (`PARKED--` then load `REQ`),
-    /// blocking on `GC_STW_COND` whenever STW GC is active before returning to Go code.
+    /// Leaves parked/quiesced state atomically under `RT_OFF_GC_STW_MTX` (waits until `REQ == 0`).
     pub fn gc_stw_leave_parked(self, did_park Bool) {
         if !did_park || self.is_null() { return }
         let parked_addr = self.raw().wrapping_add(RT_OFF_GO_PARKED)
         let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
-        while true {
-            discard unsafe { gantry_hw_atomic_add_i64(parked_addr, -1) }
-            if unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
-                return
-            }
-            // STW GC became active: re-park and wait until GC releases the barrier.
-            discard unsafe { gantry_hw_atomic_add_i64(parked_addr, 1) }
-            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
-            let sc = self.cond_at(RT_OFF_GC_STW_COND)
-            sm.lock()
-            while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
-                sc.wait(sm)
-            }
-            sm.unlock()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        sm.lock()
+        while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+            sc.wait(sm)
         }
+        rt_atomic_sat_dec(parked_addr)
+        sm.unlock()
     }
 
-    /// Fast 1-atomic-load GC safepoint check for MT allocation / shadow-frame / `go_spawn` boundaries.
+    /// Fast 1-atomic-load GC safepoint check for MT allocation / shadow-frame boundaries.
     pub fn gc_stw_safepoint(self) {
-        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return }
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return
+        }
         if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } == 0 {
             return
         }
@@ -584,28 +593,94 @@ impl RtStateHandle {
         self.gc_stw_leave_parked(did)
     }
 
-    /// Parks the calling goroutine on `cnd.wait(mtx)` while participating in STW GC quiescence.
-    /// Releases `mtx` while waiting out an active STW barrier upon wakeup (zero lock-order hazard).
+    /// Serializes goroutine spawn (`ACTIVE++`) with STW quiescence so no new goroutine starts mid-STW.
+    pub fn gc_stw_on_spawn_inc(self) {
+        if self.is_null() { return }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let parked_addr = self.raw().wrapping_add(RT_OFF_GO_PARKED)
+        sm.lock()
+        while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+            discard unsafe { gantry_hw_atomic_add_i64(parked_addr, 1) }
+            sc.wait(sm)
+            rt_atomic_sat_dec(parked_addr)
+        }
+        discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE), 1) }
+        sm.unlock()
+    }
+
+    /// Serializes goroutine exit / failed spawn (`ACTIVE--` via CAS saturating decrement).
+    pub fn gc_stw_on_spawn_dec(self) {
+        if self.is_null() || self.read_i64(RT_OFF_CONC_INIT) == 0 { return }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        rt_atomic_sat_dec(self.raw().wrapping_add(RT_OFF_GO_ACTIVE))
+        sm.unlock()
+    }
+
+    /// Serializes syscall entry (`SYSCALL_ACTIVE++`) with STW snapshot reads.
+    pub fn gc_stw_enter_syscall(self) {
+        if self.is_null() { return }
+        let sys_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
+            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+            sm.lock()
+            discard unsafe { gantry_hw_atomic_add_i64(sys_addr, 1) }
+            sm.unlock()
+        } else {
+            discard unsafe { gantry_hw_atomic_add_i64(sys_addr, 1) }
+        }
+    }
+
+    /// Serializes syscall exit (`SYSCALL_ACTIVE--`) behind any active STW barrier so a returning
+    /// syscall thread stays quiesced until `gc_stw_end()` before re-entering Go code.
+    pub fn gc_stw_exit_syscall(self) {
+        if self.is_null() { return }
+        let sys_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
+            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+            let sc = self.cond_at(RT_OFF_GC_STW_COND)
+            let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+            sm.lock()
+            while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+                sc.wait(sm)
+            }
+            rt_atomic_sat_dec(sys_addr)
+            sm.unlock()
+        } else {
+            rt_atomic_sat_dec(sys_addr)
+        }
+    }
+
+    /// Parks on `cnd.wait(mtx)` while participating in STW GC quiescence (leaf lock order: `mtx -> STW_MTX`).
     pub fn gc_stw_cond_wait(self, cnd CondPtr, mtx MutexPtr) {
         let did = self.gc_stw_enter_parked()
         cnd.wait(mtx)
         if !did || self.is_null() { return }
         let parked_addr = self.raw().wrapping_add(RT_OFF_GO_PARKED)
         let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
-        discard unsafe { gantry_hw_atomic_add_i64(parked_addr, -1) }
-        if unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
-            mtx.unlock()
-            let did2 = self.gc_stw_enter_parked()
-            self.gc_stw_leave_parked(did2)
-            mtx.lock()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        if unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
+            rt_atomic_sat_dec(parked_addr)
+            sm.unlock()
+            return
         }
+        // STW is active: stay counted in `PARKED`, release `mtx` first, then wait out STW cleanly.
+        sm.unlock()
+        mtx.unlock()
+        self.gc_stw_leave_parked(true)
+        mtx.lock()
     }
 
     /// Requests STW quiescence for explicit MT `runtime.GC()` (MUST be called WITHOUT holding `GCS_OFF_MTX`).
-    /// Returns `true` iff ALL sibling OS goroutines reached a parked/STW-barrier/syscall state and
-    /// remain pinned until `gc_stw_end()`. Fails closed (`false`) if any goroutine does not quiesce.
+    /// Samples `(ACTIVE, PARKED, SYSCALL, CORO_ACTIVE)` atomically under `RT_OFF_GC_STW_MTX` so no
+    /// concurrent spawn, unpark, or syscall return can race the quiescence decision.
     pub fn gc_stw_begin(self) Bool {
-        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return true }
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return true
+        }
         let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
         let parked_addr = self.raw().wrapping_add(RT_OFF_GO_PARKED)
         let active_addr = self.raw().wrapping_add(RT_OFF_GO_ACTIVE)
@@ -616,35 +691,37 @@ impl RtStateHandle {
         while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
             discard unsafe { gantry_hw_atomic_add_i64(parked_addr, 1) }
             sc.wait(sm)
-            discard unsafe { gantry_hw_atomic_add_i64(parked_addr, -1) }
+            rt_atomic_sat_dec(parked_addr)
         }
-        discard unsafe { gantry_hw_atomic_cas_i64(req_addr, 0, 1) }
-        sm.unlock()
-        // Wait up to ~20ms for all sibling OS goroutines to park or exit.
+        unsafe { gantry_hw_atomic_store_i64(req_addr, 1) }
         var tries = 0
         while tries < 400 {
             let act = unsafe { gantry_hw_atomic_load_i64(active_addr) }
             let pk = unsafe { gantry_hw_atomic_load_i64(parked_addr) }
             let sy = unsafe { gantry_hw_atomic_load_i64(sys_addr) }
+            let coro = self.read_i64(RT_OFF_CORO_ACTIVE)
             if pk.wrapping_add(sy) >= act {
-                return self.read_i64(RT_OFF_CORO_ACTIVE) == 0
+                sm.unlock()
+                return coro == 0
             }
-            if tries < 32 {
-                rt_time_sleep_ns(0)
-            } else {
-                rt_time_sleep_ns(50000)
-            }
+            sm.unlock()
+            if tries < 32 { rt_time_sleep_ns(0) } else { rt_time_sleep_ns(50000) }
             tries = tries.wrapping_add(1)
+            sm.lock()
         }
         let act_f = unsafe { gantry_hw_atomic_load_i64(active_addr) }
         let pk_f = unsafe { gantry_hw_atomic_load_i64(parked_addr) }
         let sy_f = unsafe { gantry_hw_atomic_load_i64(sys_addr) }
-        pk_f.wrapping_add(sy_f) >= act_f && self.read_i64(RT_OFF_CORO_ACTIVE) == 0
+        let ok_f = pk_f.wrapping_add(sy_f) >= act_f && self.read_i64(RT_OFF_CORO_ACTIVE) == 0
+        sm.unlock()
+        ok_f
     }
 
     /// Releases the STW GC barrier and wakes all goroutines parked on `GC_STW_COND`.
     pub fn gc_stw_end(self) {
-        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return }
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return
+        }
         let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
         let sc = self.cond_at(RT_OFF_GC_STW_COND)
         sm.lock()
@@ -676,14 +753,13 @@ impl RtStateHandle {
             self.conc_init()
         }
         if !self.is_null() {
-            self.gc_stw_safepoint()
             self.record_main_tid_before_mt()
             let sm = self.mutex_at(RT_OFF_SEL_MTX)
             sm.lock()
             let was_mt = self.read_i64(RT_OFF_MT_EVER)
             self.write_i64(RT_OFF_MT_EVER, 1)
             sm.unlock()
-            discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE), 1) }
+            self.gc_stw_on_spawn_inc()
             if was_mt == 0 && self.read_i64(RT_OFF_CORO_ACTIVE) > 0 {
                 self.coro_ensure_mt_driver()
             }
@@ -697,10 +773,7 @@ impl RtStateHandle {
         }
         if rc != 0 {
             if !self.is_null() {
-                let act_addr = self.raw().wrapping_add(RT_OFF_GO_ACTIVE)
-                if unsafe { gantry_hw_atomic_add_i64(act_addr, -1) } <= 1 {
-                    unsafe { gantry_hw_atomic_store_i64(act_addr, 0) }
-                }
+                self.gc_stw_on_spawn_dec()
             }
             self.panic_raise(0, 0)
         }
@@ -712,11 +785,7 @@ impl RtStateHandle {
         if self.is_null() { return }
         self.synctest_on_go_done()
         self.panic_thread_release()
-        if self.read_i64(RT_OFF_CONC_INIT) == 0 { return }
-        let act_addr = self.raw().wrapping_add(RT_OFF_GO_ACTIVE)
-        if unsafe { gantry_hw_atomic_add_i64(act_addr, -1) } <= 1 {
-            unsafe { gantry_hw_atomic_store_i64(act_addr, 0) }
-        }
+        self.gc_stw_on_spawn_dec()
     }
 }
 
