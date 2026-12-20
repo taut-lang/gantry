@@ -314,9 +314,26 @@ func main() {
 		must(os.WriteFile(roPath, []byte("abc"), 0644) == nil, "r3-b8 create ro_reg")
 		roReg, rerr2 := os.Open(roPath)
 		must(rerr2 == nil, "r3-b8 open ro_reg rdonly")
-		_, wrErr := roReg.Write([]byte("nope"))
+		wrN, wrErr := roReg.Write([]byte("nope"))
 		roReg.Close()
-		must(wrErr != nil, "r3-b8 write to read-only regular file must return error")
+		must(wrN == 0 && wrErr != nil, "r5-b8 write to read-only regular file must return (0, err)")
+
+		// R5-B8: Mixed Read -> Write -> Read on O_RDWR file keeps exact OS + FILE* offset synchronized!
+		rwPath := filepath.Join(tmpDir, "rw_sync.txt")
+		must(os.WriteFile(rwPath, []byte("0123456789"), 0644) == nil, "r5-b8 create rw_sync")
+		rwF, rwoErr := os.OpenFile(rwPath, os.O_RDWR, 0644)
+		must(rwoErr == nil, "r5-b8 open rw_sync")
+		var b4 [4]byte
+		rn4, r4Err := rwF.Read(b4[:])
+		must(rn4 == 4 && r4Err == nil && string(b4[:]) == "0123", "r5-b8 rw read head")
+		wn4, w4Err := rwF.Write([]byte("ABCD"))
+		must(wn4 == 4 && w4Err == nil, "r5-b8 rw write mid")
+		var b2 [2]byte
+		rn2, r2Err := rwF.Read(b2[:])
+		must(rn2 == 2 && r2Err == nil && string(b2[:]) == "89", "r5-b8 rw read tail")
+		must(rwF.Close() == nil, "r5-b8 close rw_sync")
+		rwAll, rwaErr := os.ReadFile(rwPath)
+		must(rwaErr == nil && string(rwAll) == "0123ABCD89", "r5-b8 rw final contents")
 
 		// R4-B7a: Large pipe write exceeding kernel pipe buffer MUST honor live concurrent SetWriteDeadline
 		// and return partial bytes written + os.ErrDeadlineExceeded without hanging!
@@ -334,6 +351,30 @@ func main() {
 		pr2.Close()
 		pw2.Close()
 		must(wnBig > 0 && wnBig < len(big) && os.IsTimeout(wBigErr), "r4-b7a large pipe write concurrent deadline + partial n")
+
+		// R5-B7a: TWO concurrent writers racing on the SAME pipe MUST BOTH exit promptly on SetWriteDeadline
+		// (verifies monotonic O_NONBLOCK with zero 2-writer toggle-off race & Darwin ARM64 non-variadic fcntl!).
+		pr3, pw3, perr3 := os.Pipe()
+		must(perr3 == nil, "r5-b7a os.Pipe 2-writer")
+		var wwg sync.WaitGroup
+		var errW1, errW2 error
+		wwg.Add(2)
+		go func() {
+			defer wwg.Done()
+			_, errW1 = pw3.Write(big)
+		}()
+		go func() {
+			defer wwg.Done()
+			_, errW2 = pw3.Write(big)
+		}()
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_ = pw3.SetWriteDeadline(time.Now())
+		}()
+		wwg.Wait()
+		pr3.Close()
+		pw3.Close()
+		must(os.IsTimeout(errW1) && os.IsTimeout(errW2), "r5-b7a 2 concurrent pipe writers must both time out")
 	}
 
 	// 11. Item 3 & 6: Concurrent unbuffered channel handoff + concurrent `runtime.Callers`
