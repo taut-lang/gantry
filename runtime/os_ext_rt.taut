@@ -29,7 +29,21 @@ extern "C" fn getgroups(gidsetsize CInt, grouplist MutPtr[UInt32]) CInt
 @target(os = "linux")
 extern "C" fn clearenv() CInt
 
-const FD_DEADLINE_MAX Int = 1024
+@ffi.repr(C)
+record FdDeadlineTblLayout {
+    mtx     [UInt8; 96]
+    cap     Int
+    count   Int
+    entries Int
+}
+
+const FDT_BYTES     Int = FdDeadlineTblLayout.type.size
+const FDT_OFF_MTX   Int = FdDeadlineTblLayout.type.offset_of(mtx)
+const FDT_OFF_CAP   Int = FdDeadlineTblLayout.type.offset_of(cap)
+const FDT_OFF_CNT   Int = FdDeadlineTblLayout.type.offset_of(count)
+const FDT_OFF_ENTS  Int = FdDeadlineTblLayout.type.offset_of(entries)
+const FDT_INIT_CAP  Int = 1024
+const FDT_ENT_BYTES Int = 24 // { fd_plus1, read_dl, write_dl }
 
 @target(os = "macos", arch = "aarch64")
 fn rt_os_fd_is_regular_or_dir(fd Int) Bool {
@@ -158,14 +172,126 @@ fn rt_os_ensure_deadline_tbl(st RtStateHandle) Int {
     let slot = st.raw().wrapping_add(RT_OFF_FD_DEADLINE_PTR)
     var tbl = unsafe { gantry_hw_atomic_load_i64(slot) }
     if tbl != 0 { return tbl }
-    let fresh = rt_alloc_zero(FD_DEADLINE_MAX.wrapping_mul(16))
+    let fresh = rt_alloc_zero(FDT_BYTES)
     if fresh == 0 { return 0 }
+    let ents = rt_alloc_zero(FDT_INIT_CAP.wrapping_mul(FDT_ENT_BYTES))
+    if ents == 0 {
+        rt_free_raw(fresh)
+        return 0
+    }
+    MutexPtr.from(fresh.wrapping_add(FDT_OFF_MTX)).init()
+    rt_write_i64(fresh, FDT_OFF_CAP, FDT_INIT_CAP)
+    rt_write_i64(fresh, FDT_OFF_CNT, 0)
+    rt_write_i64(fresh, FDT_OFF_ENTS, ents)
     let prev = unsafe { gantry_hw_atomic_cas_i64(slot, 0, fresh) }
     if prev != 0 {
+        rt_free_raw(ents)
         rt_free_raw(fresh)
         return prev
     }
     fresh
+}
+
+fn rt_os_fdt_grow_locked(tbl Int) {
+    let old_cap = rt_read_i64(tbl, FDT_OFF_CAP)
+    let old_ents = rt_read_i64(tbl, FDT_OFF_ENTS)
+    let new_cap = if old_cap <= 0 { FDT_INIT_CAP } else { old_cap.wrapping_mul(2) }
+    let new_ents = rt_alloc_zero(new_cap.wrapping_mul(FDT_ENT_BYTES))
+    if new_ents == 0 { return }
+    let mask = new_cap.wrapping_sub(1)
+    var new_cnt = 0
+    var i = 0
+    while i < old_cap {
+        let ep = old_ents.wrapping_add(i.wrapping_mul(FDT_ENT_BYTES))
+        let k = rt_read_i64(ep, 0)
+        let rdl = rt_read_i64(ep, 8)
+        let wdl = rt_read_i64(ep, 16)
+        if k > 0 && (rdl != 0 || wdl != 0) {
+            var idx = k.wrapping_mul(2654435761) & mask
+            while rt_read_i64(new_ents, idx.wrapping_mul(FDT_ENT_BYTES)) != 0 {
+                idx = idx.wrapping_add(1) & mask
+            }
+            let dp = new_ents.wrapping_add(idx.wrapping_mul(FDT_ENT_BYTES))
+            rt_write_i64(dp, 0, k)
+            rt_write_i64(dp, 8, rdl)
+            rt_write_i64(dp, 16, wdl)
+            new_cnt = new_cnt.wrapping_add(1)
+        }
+        i = i.wrapping_add(1)
+    }
+    rt_write_i64(tbl, FDT_OFF_CAP, new_cap)
+    rt_write_i64(tbl, FDT_OFF_CNT, new_cnt)
+    rt_write_i64(tbl, FDT_OFF_ENTS, new_ents)
+    if old_ents != 0 { rt_free_raw(old_ents) }
+}
+
+impl RtStateHandle {
+    pub fn fd_deadline_set_raw(self, fd Int, which Int, deadline_ns Int) {
+        if fd < 0 || self.is_null() { return }
+        let tbl = rt_os_ensure_deadline_tbl(self)
+        if tbl == 0 { return }
+        let mtx = MutexPtr.from(tbl.wrapping_add(FDT_OFF_MTX))
+        mtx.lock()
+        let cap0 = rt_read_i64(tbl, FDT_OFF_CAP)
+        let cnt0 = rt_read_i64(tbl, FDT_OFF_CNT)
+        if cnt0.wrapping_mul(2) >= cap0 {
+            rt_os_fdt_grow_locked(tbl)
+        }
+        let cap = rt_read_i64(tbl, FDT_OFF_CAP)
+        let ents = rt_read_i64(tbl, FDT_OFF_ENTS)
+        if cap > 0 && ents != 0 {
+            let mask = cap.wrapping_sub(1)
+            let key = fd.wrapping_add(1)
+            var idx = key.wrapping_mul(2654435761) & mask
+            var step = 0
+            while step < cap {
+                let ep = ents.wrapping_add(idx.wrapping_mul(FDT_ENT_BYTES))
+                let k = rt_read_i64(ep, 0)
+                if k == key || k == 0 {
+                    if k == 0 {
+                        rt_write_i64(ep, 0, key)
+                        rt_write_i64(tbl, FDT_OFF_CNT, rt_read_i64(tbl, FDT_OFF_CNT).wrapping_add(1))
+                    }
+                    if which == 0 || which == 1 { rt_write_i64(ep, 8, deadline_ns) }
+                    if which == 0 || which == 2 { rt_write_i64(ep, 16, deadline_ns) }
+                    break
+                }
+                idx = idx.wrapping_add(1) & mask
+                step = step.wrapping_add(1)
+            }
+        }
+        mtx.unlock()
+    }
+
+    pub fn fd_deadline_get_raw(self, fd Int, is_write Int) Int {
+        if fd < 0 || self.is_null() { return 0 }
+        let tbl = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_FD_DEADLINE_PTR)) }
+        if tbl == 0 { return 0 }
+        let mtx = MutexPtr.from(tbl.wrapping_add(FDT_OFF_MTX))
+        mtx.lock()
+        let cap = rt_read_i64(tbl, FDT_OFF_CAP)
+        let ents = rt_read_i64(tbl, FDT_OFF_ENTS)
+        var out = 0
+        if cap > 0 && ents != 0 {
+            let mask = cap.wrapping_sub(1)
+            let key = fd.wrapping_add(1)
+            var idx = key.wrapping_mul(2654435761) & mask
+            var step = 0
+            while step < cap {
+                let ep = ents.wrapping_add(idx.wrapping_mul(FDT_ENT_BYTES))
+                let k = rt_read_i64(ep, 0)
+                if k == 0 { break }
+                if k == key {
+                    out = rt_read_i64(ep, if is_write != 0 { 16 } else { 8 })
+                    break
+                }
+                idx = idx.wrapping_add(1) & mask
+                step = step.wrapping_add(1)
+            }
+        }
+        mtx.unlock()
+        out
+    }
 }
 
 /// Sets per-fd I/O deadline (`which`: 0=both, 1=read, 2=write; `deadline_ns`: 0=clear, <0=expired, >0=unix wall ns).
@@ -174,17 +300,7 @@ pub fn rt_os_file_set_deadline(state Int, fp Int, which Int, deadline_ns Int) In
     let fd = rt_os_file_fd(fp)
     if fd < 0 { return -2 }
     if rt_os_fd_is_regular_or_dir(fd) { return -1 }
-    if fd >= FD_DEADLINE_MAX { return 0 }
-    let st = RtStateHandle.from(state)
-    let tbl = rt_os_ensure_deadline_tbl(st)
-    if tbl == 0 { return 0 }
-    let base = tbl.wrapping_add(fd.wrapping_mul(16))
-    if which == 0 || which == 1 {
-        unsafe { gantry_hw_atomic_store_i64(base, deadline_ns) }
-    }
-    if which == 0 || which == 2 {
-        unsafe { gantry_hw_atomic_store_i64(base.wrapping_add(8), deadline_ns) }
-    }
+    RtStateHandle.from(state).fd_deadline_set_raw(fd, which, deadline_ns)
     0
 }
 
@@ -192,44 +308,34 @@ pub fn rt_os_file_set_deadline(state Int, fp Int, which Int, deadline_ns Int) In
 pub fn rt_os_file_clear_deadline(state Int, fp Int) {
     let st = RtStateHandle.from(state)
     if st.is_null() { return }
-    let tbl = unsafe { gantry_hw_atomic_load_i64(st.raw().wrapping_add(RT_OFF_FD_DEADLINE_PTR)) }
-    if tbl == 0 { return }
     let fd = rt_os_file_fd(fp)
-    if fd < 0 || fd >= FD_DEADLINE_MAX { return }
-    let base = tbl.wrapping_add(fd.wrapping_mul(16))
-    unsafe {
-        gantry_hw_atomic_store_i64(base, 0)
-        gantry_hw_atomic_store_i64(base.wrapping_add(8), 0)
-    }
+    if fd < 0 { return }
+    st.fd_deadline_set_raw(fd, 0, 0)
 }
 
 /// Waits until `fp` is ready for read (`is_write==0`) or write (`is_write==1`), or deadline expires.
+/// Re-checks live deadline updates across 50ms poll slices with no arbitrary upper duration cap.
 /// Returns 0 if ready (or no deadline set), -2 if deadline exceeded (`os.ErrDeadlineExceeded`).
 pub fn rt_os_file_wait_deadline(state Int, fp Int, is_write Int) Int {
     let st = RtStateHandle.from(state)
     if st.is_null() { return 0 }
-    let tbl = unsafe { gantry_hw_atomic_load_i64(st.raw().wrapping_add(RT_OFF_FD_DEADLINE_PTR)) }
-    if tbl == 0 { return 0 }
     let fd = rt_os_file_fd(fp)
-    if fd < 0 || fd >= FD_DEADLINE_MAX { return 0 }
-    let off = if is_write != 0 { 8 } else { 0 }
-    let dl = unsafe { gantry_hw_atomic_load_i64(tbl.wrapping_add(fd.wrapping_mul(16)).wrapping_add(off)) }
-    if dl == 0 { return 0 }
-    if dl < 0 { return -2 }
-    var tries = 0
-    while tries < 256 {
+    if fd < 0 { return 0 }
+    while true {
+        let dl = st.fd_deadline_get_raw(fd, is_write)
+        if dl == 0 { return 0 }
+        if dl < 0 { return -2 }
         let now = rt_os_wall_now_ns()
         if now >= dl { return -2 }
         let rem_ns = dl.wrapping_sub(now)
         var rem_ms = rem_ns / 1000000
         if rem_ms <= 0 { rem_ms = 1 }
-        if rem_ms > 500 { rem_ms = 500 }
+        if rem_ms > 50 { rem_ms = 50 }
         let rc = rt_os_poll_fd(fd, is_write, rem_ms)
         if rc > 0 { return 0 }
-        if rc == 0 && rt_os_wall_now_ns() >= dl { return -2 }
-        tries = tries.wrapping_add(1)
+        if rc < 0 { return 0 }
     }
-    -2
+    0
 }
 
 @target(os = "macos")
@@ -310,10 +416,33 @@ fn rt_os_join_path_raw(dir_p Int, dir_l Int, name_p Int, name_l Int, out_len Int
     buf
 }
 
+/// Frees the entry array and every duplicated entry name allocated by `rt_os_readdir`.
+fn rt_os_free_readdir_entries(ep Int, n Int) {
+    if ep == 0 { return }
+    var i = 0
+    while i < n {
+        let np = rt_read_i64(ep, i.wrapping_mul(24))
+        if np != 0 { rt_free_raw(np) }
+        i = i.wrapping_add(1)
+    }
+    rt_free_raw(ep)
+}
+
+/// Go `os.endsWithDot(path)`: returns true for `"."` or any path ending in `"/."` or `"\\."`.
+pub fn rt_os_is_dot_path(path_ptr Int, path_len Int) Bool {
+    if path_ptr == 0 || path_len <= 0 { return false }
+    if path_len == 1 && rt_read_u8(path_ptr, 0) == 46 { return true }
+    if path_len >= 2 && rt_read_u8(path_ptr, path_len.wrapping_sub(1)) == 46 {
+        let prev = rt_read_u8(path_ptr, path_len.wrapping_sub(2))
+        if prev == 47 || prev == 92 { return true }
+    }
+    false
+}
+
 fn rt_os_remove_all_rec(path_ptr Int, path_len Int, depth Int) Int {
     if path_ptr == 0 || path_len <= 0 || path_len > 65536 || depth > 64 { return 0 }
     let rc0 = rt_os_remove(path_ptr, path_len)
-    if rc0 == 0 { return 0 }
+    if rc0 == 0 || rt_os_last_err_code() == 1 { return 0 }
     let sl = rt_alloc_zero(24)
     let rd = rt_os_readdir(path_ptr, path_len, sl)
     if rd == 0 {
@@ -332,32 +461,47 @@ fn rt_os_remove_all_rec(path_ptr Int, path_len Int, depth Int) Int {
             i = i.wrapping_add(1)
         }
         rt_free_raw(len_slot)
+        rt_os_free_readdir_entries(ep, n)
     }
     rt_free_raw(sl)
-    rt_os_remove(path_ptr, path_len)
+    let rc1 = rt_os_remove(path_ptr, path_len)
+    if rc1 == 0 || rt_os_last_err_code() == 1 { 0 } else { rc1 }
 }
 
 pub fn rt_os_remove_all(path_ptr Int, path_len Int) Int {
+    if path_ptr == 0 || path_len <= 0 { return 0 }
+    if rt_os_is_dot_path(path_ptr, path_len) { return 22 } // EINVAL
     rt_os_remove_all_rec(path_ptr, path_len, 0)
 }
 
 fn rt_os_copy_file_raw(src_p Int, src_l Int, dst_p Int, dst_l Int) Int {
     let rfp = rt_os_open(src_p, src_l)
     if rfp == 0 { return -1 }
-    let wfp = rt_os_create(dst_p, dst_l)
+    let wfp = rt_os_create_excl(dst_p, dst_l)
     if wfp == 0 {
         discard rt_os_close(rfp)
-        return -1
+        return 2 // EEXIST / create failed
     }
     let buf = rt_alloc_uninit(8192)
+    var err_rc = 0
     while true {
         let nr = rt_os_read(rfp, buf, 8192)
-        if nr <= 0 { break }
-        discard rt_os_write(wfp, buf, nr)
+        if nr < 0 {
+            err_rc = -1
+            break
+        }
+        if nr == 0 { break }
+        let nw = rt_os_write(wfp, buf, nr)
+        if nw != nr {
+            err_rc = -1
+            break
+        }
     }
     rt_free_raw(buf)
-    discard rt_os_close(wfp)
+    let cw = rt_os_close(wfp)
     discard rt_os_close(rfp)
+    if err_rc != 0 { return err_rc }
+    if cw != 0 { return -1 }
     0
 }
 
@@ -375,8 +519,9 @@ fn rt_os_copy_dir_rec(src_p Int, src_l Int, dst_p Int, dst_l Int, depth Int) Int
     let n = rt_read_i64(sl, 8)
     let slen_box = rt_alloc_zero(8)
     let dlen_box = rt_alloc_zero(8)
+    var err_rc = 0
     var i = 0
-    while i < n {
+    while i < n && err_rc == 0 {
         let item = ep.wrapping_add(i.wrapping_mul(24))
         let np = rt_read_i64(item, 0)
         let nl = rt_read_i64(item, 8)
@@ -386,9 +531,9 @@ fn rt_os_copy_dir_rec(src_p Int, src_l Int, dst_p Int, dst_l Int, depth Int) Int
         let dc = rt_os_join_path_raw(dst_p, dst_l, np, nl, dlen_box)
         let dcl = rt_read_i64(dlen_box, 0)
         if is_dir != 0 {
-            discard rt_os_copy_dir_rec(sc, scl, dc, dcl, depth.wrapping_add(1))
+            err_rc = rt_os_copy_dir_rec(sc, scl, dc, dcl, depth.wrapping_add(1))
         } else {
-            discard rt_os_copy_file_raw(sc, scl, dc, dcl)
+            err_rc = rt_os_copy_file_raw(sc, scl, dc, dcl)
         }
         rt_free_raw(sc)
         rt_free_raw(dc)
@@ -396,8 +541,9 @@ fn rt_os_copy_dir_rec(src_p Int, src_l Int, dst_p Int, dst_l Int, depth Int) Int
     }
     rt_free_raw(slen_box)
     rt_free_raw(dlen_box)
+    rt_os_free_readdir_entries(ep, n)
     rt_free_raw(sl)
-    0
+    err_rc
 }
 
 pub fn rt_os_copy_dir(src_p Int, src_l Int, dst_p Int, dst_l Int) Int {

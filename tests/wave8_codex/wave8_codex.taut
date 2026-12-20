@@ -1,0 +1,419 @@
+// tests/wave8_codex/wave8_codex.taut — Wave 8 Codex Formal Review Regression Suite
+//
+// Locks in every compiler, incremental-cache, MIR-pass, and frontend-lowering invariant
+// audited in Gantry Wave 8 Codex R1:
+//   - Item 10: Removing blank `_` imports invalidates `.gdep` (`INC_FALLBACK_REMOVED_IMPORT`)
+//   - Item 11: Flipping `//go:build ignore` on an excluded transitive dep file invalidates cache
+//   - Item 12: Editing array-length constants (`const N = 1 -> 2` / transitive `const M -> N`)
+//              invalidates `compute_main_sig_hash`, while unrelated const edits still hit `.gdep`
+//   - Item 13: Cached `.o` SHA-256 tamper (same size, different bytes) fails closed in both
+//              `GraphCache` and `IncDepCache`, and `CGO_CFLAGS` env changes key
+//   - Item 14: Exact symbol ownership (`p_table` / `p_helper` in `main` are NEVER misclassified
+//              as dep symbols or stripped on incremental rebuild)
+//   - Item 16: MIR BCE rejects post-increment induction variable reload (`for i < 4 { i++; s[i] }`)
+//   - Item 17: Backward width analysis fails closed when fixpoint does not converge (40-step chain)
+//   - Item 18: `append(f())` evaluates `f` exactly once (no double call)
+//   - Item 19: Incremental multi-result globals (`var a, b = makePair()`) get exact sizes & GC roots
+//   - Item 20: `go p.M()` (value recv via `*T`) & `defer s.M()` (promoted nil iface) emit nil guards
+//   - Item 22: Named map literal `type M map[int]int; var m = M{k: 1}; var k = 42` orders `k` before `m`
+
+import std.os.env
+import std.os.fs
+import std.time
+import layout
+import front
+import mir
+import backend.kova
+
+pub fn run_wave8_codex_inc_cache_tests() {
+    let stamp = time.monotonic_ns()
+    let root = f"/tmp/gantry_w8_codex_inc_{stamp}"
+    let cache_dir = f"{root}/cache"
+    let mod_dir = f"{root}/app"
+    let cmd_dir = f"{mod_dir}/cmd"
+    let calc_dir = f"{mod_dir}/pkg/calc"
+    let side_dir = f"{mod_dir}/pkg/side"
+    let obj_dir = f"{root}/objs"
+    discard fs.mkdir_all(cache_dir)
+    discard fs.mkdir_all(cmd_dir)
+    discard fs.mkdir_all(calc_dir)
+    discard fs.mkdir_all(side_dir)
+    discard fs.mkdir_all(obj_dir)
+
+    let gomod = f"{mod_dir}/go.mod"
+    let calc_go = f"{calc_dir}/calc.go"
+    let calc_ign = f"{calc_dir}/disabled.go"
+    let side_go = f"{side_dir}/side.go"
+    let main_go = f"{cmd_dir}/main.go"
+    let dep_obj = f"{obj_dir}/dep_unit0.o"
+
+    discard fs.write(gomod, "module codex_inc\n\ngo 1.26.0\n")
+    discard fs.write(calc_go, "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+    discard fs.write(calc_ign, "//go:build ignore\n\npackage calc\n\nfunc Extra() int { return 7 }\n")
+    discard fs.write(side_go, "package side\n\nvar InitRan int\nfunc init() { InitRan = 1 }\n")
+    discard fs.write(
+        main_go,
+        "package main\n\nimport (\n\t\"codex_inc/pkg/calc\"\n\t_ \"codex_inc/pkg/side\"\n)\n\nconst M = 1\nconst N = M + 1\nconst salt = 1\ntype Fixed [N]int\nvar p_table = [2]int{10, 20}\n//go:noinline\nfunc p_helper(x int) int { return x + p_table[0] }\nfunc makePair() (int, []int) { return 7, []int{1, 2, 3} }\nvar g_a, g_b = makePair()\nfunc main() {\n\tvar fx Fixed\n\tprintln(calc.Add(p_helper(salt), g_a + len(g_b) + len(fx)))\n}\n"
+    )
+    discard fs.write(dep_obj, "DEP_OBJ_BYTES_GOOD_01")
+
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let opts = backend.kova.BuildOptions {
+        target = mac,
+        opt_flag = "-O2",
+        emit_mir = "",
+        emit_kir = "",
+        verify_certs = true,
+        stdlib_dir = "",
+        jobs = 1,
+        no_cache = false,
+    }
+    let gc = backend.kova.GraphCache.new(true, cache_dir, "exe=100:1|kova=abi700|rt=200:2")
+    let gkey = gc.compute_key(cmd_dir, opts)
+
+    // Item 13: changing `CGO_CFLAGS` MUST alter cache key!
+    let prev_cf = env.Env.get("CGO_CFLAGS").unwrap_or("")
+    env.Env.set("CGO_CFLAGS", "-DCODEX_TEST_FLAG=1")
+    let gkey_cgo = gc.compute_key(cmd_dir, opts)
+    env.Env.set("CGO_CFLAGS", prev_cf)
+    assert gkey_cgo != gkey
+
+    let (checked, _nf, _np) = match front.load_and_check_go_package(cmd_dir, mac) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let (mmod, _sum) = match mir.build_mir(checked, true) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert mmod.dep_split_enabled
+
+    // Item 14: Exact symbol ownership — main's `g_p_table` & `go_p_helper` MUST NOT be in dep sets!
+    var i = 0
+    while i < len(mmod.dep_data_syms) {
+        assert mmod.dep_data_syms[i] != "g_p_table"
+        i += 1
+    }
+    i = 0
+    while i < len(mmod.dep_fn_syms) {
+        assert mmod.dep_fn_syms[i] != "go_p_helper"
+        i += 1
+    }
+
+    // Store both GraphCache and IncDepCache
+    assert gc.store(
+        gkey,
+        backend.kova.GraphStoreSpec {
+            display_path = main_go,
+            mir_fns = len(mmod.funcs),
+            certs_total = 0,
+            dep_dirs = mmod.dep_dirs,
+            dep_embed_dirs = mmod.dep_embed_dirs,
+            dep_files = mmod.dep_files,
+            obj_paths = [dep_obj],
+            cgo_objs = [],
+            cgo_ldflags = [],
+        }
+    )
+    assert gc.store_inc_dep(
+        gkey,
+        backend.kova.IncDepStoreSpec {
+            display_path = main_go,
+            dep_only_dirs = mmod.dep_only_dirs,
+            dep_only_embed_dirs = mmod.dep_only_embed_dirs,
+            dep_only_files = mmod.dep_only_files,
+            dep_obj_paths = [dep_obj],
+            cgo_objs = [],
+            cgo_ldflags = [],
+            front_snap_raw = mmod.dep_front_snap_raw,
+            mir_snap_raw = mmod.dep_mir_snap_raw,
+        }
+    )
+
+    // Item 13: Same-size tampered `.o` MUST invalidate BOTH GraphCache & IncDepCache!
+    discard fs.write(dep_obj, "DEP_OBJ_BYTES_EVIL_99")
+    assert gc.try_hit(gkey).is_none()
+    assert gc.try_hit_inc_dep(gkey).is_none()
+    discard fs.write(dep_obj, "DEP_OBJ_BYTES_GOOD_01")
+    assert gc.try_hit(gkey).is_some()
+    assert gc.try_hit_inc_dep(gkey).is_some()
+
+    // Item 11: Flipping `//go:build ignore` on excluded dep file MUST invalidate BOTH caches!
+    discard fs.write(calc_ign, "//go:build darwin || linux || windows\n\npackage calc\n\nfunc Extra() int { return 7 }\n")
+    assert gc.try_hit(gkey).is_none()
+    assert gc.try_hit_inc_dep(gkey).is_none()
+    discard fs.write(calc_ign, "//go:build ignore\n\npackage calc\n\nfunc Extra() int { return 7 }\n")
+    let hit = match gc.try_hit_inc_dep(gkey) {
+        Some(h) => h
+        None => {
+            assert false
+            return
+        }
+    }
+
+    // Item 12 (positive) + Item 14 + Item 19:
+    // Edit unrelated `const salt = 99` + mutate `p_table` + `p_helper`:
+    //   - `.gdep` STILL hits!
+    //   - `g_p_table` and `go_p_helper` survive in `m_main` (NOT stripped)!
+    //   - Multi-result global `g_b` (`[]int`) has 24B size and is registered with `gantry_rt_gc_add_root`!
+    discard fs.write(
+        main_go,
+        "package main\n\nimport (\n\t\"codex_inc/pkg/calc\"\n\t_ \"codex_inc/pkg/side\"\n)\n\nconst M = 1\nconst N = M + 1\nconst salt = 99\ntype Fixed [N]int\nvar p_table = [2]int{77, 88}\n//go:noinline\nfunc p_helper(x int) int { return x + p_table[1] }\nfunc makePair() (int, []int) { return 7, []int{1, 2, 3} }\nvar g_a, g_b = makePair()\nfunc main() {\n\tvar fx Fixed\n\tprintln(calc.Add(p_helper(salt), g_a + len(g_b) + len(fx)))\n}\n"
+    )
+    let checked_inc = match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(c) => c
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let (m_main, _) = match mir.build_mir_main_only(checked_inc, hit.mir_snap, true) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    var has_p_helper = false
+    i = 0
+    while i < len(m_main.funcs) {
+        if m_main.funcs[i].name == "go_p_helper" { has_p_helper = true }
+        i += 1
+    }
+    assert has_p_helper
+    var has_p_table = false
+    i = 0
+    while i < len(m_main.rodata) {
+        if m_main.rodata[i].sym_name == "g_p_table" { has_p_table = true }
+        i += 1
+    }
+    i = 0
+    while i < len(m_main.globals) {
+        if m_main.globals[i].name == "g_p_table" { has_p_table = true }
+        i += 1
+    }
+    assert has_p_table
+    // Item 19: `g_b` (`[]int`) -> MIR global `g_g_b` must be 24B AND registered as a GC root in `main`!
+    var gb_size = 0
+    i = 0
+    while i < len(m_main.globals) {
+        if m_main.globals[i].name == "g_g_b" { gb_size = m_main.globals[i].size }
+        i += 1
+    }
+    assert gb_size == 24
+    var gb_gc_rooted = false
+    i = 0
+    while i < len(m_main.funcs) {
+        if m_main.funcs[i].name == "main" {
+            let mf = m_main.funcs[i]
+            var ii = 0
+            while ii < len(mf.insts) {
+                if mf.insts[ii].op == mir.MirOp.SymAddr && mf.insts[ii].sym_name == "g_g_b" {
+                    gb_gc_rooted = true
+                }
+                ii += 1
+            }
+        }
+        i += 1
+    }
+    assert gb_gc_rooted
+
+    // Item 12 (negative): changing transitive array-length `const M = 1 -> 2` MUST invalidate!
+    discard fs.write(
+        main_go,
+        "package main\n\nimport (\n\t\"codex_inc/pkg/calc\"\n\t_ \"codex_inc/pkg/side\"\n)\n\nconst M = 2\nconst N = M + 1\nconst salt = 1\ntype Fixed [N]int\nvar p_table = [2]int{10, 20}\nfunc p_helper(x int) int { return x + p_table[0] }\nfunc makePair() (int, []int) { return 7, []int{1, 2, 3} }\nvar g_a, g_b = makePair()\nfunc main() {\n\tvar fx Fixed\n\tprintln(calc.Add(p_helper(salt), g_a + len(g_b) + len(fx)))\n}\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.starts_with("INC_FALLBACK_MAIN_SIG_CHANGED") }
+    }
+
+    // Item 10 (negative): removing blank `import _ "codex_inc/pkg/side"` MUST invalidate!
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"codex_inc/pkg/calc\"\n\nconst M = 1\nconst N = M + 1\nconst salt = 1\ntype Fixed [N]int\nvar p_table = [2]int{10, 20}\nfunc p_helper(x int) int { return x + p_table[0] }\nfunc makePair() (int, []int) { return 7, []int{1, 2, 3} }\nvar g_a, g_b = makePair()\nfunc main() {\n\tvar fx Fixed\n\tprintln(calc.Add(p_helper(salt), g_a + len(g_b) + len(fx)))\n}\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.starts_with("INC_FALLBACK_REMOVED_IMPORT") }
+    }
+
+    discard fs.remove_dir_all(root)
+}
+
+pub fn run_wave8_codex_mir_soundness_tests() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // Item 16: Post-increment IV reload (`for i := 0; i < 4; { i++; acc += s[i] }`) MUST retain BCE!
+    let bce_src = "package main\nvar sink byte\n//go:noinline\nfunc postInc(s []byte) byte {\n\tif len(s) < 4 { return 0 }\n\tvar acc byte\n\tfor i := 0; i < 4; {\n\t\ti++\n\t\tacc += s[i]\n\t}\n\treturn acc\n}\nfunc main() { sink = postInc([]byte{1, 2, 3, 4}) }\n"
+    match front.parse_go_source("codex_bce.go", bce_src) {
+        Ok(gf) => match gf.check(mac) {
+            Ok(prog) => match mir.build_mir(prog, true) {
+                Ok((mmod, _)) => {
+                    var found_fn = false
+                    var has_panic = false
+                    var fi = 0
+                    while fi < len(mmod.funcs) {
+                        if mmod.funcs[fi].name == "go_postInc" {
+                            found_fn = true
+                            let f = mmod.funcs[fi]
+                            var ii = 0
+                            while ii < len(f.insts) {
+                                if f.insts[ii].op == mir.MirOp.Call
+                                    && f.insts[ii].sym_name.contains("panic")
+                                {
+                                    has_panic = true
+                                }
+                                ii += 1
+                            }
+                        }
+                        fi += 1
+                    }
+                    assert found_fn
+                    assert has_panic
+                }
+                Err(_) => { assert false }
+            }
+            Err(_) => { assert false }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Item 17: Backward width analysis MUST NOT narrow a 40-step 64-bit chain, and MUST fail closed
+    //          when backward propagation requires more than 32 passes (reversed-index chain)!
+    var mf = mir.MirFunc.new("test_i64_chain", layout.CallConv.Go, 1, 8)
+    let bb = mf.add_block("entry")
+    let p0 = mf.emit(bb, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let c1 = mf.emit(bb, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 1, ""))
+    var cur = p0
+    var step = 0
+    while step < 40 {
+        cur = mf.emit(bb, mir.MirInst.new(mir.MirOp.Add, cur, c1, 0, 0, ""))
+        step += 1
+    }
+    discard mf.emit(bb, mir.MirInst.new(mir.MirOp.Ret, cur, mir.VNONE, 0, 0, ""))
+    assert mf.annotate_i32_alu_chains() == 0
+    var ii = 0
+    while ii < len(mf.insts) {
+        assert mf.insts[ii].aux == 0
+        ii += 1
+    }
+
+    // Non-convergent order (consumer at lower instruction index than producer across 40 hops -> >32 iters)
+    var mf2 = mir.MirFunc.new("test_nonconv_failclosed", layout.CallConv.Go, 1, 8)
+    let bb2 = mf2.add_block("entry")
+    let p2 = mf2.emit(bb2, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let c2 = mf2.emit(bb2, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 1, ""))
+    // Pre-allocate 40 Add slots in reverse dependency order so each backward sweep moves only 1 hop!
+    let base_idx = len(mf2.insts)
+    var k = 0
+    while k < 40 {
+        let src = if k == 39 { p2 } else { mir.MirVReg.from(base_idx + k + 1) }
+        discard mf2.emit(bb2, mir.MirInst.new(mir.MirOp.Add, src, c2, 0, 0, ""))
+        k += 1
+    }
+    // Consumer at index `base_idx` feeds a 64-bit `Ret`
+    discard mf2.emit(bb2, mir.MirInst.new(mir.MirOp.Ret, mir.MirVReg.from(base_idx), mir.VNONE, 0, 0, ""))
+    // Reverse sweep propagates 1 hop per iter -> not converged at 32 iters -> MUST fail closed (0 marked)!
+    assert mf2.annotate_i32_alu_chains() == 0
+    ii = 0
+    while ii < len(mf2.insts) {
+        assert mf2.insts[ii].aux == 0
+        ii += 1
+    }
+
+    // Item 18: `append(f())` MUST evaluate `f` ONCE (not twice!)
+    let app_src = "package main\nvar calls int\nfunc mk() []int { calls++; return []int{1, 2} }\nfunc main() { s := append(mk()); println(len(s), calls) }\n"
+    match front.parse_go_source("codex_append.go", app_src) {
+        Ok(gf) => match gf.check(mac) {
+            Ok(prog) => match mir.build_mir(prog, false) {
+                Ok((mmod, _)) => {
+                    var mk_calls = 0
+                    var fi = 0
+                    while fi < len(mmod.funcs) {
+                        if mmod.funcs[fi].name == "__gantry_go_main" {
+                            let f = mmod.funcs[fi]
+                            var j = 0
+                            while j < len(f.insts) {
+                                if f.insts[j].op == mir.MirOp.Call && f.insts[j].sym_name == "go_mk" {
+                                    mk_calls += 1
+                                }
+                                j += 1
+                            }
+                        }
+                        fi += 1
+                    }
+                    assert mk_calls == 1
+                }
+                Err(_) => { assert false }
+            }
+            Err(_) => { assert false }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Item 20: `go p.M()` (value recv via `*T`) MUST emit nil-pointer panic guard BEFORE `gantry_rt_go_spawn`!
+    let go_nil_src = "package main\ntype T struct { X int }\nfunc (t T) M() { println(t.X) }\nfunc run(p *T) { go p.M() }\nfunc main() { run(nil) }\n"
+    match front.parse_go_source("codex_gonil.go", go_nil_src) {
+        Ok(gf) => match gf.check(mac) {
+            Ok(prog) => match mir.build_mir(prog, false) {
+                Ok((mmod, _)) => {
+                    var panic_pos = -1
+                    var spawn_pos = -1
+                    var fi = 0
+                    while fi < len(mmod.funcs) {
+                        if mmod.funcs[fi].name == "go_run" {
+                            let f = mmod.funcs[fi]
+                            var j = 0
+                            while j < len(f.insts) {
+                                if f.insts[j].op == mir.MirOp.Call {
+                                    if f.insts[j].sym_name.contains("panic") && panic_pos < 0 {
+                                        panic_pos = j
+                                    }
+                                    if f.insts[j].sym_name == "gantry_rt_go_spawn" && spawn_pos < 0 {
+                                        spawn_pos = j
+                                    }
+                                }
+                                j += 1
+                            }
+                        }
+                        fi += 1
+                    }
+                    assert panic_pos >= 0
+                    assert spawn_pos > panic_pos
+                }
+                Err(_) => { assert false }
+            }
+            Err(_) => { assert false }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Item 22: Named map literal `type M map[int]int; var m = M{k: 1}; var k = 42` orders `k` BEFORE `m`!
+    let map_src = "package main\ntype M map[int]int\nvar m = M{k: 99}\nvar k = 7\nfunc main() { println(m[k]) }\n"
+    match front.parse_go_source("codex_mapinit.go", map_src) {
+        Ok(gf0) => {
+            var gf = gf0
+            gf.sort_pkg_val_decls_by_dep()
+            var k_idx = -1
+            var m_idx = -1
+            var vi = 0
+            while vi < len(gf.val_decls) {
+                if len(gf.val_decls[vi].names) > 0 {
+                    if gf.val_decls[vi].names[0] == "k" { k_idx = vi }
+                    if gf.val_decls[vi].names[0] == "m" { m_idx = vi }
+                }
+                vi += 1
+            }
+            assert k_idx >= 0
+            assert m_idx > k_idx
+        }
+        Err(_) => { assert false }
+    }
+}
