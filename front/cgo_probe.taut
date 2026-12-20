@@ -1,34 +1,61 @@
-// front/cgo_probe.taut — Cgo C-reference scanning, Clang AST JSON parsing, and C-unit build cache.
+// front/cgo_probe.taut — Cgo C-reference scanning & Clang AST JSON type/declaration parsing.
 
 import layout
 import std.collections
-import std.crypto
 import std.encoding.json as sjson
-import std.os.env
-import std.os.fs
-import std.os.process
 import std.text
-import std.time
 
-pure fn clang_c_type_spelling(node sjson.JsonValue) Text {
+/// Extracts a portable C type spelling for bridge codegen, unwrapping compiler-internal `__*`
+/// typedefs while strictly preserving `PointerType` / `QualType` / `ConstantArrayType` declarators!
+pub pure fn clang_c_type_spelling(node sjson.JsonValue) Text {
+    let kind = json_get_str(node, "kind")
     let qt = json_get_qual_type(node)
-    if qt.starts_with("__") || qt.contains(" __") {
-        let dt = json_get_desugared_type(node)
-        if !dt.is_empty() && !dt.contains("unnamed") && !dt.starts_with("__") {
-            return dt
-        }
-        match json_first_inner(node) {
-            Some(in0) => {
-                let it = clang_c_type_spelling(in0)
-                if !it.is_empty() && !it.starts_with("__") && !it.contains("unnamed") {
-                    return it
-                }
-            }
-            None => {}
-        }
-        if qt == "__size_t" { return "size_t" }
-        if qt == "__ssize_t" { return "ssize_t" }
+    if !(qt.starts_with("__") || qt.contains(" __")) {
+        return qt
     }
+    let dt = json_get_desugared_type(node)
+    if !dt.is_empty() && !dt.contains("unnamed") && !dt.starts_with("__") && !dt.contains(" __") {
+        return dt
+    }
+    match kind {
+        "PointerType" => {
+            match json_first_inner(node) {
+                Some(in0) => {
+                    let inner_s = clang_c_type_spelling(in0)
+                    if !inner_s.is_empty() && !inner_s.contains("unnamed") {
+                        return f"{inner_s} *"
+                    }
+                }
+                None => {}
+            }
+        }
+        "QualType" => {
+            match json_first_inner(node) {
+                Some(in0) => {
+                    let inner_s = clang_c_type_spelling(in0)
+                    if !inner_s.is_empty() && !inner_s.contains("unnamed") {
+                        let q = json_get_str(node, "qualifiers")
+                        return if !q.is_empty() { f"{q} {inner_s}" } else { inner_s }
+                    }
+                }
+                None => {}
+            }
+        }
+        "TypedefType" | "ElaboratedType" | "ParenType" | "AttributedType" | "TypeOfExprType" | "TypeOfType" => {
+            match json_first_inner(node) {
+                Some(in0) => {
+                    let it = clang_c_type_spelling(in0)
+                    if !it.is_empty() && !it.starts_with("__") && !it.contains(" __") && !it.contains("unnamed") {
+                        return it
+                    }
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    if qt == "__size_t" { return "size_t" }
+    if qt == "__ssize_t" { return "ssize_t" }
     qt
 }
 
@@ -206,10 +233,12 @@ pure fn strip_c_qualifiers(s Text) Text {
     t
 }
 
-pure fn c_qual_str_to_go_type(
+pure fn c_qual_str_to_go_type_ex(
     raw_qt Text,
     target layout.TargetSpec,
-    struct_tags collections.Set[Text]
+    struct_tags collections.Set[Text],
+    in_ptr Bool,
+    strict Bool
 ) Text {
     let qt = strip_c_qualifiers(raw_qt)
     if qt.is_empty() || qt == "void" {
@@ -217,6 +246,49 @@ pure fn c_qual_str_to_go_type(
     }
     if qt == "_GoString_" {
         return "string"
+    }
+    // Parse C fixed-size array spellings (`int[6]`, `unsigned char[2][3]`, `struct Foo[4]`) -> `[N]GoT`!
+    if qt.ends_with("]") {
+        match qt.find("[") {
+            Some(lb) if lb > 0 => {
+                let base_part = qt[..lb].trim()
+                let dims_part = qt[lb..]
+                var dims_go = ""
+                var ok = true
+                var p = 0
+                while p < dims_part.len() {
+                    if (dims_part.byte_at(p).as(Int)) != 91 {
+                        ok = false
+                        break
+                    }
+                    var rb = p + 1
+                    while rb < dims_part.len() && (dims_part.byte_at(rb).as(Int)) != 93 {
+                        rb += 1
+                    }
+                    if rb >= dims_part.len() {
+                        ok = false
+                        break
+                    }
+                    let dim_s = dims_part[p + 1..rb].trim()
+                    match parse_int_decimal(dim_s) {
+                        Some(n) if n >= 0 => { dims_go = f"{dims_go}[{n}]" }
+                        _ => {
+                            ok = false
+                            break
+                        }
+                    }
+                    p = rb + 1
+                }
+                if ok && !dims_go.is_empty() {
+                    let elem = c_qual_str_to_go_type_ex(base_part, target, struct_tags, in_ptr, strict)
+                    if !elem.is_empty() {
+                        return f"{dims_go}{elem}"
+                    }
+                }
+                if strict { return "" }
+            }
+            _ => {}
+        }
     }
     if qt.ends_with("*") {
         let base = strip_c_qualifiers(qt[..qt.len() - 1])
@@ -233,7 +305,7 @@ pure fn c_qual_str_to_go_type(
             }
             return "unsafe.Pointer"
         }
-        let elem = c_qual_str_to_go_type(base, target, struct_tags)
+        let elem = c_qual_str_to_go_type_ex(base, target, struct_tags, true, false)
         if elem.is_empty() {
             return "unsafe.Pointer"
         }
@@ -241,23 +313,42 @@ pure fn c_qual_str_to_go_type(
     }
     if qt.starts_with("struct ") && qt.len() > 7 {
         let stag = qt[7..].trim()
-        if struct_tags.contains(stag) {
+        if struct_tags.contains(stag)
+            || (!in_ptr && !stag.is_empty() && !stag.contains(" ") && !stag.contains("("))
+        {
             return f"_Ctype_struct_{stag}"
         }
-        return "unsafe.Pointer"
+        return if strict { "" } else { "unsafe.Pointer" }
+    }
+    if qt.starts_with("union ") {
+        return if strict { "" } else { "unsafe.Pointer" }
     }
     if qt.starts_with("enum ") {
         return "int32"
     }
+    if strict && (qt.contains("(") || qt.contains("[")) {
+        return ""
+    }
     c_builtin_to_go_type(qt, target)
 }
 
+pure fn c_qual_str_to_go_type(
+    raw_qt Text,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text]
+) Text {
+    c_qual_str_to_go_type_ex(raw_qt, target, struct_tags, false, false)
+}
+
 /// Resolves a Clang AST JSON type node into its canonical Go type string.
+/// `in_ptr` distinguishes pointers to opaque structs (`unsafe.Pointer`) from by-value structs
+/// (including typedef-wrapped `typedef struct R R;` at `depth > 0`!), preserving full sret ABI.
 pure fn clang_type_node_to_go(
     node sjson.JsonValue,
     target layout.TargetSpec,
     struct_tags collections.Set[Text],
-    depth Int
+    depth Int,
+    in_ptr Bool
 ) Text {
     if depth > 24 {
         return "int64"
@@ -271,7 +362,7 @@ pure fn clang_type_node_to_go(
             if qt.starts_with("struct ") && qt.len() > 7 {
                 let stag = qt[7..].trim()
                 if struct_tags.contains(stag)
-                    || (depth == 0 && !stag.is_empty() && !stag.contains(" ") && !stag.contains("(")) {
+                    || (!in_ptr && !stag.is_empty() && !stag.contains(" ") && !stag.contains("(")) {
                     return f"_Ctype_struct_{stag}"
                 }
             }
@@ -281,7 +372,7 @@ pure fn clang_type_node_to_go(
             match json_first_inner(node) {
                 Some(inner0) => {
                     let ik = json_get_str(inner0, "kind")
-                    let pgo = clang_type_node_to_go(inner0, target, struct_tags, depth + 1)
+                    let pgo = clang_type_node_to_go(inner0, target, struct_tags, depth + 1, true)
                     if pgo.is_empty() || pgo == "unsafe.Pointer"
                         || ik.match("FunctionProtoType" | "FunctionNoProtoType" | "ParenType")
                     {
@@ -293,13 +384,14 @@ pure fn clang_type_node_to_go(
                 None => "unsafe.Pointer"
             }
         }
-        "TypedefType" | "QualType" | "ElaboratedType" | "ParenType" | "DecayedType" | "AttributedType" => {
+        "TypedefType" | "QualType" | "ElaboratedType" | "ParenType" | "DecayedType" | "AttributedType"
+            | "TypeOfExprType" | "TypeOfType" => {
             if strip_c_qualifiers(json_get_qual_type(node)) == "_GoString_" {
                 return "string"
             }
             match json_first_inner(node) {
-                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1)
-                None => c_qual_str_to_go_type(json_get_desugared_type(node), target, struct_tags)
+                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1, in_ptr)
+                None => c_qual_str_to_go_type_ex(json_get_desugared_type(node), target, struct_tags, in_ptr, false)
             }
         }
         "ConstantArrayType" => {
@@ -308,7 +400,7 @@ pure fn clang_type_node_to_go(
                 None => None
             }
             let elem_go = match json_first_inner(node) {
-                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1)
+                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1, in_ptr)
                 None => "byte"
             }
             match sz_opt {
@@ -316,7 +408,7 @@ pure fn clang_type_node_to_go(
                 _ => "unsafe.Pointer"
             }
         }
-        _ => c_qual_str_to_go_type(json_get_desugared_type(node), target, struct_tags)
+        _ => c_qual_str_to_go_type_ex(json_get_desugared_type(node), target, struct_tags, in_ptr, false)
     }
 }
 
@@ -411,7 +503,7 @@ pure fn parse_int_decimal(s Text) Option[Int] {
     Some(if neg { wrapping { -acc } } else { acc })
 }
 
-pure fn parse_clang_probe_json(
+pub pure fn parse_clang_probe_json(
     raw_json Text,
     target layout.TargetSpec,
     struct_tags collections.Set[Text]
@@ -446,7 +538,7 @@ pure fn parse_clang_probe_json(
                                         Some(rn) => {
                                             c_ret = clang_c_type_spelling(rn)
                                             if c_ret.is_empty() { c_ret = "void" }
-                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0)
+                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0, false)
                                         }
                                         None => {}
                                     }
@@ -455,7 +547,7 @@ pure fn parse_clang_probe_json(
                                         match arr.at(pi) {
                                             Some(pn) => {
                                                 let cpt = clang_c_type_spelling(pn)
-                                                let gpt = clang_type_node_to_go(pn, target, struct_tags, 0)
+                                                let gpt = clang_type_node_to_go(pn, target, struct_tags, 0, false)
                                                 c_params.push(if cpt.is_empty() { "long long" } else { cpt })
                                                 go_params.push(if gpt.is_empty() { "unsafe.Pointer" } else { gpt })
                                             }
@@ -483,8 +575,8 @@ pure fn parse_clang_probe_json(
                                     var go_ret = "int32"
                                     match json_first_inner(fnpt) {
                                         Some(rn) => {
-                                            c_ret = json_get_qual_type(rn)
-                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0)
+                                            c_ret = clang_c_type_spelling(rn)
+                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0, false)
                                         }
                                         None => {}
                                     }
@@ -509,7 +601,7 @@ pure fn parse_clang_probe_json(
                 } else if kind == "TypedefDecl" && nm.starts_with("__gantry_cgo_p_td_") {
                     let sym = nm[18..]
                     let go_t = match json_first_inner(obj) {
-                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0)
+                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0, false)
                         None => c_qual_str_to_go_type(json_get_desugared_type(obj), target, struct_tags)
                     }
                     if !go_t.is_empty() {
@@ -541,7 +633,7 @@ pure fn parse_clang_probe_json(
                 } else if kind == "TypedefDecl" && nm.starts_with("__gantry_cgo_p_vt_") {
                     let sym = nm[18..]
                     let go_t = match json_first_inner(obj) {
-                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0)
+                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0, false)
                         None => c_qual_str_to_go_type(json_get_desugared_type(obj), target, struct_tags)
                     }
                     if !go_t.is_empty() {
@@ -613,12 +705,12 @@ pure fn parse_clang_probe_json(
     info
 }
 
-pure fn parse_clang_struct_json(
+pub pure fn parse_clang_struct_json(
     raw_json Text,
     tag Text,
     target layout.TargetSpec,
     struct_tags collections.Set[Text]
-) Option[CgoStructDef] {
+) Result[Option[CgoStructDef], Text] {
     let objs = split_concat_json_objects(raw_json)
     var oi = 0
     while oi < len(objs) {
@@ -638,12 +730,21 @@ pure fn parse_clang_struct_json(
                             while fi < arr.len() {
                                 match arr.at(fi) {
                                     Some(fd) if json_get_str(fd, "kind") == "FieldDecl" => {
+                                        let is_bf = match fd.get("isBitfield") {
+                                            Some(bv) => bv.as_bool().unwrap_or(false)
+                                            None => false
+                                        }
                                         let fnm = json_get_str(fd, "name")
                                         let fqt = json_get_desugared_type(fd)
-                                        let fgo = c_qual_str_to_go_type(fqt, target, struct_tags)
-                                        if !fnm.is_empty() && !fgo.is_empty() {
-                                            fields.push(CgoStructField { name = fnm, go_type = fgo })
+                                        if is_bf {
+                                            return Err(f"cgo: unsupported bitfield `{fnm}` in `struct {tag}`")
                                         }
+                                        let fgo = c_qual_str_to_go_type_ex(fqt, target, struct_tags, false, true)
+                                        if fgo.is_empty() {
+                                            return Err(f"cgo: unsupported field `{fnm}` of C type `{fqt}` in `struct {tag}`")
+                                        }
+                                        let eff_nm = if fnm.is_empty() { f"_pad_{fi}" } else { fnm }
+                                        fields.push(CgoStructField { name = eff_nm, go_type = fgo })
                                     }
                                     _ => {}
                                 }
@@ -652,322 +753,12 @@ pure fn parse_clang_struct_json(
                         }
                         None => {}
                     }
-                    return Some(CgoStructDef { tag, fields })
+                    return Ok(Some(CgoStructDef { tag, fields }))
                 }
             }
             Err(_) => {}
         }
         oi += 1
     }
-    None
-}
-
-// =========================================================================
-// 4. `-MMD -MF` Depfile Parser & Content-Addressed `.gantry-cache/cgo/` Cache
-// =========================================================================
-
-/// Parses a clang/gcc `-MMD -MF` Makefile dependency file into unique prerequisite file paths.
-pub pure fn parse_make_depfile(dep_text Text) List[Text] {
-    var out List[Text] = []
-    let colon = match dep_text.find(":") {
-        Some(idx) => idx
-        None => { return out }
-    }
-    let body = dep_text[colon + 1..]
-    let n = body.len()
-    var i = 0
-    while i < n {
-        // Skip whitespace and `\` line continuations
-        while i < n {
-            let b = body.byte_at(i).as(Int)
-            if b.match(32 | 9 | 10 | 13) {
-                i += 1
-            } else if b == 92 && i + 1 < n && (body.byte_at(i + 1).as(Int)).match(10 | 13) {
-                i += 2
-            } else {
-                break
-            }
-        }
-        if i >= n { break }
-        let tb = text.TextBuilder.new()
-        while i < n {
-            let b = body.byte_at(i).as(Int)
-            if b.match(32 | 9 | 10 | 13) {
-                break
-            }
-            if b == 92 && i + 1 < n {
-                let nb = body.byte_at(i + 1).as(Int)
-                if nb.match(10 | 13) {
-                    i += 2
-                    break
-                }
-                if nb == 32 {
-                    tb.push(" ")
-                    i += 2
-                    continue
-                }
-            }
-            tb.push(body[i..i + 1])
-            i += 1
-        }
-        let dep = tb.finish().trim()
-        if !dep.is_empty() {
-            push_unique_text(out, dep)
-        }
-    }
-    sort_texts(out)
-}
-
-pure fn cgo_push_len_text(inout buf Bytes, s Text) {
-    let b = s.to_bytes()
-    buf.push_u32_le(b.len())
-    buf.append(b)
-}
-
-pure fn cgo_sha256_hex(buf Bytes) Text {
-    crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(buf))
-}
-
-fn cgo_abs_path(p Text) Text {
-    if p.starts_with("/") || p.starts_with("\\") || (p.len() >= 2 && p[1..2] == ":") {
-        return p
-    }
-    let cwd = env.Env.cwd()
-    if p.is_empty() || p == "." {
-        return cwd
-    }
-    let clean = if p.starts_with("./") { p[2..] } else { p }
-    f"{cwd}/{clean}"
-}
-
-fn cgo_cache_root(pkg_dir Text) Text {
-    discard pkg_dir
-    let custom = env.Env.get("GANTRY_CGO_CACHE_DIR").unwrap_or("")
-    if !custom.is_empty() {
-        return custom
-    }
-    let home = env.Env.get("HOME").unwrap_or(env.Env.get("USERPROFILE").unwrap_or(""))
-    if !home.is_empty() {
-        return f"{home}/.gantry/cache/cgo"
-    }
-    let tmp = env.Env.get("TMPDIR").unwrap_or(env.Env.get("TEMP").unwrap_or("/tmp"))
-    f"{tmp}/gantry-cgo-cache"
-}
-
-fn cgo_slot_key(tag Text, target layout.TargetSpec, cflags List[Text], id_str Text) Text {
-    var buf = Bytes.with_capacity(256)
-    cgo_push_len_text(buf, "gantry-cgo-slot-v1")
-    cgo_push_len_text(buf, tag)
-    cgo_push_len_text(buf, target.kova_target)
-    for _, fl in cflags { cgo_push_len_text(buf, fl) }
-    cgo_push_len_text(buf, id_str)
-    let h = cgo_sha256_hex(buf)
-    if h.len() > 24 { h[..24] } else { h }
-}
-
-/// Computes content-addressed SHA-256 over `(src_bytes, all header deps from depfile, cflags, target)`.
-/// Returns `None` if ANY dependency file listed in `dep_paths` no longer exists (forcing rebuild!).
-fn compute_cgo_content_hash(
-    tag Text,
-    target layout.TargetSpec,
-    cflags List[Text],
-    src_bytes Bytes,
-    dep_paths List[Text]
-) Option[Text] {
-    var buf = Bytes.with_capacity(src_bytes.len() + 512)
-    cgo_push_len_text(buf, "gantry-cgo-content-v1")
-    cgo_push_len_text(buf, tag)
-    cgo_push_len_text(buf, target.kova_target)
-    for _, fl in cflags { cgo_push_len_text(buf, fl) }
-    buf.push_u32_le(src_bytes.len())
-    buf.append(src_bytes)
-    for _, dp in dep_paths {
-        if !fs.is_file(dp) {
-            return None
-        }
-        let dbytes = match fs.read_bytes(dp) {
-            Ok(b) => b
-            Err(_) => { return None }
-        }
-        cgo_push_len_text(buf, dp)
-        buf.push_u32_le(dbytes.len())
-        buf.append(dbytes)
-    }
-    Some(cgo_sha256_hex(buf))
-}
-
-fn cgo_cc_binary() Text {
-    let custom = env.Env.get("CC").unwrap_or("")
-    if !custom.is_empty() { custom } else { "clang" }
-}
-
-/// Cross-platform atomic replace for cgo cache files: POSIX `rename(2)` overwrites atomically
-/// (NEVER unlink `dst` on POSIX!); Windows unlinks stale `dst` on EEXIST before retrying.
-@target(os = "macos")
-fn cgo_replace_atomic(tmp Text, dst Text) Bool {
-    fs.rename(tmp, dst)
-}
-
-@target(os = "linux")
-fn cgo_replace_atomic(tmp Text, dst Text) Bool {
-    fs.rename(tmp, dst)
-}
-
-@target(os = "windows")
-fn cgo_replace_atomic(tmp Text, dst Text) Bool {
-    if fs.rename(tmp, dst) {
-        return true
-    }
-    discard fs.remove_file(dst)
-    fs.rename(tmp, dst)
-}
-
-/// Compiles a C source file with `clang -c -O2 -MMD -MF <depfile>` using content-addressed
-/// SHA-256 caching in `.gantry-cache/cgo/`. Any edit to the `.c` file OR any included `.h` header
-/// automatically invalidates and recompiles the `.o`!
-fn compile_c_unit_cached(
-    c_path Text,
-    cflags List[Text],
-    cache_root Text,
-    unit_tag Text,
-    target layout.TargetSpec,
-    inout dep_files List[Text]
-) Result[Text, Text] {
-    let src_bytes = match fs.read_bytes(c_path) {
-        Ok(b) => b
-        Err(e) => { return Err(f"cgo: cannot read C source `{c_path}`: {e.message()}") }
-    }
-    let key = cgo_slot_key(unit_tag, target, cflags, c_path)
-    let slot_dir = f"{cache_root}/{key}"
-    let obj_ext = if target.is_windows { "obj" } else { "o" }
-    let obj_path = f"{slot_dir}/unit.{obj_ext}"
-    let obj_sig_path = f"{slot_dir}/unit.obj.sha256"
-    let dep_path = f"{slot_dir}/unit.d"
-    let hash_path = f"{slot_dir}/unit.hash"
-
-    // 1. Check content-addressed cache hit using BOTH `-MMD -MF` header deps AND cached `.o` SHA-256!
-    if fs.is_file(obj_path) && fs.is_file(obj_sig_path) && fs.is_file(dep_path) && fs.is_file(hash_path) {
-        let saved_hash = fs.read(hash_path).unwrap_or("").trim()
-        let saved_obj_sig = fs.read(obj_sig_path).unwrap_or("").trim()
-        let dep_text = fs.read(dep_path).unwrap_or("")
-        let deps = parse_make_depfile(dep_text)
-        let obj_ok = if saved_obj_sig.len() == 64 {
-            match fs.read_bytes(obj_path) {
-                Ok(ob) if ob.len() > 0 => crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(ob)) == saved_obj_sig
-                _ => false
-            }
-        } else {
-            false
-        }
-        if obj_ok {
-            match compute_cgo_content_hash(unit_tag, target, cflags, src_bytes, deps) {
-                Some(cur_hash) if !saved_hash.is_empty() && cur_hash == saved_hash => {
-                    for _, dp in deps {
-                        if fs.is_file(dp) { push_unique_text(dep_files, dp) }
-                    }
-                    return Ok(obj_path)
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 2. Cache miss: compile via `clang -c -O2 -MMD -MF`
-    discard fs.mkdir_all(slot_dir)
-    let stamp = time.monotonic_ns()
-    let tmp_obj = f"{slot_dir}/unit_{stamp}.tmp.{obj_ext}"
-    let tmp_dep = f"{slot_dir}/unit_{stamp}.tmp.d"
-    var args List[Text] = ["-c", "-O2"]
-    for _, fl in cflags { args.push(fl) }
-    args.push("-MMD")
-    args.push("-MF")
-    args.push(tmp_dep)
-    args.push(c_path)
-    args.push("-o")
-    args.push(tmp_obj)
-    let res = process.Process.spawn_capture(cgo_cc_binary(), args)
-    if !res.is_ok() {
-        discard fs.remove_file(tmp_obj)
-        discard fs.remove_file(tmp_dep)
-        return Err(f"cgo: compiling `{c_path}` failed (code={res.exit_code}):\n{res.stderr}\n{res.stdout}")
-    }
-    let compiled_obj_sig = match fs.read_bytes(tmp_obj) {
-        Ok(ob) if ob.len() > 0 => crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(ob))
-        _ => {
-            discard fs.remove_file(tmp_obj)
-            discard fs.remove_file(tmp_dep)
-            return Err(f"cgo: compiled object `{tmp_obj}` is empty or unreadable")
-        }
-    }
-    // Publish `.sha256` sidecar BEFORE publishing `.o` (fail closed if sidecar write fails!).
-    let tmp_sig = f"{obj_sig_path}.{stamp}.tmp"
-    match fs.write(tmp_sig, f"{compiled_obj_sig}\n") {
-        Ok(_) => {
-            if !cgo_replace_atomic(tmp_sig, obj_sig_path) {
-                discard fs.remove_file(tmp_sig)
-                discard fs.remove_file(tmp_obj)
-                discard fs.remove_file(tmp_dep)
-                return Err(f"cgo: failed to publish sidecar `{obj_sig_path}`")
-            }
-        }
-        Err(e) => {
-            discard fs.remove_file(tmp_sig)
-            discard fs.remove_file(tmp_obj)
-            discard fs.remove_file(tmp_dep)
-            return Err(f"cgo: failed to write sidecar `{tmp_sig}`: {e.message()}")
-        }
-    }
-    if !cgo_replace_atomic(tmp_obj, obj_path) {
-        discard fs.remove_file(tmp_obj)
-        discard fs.remove_file(tmp_dep)
-        return Err(f"cgo: failed to publish cached object `{obj_path}`")
-    }
-    let dep_text = fs.read(tmp_dep).unwrap_or("")
-    if !cgo_replace_atomic(tmp_dep, dep_path) {
-        discard fs.remove_file(tmp_dep)
-    }
-    let deps = parse_make_depfile(dep_text)
-    for _, dp in deps {
-        if fs.is_file(dp) { push_unique_text(dep_files, dp) }
-    }
-    match compute_cgo_content_hash(unit_tag, target, cflags, src_bytes, deps) {
-        Some(new_hash) => { discard fs.write(hash_path, new_hash) }
-        None => {}
-    }
-    Ok(obj_path)
-}
-
-/// Resolves `#cgo pkg-config: <pkgs...>` via `pkg-config --cflags` and `pkg-config --libs`.
-fn resolve_pkg_config_flags(
-    pkgs List[Text],
-    target layout.TargetSpec,
-    inout cflags List[Text],
-    inout ldflags List[Text]
-) Result[Bool, Text] {
-    if len(pkgs) == 0 {
-        return Ok(true)
-    }
-    var c_args List[Text] = ["--cflags"]
-    for _, p in pkgs { c_args.push(p) }
-    let cr = process.Process.spawn_capture("pkg-config", c_args)
-    if !cr.is_ok() {
-        return Err(f"cgo: `pkg-config --cflags` failed: {cr.stderr}")
-    }
-    for _, fl in split_cgo_flags(cr.stdout) {
-        cflags.push(fl)
-    }
-    var l_args List[Text] = ["--libs"]
-    for _, p in pkgs { l_args.push(p) }
-    let lr = process.Process.spawn_capture("pkg-config", l_args)
-    if !lr.is_ok() {
-        return Err(f"cgo: `pkg-config --libs` failed: {lr.stderr}")
-    }
-    let pc_libs = split_cgo_flags(lr.stdout)
-    for _, fl in pc_libs {
-        ldflags.push(fl)
-        if !target.is_windows && fl.starts_with("-L") && fl.len() > 2 {
-            ldflags.push(f"-Wl,-rpath,{fl[2..]}")
-        }
-    }
-    Ok(true)
+    Ok(None)
 }

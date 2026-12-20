@@ -19,6 +19,28 @@ import std.time
 import taut_kit.kova_sdk as ksdk
 
 @target(os = "macos")
+extern "C" fn getpid() CInt
+@target(os = "linux")
+extern "C" fn getpid() CInt
+@target(os = "windows")
+extern "C" fn _getpid() CInt
+
+@target(os = "macos")
+fn current_pid() Int {
+    unsafe { getpid() }.as(Int)
+}
+
+@target(os = "linux")
+fn current_pid() Int {
+    unsafe { getpid() }.as(Int)
+}
+
+@target(os = "windows")
+fn current_pid() Int {
+    unsafe { _getpid() }.as(Int)
+}
+
+@target(os = "macos")
 extern "C" fn CC_SHA256(data Ptr[UInt8], len UInt32, md MutPtr[UInt8]) Ptr[UInt8]
 
 @target(os = "macos")
@@ -215,16 +237,22 @@ impl ObjCache {
     }
 
     /// Fail-closed SHA-256 verification of a cached `.o`/`.obj` against its `.sha256` sidecar.
-    /// Removes stale/corrupt files on mismatch so callers cleanly recompile!
+    /// Removes corrupt files on hash mismatch so callers cleanly recompile, while avoiding
+    /// unlinking live entries on transient concurrent-reader errors (e.g. Windows sharing locks).
     pub fn verify_cached_obj(self, obj_path Text) Bool {
         let sig_path = self.sig_path_for(obj_path)
         if !fs.is_file(obj_path) || !fs.is_file(sig_path) {
             return false
         }
-        let want = fs.read(sig_path).unwrap_or("").trim()
+        let want = match fs.read(sig_path) {
+            Ok(s) => s.trim()
+            Err(_) => { return false }
+        }
         if want.len() != 64 {
-            discard fs.remove_file(obj_path)
-            discard fs.remove_file(sig_path)
+            if want.len() > 0 {
+                discard fs.remove_file(obj_path)
+                discard fs.remove_file(sig_path)
+            }
             return false
         }
         match fs.read_bytes(obj_path) {
@@ -233,12 +261,17 @@ impl ObjCache {
                 if got == want {
                     return true
                 }
+                discard fs.remove_file(obj_path)
+                discard fs.remove_file(sig_path)
+                return false
             }
-            _ => {}
+            Ok(_) => {
+                discard fs.remove_file(obj_path)
+                discard fs.remove_file(sig_path)
+                return false
+            }
+            Err(_) => { return false }
         }
-        discard fs.remove_file(obj_path)
-        discard fs.remove_file(sig_path)
-        false
     }
 
     pub fn write_atomic(self, final_path Text, shard_dir Text, data Bytes, worker_id Int) Result[Bool, Text] {
@@ -249,7 +282,7 @@ impl ObjCache {
             discard fs.mkdir_all(shard_dir)
         }
         let stamp = time.monotonic_ns()
-        let tag = f"{stamp}_{worker_id}"
+        let tag = f"{current_pid()}_{stamp}_{worker_id}"
         let tmp = f"{final_path}.{tag}.tmp"
         match fs.write_bytes(tmp, data) {
             Ok(_) => {}
@@ -306,9 +339,11 @@ fn rename_obj_atomic(tmp_obj Text, obj_path Text) Bool {
 }
 
 /// Atomically publishes a compiled object + its `.sha256` sidecar fail-closed:
-/// 1. Publishes `.sha256` sidecar BEFORE publishing `.o` (failing closed with `Err` if sidecar write fails).
-/// 2. Atomically renames `.o` (POSIX never unlinks `dst`; Windows removes stale/unverified `dst` on EEXIST).
-/// 3. On concurrent rename race, accepts existing `obj_path` ONLY if it passes `.sha256` verification.
+/// 1. Publishes `.sha256` sidecar BEFORE publishing `.o` (reusing an already-identical sidecar
+///    without unlinking so concurrent Windows readers never hit sharing violations, and retrying
+///    briefly on transient Windows locks while still failing closed if unpublished).
+/// 2. Atomically renames `.o` (accepting an existing verified `obj_path` on concurrent race without
+///    destroying a live object being read by another process).
 fn publish_verified_obj(
     tmp_obj Text,
     obj_path Text,
@@ -318,31 +353,61 @@ fn publish_verified_obj(
     verify_existing Bool
 ) Result[Bool, Text] {
     if !sig_path.is_empty() {
-        let sig_tmp = f"{sig_path}.{stamp_tag}.tmp"
-        match fs.write(sig_tmp, f"{sig_hex}\n") {
-            Ok(_) => {
-                if !fs_replace_atomic(sig_tmp, sig_path) {
+        var sig_ok = fs.is_file(sig_path) && fs.read(sig_path).unwrap_or("").trim() == sig_hex
+        if !sig_ok {
+            let sig_tmp = f"{sig_path}.{stamp_tag}.tmp"
+            match fs.write(sig_tmp, f"{sig_hex}\n") {
+                Ok(_) => {
+                    var tries = 0
+                    while tries < 8 {
+                        if fs_replace_atomic(sig_tmp, sig_path) {
+                            sig_ok = true
+                            break
+                        }
+                        if fs.is_file(sig_path) && fs.read(sig_path).unwrap_or("").trim() == sig_hex {
+                            discard fs.remove_file(sig_tmp)
+                            sig_ok = true
+                            break
+                        }
+                        sync.sleep_ms(5)
+                        tries += 1
+                    }
+                    if !sig_ok {
+                        discard fs.remove_file(sig_tmp)
+                        discard fs.remove_file(tmp_obj)
+                        return Err(f"failed to publish sidecar `{sig_path}`")
+                    }
+                }
+                Err(e) => {
                     discard fs.remove_file(sig_tmp)
                     discard fs.remove_file(tmp_obj)
-                    return Err(f"failed to publish sidecar `{sig_path}`")
+                    return Err(f"failed to write sidecar `{sig_tmp}`: {e.message()}")
                 }
             }
-            Err(e) => {
-                discard fs.remove_file(sig_tmp)
-                discard fs.remove_file(tmp_obj)
-                return Err(f"failed to write sidecar `{sig_tmp}`: {e.message()}")
-            }
         }
-    }
-    if fs.rename(tmp_obj, obj_path) {
-        return Ok(true)
     }
     if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
         discard fs.remove_file(tmp_obj)
         return Ok(true)
     }
-    if rename_obj_atomic(tmp_obj, obj_path) {
-        return Ok(true)
+    var attempt = 0
+    while attempt < 8 {
+        if fs.rename(tmp_obj, obj_path) {
+            return Ok(true)
+        }
+        if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
+            discard fs.remove_file(tmp_obj)
+            return Ok(true)
+        }
+        if rename_obj_atomic(tmp_obj, obj_path) {
+            return Ok(true)
+        }
+        if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
+            discard fs.remove_file(tmp_obj)
+            return Ok(true)
+        }
+        sync.sleep_ms(5)
+        attempt += 1
     }
     discard fs.remove_file(tmp_obj)
     if verify_existing && verify_obj_sig_sidecar(obj_path, sig_path) {
@@ -387,8 +452,9 @@ fn compile_kbc_unit_to_path(
                 discard fs.mkdir_all(shard_dir)
             }
             let stamp = time.monotonic_ns()
-            let tmp_kbc = f"{obj_path}.{stamp}_{worker_id}.kbc"
-            let tmp_obj = f"{obj_path}.{stamp}_{worker_id}.tmp"
+            let tag = f"{current_pid()}_{stamp}_{worker_id}"
+            let tmp_kbc = f"{obj_path}.{tag}.kbc"
+            let tmp_obj = f"{obj_path}.{tag}.tmp"
             match fs.write_bytes(tmp_kbc, kbc) {
                 Ok(_) => {}
                 Err(e) => { return Err(f"write `{tmp_kbc}` failed: {e.message()}") }
@@ -416,7 +482,6 @@ fn compile_kbc_unit_to_path(
             }
             let sig_hex = crypto.crypto_bytes_to_hex(fast_sha256_bytes(obj_bytes))
             let sig_path = cache.sig_path_for(obj_path)
-            let tag = f"{stamp}_{worker_id}"
             publish_verified_obj(tmp_obj, obj_path, sig_hex, sig_path, tag, true)
         }
     }
@@ -611,7 +676,7 @@ impl KovaDriver {
         } else {
             f"{out_path}.gantry_p9.{obj_ext}"
         }
-        let stamp = time.monotonic_ns()
+        let stamp = f"{current_pid()}_{time.monotonic_ns()}"
         let tmp_kir = f"{obj_path}.{stamp}.kir"
         let tmp_obj = f"{obj_path}.{stamp}.tmp.{obj_ext}"
         match fs.write(tmp_kir, kir_text) {

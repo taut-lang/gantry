@@ -121,20 +121,35 @@ impl ChanPtr {
             return 0
         }
         var ust = self.read_i64(CH_OFF_UNBUF_ST)
-        if ust == 0 && self.read_i64(CH_OFF_CORO_SND_HEAD) != 0 {
-            let prev_ur = self.read_i64(CH_OFF_UNBUF_RCV)
-            self.write_i64(CH_OFF_UNBUF_RCV, prev_ur.wrapping_add(1))
-            discard st.coro_wake_one(self, 1)
-            var spins = 0
-            while self.read_i64(CH_OFF_UNBUF_ST) == 0 && st.coro_has_runnable() != 0 && spins < 64 {
-                mtx.unlock()
-                discard st.coro_drive_one()
-                mtx.lock()
-                spins = spins.wrapping_add(1)
+        if ust == 0 && self.read_i64(CH_OFF_CLOSED) == 0 {
+            let use_lock = !st.is_null() && st.read_i64(RT_OFF_MT_EVER) != 0
+            if coro_chan_has_waiter(st, self, 1, use_lock) {
+                self.write_i64(CH_OFF_UNBUF_RCV, self.read_i64(CH_OFF_UNBUF_RCV).wrapping_add(1))
+                var keep_trying = true
+                while self.read_i64(CH_OFF_UNBUF_ST) == 0 && self.read_i64(CH_OFF_CLOSED) == 0 && keep_trying {
+                    let claim = st.coro_claim_waiter(self, 1)
+                    if claim == -1 {
+                        // Sender coroutine is still unwinding out of park on another thread; yield and retry.
+                        mtx.unlock()
+                        rt_time_sleep_ns(0)
+                        mtx.lock()
+                    } else if claim != 0 {
+                        // Directly step the awakened sender coroutine with `ch.mtx` released so it
+                        // completes handoff immediately (O(1), never starved behind other queued coros).
+                        mtx.unlock()
+                        st.coro_exec_claimed(CoroFramePtr.from(claim))
+                        mtx.lock()
+                        if self.read_i64(CH_OFF_UNBUF_ST) == 0 && !coro_chan_has_waiter(st, self, 1, use_lock) {
+                            keep_trying = false
+                        }
+                    } else {
+                        keep_trying = false
+                    }
+                }
+                let cur_ur = self.read_i64(CH_OFF_UNBUF_RCV)
+                if cur_ur > 0 { self.write_i64(CH_OFF_UNBUF_RCV, cur_ur.wrapping_sub(1)) }
+                ust = self.read_i64(CH_OFF_UNBUF_ST)
             }
-            let cur_ur = self.read_i64(CH_OFF_UNBUF_RCV)
-            if cur_ur > 0 { self.write_i64(CH_OFF_UNBUF_RCV, cur_ur.wrapping_sub(1)) }
-            ust = self.read_i64(CH_OFF_UNBUF_ST)
         }
         if ust == 1 || ust == 3 {
             if out_ptr != 0 {
@@ -163,35 +178,67 @@ impl ChanPtr {
     }
 }
 
-fn rt_select_unbuf_reg(state RtStateHandle, cases_ptr Int, n_cases Int, delta Int) {
+fn rt_select_sel_wait_reg(cases_ptr Int, n_cases Int, delta Int) {
+    var i = 0
+    while i < n_cases {
+        let cp = cases_ptr.wrapping_add(i.wrapping_mul(coro_abi.SC_STRIDE))
+        let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
+        if !ch.is_null() {
+            let mtx = ch.mutex_at(CH_OFF_MTX)
+            mtx.lock()
+            let sw = ch.read_i64(CH_OFF_SEL_WAIT)
+            let nsw = sw.wrapping_add(delta)
+            ch.write_i64(CH_OFF_SEL_WAIT, if nsw < 0 { 0 } else { nsw })
+            mtx.unlock()
+        }
+        i = i.wrapping_add(1)
+    }
+}
+
+fn rt_select_unbuf_rcv_reg(state RtStateHandle, cases_ptr Int, n_cases Int, delta Int) {
     var i = 0
     while i < n_cases {
         let cp = cases_ptr.wrapping_add(i.wrapping_mul(coro_abi.SC_STRIDE))
         let dir = rt_read_i64(cp, coro_abi.SC_OFF_DIR)
         let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
-        if !ch.is_null() {
+        if !ch.is_null() && dir == 0 && ch.read_i64(CH_OFF_CAP) == 0 {
             let mtx = ch.mutex_at(CH_OFF_MTX)
             let cs = ch.cond_at(CH_OFF_COND_SND)
             mtx.lock()
-            let sw = ch.read_i64(CH_OFF_SEL_WAIT)
-            let nsw = sw.wrapping_add(delta)
-            ch.write_i64(CH_OFF_SEL_WAIT, if nsw < 0 { 0 } else { nsw })
-            var woke_unbuf = false
-            if dir == 0 && ch.read_i64(CH_OFF_CAP) == 0 {
-                let cur = ch.read_i64(CH_OFF_UNBUF_RCV)
-                let nxt = cur.wrapping_add(delta)
-                ch.write_i64(CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
-                cs.broadcast()
-                ch.unbuf_ack_cond().broadcast()
-                woke_unbuf = true
-            }
+            let cur = ch.read_i64(CH_OFF_UNBUF_RCV)
+            let nxt = cur.wrapping_add(delta)
+            ch.write_i64(CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
+            cs.broadcast()
+            ch.unbuf_ack_cond().broadcast()
             mtx.unlock()
-            if delta > 0 && woke_unbuf {
+            if delta > 0 {
                 rt_select_notify(state)
             }
         }
         i = i.wrapping_add(1)
     }
+}
+
+fn rt_select_reg(state RtStateHandle, cases_ptr Int, n_cases Int, delta Int) {
+    rt_select_sel_wait_reg(cases_ptr, n_cases, delta)
+    rt_select_unbuf_rcv_reg(state, cases_ptr, n_cases, delta)
+}
+
+fn rt_select_any_unbuf_recv_pending(cases_ptr Int, n_cases Int) Bool {
+    var i = 0
+    while i < n_cases {
+        let cp = cases_ptr.wrapping_add(i.wrapping_mul(coro_abi.SC_STRIDE))
+        let dir = rt_read_i64(cp, coro_abi.SC_OFF_DIR)
+        let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
+        if !ch.is_null() && dir == 0 && ch.read_i64(CH_OFF_CAP) == 0 {
+            let ust = unsafe { gantry_hw_atomic_load_i64(ch.raw().wrapping_add(CH_OFF_UNBUF_ST)) }
+            if ust == 1 || ust == 3 {
+                return true
+            }
+        }
+        i = i.wrapping_add(1)
+    }
+    false
 }
 
 // =========================================================================
@@ -204,13 +251,15 @@ impl RtStateHandle {
         }
         if n_cases <= 0 {
             if has_default != 0 { return -1 }
+            discard self.gc_stw_enter_parked()
             while true { rt_time_sleep_ns(10000000) }
         }
         if has_default == 0 {
-            rt_select_unbuf_reg(self, cases_ptr, n_cases, 1)
+            rt_select_reg(self, cases_ptr, n_cases, 1)
         }
         let sm = self.mutex_at(RT_OFF_SEL_MTX)
         let sc = self.cond_at(RT_OFF_SEL_COND)
+        var unbuf_contention = 0
         while true {
             sm.lock()
             let ep = self.read_i64(RT_OFF_SEL_EPOCH)
@@ -220,6 +269,7 @@ impl RtStateHandle {
 
             let raw_start = (seed >> 16) & 0x7fffffff
             let start = if n_cases > 0 { raw_start % n_cases } else { 0 }
+            var need_repoll = false
             var k = 0
             while k < n_cases {
                 let sum = start.wrapping_add(k)
@@ -229,7 +279,7 @@ impl RtStateHandle {
                 let ch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
                 let vp = rt_read_i64(cp, coro_abi.SC_OFF_VAL_PTR)
                 let okp = rt_read_i64(cp, coro_abi.SC_OFF_OK_PTR)
-                var already_unreg = false
+                var unbuf_already_unreg = false
                 let hit = match dir {
                     ChanSelectDir.Send => {
                         var self_recvs = 0
@@ -246,25 +296,32 @@ impl RtStateHandle {
                             }
                         }
                         if has_default == 0 && !ch.is_null() && ch.read_i64(CH_OFF_CAP) == 0 {
-                            let cmtx = ch.mutex_at(CH_OFF_MTX)
-                            cmtx.lock()
-                            let has_peer = ch.read_i64(CH_OFF_UNBUF_RCV) > self_recvs
-                                || ch.read_i64(CH_OFF_CORO_RCV_HEAD) != 0
-                                || ch.read_i64(CH_OFF_CLOSED) != 0
-                            cmtx.unlock()
-                            if !has_peer {
+                            if rt_select_any_unbuf_recv_pending(cases_ptr, n_cases) {
                                 0
                             } else {
-                                // Temporarily release our own select recv registrations before attempting an
-                                // unbuffered send handoff so symmetric select<->select pairs never AB/BA deadlock!
-                                rt_select_unbuf_reg(self, cases_ptr, n_cases, -1)
-                                let s_ok = ch.try_send_ex(vp, 0)
-                                if s_ok != 0 {
-                                    already_unreg = true
+                                let cmtx = ch.mutex_at(CH_OFF_MTX)
+                                cmtx.lock()
+                                let has_peer = ch.read_i64(CH_OFF_UNBUF_RCV) > self_recvs
+                                    || ch.read_i64(CH_OFF_CORO_RCV_HEAD) != 0
+                                    || ch.read_i64(CH_OFF_CLOSED) != 0
+                                cmtx.unlock()
+                                if !has_peer {
+                                    0
                                 } else {
-                                    rt_select_unbuf_reg(self, cases_ptr, n_cases, 1)
+                                    // Temporarily release ONLY `CH_OFF_UNBUF_RCV` (keeping `CH_OFF_SEL_WAIT`
+                                    // registered so buffered/unbuffered wakeups are NEVER lost!) to avoid
+                                    // AB/BA deadlock on symmetric select<->select unbuffered handoffs.
+                                    rt_select_unbuf_rcv_reg(self, cases_ptr, n_cases, -1)
+                                    let s_ok = ch.try_send_ex(vp, 0)
+                                    if s_ok != 0 {
+                                        unbuf_already_unreg = true
+                                    } else {
+                                        rt_select_unbuf_rcv_reg(self, cases_ptr, n_cases, 1)
+                                        need_repoll = true
+                                        unbuf_contention = unbuf_contention.wrapping_add(1)
+                                    }
+                                    s_ok
                                 }
-                                s_ok
                             }
                         } else {
                             ch.try_send_ex(vp, self_recvs)
@@ -273,8 +330,12 @@ impl RtStateHandle {
                     ChanSelectDir.Recv => ch.try_recv(vp, okp)
                 }
                 if hit != 0 {
-                    if has_default == 0 && !already_unreg {
-                        rt_select_unbuf_reg(self, cases_ptr, n_cases, -1)
+                    if has_default == 0 {
+                        if unbuf_already_unreg {
+                            rt_select_sel_wait_reg(cases_ptr, n_cases, -1)
+                        } else {
+                            rt_select_reg(self, cases_ptr, n_cases, -1)
+                        }
                     }
                     return idx
                 }
@@ -287,6 +348,23 @@ impl RtStateHandle {
                 discard self.coro_drive_one()
                 continue
             }
+            if need_repoll {
+                // Re-poll all cases before ever sleeping (zero lost wakeups) AND apply asymmetric
+                // randomized backoff while `CH_OFF_UNBUF_RCV` is registered so symmetric selects
+                // break contention immediately instead of livelocking in lockstep.
+                if self.synctest_cur_bubble() != 0 {
+                    rt_time_sleep_ns(0)
+                } else {
+                    let jitter = ((seed >> 24) ^ (cases_ptr >> 4)) & 63
+                    let scale = if unbuf_contention > 4 { 4 } else { unbuf_contention }
+                    let delay_ns = jitter.wrapping_mul(scale).wrapping_mul(1000)
+                    let did = self.gc_stw_enter_parked()
+                    rt_time_sleep_ns(delay_ns)
+                    self.gc_stw_leave_parked(did)
+                }
+                continue
+            }
+            unbuf_contention = 0
             sm.lock()
             if self.read_i64(RT_OFF_SEL_EPOCH) == ep {
                 let cur_b = self.synctest_cur_bubble()
@@ -304,13 +382,13 @@ impl RtStateHandle {
                     }
                 }
                 let dur_b = if all_bub { self.synctest_enter_durable() } else { 0 }
-                sc.wait(sm)
+                self.gc_stw_cond_wait(sc, sm)
                 if dur_b != 0 { rt_synctest_leave_durable(dur_b) }
             }
             sm.unlock()
         }
         if has_default == 0 {
-            rt_select_unbuf_reg(self, cases_ptr, n_cases, -1)
+            rt_select_reg(self, cases_ptr, n_cases, -1)
         }
         -1
     }
@@ -363,7 +441,7 @@ impl RtStateHandle {
                 let cnd = stripe.cond_after()
                 mtx.lock()
                 while rt_read_u8(mu_ptr, 0) != 0 {
-                    cnd.wait(mtx)
+                    self.gc_stw_cond_wait(cnd, mtx)
                 }
                 rt_write_u8(mu_ptr, 0, 1)
                 mtx.unlock()
@@ -396,10 +474,10 @@ impl RtStateHandle {
                 }
             } else if cur == 1 {
                 if aligned_mu.cas_i64(1, 2) == 1 {
-                    cnd.wait(mtx)
+                    self.gc_stw_cond_wait(cnd, mtx)
                 }
             } else {
-                cnd.wait(mtx)
+                self.gc_stw_cond_wait(cnd, mtx)
             }
         }
         mtx.unlock()
@@ -467,10 +545,10 @@ impl RtStateHandle {
                         }
                     } else if cur == -1 {
                         if st.cas_i64(-1, -2) == -1 {
-                            cnd.wait(mtx)
+                            self.gc_stw_cond_wait(cnd, mtx)
                         }
                     } else {
-                        cnd.wait(mtx)
+                        self.gc_stw_cond_wait(cnd, mtx)
                     }
                 }
                 mtx.unlock()
@@ -483,7 +561,7 @@ impl RtStateHandle {
         let cnd = stripe.cond_after()
         mtx.lock()
         while rt_read_i64(rw_ptr, 0) < 0 {
-            cnd.wait(mtx)
+            self.gc_stw_cond_wait(cnd, mtx)
         }
         rt_write_i64(rw_ptr, 0, rt_read_i64(rw_ptr, 0).wrapping_add(1))
         mtx.unlock()
@@ -576,16 +654,16 @@ impl RtStateHandle {
                         }
                     } else if cur == -1 {
                         if st.cas_i64(-1, -2) == -1 {
-                            cnd.wait(mtx)
+                            self.gc_stw_cond_wait(cnd, mtx)
                         }
                     } else if cur == -2 {
-                        cnd.wait(mtx)
+                        self.gc_stw_cond_wait(cnd, mtx)
                     } else if cur > 0 && cur < RW_WAIT_BIT {
                         if st.cas_i64(cur, cur | RW_WAIT_BIT) == cur {
-                            cnd.wait(mtx)
+                            self.gc_stw_cond_wait(cnd, mtx)
                         }
                     } else {
-                        cnd.wait(mtx)
+                        self.gc_stw_cond_wait(cnd, mtx)
                     }
                 }
                 mtx.unlock()
@@ -598,7 +676,7 @@ impl RtStateHandle {
         let cnd = stripe.cond_after()
         mtx.lock()
         while rt_read_i64(rw_ptr, 0) != 0 {
-            cnd.wait(mtx)
+            self.gc_stw_cond_wait(cnd, mtx)
         }
         rt_write_i64(rw_ptr, 0, -1)
         mtx.unlock()
@@ -688,7 +766,7 @@ impl RtStateHandle {
                 mtx.lock()
             } else {
                 let dur_b = if is_dur_wg { self.synctest_enter_durable() } else { 0 }
-                cnd.wait(mtx)
+                self.gc_stw_cond_wait(cnd, mtx)
                 if dur_b != 0 { rt_synctest_leave_durable(dur_b) }
             }
         }
@@ -705,7 +783,7 @@ impl RtStateHandle {
         let cnd = stripe.cond_after()
         mtx.lock()
         while rt_read_i64(once_ptr, 0) == 1 {
-            cnd.wait(mtx)
+            self.gc_stw_cond_wait(cnd, mtx)
         }
         if rt_read_i64(once_ptr, 0) == 2 {
             mtx.unlock()

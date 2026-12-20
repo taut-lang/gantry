@@ -745,6 +745,10 @@ fn test_runtime_state_offsets_non_overlapping_and_slab_kernel() {
     push_rt_slot(slots, RT_OFF_CALL_SITE_BASE, 1536)
     push_rt_slot(slots, RT_OFF_PANIC_SNAP_BASE_DEPTH, 8)
     push_rt_slot(slots, RT_OFF_SYNCTEST_PTR, 8)
+    push_rt_slot(slots, RT_OFF_GO_PARKED, 8)
+    push_rt_slot(slots, RT_OFF_GC_STW_REQ, 8)
+    push_rt_slot(slots, RT_OFF_GC_STW_MTX, 96)
+    push_rt_slot(slots, RT_OFF_GC_STW_COND, 96)
 
     let n = len(slots)
     assert n >= 65
@@ -1101,7 +1105,217 @@ fn test_wave8_codex_runtime_regressions() {
     // 8. R5-B7a & R5-B8: Non-variadic `fcntl` `O_NONBLOCK` verification via `F_GETFL` + exact OS write count!
     test_r5_nonblock_and_exact_write()
 
+    // 9. Codex R1 runtime soundness regressions (select lost-wakeup, immutable map-key bit,
+    //    named vs unnamed `ArrayOf`, worker goroutine `Callers` `runtime.goexit`, empty `Env = []string{}`)
+    test_codex_r1_runtime_soundness(st)
+
     rt_free_raw(st.raw())
+}
+
+fn test_codex_r1_runtime_soundness(st RtStateHandle) {
+    // 9a. `chan_select`: `rt_select_unbuf_rcv_reg(..., -1)` MUST preserve `CH_OFF_SEL_WAIT` across
+    //     both buffered and unbuffered cases (prevents lost wakeup before sleep!).
+    let ch_buf = st.chan_make(8, 1)
+    let ch_unbuf = st.chan_make(8, 0)
+    let cases = rt_alloc_zero(coro_abi.SC_STRIDE.wrapping_mul(2))
+    rt_write_i64(cases, coro_abi.SC_OFF_DIR, 0)
+    rt_write_i64(cases, coro_abi.SC_OFF_CH, ch_buf.raw())
+    let c1 = cases.wrapping_add(coro_abi.SC_STRIDE)
+    rt_write_i64(c1, coro_abi.SC_OFF_DIR, 0)
+    rt_write_i64(c1, coro_abi.SC_OFF_CH, ch_unbuf.raw())
+    rt_select_reg(st, cases, 2, 1)
+    assert ch_buf.read_i64(CH_OFF_SEL_WAIT) == 1
+    assert ch_unbuf.read_i64(CH_OFF_SEL_WAIT) == 1
+    assert ch_unbuf.read_i64(CH_OFF_UNBUF_RCV) == 1
+    assert !rt_select_any_unbuf_recv_pending(cases, 2)
+    ch_unbuf.write_i64(CH_OFF_UNBUF_ST, 1)
+    assert rt_select_any_unbuf_recv_pending(cases, 2)
+    ch_unbuf.write_i64(CH_OFF_UNBUF_ST, 0)
+    // Temporarily release only unbuffered recv registration: `CH_OFF_SEL_WAIT` MUST remain 1!
+    rt_select_unbuf_rcv_reg(st, cases, 2, -1)
+    assert ch_buf.read_i64(CH_OFF_SEL_WAIT) == 1
+    assert ch_unbuf.read_i64(CH_OFF_SEL_WAIT) == 1
+    assert ch_unbuf.read_i64(CH_OFF_UNBUF_RCV) == 0
+    rt_select_sel_wait_reg(cases, 2, -1)
+    assert ch_buf.read_i64(CH_OFF_SEL_WAIT) == 0
+    assert ch_unbuf.read_i64(CH_OFF_SEL_WAIT) == 0
+    rt_free_raw(cases)
+    rt_free_raw(ch_buf.read_i64(CH_OFF_BUF_PTR))
+    rt_free_raw(ch_buf.raw())
+    rt_free_raw(ch_unbuf.read_i64(CH_OFF_BUF_PTR))
+    rt_free_raw(ch_unbuf.raw())
+
+    // 9b. `gc_is_immutable_key_buf`: arbitrary mutable GC heap object & noscan object & interior ptr
+    //     MUST return `false`; only freshly allocated GC-scanned immutable key buffers return `true`!
+    st.write_i64(RT_OFF_MT_EVER, 0)
+    let mut_obj = st.gc_alloc(32, -1, 0)
+    let noscan_obj = st.gc_alloc(32, 0, 1)
+    assert !st.gc_is_immutable_key_buf(mut_obj)
+    assert !st.gc_is_immutable_key_buf(noscan_obj)
+    assert !st.gc_is_immutable_key_buf(mut_obj.wrapping_add(8))
+    let ser_hdr = rt_alloc_zero(16)
+    let val_box = rt_alloc_zero(8)
+    rt_write_i64(val_box, 0, 42)
+    st.rtti_key_serialize(0, val_box, ser_hdr)
+    let ser_ptr = rt_read_i64(ser_hdr, 0)
+    let ser_len = rt_read_i64(ser_hdr, 8)
+    assert ser_ptr != 0 && ser_len == 8
+    assert st.gc_is_immutable_key_buf(ser_ptr)
+    assert !st.gc_is_immutable_key_buf(ser_ptr.wrapping_add(4))
+    rt_free_raw(val_box)
+    rt_free_raw(ser_hdr)
+
+    // 9c. `reflect_assign` + `reflect_fmt`: `rtype_array_of` MUST skip named array RTTI descriptors
+    //     (e.g. `channels.ID`) and synthesize an unnamed `[3]int` descriptor!
+    let rtti_blob = rt_alloc_zero(24 + RT_DESC_BYTES * 2 + 64)
+    let tbl = rtti_blob.wrapping_add(24)
+    let str_off = 24 + RT_DESC_BYTES * 2
+    let nm = b"channels.ID"
+    discard rt_copy_bytes(rtti_blob.wrapping_add(str_off), nm.as_ptr().as(Int), nm.len())
+    // Descriptor 0: `int` (tag 1)
+    rt_write_i64(tbl, RT_DESC_TAG, 1)
+    rt_write_i64(tbl, RT_DESC_KIND, RK_INT)
+    rt_write_i64(tbl, RT_DESC_SIZE, 8)
+    rt_write_i64(tbl, RT_DESC_ALIGN, 8)
+    // Descriptor 1: named array `channels.ID` = `[3]int` (tag 2)
+    let d1 = tbl.wrapping_add(RT_DESC_BYTES)
+    rt_write_i64(d1, RT_DESC_TAG, 2)
+    rt_write_i64(d1, RT_DESC_KIND, RK_ARRAY)
+    rt_write_i64(d1, RT_DESC_SIZE, 24)
+    rt_write_i64(d1, RT_DESC_ALIGN, 8)
+    rt_write_i64(d1, RT_DESC_ELEM_TAG, 1)
+    rt_write_i64(d1, RT_DESC_ARR_LEN, 3)
+    rt_write_i64(d1, RT_DESC_NAME_PTR, str_off)
+    rt_write_i64(d1, RT_DESC_NAME_LEN, nm.len())
+    st.write_i64(RT_OFF_RTTI_TABLE_PTR, rtti_blob)
+    st.write_i64(RT_OFF_RTTI_COUNT, 2)
+    assert !rtti_desc_is_unnamed(st, TypeDescPtr.from(d1))
+    let arr_of = st.rtype_array_of(3, TypeDescPtr.from(tbl))
+    assert !arr_of.is_null() && arr_of.raw() != d1
+    assert arr_of.read_i64(RT_DESC_KIND) == RK_ARRAY && arr_of.read_i64(RT_DESC_ARR_LEN) == 3
+    st.write_i64(RT_OFF_RTTI_TABLE_PTR, 0)
+    st.write_i64(RT_OFF_RTTI_COUNT, 0)
+    st.write_i64(RT_OFF_SYNTH_HEAD, 0)
+    rt_free_raw(rtti_blob)
+
+    // 9d. `prof_rt`: synthetic `runtime.main` is emitted ONLY on the main goroutine (never workers!).
+    let orig_main_tid = st.read_i64(RT_OFF_MAIN_TID)
+    st.write_i64(RT_OFF_MT_EVER, 0)
+    st.write_i64(RT_OFF_CALL_STACK_LEN, 1)
+    let pcs = rt_alloc_zero(32)
+    let pcs_sl = rt_alloc_zero(24)
+    rt_write_i64(pcs_sl, 0, pcs)
+    rt_write_i64(pcs_sl, 8, 4)
+    rt_write_i64(pcs_sl, 16, 4)
+    let main_n = st.callers(2, pcs_sl)
+    assert main_n == 2
+    assert rt_read_i64(pcs, 0) == (PROF_SYNTH_PC_BIT | (PROF_RTMAIN_FID << 24) | 1)
+    assert rt_read_i64(pcs, 8) == (PROF_SYNTH_PC_BIT | (PROF_GOEXIT_FID << 24) | 1)
+    // Simulate a worker goroutine (`RT_OFF_MT_EVER = 1`, non-main TID, own call stack of depth 1)
+    st.write_i64(RT_OFF_MT_EVER, 1)
+    st.write_i64(RT_OFF_MAIN_TID, rt_cur_thread_id().wrapping_add(77777))
+    let wctx = rt_panic_ctx_for_cur_thread(st, true)
+    assert wctx > 0
+    rt_write_i64(wctx, PPROF_CALL_STACK_LEN, 1)
+    let work_n = st.callers(2, pcs_sl)
+    assert work_n == 1
+    assert rt_read_i64(pcs, 0) == (PROF_SYNTH_PC_BIT | (PROF_GOEXIT_FID << 24) | 1)
+    let ptbl = st.read_i64(RT_OFF_PTHREAD_TBL)
+    st.write_i64(RT_OFF_PTHREAD_TBL, 0)
+    st.write_i64(RT_OFF_MT_EVER, 0)
+    st.write_i64(RT_OFF_MAIN_TID, orig_main_tid)
+    st.write_i64(RT_OFF_CALL_STACK_LEN, 0)
+    rt_free_raw(wctx)
+    if ptbl != 0 { rt_free_raw(ptbl) }
+    rt_free_raw(pcs_sl)
+    rt_free_raw(pcs)
+
+    // 9e. `proc_rt`: empty `Env = []string{}` (`data_ptr != 0, len == 0`) clears env via `execve([NULL])`,
+    //     while `Env == nil` (`data_ptr == 0`) inherits parent env via `execv`!
+    test_codex_r1_empty_env()
+}
+
+@target(os = "macos")
+fn test_codex_r1_empty_env() {
+    test_codex_r1_posix_empty_env()
+}
+
+@target(os = "linux")
+fn test_codex_r1_empty_env() {
+    test_codex_r1_posix_empty_env()
+}
+
+@target(os = "windows")
+fn test_codex_r1_empty_env() {}
+
+fn test_codex_r1_posix_empty_env() {
+    let env_bin = b"/usr/bin/env"
+    let argv_el = rt_alloc_zero(16)
+    rt_write_i64(argv_el, 0, env_bin.as_ptr().as(Int))
+    rt_write_i64(argv_el, 8, env_bin.len())
+    let argv_sl = rt_alloc_zero(24)
+    rt_write_i64(argv_sl, 0, argv_el)
+    rt_write_i64(argv_sl, 8, 1)
+    rt_write_i64(argv_sl, 16, 1)
+    // Helper: spawn `/usr/bin/env` with a given `env_sl` and return bytes written to stdout pipe
+    let dummy_nonnil = rt_alloc_zero(16)
+    let env_empty_sl = rt_alloc_zero(24)
+    rt_write_i64(env_empty_sl, 0, dummy_nonnil)
+    rt_write_i64(env_empty_sl, 8, 0)
+    rt_write_i64(env_empty_sl, 16, 0)
+    let env_nil_sl = rt_alloc_zero(24) // data_ptr == 0 -> nil
+
+    let pair1 = rt_alloc_zero(16)
+    assert rt_os_pipe(pair1) == 0
+    let fobj1 = rt_alloc_zero(8)
+    rt_write_i64(fobj1, 0, rt_read_i64(pair1, 8))
+    let files1 = rt_alloc_zero(24)
+    rt_write_i64(files1, 8, fobj1) // fd 1 = stdout pipe
+    let files1_sl = rt_alloc_zero(24)
+    rt_write_i64(files1_sl, 0, files1)
+    rt_write_i64(files1_sl, 8, 2)
+    rt_write_i64(files1_sl, 16, 2)
+    let spec = rt_alloc_zero(64)
+    rt_write_i64(spec, 0, env_bin.as_ptr().as(Int))
+    rt_write_i64(spec, 8, env_bin.len())
+    rt_write_i64(spec, 16, argv_sl)
+    rt_write_i64(spec, 40, env_empty_sl)
+    rt_write_i64(spec, 48, files1_sl)
+    let pid1 = rt_os_start_process(spec)
+    assert pid1 > 0
+    assert rt_os_close(rt_read_i64(pair1, 8)) == 0
+    let rbuf = rt_alloc_zero(64)
+    let n1 = rt_os_read(rt_read_i64(pair1, 0), rbuf, 64)
+    assert rt_os_close(rt_read_i64(pair1, 0)) == 0
+    assert rt_os_wait_pid(pid1, 0) == 0
+    // Empty `Env = []string{}` MUST yield 0 bytes of env vars (NOT inherited parent env)!
+    assert n1 == 0
+
+    // Now `Env == nil` (`data_ptr == 0`) MUST inherit parent env (`n2 > 0`)!
+    let pair2 = rt_alloc_zero(16)
+    assert rt_os_pipe(pair2) == 0
+    rt_write_i64(fobj1, 0, rt_read_i64(pair2, 8))
+    rt_write_i64(spec, 40, env_nil_sl)
+    let pid2 = rt_os_start_process(spec)
+    assert pid2 > 0
+    assert rt_os_close(rt_read_i64(pair2, 8)) == 0
+    let n2 = rt_os_read(rt_read_i64(pair2, 0), rbuf, 64)
+    assert rt_os_close(rt_read_i64(pair2, 0)) == 0
+    assert rt_os_wait_pid(pid2, 0) == 0
+    assert n2 > 0
+
+    rt_free_raw(rbuf)
+    rt_free_raw(spec)
+    rt_free_raw(files1_sl)
+    rt_free_raw(files1)
+    rt_free_raw(fobj1)
+    rt_free_raw(pair1)
+    rt_free_raw(pair2)
+    rt_free_raw(env_nil_sl)
+    rt_free_raw(env_empty_sl)
+    rt_free_raw(dummy_nonnil)
+    rt_free_raw(argv_sl)
+    rt_free_raw(argv_el)
 }
 
 @target(os = "macos")

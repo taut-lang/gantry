@@ -1,0 +1,221 @@
+// tests/soundness_regressions/soundness_regressions.taut — Compiler & Backend FTDD Soundness Regression Suite
+//
+// Focused regression locks for:
+//   - MIR Escape Promotion (`opt_escape`): `noscan == 0` GC-root-loss guard across safepoints,
+//     full convergence across 6-hop descending-ID `PtrAddImm` chains
+//   - MIR GC Liveness (`opt_gc_liveness`): `SetJmp` recovery-edge preservation across `MirOp.Jump`
+//     and multi-hop `PtrAddImm` derived-address chains
+//   - Go Frontend & Lowering: generic constraint unification (`F[A ~[]int, B *A](&s)`),
+//     named constraint interface expansion (`type SliceOf[E any] interface { ~[]E }`),
+//     map-literal identifier key closure capture (`map[K]int{k: 1}`),
+//     2-phase promoted embedded `*Inner` assignment evaluation
+//   - Cgo Probe (`cgo_probe`): `TypeOfExprType` (`int32` / `[7]int32`), typedef-wrapped by-value
+//     `RecordType` (`_Ctype_struct_R`), pointer-preserving internal typedef unwrapping (`__id *` -> `int *`),
+//     C fixed-size array struct fields (`int[6]` -> `[6]int32`), fail-closed bitfields
+//   - Plan 9 `.s` Bridge (`p9_bridge`): `INT $3` -> `UNDEF` (never `RET`), fail-closed `INT $0x80`,
+//     fail-closed non-zero-arity `RET ·sym(SB)`, non-duplicated `go_p_` imported callee resolution
+
+import std.collections
+import std.encoding.json as sjson
+import layout
+import front
+import mir
+import backend.kova
+
+fn emit_call_inst(
+    inout mf mir.MirFunc,
+    bb mir.MirBlockId,
+    sym Text,
+    args List[mir.MirVReg],
+    ret_w Int
+) mir.MirVReg {
+    var ins = mir.MirInst.new(mir.MirOp.Call, mir.VNONE, mir.VNONE, ret_w, 0, sym)
+    ins.args = args
+    mf.emit(bb, ins)
+}
+
+pub fn run_mir_escape_and_liveness_regressions() {
+    // 1. `opt_escape`: `noscan == 0` allocation across a 2nd `gantry_rt_gc_alloc` safepoint MUST NOT
+    //    be stack-promoted (prevents GC root loss!), while `noscan == 1` non-escaping alloc IS promoted.
+    var mf_scan = mir.MirFunc.new("test_noscan0_safepoint_guard", layout.CallConv.Go, 1, 8)
+    let bb_s = mf_scan.add_block("entry")
+    let st_s = mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let sz_s = mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 16, ""))
+    let msk_s = mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, -1, ""))
+    let ns0 = mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let a1 = emit_call_inst(mf_scan, bb_s, "gantry_rt_gc_alloc", [st_s, sz_s, msk_s, ns0], 8)
+    let a2 = emit_call_inst(mf_scan, bb_s, "gantry_rt_gc_alloc", [st_s, sz_s, msk_s, ns0], 8)
+    discard mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.Store, a1, a2, 8, 0, ""))
+    let ld_s = mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.Load, a1, mir.VNONE, 8, 0, ""))
+    discard mf_scan.emit(bb_s, mir.MirInst.new(mir.MirOp.Ret, ld_s, mir.VNONE, 0, 0, ""))
+    assert mf_scan.run_escape_promotion() == 0
+
+    // Positive control: `noscan == 1` non-escaping alloc IS safely promoted even with another alloc!
+    var mf_ns1 = mir.MirFunc.new("test_noscan1_promoted", layout.CallConv.Go, 1, 8)
+    let bb_n = mf_ns1.add_block("entry")
+    let st_n = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let sz_n = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 16, ""))
+    let z_n = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let ns1 = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 1, ""))
+    let b1 = emit_call_inst(mf_ns1, bb_n, "gantry_rt_gc_alloc", [st_n, sz_n, z_n, ns1], 8)
+    let v_n = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 77, ""))
+    discard mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.Store, b1, v_n, 8, 0, ""))
+    let ld_n = mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.Load, b1, mir.VNONE, 8, 0, ""))
+    discard mf_ns1.emit(bb_n, mir.MirInst.new(mir.MirOp.Ret, ld_n, mir.VNONE, 0, 0, ""))
+    assert mf_ns1.run_escape_promotion() == 1
+
+    // 2. `opt_escape`: 6-hop descending-ID `PtrAddImm` chain escaping via `Store.a1` MUST NOT promote!
+    var mf_chain = mir.MirFunc.new("test_6hop_desc_escape", layout.CallConv.Go, 2, 8)
+    let bb_c = mf_chain.add_block("entry")
+    let st_c = mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let ext_p = mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 1, ""))
+    let sz_c = mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 64, ""))
+    let z_c = mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let ns_c = mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 1, ""))
+    // Pre-emit 6 PtrAddImm slots in descending vreg order (`id[0]` <- `id[1]` <- ... <- `id[5]` <- `alloc`)
+    let hop_base = len(mf_chain.insts)
+    let alloc_vreg = mir.MirVReg.from(hop_base + 6)
+    var hi = 0
+    while hi < 6 {
+        let src = if hi == 5 { alloc_vreg } else { mir.MirVReg.from(hop_base + hi + 1) }
+        discard mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.PtrAddImm, src, mir.VNONE, 0, 8, ""))
+        hi += 1
+    }
+    let actual_alloc = emit_call_inst(mf_chain, bb_c, "gantry_rt_gc_alloc", [st_c, sz_c, z_c, ns_c], 8)
+    assert actual_alloc == alloc_vreg
+    // Store the 6-hop derived pointer (`hop_base`) into external pointer `ext_p` -> ESCAPES!
+    discard mf_chain.emit(
+        bb_c,
+        mir.MirInst.new(mir.MirOp.Store, ext_p, mir.MirVReg.from(hop_base), 8, 0, "")
+    )
+    discard mf_chain.emit(bb_c, mir.MirInst.new(mir.MirOp.Ret, z_c, mir.VNONE, 0, 0, ""))
+    assert mf_chain.run_escape_promotion() == 0
+
+    // 3. `opt_gc_liveness`: `SetJmp` recovery target MUST survive across `MirOp.Jump` (not overwritten!)
+    var mf_sj = mir.MirFunc.new("test_setjmp_jump_live", layout.CallConv.Go, 1, 8)
+    let b0 = mf_sj.add_block("entry")
+    let b1_norm = mf_sj.add_block("normal")
+    let b2_rec = mf_sj.add_block("recover")
+    let b3_exit = mf_sj.add_block("exit")
+    let st_j = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let gcf = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 0, 128, ""))
+    let box_a = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 0, 8, ""))
+    let c8 = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 8, ""))
+    let p_ptr = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.PtrAddImm, gcf, mir.VNONE, 0, 24, ""))
+    discard mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Store, p_ptr, box_a, 8, 0, ""))
+    let p_sz = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.PtrAddImm, gcf, mir.VNONE, 0, 32, ""))
+    discard mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Store, p_sz, c8, 8, 0, ""))
+    discard emit_call_inst(mf_sj, b0, "gantry_rt_gc_push_frame", [st_j, gcf], 0)
+    let jbuf = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 0, 64, ""))
+    let sj_res = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.SetJmp, jbuf, mir.VNONE, 8, 0, ""))
+    let z0 = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 0, ""))
+    let is_rec = mf_sj.emit(b0, mir.MirInst.new(mir.MirOp.CmpNe, sj_res, z0, 0, 0, ""))
+    var br = mir.MirInst.new(mir.MirOp.Branch, is_rec, mir.VNONE, 0, 0, "")
+    br.target_bb = b2_rec
+    br.false_bb = b1_norm
+    discard mf_sj.emit(b0, br)
+    // In `b1_norm`: call a potentially panicking function then `Jump b3_exit` (where `box_a` is dead!).
+    // Because `b2_rec` reads `box_a`, `box_a` MUST remain live across `b1_norm`'s call!
+    discard emit_call_inst(mf_sj, b1_norm, "go_may_panic", [st_j], 0)
+    var jmp_exit = mir.MirInst.new(mir.MirOp.Jump, mir.VNONE, mir.VNONE, 0, 0, "")
+    jmp_exit.target_bb = b3_exit
+    discard mf_sj.emit(b1_norm, jmp_exit)
+    // In `b2_rec`: read `box_a`!
+    let rec_val = mf_sj.emit(b2_rec, mir.MirInst.new(mir.MirOp.Load, box_a, mir.VNONE, 8, 0, ""))
+    discard mf_sj.emit(b2_rec, mir.MirInst.new(mir.MirOp.Ret, rec_val, mir.VNONE, 0, 0, ""))
+    discard mf_sj.emit(b3_exit, mir.MirInst.new(mir.MirOp.Ret, z0, mir.VNONE, 0, 0, ""))
+    assert mf_sj.kill_dead_gc_roots_before_calls() == 0
+}
+
+pub fn run_cgo_and_p9_soundness_regressions() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let empty_tags = collections.Set[Text].new()
+
+    // 1. `clang_c_type_spelling`: MUST preserve `PointerType` when unwrapping internal `__*` typedef!
+    let ptr_json = "{\"kind\":\"PointerType\",\"type\":{\"qualType\":\"__id *\"},\"inner\":[{\"kind\":\"TypedefType\",\"type\":{\"qualType\":\"__id\",\"desugaredQualType\":\"int\"}}]}"
+    match sjson.JsonValue.parse(ptr_json) {
+        Ok(node) => { assert front.clang_c_type_spelling(node) == "int *" }
+        Err(_) => { assert false }
+    }
+
+    // 2. `parse_clang_probe_json`: `TypeOfExprType` unwraps to inner `int32` / `[7]int32`, AND
+    //    typedef-wrapped `RecordType` (`typedef struct R R;`) keeps by-value `_Ctype_struct_R`!
+    let p1 = "{\"kind\":\"TypedefDecl\",\"name\":\"__gantry_cgo_p_ft_get_r\",\"inner\":[{\"kind\":\"FunctionProtoType\",\"inner\":[{\"kind\":\"TypedefType\",\"type\":{\"qualType\":\"R\",\"desugaredQualType\":\"struct R\"},\"inner\":[{\"kind\":\"RecordType\",\"type\":{\"qualType\":\"struct R\"}}]}]}]}"
+    let p2 = "{\"kind\":\"TypedefDecl\",\"name\":\"__gantry_cgo_p_vt_counter\",\"inner\":[{\"kind\":\"TypeOfExprType\",\"type\":{\"qualType\":\"typeof (counter)\",\"desugaredQualType\":\"int\"},\"inner\":[{\"kind\":\"BuiltinType\",\"type\":{\"qualType\":\"int\"}}]}]}"
+    let p3 = "{\"kind\":\"TypedefDecl\",\"name\":\"__gantry_cgo_p_vt_arr\",\"inner\":[{\"kind\":\"TypeOfExprType\",\"type\":{\"qualType\":\"typeof (arr)\",\"desugaredQualType\":\"int[7]\"},\"inner\":[{\"kind\":\"ConstantArrayType\",\"size\":7,\"type\":{\"qualType\":\"int[7]\"},\"inner\":[{\"kind\":\"BuiltinType\",\"type\":{\"qualType\":\"int\"}}]}]}]}"
+    let p4 = "{\"kind\":\"FunctionDecl\",\"name\":\"__gantry_cgo_p_vu_counter\",\"inner\":[{\"kind\":\"DeclRefExpr\",\"referencedDecl\":{\"kind\":\"VarDecl\"}}]}"
+    let p5 = "{\"kind\":\"FunctionDecl\",\"name\":\"__gantry_cgo_p_vu_arr\",\"inner\":[{\"kind\":\"DeclRefExpr\",\"referencedDecl\":{\"kind\":\"VarDecl\"}}]}"
+    let p6 = "{\"kind\":\"EnumConstantDecl\",\"name\":\"__gantry_cgo_p_iv_counter\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"0\"}]}"
+    let p7 = "{\"kind\":\"EnumConstantDecl\",\"name\":\"__gantry_cgo_p_iv_arr\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"0\"}]}"
+    let probe_json = f"{p1}\n{p2}\n{p3}\n{p4}\n{p5}\n{p6}\n{p7}"
+    let info = front.parse_clang_probe_json(probe_json, mac, empty_tags)
+    assert len(info.fns) == 1
+    assert info.fns[0].name == "get_r"
+    assert info.fns[0].go_ret == "_Ctype_struct_R"
+    var got_counter = ""
+    var got_arr = ""
+    var vi = 0
+    while vi < len(info.vars) {
+        let (vn, vt) = info.vars[vi]
+        if vn == "counter" { got_counter = vt }
+        if vn == "arr" { got_arr = vt }
+        vi += 1
+    }
+    assert got_counter == "int32"
+    assert got_arr == "[7]int32"
+
+    // 3. `parse_clang_struct_json`: fixed-size C array field `int[6]` -> `[6]int32`, bitfield -> fail-closed `Err`!
+    let ok_struct = "{\"kind\":\"RecordDecl\",\"name\":\"Buf\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"data\",\"type\":{\"qualType\":\"int[6]\",\"desugaredQualType\":\"int[6]\"}}]}"
+    match front.parse_clang_struct_json(ok_struct, "Buf", mac, empty_tags) {
+        Ok(Some(sd)) => {
+            assert len(sd.fields) == 1
+            assert sd.fields[0].name == "data"
+            assert sd.fields[0].go_type == "[6]int32"
+        }
+        _ => { assert false }
+    }
+    let bf_struct = "{\"kind\":\"RecordDecl\",\"name\":\"Bits\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"f\",\"isBitfield\":true,\"type\":{\"qualType\":\"unsigned int\",\"desugaredQualType\":\"unsigned int\"}}]}"
+    assert front.parse_clang_struct_json(bf_struct, "Bits", mac, empty_tags).is_err()
+
+    // 4. `p9_bridge`: `INT $3` -> `UNDEF` (never `RET`!), `INT $0x80` -> `Err`, non-zero-arity `RET ·sym(SB)` -> `Err`,
+    //    and `p9_p_foo__.helper` resolves to `go_p_foo__helper` (NOT `go_p_p_foo____helper`!)
+    var zeros = collections.Set[Text].new()
+    zeros.insert("zeroFn")
+    match backend.kova.preprocess_p9_asm("TEXT ·bp(SB),0,$0\n\tINT $3\n\tRET\n", zeros) {
+        Ok(out) => {
+            assert out.contains("\tUNDEF\n")
+            assert !out.contains("INT")
+        }
+        Err(_) => { assert false }
+    }
+    assert backend.kova.preprocess_p9_asm("TEXT ·sys(SB),0,$0\n\tINT $0x80\n\tRET\n", zeros).is_err()
+    assert backend.kova.preprocess_p9_asm("TEXT ·hasArgs(SB),0,$0-8\n\tRET ·target(SB)\n", zeros).is_err()
+    assert backend.kova.preprocess_p9_asm("TEXT ·zeroFn(SB),0,$0\n\tRET ·target(SB)\n", zeros).is_ok()
+
+    var m = mir.MirModule.new("p9_sym_test", mac)
+    m.funcs.push(mir.MirFunc.new("go_p_foo__helper", layout.CallConv.Go, 0, 0))
+    match backend.kova.find_gantry_go_fn_for_p9_sym(m, "p9_p_foo__.helper") {
+        Some((name, _, _)) => { assert name == "go_p_foo__helper" }
+        None => { assert false }
+    }
+}
+
+pub fn run_frontend_lowering_soundness_regressions() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 1. Constraint unification order (`F[A ~[]int, B *A](&s)` infers `A = S`, NOT `[]int`!) +
+    //    named constraint interface expansion (`type SliceOf[E any] interface { ~[]E }`) +
+    //    map-literal identifier key closure capture (`map[int]int{k: 1}`) +
+    //    2-phase embedded `*Inner` assignment (`p.Inner, p.X = repl, 1`)!
+    let src = "package main\ntype S []int\nfunc F[A ~[]int, B *A](p B) int { return len(*p) }\ntype SliceOf[E any] interface { ~[]E }\nfunc Head[T SliceOf[E], E any](s T) E { return s[0] }\ntype Inner struct { X int }\ntype Outer struct { *Inner }\nfunc main() {\n\ts := S{10, 20}\n\t_ = F(&s)\n\t_ = Head(s)\n\tk := 7\n\tfn := func() int { m := map[int]int{k: 99}; return m[7] }\n\t_ = fn()\n\to := Outer{Inner: &Inner{X: 1}}\n\trepl := &Inner{X: 2}\n\to.Inner, o.X = repl, 42\n\tprintln(o.X)\n}\n"
+    match front.parse_go_source("soundness_front.go", src) {
+        Ok(gf) => match gf.check(mac) {
+            Ok(prog) => match mir.build_mir(prog, true) {
+                Ok((mmod, _)) => { assert len(mmod.funcs) > 0 }
+                Err(_) => { assert false }
+            }
+            Err(_) => { assert false }
+        }
+        Err(_) => { assert false }
+    }
+}

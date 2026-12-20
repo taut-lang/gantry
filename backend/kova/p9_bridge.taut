@@ -72,27 +72,56 @@ pub fn emit_p9_asm_kir_unit(m mir.MirModule) Result[Text, Text] {
     Ok(tb.finish())
 }
 
-/// Desugars Plan 9 tail-return jumps (`RET ·sym(SB)`) into `CALL ·sym(SB)\n\tRET`,
-/// elides alignment pseudo-directives (`PCALIGN`), and normalizes trap placeholders (`INT $3`).
-pure fn preprocess_p9_ret_jmp(src Text) Text {
+/// Normalizes Plan 9 directives (`PCALIGN`), breakpoint traps (`INT $3` -> `UNDEF`), and
+/// zero-arity tail-return jumps (`RET ·sym(SB)` -> `CALL ·sym(SB)\n\tRET`).
+/// Fails closed on unsupported `INT <imm>` instructions and non-zero-arity `RET ·sym(SB)` tail jumps!
+pub pure fn preprocess_p9_asm(
+    src Text,
+    zero_arity_fns collections.Set[Text]
+) Result[Text, Text] {
     if !src.contains("RET") && !src.contains("PCALIGN") && !src.contains("INT") {
-        return src
+        return Ok(src)
     }
     let lines = src.split("\n")
     let tb = text.TextBuilder.new()
+    var cur_bare = ""
     var i = 0
     while i < len(lines) {
         let raw = lines[i]
         let tr = raw.trim()
+        if tr.starts_with("TEXT") && tr.len() > 4
+            && ((tr.byte_at(4).as(Int)) == 32 || (tr.byte_at(4).as(Int)) == 9)
+        {
+            match tr.find("·") {
+                Some(dp) => {
+                    let after_dot = tr[dp + 2..]
+                    match after_dot.find("(SB)") {
+                        Some(sp) => { cur_bare = after_dot[..sp].trim() }
+                        None => { cur_bare = "" }
+                    }
+                }
+                None => { cur_bare = "" }
+            }
+        }
         var rewritten = false
         if tr.starts_with("PCALIGN")
             && (tr.len() == 7 || (tr.byte_at(7).as(Int)) == 32 || (tr.byte_at(7).as(Int)) == 9) {
             tb.push("\n")
             rewritten = true
         } else if tr.starts_with("INT") && tr.len() > 3
-            && ((tr.byte_at(3).as(Int)) == 32 || (tr.byte_at(3).as(Int)) == 9) {
-            tb.push("\tRET\n")
-            rewritten = true
+            && ((tr.byte_at(3).as(Int)) == 32 || (tr.byte_at(3).as(Int)) == 9)
+        {
+            var opnd = tr[3..].trim()
+            if opnd.contains("//") {
+                opnd = opnd.split("//")[0].trim()
+            }
+            if opnd == "$3" {
+                // x86 breakpoint trap (`INT $3`): lower to genuine `UNDEF` (`KirSemOp.Trap`), NEVER `RET`!
+                tb.push("\tUNDEF\n")
+                rewritten = true
+            } else {
+                return Err(f"p9ir: unsupported interrupt instruction `{tr}`")
+            }
         } else if tr.starts_with("RET") && tr.len() > 3 {
             let b3 = tr.byte_at(3).as(Int)
             if b3 == 32 || b3 == 9 {
@@ -101,6 +130,11 @@ pure fn preprocess_p9_ret_jmp(src Text) Text {
                     rest = rest.split("//")[0].trim()
                 }
                 if !rest.is_empty() && rest.contains("(SB)") {
+                    if !cur_bare.is_empty() && !zero_arity_fns.contains(cur_bare) {
+                        return Err(
+                            f"p9ir: unsupported non-zero-arity tail jump `{tr}` in `{cur_bare}`"
+                        )
+                    }
                     tb.push(f"\tCALL\t{rest}\n\tRET\n")
                     rewritten = true
                 }
@@ -114,11 +148,11 @@ pure fn preprocess_p9_ret_jmp(src Text) Text {
         }
         i += 1
     }
-    tb.finish()
+    Ok(tb.finish())
 }
 
 /// Resolves a `p9_<pkg>.<bare>` extern symbol back to a Gantry-defined Go `MirFunc` name if present.
-pure fn find_gantry_go_fn_for_p9_sym(
+pub pure fn find_gantry_go_fn_for_p9_sym(
     m mir.MirModule,
     p9_sym Text
 ) Option[(Text, Int, Int)] {
@@ -134,6 +168,8 @@ pure fn find_gantry_go_fn_for_p9_sym(
     let bare = dot_parts[1]
     let cand = if pkg == "main" {
         f"go_{bare}"
+    } else if pkg.starts_with("p_") && pkg.ends_with("__") {
+        f"go_{pkg}{bare}"
     } else {
         f"go_p_{pkg}__{bare}"
     }
@@ -208,11 +244,15 @@ fn translate_module_asm_impl(
         cfg.preproc = PreprocConfig.for_target(m.target.goos, m.target.goarch)
         cfg.darwin_libc = m.target.goos == "darwin"
 
+        var zero_arity_fns = collections.Set[Text].new()
         // Bind exact Go ABI0 / ABIInternal signatures from Gantry's checked declarations!
         var bi = 0
         while bi < len(m.asm_bridges) {
             let br = m.asm_bridges[bi]
             if br.p9_prefix == af.p9_prefix {
+                if len(br.param_kir_w) == 0 && len(br.ret_kir_w) == 0 {
+                    zero_arity_fns.insert(br.bare_name)
+                }
                 var ptys List[KirTy] = []
                 var abi0_off = 0
                 var pi = 0
@@ -248,7 +288,7 @@ fn translate_module_asm_impl(
         }
 
         let tr = p9ir.Translator.new(cfg)
-        let norm_src = preprocess_p9_ret_jmp(af.source)
+        let norm_src = preprocess_p9_asm(af.source, zero_arity_fns)?
         let res = match tr.translate_source(af.filename, norm_src) {
             Ok(r) => r
             Err(e) => {
@@ -299,7 +339,12 @@ fn translate_module_asm_impl(
         if !defined_syms.contains(item.sym) && !gantry_defined.contains(item.sym) && !ext_seen.contains(item.sym) {
             ext_seen.insert(item.sym)
             match find_gantry_go_fn_for_p9_sym(m, item.sym) {
-                Some((go_sym, n_params, ret_w)) if n_params == 0 => {
+                Some((go_sym, n_params, ret_w)) => {
+                    if n_params > 0 {
+                        return Err(
+                            f"p9ir: Plan 9 .s call to Go function `{go_sym}` with {n_params} parameter(s) is unsupported"
+                        )
+                    }
                     bridged_p9_syms.insert(item.sym)
                     defined_syms.insert(item.sym)
                     if standalone && !ext_seen.contains(go_sym) {
