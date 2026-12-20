@@ -3,6 +3,7 @@ package testing
 import "fmt"
 import "os"
 import "runtime"
+import _ "unsafe"
 
 type TB interface {
 	Cleanup(f func())
@@ -254,6 +255,23 @@ func runOneTest(t *T, fn func(*T)) {
 		t.runCleanups()
 	}()
 	fn(t)
+}
+
+//go:linkname testingSynctestTest testing/synctest.testingSynctestTest
+func testingSynctestTest(t *T, f func(*T)) bool {
+	bubbleT := &T{name: t.name, verbose: t.verbose, runPat: t.runPat}
+	runOneTest(bubbleT, f)
+	for i := 0; i < len(bubbleT.logs); i++ {
+		t.logs = append(t.logs, bubbleT.logs[i])
+	}
+	if bubbleT.failed {
+		t.failed = true
+		return false
+	}
+	if bubbleT.skipped {
+		t.skipped = true
+	}
+	return true
 }
 
 func strContains(hay, needle string) bool {

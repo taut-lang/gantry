@@ -15,6 +15,22 @@ extern "C" fn fwrite(ptr Ptr[CVoid], size USize, nmemb USize, stream FileStreamP
 extern "C" fn fclose(stream FileStreamPtr) CInt
 extern "C" fn fflush(stream FileStreamPtr) CInt
 extern "C" fn ferror(stream FileStreamPtr) CInt
+@target(os = "macos")
+extern "C" fn flockfile(stream FileStreamPtr)
+@target(os = "macos")
+extern "C" fn funlockfile(stream FileStreamPtr)
+@target(os = "linux")
+extern "C" fn flockfile(stream FileStreamPtr)
+@target(os = "linux")
+extern "C" fn funlockfile(stream FileStreamPtr)
+@target(os = "windows")
+extern "C" fn _lock_file(stream FileStreamPtr)
+@target(os = "windows")
+extern "C" fn _unlock_file(stream FileStreamPtr)
+@target(os = "windows")
+extern "C" fn _get_osfhandle(fd CInt) ISize
+@target(os = "windows")
+extern "C" fn GetFileType(handle WinHandle) UInt32
 extern "C" fn getenv(name CStr) CStr
 extern "C" fn remove(path CStr) CInt
 @target(os = "macos")
@@ -58,20 +74,64 @@ pub fn rt_os_open(path_ptr Int, path_len Int) Int {
     fp.as_int()
 }
 
-pub fn rt_os_read(fp Int, dst_ptr Int, max_len Int) Int {
-    if fp == 0 || dst_ptr == 0 || max_len <= 0 {
+/// Deadline-aware `(*os.File).Read` runtime helper:
+/// - Zero-length reads check ONLY already-expired deadlines (never block on empty pipes).
+/// - Pollable FDs (`S_IFIFO`/`S_IFSOCK`) monotonically enable `O_NONBLOCK` and retry
+///   `EINTR`/`EAGAIN` via `rt_os_file_wait_deadline` (preventing spurious `EAGAIN` errors).
+/// - Regular `FILE*` streams read via `fread` + `ferror`, ALWAYS recording exact partial bytes in `out_n_ptr`.
+/// Returns `0` on ok/EOF, `-2` on deadline exceeded, `-1` on I/O error.
+pub fn rt_os_file_read_with_state(state Int, fp Int, dst_ptr Int, max_len Int, out_n_ptr Int) Int {
+    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, 0) }
+    if max_len <= 0 {
+        if state != 0 {
+            let chk = rt_os_file_wait_deadline(state, fp, 2)
+            return if chk == -2 { -2 } else { 0 }
+        }
+        return 0
+    }
+    if fp == 0 || dst_ptr == 0 {
         return 0
     }
     if fp == -3 {
-        return rt_os_read_stdin(dst_ptr, max_len)
+        let nr_in = rt_os_read_nonreg_with_state(state, fp, dst_ptr, max_len, out_n_ptr)
+        if nr_in != -99 {
+            return nr_in
+        }
+        let got = rt_os_read_stdin(dst_ptr, max_len)
+        if got < 0 { return -1 }
+        if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, got) }
+        return 0
     }
     if fp < 0 {
         return 0
     }
-    let n = unsafe {
-        fread(dst_ptr.as(MutPtr[CVoid]), 1usize, max_len.as(USize), FileStreamPtr.from_int(fp))
+    let nr = rt_os_read_nonreg_with_state(state, fp, dst_ptr, max_len, out_n_ptr)
+    if nr != -99 {
+        return nr
     }
-    n.wrapping_as(Int)
+    let stream = FileStreamPtr.from_int(fp)
+    let got = unsafe {
+        fread(dst_ptr.as(MutPtr[CVoid]), 1usize, max_len.as(USize), stream)
+    }.wrapping_as(Int)
+    let clamped = if got < 0 { 0 } else if got > max_len { max_len } else { got }
+    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, clamped) }
+    if unsafe { ferror(stream) } != 0i32 {
+        return -1
+    }
+    0
+}
+
+/// State-less file read helper (used by internal `rt_os_read` / `os_read_file`).
+pub fn rt_os_file_read(fp Int, dst_ptr Int, max_len Int, out_n_ptr Int) Int {
+    rt_os_file_read_with_state(0, fp, dst_ptr, max_len, out_n_ptr)
+}
+
+pub fn rt_os_read(fp Int, dst_ptr Int, max_len Int) Int {
+    let nbox = rt_alloc_zero(8)
+    let rc = rt_os_file_read(fp, dst_ptr, max_len, nbox)
+    let got = rt_read_i64(nbox, 0)
+    rt_free_raw(nbox)
+    if rc < 0 { -1 } else { got }
 }
 
 /// Reads an entire file into a dynamically grown, zero-initialized GC byte slice
@@ -95,16 +155,19 @@ impl RtStateHandle {
         // `alloc_mode = 1` (noscan, zero-initialized) so `b[len:cap]` never exposes stale heap bytes!
         var buf = self.gc_alloc_nogc(cap, 0, 1)
         let peek_buf = rt_alloc_zero(8)
+        let nbox = rt_alloc_zero(8)
         var io_err = false
         while true {
             if total >= cap {
                 // Probe EOF via 1-byte read BEFORE doubling `cap` so an exact 256 MiB file
                 // at EOF never attempts a 512 MiB (+32B header) allocation past `RT_MAX_SINGLE_ALLOC`!
-                let got1 = rt_os_read(fp, peek_buf, 1)
-                if got1 <= 0 {
-                    if unsafe { ferror(FileStreamPtr.from_int(fp)) } != 0i32 {
-                        io_err = true
-                    }
+                let rc1 = rt_os_file_read(fp, peek_buf, 1, nbox)
+                let got1 = rt_read_i64(nbox, 0)
+                if rc1 < 0 {
+                    io_err = true
+                    break
+                }
+                if got1 == 0 {
                     break
                 }
                 if total >= max_file_bytes {
@@ -128,21 +191,20 @@ impl RtStateHandle {
                 continue
             }
             let avail = cap.wrapping_sub(total)
-            let got = rt_os_read(fp, buf.wrapping_add(total), avail)
-            if got <= 0 {
-                if unsafe { ferror(FileStreamPtr.from_int(fp)) } != 0i32 {
-                    io_err = true
-                }
+            let rc = rt_os_file_read(fp, buf.wrapping_add(total), avail, nbox)
+            let got = rt_read_i64(nbox, 0)
+            if got > 0 {
+                total = total.wrapping_add(got)
+            }
+            if rc < 0 {
+                io_err = true
                 break
             }
-            total = total.wrapping_add(got)
-            if got < avail {
-                if unsafe { ferror(FileStreamPtr.from_int(fp)) } != 0i32 {
-                    io_err = true
-                }
+            if got == 0 || got < avail {
                 break
             }
         }
+        rt_free_raw(nbox)
         rt_free_raw(peek_buf)
         discard rt_os_close(fp)
         // Populate `out_slice_hdr` even on I/O error so callers observe partial bytes read (Go `os.ReadFile` parity).
@@ -166,25 +228,128 @@ pub fn rt_os_close(fp Int) Int {
     rc.as(Int)
 }
 
+@target(os = "macos")
+fn rt_os_stream_lock(stream FileStreamPtr) {
+    unsafe { flockfile(stream) }
+}
+
+@target(os = "macos")
+fn rt_os_stream_unlock(stream FileStreamPtr) {
+    unsafe { funlockfile(stream) }
+}
+
+@target(os = "linux")
+fn rt_os_stream_lock(stream FileStreamPtr) {
+    unsafe { flockfile(stream) }
+}
+
+@target(os = "linux")
+fn rt_os_stream_unlock(stream FileStreamPtr) {
+    unsafe { funlockfile(stream) }
+}
+
+@target(os = "windows")
+fn rt_os_stream_lock(stream FileStreamPtr) {
+    unsafe { _lock_file(stream) }
+}
+
+@target(os = "windows")
+fn rt_os_stream_unlock(stream FileStreamPtr) {
+    unsafe { _unlock_file(stream) }
+}
+
+@target(os = "macos")
+fn rt_os_is_nonseek_err(_fd Int, err Int) Bool {
+    err == 29 // ESPIPE
+}
+
+@target(os = "linux")
+fn rt_os_is_nonseek_err(_fd Int, err Int) Bool {
+    err == 29 // ESPIPE
+}
+
+@target(os = "windows")
+fn rt_os_is_nonseek_err(fd Int, err Int) Bool {
+    if err == 29 { return true } // ESPIPE
+    if err != 22 || fd < 0 || fd > 2147483647 { return false }
+    let h = unsafe { _get_osfhandle(fd.as(CInt)) }.as(Int)
+    if h == -1 || h == 0 { return false }
+    let ft = unsafe { GetFileType(WinHandle.from_int(h)) }
+    ft == 2u32 || ft == 3u32 // FILE_TYPE_CHAR or FILE_TYPE_PIPE (never disk file or unknown error)
+}
+
+/// Writes `n` bytes directly to the underlying OS descriptor of a `FILE*` stream under the
+/// stream's recursive stdio lock (`flockfile`/`_lock_file`) so concurrent writers on the same
+/// regular-file `FILE*` never race on `ftell`/`lseek` and overwrite each other.
+/// Guarantees `out_n_ptr` ALWAYS holds the exact number of bytes transferred to the OS kernel
+/// and fails closed on non-`ESPIPE` `tell`/pre-/post-write seek errors (preserving `out_n_ptr`).
+/// Returns `0` on full success or `-1` on error.
+pub fn rt_os_write_stream(fp Int, src_ptr Int, n Int, out_n_ptr Int) Int {
+    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, 0) }
+    if fp <= 0 || src_ptr == 0 || n < 0 { return -1 }
+    let stream = FileStreamPtr.from_int(fp)
+    rt_os_stream_lock(stream)
+    let fd = rt_os_file_fd(fp)
+    if fd < 0 {
+        rt_os_stream_unlock(stream)
+        return -1
+    }
+    rt_os_clear_errno()
+    let p0 = rt_os_stream_tell(fp)
+    let tell_err = if p0 < 0 { rt_os_last_errno() } else { 0 }
+    if p0 < 0 && !rt_os_is_nonseek_err(fd, tell_err) {
+        rt_os_stream_unlock(stream)
+        return -1
+    }
+    if unsafe { fflush(stream) } != 0i32 || unsafe { ferror(stream) } != 0i32 {
+        rt_os_stream_unlock(stream)
+        return -1
+    }
+    if n == 0 {
+        rt_os_stream_unlock(stream)
+        return 0
+    }
+    var seekable = false
+    if p0 >= 0 {
+        rt_os_clear_errno()
+        if rt_os_fd_lseek(fd, p0, 0) < 0 {
+            if !rt_os_is_nonseek_err(fd, rt_os_last_errno()) {
+                rt_os_stream_unlock(stream)
+                return -1
+            }
+        } else {
+            seekable = true
+        }
+    }
+    var rc = rt_os_write_fd_all(fd, src_ptr, n, out_n_ptr)
+    if seekable {
+        let p1 = rt_os_fd_lseek(fd, 0, 1)
+        if p1 < 0 || rt_os_seek(fp, p1, 0) < 0 {
+            rc = -1
+        }
+    }
+    rt_os_stream_unlock(stream)
+    rc
+}
+
 pub fn rt_os_write(fp Int, src_ptr Int, n Int) Int {
     if src_ptr == 0 || n <= 0 || n > RT_MAX_SINGLE_ALLOC {
         return 0
     }
     if fp == -1 {
-        rt_os_write_stdout(src_ptr, n)
-        return n
+        return if rt_os_write_fd_all(1, src_ptr, n, 0) == 0 { n } else { -1 }
     }
     if fp == -2 {
-        rt_os_write_stderr(src_ptr, n)
-        return n
+        return if rt_os_write_fd_all(2, src_ptr, n, 0) == 0 { n } else { -1 }
     }
     if fp == 0 || fp == -3 {
-        return 0
+        return -1
     }
-    let stream = FileStreamPtr.from_int(fp)
-    let w = unsafe { fwrite(src_ptr.as(Ptr[CVoid]), 1usize, n.as(USize), stream) }
-    unsafe { discard fflush(stream) }
-    w.wrapping_as(Int)
+    let nw = rt_os_try_write_nonreg(fp, src_ptr, n)
+    if nw != -99 {
+        return nw
+    }
+    if rt_os_write_stream(fp, src_ptr, n, 0) == 0 { n } else { -1 }
 }
 
 fn rt_read_i32_le(addr Int, off Int) Int32 {
@@ -295,6 +460,19 @@ pub fn rt_os_create(path_ptr Int, path_len Int) Int {
     discard rt_copy_bytes(cpath, path_ptr, path_len)
     rt_write_u8(cpath, path_len, 0)
     let fp = unsafe { fopen(cpath.as(CStr), c"w+b") }
+    rt_free_raw(cpath)
+    fp.as_int()
+}
+
+/// Exclusive file create (`O_WRONLY | O_CREAT | O_EXCL` via C11 `"wbx"`): fails with 0 if file exists.
+pub fn rt_os_create_excl(path_ptr Int, path_len Int) Int {
+    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
+        return 0
+    }
+    let cpath = rt_alloc_uninit(path_len + 1)
+    discard rt_copy_bytes(cpath, path_ptr, path_len)
+    rt_write_u8(cpath, path_len, 0)
+    let fp = unsafe { fopen(cpath.as(CStr), c"wbx") }
     rt_free_raw(cpath)
     fp.as_int()
 }
@@ -930,12 +1108,16 @@ pub fn rt_fmt_sprintf(fmt_hdr Int, args_buf Int, argc Int, out_hdr Int) {
         }
         // Parse optional flags (`+`, `-`, `#`, ` `, `0`) and width digits
         var zero_pad = false
+        var sharp = false
         while i < flen {
             let fc = rt_read_u8(fp, i)
             if fc == 48 {
                 zero_pad = true
                 i += 1
-            } else if fc.match(43 | 45 | 35 | 32) {
+            } else if fc == 35 {
+                sharp = true
+                i += 1
+            } else if fc.match(43 | 45 | 32) {
                 i += 1
             } else {
                 break
@@ -1016,7 +1198,11 @@ pub fn rt_fmt_sprintf(fmt_hdr Int, args_buf Int, argc Int, out_hdr Int) {
             // `%d`
             fmt_push_dec_i64(buf, blen, cap, aval, akind == 1, width, zero_pad)
         } else if verb == 120 || verb == 88 {
-            // `%x` / `%X`
+            // `%x` / `%X` (and `%#x` / `%#X`)
+            if sharp {
+                fmt_push_byte(buf, blen, cap, 48)
+                fmt_push_byte(buf, blen, cap, if verb == 88 { 88 } else { 120 })
+            }
             fmt_push_hex(buf, blen, cap, aval, verb == 88, width, zero_pad)
         } else if verb == 112 {
             // `%p`

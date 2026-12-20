@@ -84,6 +84,7 @@ pub record CgoPackageResult {
     pub obj_files    List[Text]
     pub ldflags      List[Text]
     pub blocking_fns List[Text]
+    pub dep_files    List[Text] = []
 }
 
 record CgoRefScan {
@@ -1286,6 +1287,27 @@ fn cgo_cc_binary() Text {
     if !custom.is_empty() { custom } else { "clang" }
 }
 
+/// Cross-platform atomic replace for cgo cache files: POSIX `rename(2)` overwrites atomically
+/// (NEVER unlink `dst` on POSIX!); Windows unlinks stale `dst` on EEXIST before retrying.
+@target(os = "macos")
+fn cgo_replace_atomic(tmp Text, dst Text) Bool {
+    fs.rename(tmp, dst)
+}
+
+@target(os = "linux")
+fn cgo_replace_atomic(tmp Text, dst Text) Bool {
+    fs.rename(tmp, dst)
+}
+
+@target(os = "windows")
+fn cgo_replace_atomic(tmp Text, dst Text) Bool {
+    if fs.rename(tmp, dst) {
+        return true
+    }
+    discard fs.remove_file(dst)
+    fs.rename(tmp, dst)
+}
+
 /// Compiles a C source file with `clang -c -O2 -MMD -MF <depfile>` using content-addressed
 /// SHA-256 caching in `.gantry-cache/cgo/`. Any edit to the `.c` file OR any included `.h` header
 /// automatically invalidates and recompiles the `.o`!
@@ -1294,7 +1316,8 @@ fn compile_c_unit_cached(
     cflags List[Text],
     cache_root Text,
     unit_tag Text,
-    target layout.TargetSpec
+    target layout.TargetSpec,
+    inout dep_files List[Text]
 ) Result[Text, Text] {
     let src_bytes = match fs.read_bytes(c_path) {
         Ok(b) => b
@@ -1304,19 +1327,34 @@ fn compile_c_unit_cached(
     let slot_dir = f"{cache_root}/{key}"
     let obj_ext = if target.is_windows { "obj" } else { "o" }
     let obj_path = f"{slot_dir}/unit.{obj_ext}"
+    let obj_sig_path = f"{slot_dir}/unit.obj.sha256"
     let dep_path = f"{slot_dir}/unit.d"
     let hash_path = f"{slot_dir}/unit.hash"
 
-    // 1. Check content-addressed cache hit using exact `-MMD -MF` header deps!
-    if fs.is_file(obj_path) && fs.is_file(dep_path) && fs.is_file(hash_path) {
+    // 1. Check content-addressed cache hit using BOTH `-MMD -MF` header deps AND cached `.o` SHA-256!
+    if fs.is_file(obj_path) && fs.is_file(obj_sig_path) && fs.is_file(dep_path) && fs.is_file(hash_path) {
         let saved_hash = fs.read(hash_path).unwrap_or("").trim()
+        let saved_obj_sig = fs.read(obj_sig_path).unwrap_or("").trim()
         let dep_text = fs.read(dep_path).unwrap_or("")
         let deps = parse_make_depfile(dep_text)
-        match compute_cgo_content_hash(unit_tag, target, cflags, src_bytes, deps) {
-            Some(cur_hash) if !saved_hash.is_empty() && cur_hash == saved_hash => {
-                return Ok(obj_path)
+        let obj_ok = if saved_obj_sig.len() == 64 {
+            match fs.read_bytes(obj_path) {
+                Ok(ob) if ob.len() > 0 => crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(ob)) == saved_obj_sig
+                _ => false
             }
-            _ => {}
+        } else {
+            false
+        }
+        if obj_ok {
+            match compute_cgo_content_hash(unit_tag, target, cflags, src_bytes, deps) {
+                Some(cur_hash) if !saved_hash.is_empty() && cur_hash == saved_hash => {
+                    for _, dp in deps {
+                        if fs.is_file(dp) { push_unique_text(dep_files, dp) }
+                    }
+                    return Ok(obj_path)
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1339,13 +1377,45 @@ fn compile_c_unit_cached(
         discard fs.remove_file(tmp_dep)
         return Err(f"cgo: compiling `{c_path}` failed (code={res.exit_code}):\n{res.stderr}\n{res.stdout}")
     }
-    if !fs.rename(tmp_obj, obj_path) {
+    let compiled_obj_sig = match fs.read_bytes(tmp_obj) {
+        Ok(ob) if ob.len() > 0 => crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(ob))
+        _ => {
+            discard fs.remove_file(tmp_obj)
+            discard fs.remove_file(tmp_dep)
+            return Err(f"cgo: compiled object `{tmp_obj}` is empty or unreadable")
+        }
+    }
+    // Publish `.sha256` sidecar BEFORE publishing `.o` (fail closed if sidecar write fails!).
+    let tmp_sig = f"{obj_sig_path}.{stamp}.tmp"
+    match fs.write(tmp_sig, f"{compiled_obj_sig}\n") {
+        Ok(_) => {
+            if !cgo_replace_atomic(tmp_sig, obj_sig_path) {
+                discard fs.remove_file(tmp_sig)
+                discard fs.remove_file(tmp_obj)
+                discard fs.remove_file(tmp_dep)
+                return Err(f"cgo: failed to publish sidecar `{obj_sig_path}`")
+            }
+        }
+        Err(e) => {
+            discard fs.remove_file(tmp_sig)
+            discard fs.remove_file(tmp_obj)
+            discard fs.remove_file(tmp_dep)
+            return Err(f"cgo: failed to write sidecar `{tmp_sig}`: {e.message()}")
+        }
+    }
+    if !cgo_replace_atomic(tmp_obj, obj_path) {
         discard fs.remove_file(tmp_obj)
+        discard fs.remove_file(tmp_dep)
         return Err(f"cgo: failed to publish cached object `{obj_path}`")
     }
     let dep_text = fs.read(tmp_dep).unwrap_or("")
-    discard fs.rename(tmp_dep, dep_path)
+    if !cgo_replace_atomic(tmp_dep, dep_path) {
+        discard fs.remove_file(tmp_dep)
+    }
     let deps = parse_make_depfile(dep_text)
+    for _, dp in deps {
+        if fs.is_file(dp) { push_unique_text(dep_files, dp) }
+    }
     match compute_cgo_content_hash(unit_tag, target, cflags, src_bytes, deps) {
         Some(new_hash) => { discard fs.write(hash_path, new_hash) }
         None => {}
@@ -1421,7 +1491,8 @@ fn probe_cgo_package_cached(
     cflags List[Text],
     cache_root Text,
     pkg_key Text,
-    target layout.TargetSpec
+    target layout.TargetSpec,
+    inout dep_files List[Text]
 ) Result[CgoProbeInfo, Text] {
     let need_probe = len(refs.called_names) > 0
         || len(refs.value_names) > 0
@@ -1445,12 +1516,14 @@ fn probe_cgo_package_cached(
 
     var raw_json = ""
     var cache_hit = false
+    var probe_deps List[Text] = []
     if fs.is_file(probe_json) && fs.is_file(probe_dep) && fs.is_file(probe_hash) {
         let saved_h = fs.read(probe_hash).unwrap_or("").trim()
         let deps = parse_make_depfile(fs.read(probe_dep).unwrap_or(""))
         match compute_cgo_content_hash("probe", target, cflags, probe_bytes, deps) {
             Some(cur_h) if !saved_h.is_empty() && cur_h == saved_h => {
                 raw_json = fs.read(probe_json).unwrap_or("")
+                probe_deps = deps
                 cache_hit = true
             }
             _ => {}
@@ -1479,10 +1552,14 @@ fn probe_cgo_package_cached(
         raw_json = res.stdout
         discard fs.write(probe_json, raw_json)
         let deps = parse_make_depfile(fs.read(probe_dep).unwrap_or(""))
+        probe_deps = deps
         match compute_cgo_content_hash("probe", target, cflags, probe_bytes, deps) {
             Some(nh) => { discard fs.write(probe_hash, nh) }
             None => {}
         }
+    }
+    for _, dp in probe_deps {
+        if dp != probe_c && fs.is_file(dp) { push_unique_text(dep_files, dp) }
     }
 
     var info = parse_clang_probe_json(raw_json, target, struct_set)
@@ -1925,7 +2002,8 @@ pub fn process_package_cgo(
     // 3. Scan `C.*` references across package & probe C declarations via Clang (with `-MMD -MF` cache!)
     let preamble_c = preamble_tb.finish()
     let refs = scan_cgo_refs_in_files(pkg_files, target)
-    let probe = probe_cgo_package_cached(preamble_c, refs, eff_cflags, cache_root, pkg_key, target)?
+    var cgo_dep_files List[Text] = []
+    let probe = probe_cgo_package_cached(preamble_c, refs, eff_cflags, cache_root, pkg_key, target, cgo_dep_files)?
 
     // 4. Generate & compile `_gantry_cgo_bridge.c` (only when preamble has code or non-variadic fns)
     var obj_files List[Text] = []
@@ -1937,7 +2015,7 @@ pub fn process_package_cgo(
         if prev_b != bridge_src {
             discard fs.write(bridge_c, bridge_src)
         }
-        let bridge_obj = compile_c_unit_cached(bridge_c, eff_cflags, cache_root, "bridge", target)?
+        let bridge_obj = compile_c_unit_cached(bridge_c, eff_cflags, cache_root, "bridge", target, cgo_dep_files)?
         obj_files.push(bridge_obj)
     }
 
@@ -1948,7 +2026,14 @@ pub fn process_package_cgo(
             if en.ends_with(".c") && !en.starts_with(".") {
                 let full_c = f"{abs_dir}/{en}"
                 if fs.is_file(full_c) {
-                    let c_obj = compile_c_unit_cached(full_c, eff_cflags, cache_root, f"comp_{en}", target)?
+                    let c_obj = compile_c_unit_cached(
+                        full_c,
+                        eff_cflags,
+                        cache_root,
+                        f"comp_{en}",
+                        target,
+                        cgo_dep_files
+                    )?
                     obj_files.push(c_obj)
                 }
             }
@@ -1976,5 +2061,6 @@ pub fn process_package_cgo(
             obj_files,
             ldflags = eff_ldflags,
             blocking_fns,
+            dep_files = cgo_dep_files,
     })
 }

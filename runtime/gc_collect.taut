@@ -273,14 +273,19 @@ pub pure fn gc_next_target(live_bytes Int where 0 <= self && self <= RT_MAX_SING
 impl RtStateHandle {
     pub fn gc_init(self) GcStateHandle {
         if self.is_null() { return GcStateHandle.null() }
-        let existing = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
+        let slot = self.raw().wrapping_add(RT_OFF_GC_STATE_PTR)
+        let existing = GcStateHandle.from(unsafe { gantry_hw_atomic_load_i64(slot) })
         if !existing.is_null() {
             return existing
         }
         let gc = GcStateHandle.from(rt_alloc_zero(GCS_STRUCT_BYTES))
         gc.mutex_at(GCS_OFF_MTX).init()
         gc.write_i64(GCS_OFF_NEXT_GC, GC_MIN_THRESHOLD)
-        self.write_i64(RT_OFF_GC_STATE_PTR, gc.raw())
+        let prev = unsafe { gantry_hw_atomic_cas_i64(slot, 0, gc.raw()) }
+        if prev != 0 {
+            rt_free_raw(gc.raw())
+            return GcStateHandle.from(prev)
+        }
         gc
     }
 }
@@ -1379,14 +1384,14 @@ fn gc_collect_core(state RtStateHandle, is_auto Int) {
         gc_mark_candidate(gc, GcObjPtr.from(pdat), ctx)
         pi0 = pi0.wrapping_add(1)
     }
-    // Per-thread worker panic & loop-defer roots (`RT_OFF_PTHREAD_TBL`)
-    let ptbl = state.read_i64(RT_OFF_PTHREAD_TBL)
-    if ptbl != 0 {
+    // Per-thread worker panic & loop-defer roots (`RT_OFF_PTHREAD_TBL` — traverse ALL linked 256-slot chunks!)
+    var ptbl = unsafe { gantry_hw_atomic_load_i64(state.raw().wrapping_add(RT_OFF_PTHREAD_TBL)) }
+    while ptbl != 0 {
         var ti0 = 0
         while ti0 < PANIC_TBL_SLOTS {
             let slot_p = ptbl.wrapping_add(ti0.wrapping_mul(16))
-            if rt_read_i64(slot_p, 0) != 0 {
-                let pctx = rt_read_i64(slot_p, 8)
+            if unsafe { gantry_hw_atomic_load_i64(slot_p) } != 0 {
+                let pctx = unsafe { gantry_hw_atomic_load_i64(slot_p.wrapping_add(8)) }
                 if pctx != 0 {
                     let td = rt_read_i64(pctx, RT_OFF_DEFER_DEPTH)
                     let td_lim = if td > 128 { 128 } else { td }
@@ -1411,6 +1416,7 @@ fn gc_collect_core(state RtStateHandle, is_auto Int) {
             }
             ti0 = ti0.wrapping_add(1)
         }
+        ptbl = unsafe { gantry_hw_atomic_load_i64(ptbl.wrapping_add(PANIC_TBL_NEXT_OFF)) }
     }
 
     // Phase 2d: Automatic mid-expression GC safety — flush callee-saved registers via `_setjmp`,
@@ -1805,7 +1811,7 @@ fn gc_push_ready_finalizer(gc GcStateHandle, obj GcObjPtr, fcode Int, fenv Int) 
     rt_write_i64(dst, 0, obj.raw())
     rt_write_i64(dst, 8, fcode)
     rt_write_i64(dst, 16, fenv)
-    gc.write_i64(GCS_OFF_RDY_LEN, rlen.wrapping_add(1))
+    unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), rlen.wrapping_add(1)) }
 }
 
 impl RtStateHandle {
@@ -1902,9 +1908,91 @@ impl RtStateHandle {
         rt_write_i64(out_triple, 0, rt_read_i64(ep, 0))
         rt_write_i64(out_triple, 8, rt_read_i64(ep, 8))
         rt_write_i64(out_triple, 16, rt_read_i64(ep, 16))
-        gc.write_i64(GCS_OFF_RDY_LEN, nlen)
+        unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), nlen) }
         mtx.unlock()
         1
+    }
+
+    pub fn gc_has_ready_finalizer(self) Int {
+        if self.is_null() { return 0 }
+        let gc_raw = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STATE_PTR)) }
+        if gc_raw == 0 { return 0 }
+        if unsafe { gantry_hw_atomic_load_i64(gc_raw.wrapping_add(GCS_OFF_RDY_LEN)) } > 0 { 1 } else { 0 }
+    }
+
+    pub fn gc_clear_finalizer_ptr(self, obj_raw Int) {
+        if self.is_null() || obj_raw == 0 { return }
+        let gc = self.gc_init()
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        mtx.lock()
+        let fptr = gc.read_i64(GCS_OFF_FIN_PTR)
+        let flen = gc.read_i64(GCS_OFF_FIN_LEN)
+        var i = 0
+        while i < flen {
+            let ep = fptr.wrapping_add(i.wrapping_mul(24))
+            if rt_read_i64(ep, 0) == obj_raw {
+                let last = flen.wrapping_sub(1)
+                if i != last {
+                    let lp = fptr.wrapping_add(last.wrapping_mul(24))
+                    rt_write_i64(ep, 0, rt_read_i64(lp, 0))
+                    rt_write_i64(ep, 8, rt_read_i64(lp, 8))
+                    rt_write_i64(ep, 16, rt_read_i64(lp, 16))
+                }
+                gc.write_i64(GCS_OFF_FIN_LEN, last)
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+        mtx.unlock()
+    }
+
+    /// Returns true iff `p` lies inside any live GC heap allocation (small slab or large object)
+    /// or inside the calling thread's OS stack (false for static `.bss`/`.data` package globals!).
+    pub fn gc_is_heap_or_stack_ptr(self, p Int) Bool {
+        if p == 0 { return false }
+        let pu = p.wrapping_as(UInt64)
+        match gc_os_stack_bounds() {
+            Some(sb) => {
+                let lo = sb.lo.raw().as(UInt64)
+                let hi = sb.hi.raw().as(UInt64)
+                if pu >= lo && pu < hi { return true }
+            }
+            None => {}
+        }
+        if self.is_null() { return false }
+        let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
+        if gc.is_null() { return false }
+        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        if mt { mtx.lock() }
+        var cur = gc.read_i64(GCS_OFF_ALL_HEAD)
+        var found = false
+        while cur != 0 {
+            let sz = rt_read_i64(cur, GCO_OFF_SIZE)
+            let base = cur.wrapping_add(GC_HDR_SIZE).wrapping_as(UInt64)
+            if sz > 0 {
+                let lim = base.wrapping_add(sz.wrapping_as(UInt64))
+                if pu >= base && pu < lim {
+                    found = true
+                    break
+                }
+            }
+            cur = rt_read_i64(cur, GCO_OFF_NEXT)
+        }
+        if !found {
+            var sl = gc.read_i64(GCS_OFF_SLAB_HEAD)
+            while sl != 0 {
+                let sbase = sl.wrapping_as(UInt64)
+                let slim = sbase.wrapping_add(rt_kernels.TLAB_SLAB_BYTES.wrapping_as(UInt64))
+                if pu >= sbase && pu < slim {
+                    found = true
+                    break
+                }
+                sl = rt_read_i64(sl, 0)
+            }
+        }
+        if mt { mtx.unlock() }
+        found
     }
 }
 

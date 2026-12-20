@@ -1,0 +1,301 @@
+// backend/kova/inc_dep_cache.taut — SHA-256 Sealed Split-Link Dependency Snapshot Cache (`.gdep`)
+//
+// Complements `GraphCache` (sub-60ms unchanged warm builds) with sub-200ms root-package 1-line
+// edit builds on large multi-package Go applications:
+//   - Stores a single SHA-256-sealed binary `.gdep` alongside `.gcache` containing:
+//       1. Exact SHA-256 hashes of every dependency-only directory, embed directory, and file
+//       2. Exact paths to all cached dependency `.o`/`.obj` files (Dep Unit 0 + dep pkg units + p9/cgo)
+//       3. Encoded `front.DepFrontSnapshot` and `mir.DepMirSnapshot` blobs
+//   - On lookup, re-verifies the whole-file SHA-256 seal, EVERY dep dir/file SHA-256, and EVERY
+//     dep `.o` file; any single byte edit in any dep, added/deleted dep file, evicted `.o`, or
+//     corrupt/truncated `.gdep` immediately returns `None` (fail closed to full build).
+
+import std.os.env
+import std.os.fs
+import std.time
+import front
+import mir
+
+const INC_DEP_MAGIC Int = 0x32504447 // "GDP2" (SHA-256 verified .o/.cgo objects)
+
+/// Verified dependency snapshot recovered when only root (`main`) package files changed.
+pub record IncDepEntry {
+    pub display_path  Text
+    pub dep_obj_paths List[Text]
+    pub cgo_objs      List[Text]
+    pub cgo_ldflags   List[Text]
+    pub front_snap    front.DepFrontSnapshot
+    pub mir_snap      mir.DepMirSnapshot
+}
+
+/// Input specification for storing a split-link `.gdep` dependency snapshot.
+pub record IncDepStoreSpec {
+    pub display_path        Text
+    pub dep_only_dirs       List[Text]
+    pub dep_only_embed_dirs List[Text]
+    pub dep_only_files      List[Text]
+    pub dep_obj_paths       List[Text]
+    pub cgo_objs            List[Text]
+    pub cgo_ldflags         List[Text]
+    pub front_snap_raw      Bytes
+    pub mir_snap_raw        Bytes
+}
+
+impl GraphCache {
+    pub pure fn inc_dep_path_for(self, key_hex Text) Text {
+        f"{self.shard_dir_for(key_hex)}/{key_hex}.gdep"
+    }
+
+    /// Attempts a fail-closed, SHA-256 verified dependency snapshot hit for `key_hex`.
+    pub fn try_hit_inc_dep(self, key_hex Text) Option[IncDepEntry] {
+        if !self.enabled || key_hex.is_empty() {
+            return None
+        }
+        let dpath = self.inc_dep_path_for(key_hex)
+        if !fs.is_file(dpath) {
+            return None
+        }
+        let raw = match fs.read_bytes(dpath) {
+            Ok(bs) => bs
+            Err(_) => { return None }
+        }
+        if raw.len() < 40 {
+            return None
+        }
+        let body_len = raw.len() - 32
+        var body = Bytes.with_capacity(body_len)
+        body.append_range(raw, 0, body_len)
+        let got_sig = fast_sha256_bytes(body)
+        if got_sig.len() != 32 {
+            return None
+        }
+        var si = 0
+        while si < 32 {
+            if got_sig.get(si) != raw.get(body_len + si) {
+                return None
+            }
+            si += 1
+        }
+
+        var r = front.DepBinReader.new(body)
+        let magic = r.u32()
+        if !r.is_ok() || magic != INC_DEP_MAGIC {
+            return None
+        }
+        let display_path = r.text()
+
+        // 1. Verify EVERY dependency-only directory listing SHA-256
+        let n_dirs = r.u32()
+        if !r.is_ok() || n_dirs < 0 || n_dirs > 50000 { return None }
+        var i = 0
+        while i < n_dirs && r.is_ok() {
+            let abs_d = r.text()
+            let want_h = r.text()
+            match gc_hash_dir_listing(abs_d, false) {
+                Some(got_h) if got_h == want_h => {}
+                _ => { return None }
+            }
+            i += 1
+        }
+        // 2. Verify EVERY dependency-only embed directory listing SHA-256
+        let n_edirs = r.u32()
+        if !r.is_ok() || n_edirs < 0 || n_edirs > 50000 { return None }
+        i = 0
+        while i < n_edirs && r.is_ok() {
+            let abs_d = r.text()
+            let want_h = r.text()
+            match gc_hash_dir_listing(abs_d, true) {
+                Some(got_h) if got_h == want_h => {}
+                _ => { return None }
+            }
+            i += 1
+        }
+        // 3. Verify EVERY dependency-only file content SHA-256
+        let n_files = r.u32()
+        if !r.is_ok() || n_files <= 0 || n_files > 100000 { return None }
+        i = 0
+        while i < n_files && r.is_ok() {
+            let abs_f = r.text()
+            let want_h = r.text()
+            match gc_hash_file_contents(abs_f) {
+                Some(got_h) if got_h == want_h => {}
+                _ => { return None }
+            }
+            i += 1
+        }
+        // 4. Verify EVERY cached dep `.o`/`.obj` and cgo `.o` exists AND matches exact stored SHA-256!
+        let n_objs = r.u32()
+        if !r.is_ok() || n_objs <= 0 || n_objs > 50000 {
+            return None
+        }
+        var dep_obj_paths List[Text] = []
+        i = 0
+        while i < n_objs && r.is_ok() {
+            let op = r.text()
+            let want_h = r.text()
+            if op.is_empty() || want_h.is_empty() || !fs.is_file(op) || fs.stat(op).size <= 0 {
+                return None
+            }
+            match gc_hash_file_contents(op) {
+                Some(got_h) if got_h == want_h => { dep_obj_paths.push(op) }
+                _ => { return None }
+            }
+            i += 1
+        }
+        let n_cgo = r.u32()
+        if !r.is_ok() || n_cgo < 0 || n_cgo > 50000 {
+            return None
+        }
+        var cgo_objs List[Text] = []
+        i = 0
+        while i < n_cgo && r.is_ok() {
+            let cop = r.text()
+            let want_h = r.text()
+            if cop.is_empty() || want_h.is_empty() || !fs.is_file(cop) || fs.stat(cop).size <= 0 {
+                return None
+            }
+            match gc_hash_file_contents(cop) {
+                Some(got_h) if got_h == want_h => { cgo_objs.push(cop) }
+                _ => { return None }
+            }
+            i += 1
+        }
+        let cgo_ldflags = r.text_list()
+        let front_raw = r.bytes_blob()
+        let mir_raw = r.bytes_blob()
+        if !r.is_ok() || front_raw.len() == 0 || mir_raw.len() == 0 {
+            return None
+        }
+        let front_snap = match front.DepFrontSnapshot.decode(front_raw) {
+            Some(fs_ok) => fs_ok
+            None => { return None }
+        }
+        let mir_snap = match mir.DepMirSnapshot.decode(mir_raw) {
+            Some(ms_ok) => ms_ok
+            None => { return None }
+        }
+        Some(IncDepEntry {
+                display_path,
+                dep_obj_paths,
+                cgo_objs,
+                cgo_ldflags,
+                front_snap,
+                mir_snap,
+        })
+    }
+
+    /// Atomically persists a SHA-256 sealed `.gdep` dependency snapshot for `key_hex`.
+    pub fn store_inc_dep(self, key_hex Text, spec IncDepStoreSpec) Bool {
+        if !self.enabled
+            || key_hex.is_empty()
+            || len(spec.dep_obj_paths) == 0
+            || len(spec.dep_only_files) == 0
+            || spec.front_snap_raw.len() == 0
+            || spec.mir_snap_raw.len() == 0
+        {
+            return false
+        }
+        let cwd = env.Env.cwd()
+        var w = front.DepBinWriter.new(spec.front_snap_raw.len() + spec.mir_snap_raw.len() + 32768)
+        w.u32(INC_DEP_MAGIC)
+        w.text(spec.display_path)
+
+        w.u32(len(spec.dep_only_dirs))
+        var i = 0
+        while i < len(spec.dep_only_dirs) {
+            let abs_d = gc_resolve_abs(cwd, spec.dep_only_dirs[i])
+            match gc_hash_dir_listing(abs_d, false) {
+                Some(h) => {
+                    w.text(abs_d)
+                    w.text(h)
+                }
+                None => { return false }
+            }
+            i += 1
+        }
+        w.u32(len(spec.dep_only_embed_dirs))
+        i = 0
+        while i < len(spec.dep_only_embed_dirs) {
+            let abs_d = gc_resolve_abs(cwd, spec.dep_only_embed_dirs[i])
+            match gc_hash_dir_listing(abs_d, true) {
+                Some(h) => {
+                    w.text(abs_d)
+                    w.text(h)
+                }
+                None => { return false }
+            }
+            i += 1
+        }
+        w.u32(len(spec.dep_only_files))
+        i = 0
+        while i < len(spec.dep_only_files) {
+            let abs_f = gc_resolve_abs(cwd, spec.dep_only_files[i])
+            match gc_hash_file_contents(abs_f) {
+                Some(h) => {
+                    w.text(abs_f)
+                    w.text(h)
+                }
+                None => { return false }
+            }
+            i += 1
+        }
+        w.u32(len(spec.dep_obj_paths))
+        i = 0
+        while i < len(spec.dep_obj_paths) {
+            let ao = gc_resolve_abs(cwd, spec.dep_obj_paths[i])
+            if !fs.is_file(ao) || fs.stat(ao).size <= 0 {
+                return false
+            }
+            match gc_hash_file_contents(ao) {
+                Some(h) => {
+                    w.text(ao)
+                    w.text(h)
+                }
+                None => { return false }
+            }
+            i += 1
+        }
+        w.u32(len(spec.cgo_objs))
+        i = 0
+        while i < len(spec.cgo_objs) {
+            let ac = gc_resolve_abs(cwd, spec.cgo_objs[i])
+            if !fs.is_file(ac) || fs.stat(ac).size <= 0 {
+                return false
+            }
+            match gc_hash_file_contents(ac) {
+                Some(h) => {
+                    w.text(ac)
+                    w.text(h)
+                }
+                None => { return false }
+            }
+            i += 1
+        }
+        w.text_list(spec.cgo_ldflags)
+        w.bytes_blob(spec.front_snap_raw)
+        w.bytes_blob(spec.mir_snap_raw)
+
+        let sig = fast_sha256_bytes(w.buf)
+        if sig.len() != 32 {
+            return false
+        }
+        w.buf.append(sig)
+
+        let shard_dir = self.shard_dir_for(key_hex)
+        let final_path = self.inc_dep_path_for(key_hex)
+        discard fs.mkdir_all(shard_dir)
+        let tmp = f"{final_path}.{time.monotonic_ns()}.tmp"
+        match fs.write_bytes(tmp, w.buf) {
+            Ok(_) => {}
+            Err(_) => {
+                discard fs.remove_file(tmp)
+                return false
+            }
+        }
+        if fs_replace_atomic(tmp, final_path) {
+            return true
+        }
+        discard fs.remove_file(tmp)
+        false
+    }
+}

@@ -156,7 +156,7 @@ impl MirBuilder {
         let st = self.prog.sem_types[ty.idx()]
         if st.kind == layout.GoKind.Slice {
             let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
-            let esz = type_byte_size(self.prog, ety)
+            let esz = self.prog.sem_types[ety.idx()].type_layout.size
             let slen = if len(args) >= 2 { self.lower_expr(args[1])?.0 } else { self.emit_const(0) }
             let scap = if len(args) >= 3 { self.lower_expr(args[2])?.0 } else { slen }
             self.emit_makeslice_bounds_guard(slen, scap, esz, len(args) >= 3)
@@ -181,6 +181,7 @@ impl MirBuilder {
             self.emit_store_w(hdr, buf, 8)
             self.emit_store_off_w(hdr, 8, slen, 8)
             self.emit_store_off_w(hdr, 16, scap, 8)
+            self.last_call_res_tys = []
             return Ok((hdr, ty))
         }
         if st.kind == layout.GoKind.Map {
@@ -219,8 +220,18 @@ impl MirBuilder {
     ) Result[Bool, Text] {
         let st = self.prog.sem_types[sl_ty.idx()]
         let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
-        let esz = type_byte_size(self.prog, ety)
+        let esz = self.prog.sem_types[ety.idx()].type_layout.size
         let add_n = len(args) - 1
+        // Evaluate all appended elements BEFORE mutating `sl_slot` or its backing array (Go Spec)!
+        var pre_evs List[MirVReg] = []
+        var pre_etys List[front.GoTypeId] = []
+        var pei = 0
+        while pei < add_n {
+            let (ev, ev_ty) = self.lower_expr_with_hint(args[1 + pei], ety)?
+            pre_evs.push(ev)
+            pre_etys.push(ev_ty)
+            pei += 1
+        }
         let len_ptr = self.emit_ptr_add_imm(sl_slot, 8)
         let cap_ptr = self.emit_ptr_add_imm(sl_slot, 16)
         let old_len = self.emit_load_w(len_ptr, 8, 1)
@@ -228,6 +239,15 @@ impl MirBuilder {
         let c_add = self.emit_const(add_n)
         let new_len = self.emit(MirInst.new(MirOp.Add, old_len, c_add, 0, 0, ""))
         let c_esz = self.emit_const(esz)
+        // Guard against signed `int` length overflow (`maxInt + add_n < 0`)!
+        let ovf_len = self.emit_bin_imm(MirOp.CmpSlt, new_len, 0)
+        let ovf_bb = self.cur_fn.add_block("app_in_ovf")
+        let cont_bb = self.cur_fn.add_block("app_in_cont")
+        discard self.emit(MirInst.branch(ovf_len, ovf_bb, cont_bb))
+        self.cur_bb = ovf_bb
+        self.emit_runtime_error_panic("runtime error: growslice: len out of range")
+        discard self.emit(MirInst.new(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+        self.cur_bb = cont_bb
 
         // Inline `new_len <= old_cap` fast-path (when `old_ptr == 0`, `old_cap == 0 < new_len`,
         // so a single signed comparison directly branches without extra bit-ops!)
@@ -247,31 +267,32 @@ impl MirBuilder {
         discard self.emit(MirInst.jump(done_bb))
 
         self.cur_bb = done_bb
-        let data_ptr = self.emit_load_w(sl_slot, 8, 0)
-        let boff_sh = match esz {
-            1 => 0
-            2 => 1
-            4 => 2
-            8 => 3
-            16 => 4
-            _ => -1
-        }
-        var i = 0
-        while i < add_n {
-            let (ev, ev_ty) = self.lower_expr_with_hint(args[1 + i], ety)?
-            let slot_idx = if i == 0 { old_len } else {
-                self.emit_bin_imm(MirOp.Add, old_len, i)
+        if esz > 0 {
+            let data_ptr = self.emit_load_w(sl_slot, 8, 0)
+            let boff_sh = match esz {
+                1 => 0
+                2 => 1
+                4 => 2
+                8 => 3
+                16 => 4
+                _ => -1
             }
-            let boff = if boff_sh == 0 {
-                slot_idx
-            } else if boff_sh > 0 {
-                self.emit_bin_imm(MirOp.Shl, slot_idx, boff_sh)
-            } else {
-                self.emit(MirInst.new(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
+            var i = 0
+            while i < add_n {
+                let slot_idx = if i == 0 { old_len } else {
+                    self.emit_bin_imm(MirOp.Add, old_len, i)
+                }
+                let boff = if boff_sh == 0 {
+                    slot_idx
+                } else if boff_sh > 0 {
+                    self.emit_bin_imm(MirOp.Shl, slot_idx, boff_sh)
+                } else {
+                    self.emit(MirInst.new(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
+                }
+                let dst = self.emit(MirInst.new(MirOp.PtrAdd, data_ptr, boff, 0, 0, ""))
+                self.store_value_coerced(dst, ety, pre_evs[i], pre_etys[i])
+                i += 1
             }
-            let dst = self.emit(MirInst.new(MirOp.PtrAdd, data_ptr, boff, 0, 0, ""))
-            self.store_value_coerced(dst, ety, ev, ev_ty)
-            i += 1
         }
         Ok(true)
     }
@@ -282,10 +303,72 @@ impl MirBuilder {
         has_dots Bool
     ) Result[(MirVReg, front.GoTypeId), Text] {
         if len(args) == 0 { return Ok((self.emit_const(0), front.TY_INT)) }
+        // Go Spec: `append(f())` where `f()` returns `(slice, elem1, ...)` or single-result `(slice)`!
+        // Note: only use `lower_multi_ret_call` for genuine calls (clearing `last_call_res_tys` in
+        // `lower_multi_ret_call` + builtins ensures nested arg calls like `append(make([]int, n()))`
+        // NEVER leak `n()`'s return type as the outer result!).
+        if len(args) == 1 && !has_dots && args[0].is_valid() && args[0].idx() < len(self.prog.file.exprs) {
+            let a0 = self.prog.file.exprs[args[0].idx()]
+            if a0.kind == front.ExprKind.Call {
+                let (tup, mtys) = self.lower_multi_ret_call(a0)?
+                if len(mtys) == 1 {
+                    self.last_call_res_tys = []
+                    return Ok((tup, mtys[0]))
+                }
+                if len(mtys) >= 2 {
+                    let sl_val = self.emit_load_w(tup, 8, 0)
+                    let sl_ty = mtys[0]
+                    let st = self.prog.sem_types[sl_ty.idx()]
+                    let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
+                    let esz = self.prog.sem_types[ety.idx()].type_layout.size
+                    let old_ptr = self.emit_load_w(sl_val, 8, 0)
+                    let old_len = self.emit_load_off_w(sl_val, 8, 8, 1)
+                    let old_cap = self.emit_load_off_w(sl_val, 16, 8, 1)
+                    let add_n = len(mtys) - 1
+                    // Snapshot any aggregate element args BEFORE mutating `out_sl`'s backing array
+                    var snap_vals List[MirVReg] = []
+                    var smi = 0
+                    while smi < add_n {
+                        let ev0 = self.emit_load_off_w(tup, (1 + smi) * 8, 8, 0)
+                        let mty = mtys[1 + smi]
+                        if is_agg_type(self.prog, mty) && esz > 0 {
+                            let ssz = type_byte_size(self.prog, mty)
+                            let sn = self.emit_alloca(ssz, 8)
+                            self.emit_copy_agg(sn, ev0, ssz)
+                            self.register_gc_root_slot(sn, mty, false, ScopeId.from(0))
+                            snap_vals.push(sn)
+                        } else {
+                            snap_vals.push(ev0)
+                        }
+                        smi += 1
+                    }
+                    let new_len = self.emit_bin_imm(MirOp.Add, old_len, add_n)
+                    let out_sl = self.emit_alloca(24, 8)
+                    self.emit_store_w(out_sl, old_ptr, 8)
+                    self.emit_store_off_w(out_sl, 8, old_len, 8)
+                    self.emit_store_off_w(out_sl, 16, old_cap, 8)
+                    let noscan = !sem_type_has_gc_ptrs(self.prog, ety)
+                    discard self.emit_gc_slice_grow(out_sl, new_len, esz, noscan)
+                    if esz > 0 {
+                        let new_ptr = self.emit_load_w(out_sl, 8, 0)
+                        let c_esz = self.emit_const(esz)
+                        var mi = 0
+                        while mi < add_n {
+                            let slot_idx = if mi == 0 { old_len } else { self.emit_bin_imm(MirOp.Add, old_len, mi) }
+                            let boff = self.emit(MirInst.new(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
+                            let dst = self.emit(MirInst.new(MirOp.PtrAdd, new_ptr, boff, 0, 0, ""))
+                            self.store_value_coerced(dst, ety, snap_vals[mi], mtys[1 + mi])
+                            mi += 1
+                        }
+                    }
+                    return Ok((out_sl, sl_ty))
+                }
+            }
+        }
         let (sl_val, sl_ty) = self.lower_expr(args[0])?
         let st = self.prog.sem_types[sl_ty.idx()]
         let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
-        let esz = type_byte_size(self.prog, ety)
+        let esz = self.prog.sem_types[ety.idx()].type_layout.size
         let old_ptr = self.emit_load_w(sl_val, 8, 0)
         let old_len = self.emit_load_off_w(sl_val, 8, 8, 1)
         let old_cap = self.emit_load_off_w(sl_val, 16, 8, 1)
@@ -298,6 +381,14 @@ impl MirBuilder {
             let src_ptr = self.emit_load_w(src_val, 8, 0)
             let src_len = self.emit_load_off_w(src_val, 8, 8, 1)
             let new_len = self.emit(MirInst.new(MirOp.Add, old_len, src_len, 0, 0, ""))
+            let ovf_len = self.emit_bin_imm(MirOp.CmpSlt, new_len, 0)
+            let ovf_bb = self.cur_fn.add_block("app_s_ovf")
+            let cont_bb = self.cur_fn.add_block("app_s_cont")
+            discard self.emit(MirInst.branch(ovf_len, ovf_bb, cont_bb))
+            self.cur_bb = ovf_bb
+            self.emit_runtime_error_panic("runtime error: growslice: len out of range")
+            discard self.emit(MirInst.new(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+            self.cur_bb = cont_bb
             let c_zero = self.emit_const(0)
             let fits_cap = self.emit(MirInst.new(MirOp.CmpSle, new_len, old_cap, 0, 0, ""))
             let non_null = self.emit(MirInst.new(MirOp.CmpNe, old_ptr, c_zero, 0, 0, ""))
@@ -324,11 +415,13 @@ impl MirBuilder {
             discard self.emit(MirInst.jump(done_bb))
 
             self.cur_bb = done_bb
-            let new_ptr = self.emit_load_w(out_sl, 8, 0)
-            let dst_off = self.emit(MirInst.new(MirOp.Mul, old_len, c_esz, 0, 0, ""))
-            let dst_p = self.emit(MirInst.new(MirOp.PtrAdd, new_ptr, dst_off, 0, 0, ""))
-            let cbytes = self.emit(MirInst.new(MirOp.Mul, src_len, c_esz, 0, 0, ""))
-            discard self.emit_rt_call("gantry_rt_copy_bytes", [dst_p, src_ptr, cbytes], 8)
+            if esz > 0 {
+                let new_ptr = self.emit_load_w(out_sl, 8, 0)
+                let dst_off = self.emit(MirInst.new(MirOp.Mul, old_len, c_esz, 0, 0, ""))
+                let dst_p = self.emit(MirInst.new(MirOp.PtrAdd, new_ptr, dst_off, 0, 0, ""))
+                let cbytes = self.emit(MirInst.new(MirOp.Mul, src_len, c_esz, 0, 0, ""))
+                discard self.emit_rt_call("gantry_rt_copy_bytes", [dst_p, src_ptr, cbytes], 8)
+            }
             return Ok((out_sl, sl_ty))
         }
 
@@ -336,8 +429,36 @@ impl MirBuilder {
         if add_n == 0 {
             return Ok((sl_val, sl_ty))
         }
+        // Evaluate & snapshot all appended element expressions BEFORE mutating `new_ptr`
+        // (Go Spec: `append(s[:1], s[1], s[0])` must not overwrite aliased aggregate args!).
+        var ev_vals List[MirVReg] = []
+        var ev_tys List[front.GoTypeId] = []
+        var ei = 0
+        while ei < add_n {
+            let (ev_raw, ev_ty) = self.lower_expr_with_hint(args[1 + ei], ety)?
+            let ev = if is_agg_type(self.prog, ev_ty) && esz > 0 {
+                let ssz = type_byte_size(self.prog, ev_ty)
+                let snap = self.emit_alloca(ssz, 8)
+                self.emit_copy_agg(snap, ev_raw, ssz)
+                self.register_gc_root_slot(snap, ev_ty, false, ScopeId.from(0))
+                snap
+            } else {
+                ev_raw
+            }
+            ev_vals.push(ev)
+            ev_tys.push(ev_ty)
+            ei += 1
+        }
         let c_add = self.emit_const(add_n)
         let new_len = self.emit(MirInst.new(MirOp.Add, old_len, c_add, 0, 0, ""))
+        let ovf_len = self.emit_bin_imm(MirOp.CmpSlt, new_len, 0)
+        let ovf_bb = self.cur_fn.add_block("app_ovf")
+        let cont_bb = self.cur_fn.add_block("app_cont")
+        discard self.emit(MirInst.branch(ovf_len, ovf_bb, cont_bb))
+        self.cur_bb = ovf_bb
+        self.emit_runtime_error_panic("runtime error: growslice: len out of range")
+        discard self.emit(MirInst.new(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+        self.cur_bb = cont_bb
 
         // Inline `len < cap` fast-path: skip runtime call whenever existing capacity fits!
         let c_zero = self.emit_const(0)
@@ -364,17 +485,18 @@ impl MirBuilder {
         discard self.emit(MirInst.jump(done_bb))
 
         self.cur_bb = done_bb
-        let new_ptr = self.emit_load_w(out_sl, 8, 0)
-        var i = 0
-        while i < add_n {
-            let (ev, ev_ty) = self.lower_expr_with_hint(args[1 + i], ety)?
-            let slot_idx = if i == 0 { old_len } else {
-                self.emit_bin_imm(MirOp.Add, old_len, i)
+        if esz > 0 {
+            let new_ptr = self.emit_load_w(out_sl, 8, 0)
+            var i = 0
+            while i < add_n {
+                let slot_idx = if i == 0 { old_len } else {
+                    self.emit_bin_imm(MirOp.Add, old_len, i)
+                }
+                let boff = self.emit(MirInst.new(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
+                let dst = self.emit(MirInst.new(MirOp.PtrAdd, new_ptr, boff, 0, 0, ""))
+                self.store_value_coerced(dst, ety, ev_vals[i], ev_tys[i])
+                i += 1
             }
-            let boff = self.emit(MirInst.new(MirOp.Mul, slot_idx, c_esz, 0, 0, ""))
-            let dst = self.emit(MirInst.new(MirOp.PtrAdd, new_ptr, boff, 0, 0, ""))
-            self.store_value_coerced(dst, ety, ev, ev_ty)
-            i += 1
         }
         Ok((out_sl, sl_ty))
     }
@@ -499,17 +621,47 @@ impl MirBuilder {
                 v
             }
         }
+        self.emit_prof_panic_pc_if_needed()
         discard self.emit_rt_call("gantry_rt_panic_raise", [st_ptr, tid_val, dat_val], 0)
     }
 
     pure fn lower_builtin_panic(inout self, args List[front.ExprId]) Result[(MirVReg, front.GoTypeId), Text] {
         if len(args) > 0 {
-            let (v, ty) = self.lower_expr(args[0])?
+            let a0 = args[0]
+            // Zero-allocation immutable `.rodata` string header for constant-string `panic("...")`!
+            if a0.is_valid() && a0.idx() < len(self.prog.file.exprs) {
+                let ae = self.prog.file.exprs[a0.idx()]
+                if ae.kind == ExprKind.StringLit {
+                    let (_, ssym) = self.mod.intern_string(ae.text)
+                    let slen = ae.text.to_bytes().len()
+                    var hdr = Bytes.with_capacity(16)
+                    hdr.push_u64_le(0)
+                    hdr.push_u64_le(slen)
+                    let rsym = f"__gantry_ro_{self.fresh_id()}"
+                    discard self.mod.add_rodata_blob(
+                        rsym,
+                        hdr,
+                        8,
+                        false,
+                        [MirDataReloc { byte_off = 0, target_sym = ssym }],
+                    )
+                    let st_ptr = self.emit_rt_state_ptr()
+                    let str_st = self.prog.sem_types[front.TY_STRING.idx()]
+                    self.boxed_iface_tags.insert(str_st.type_id_tag.raw())
+                    let tid_val = self.emit_const(str_st.type_id_tag.raw())
+                    let dat_val = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, rsym))
+                    self.emit_prof_panic_pc_if_needed()
+                    discard self.emit_rt_call("gantry_rt_panic_raise", [st_ptr, tid_val, dat_val], 0)
+                    return Ok((self.emit_const(0), front.TY_VOID))
+                }
+            }
+            let (v, ty) = self.lower_expr(a0)?
             self.emit_panic_value(v, ty)
         } else {
             let st_ptr = self.emit_rt_state_ptr()
             let c_tag = self.emit_const(front.TY_INT.raw() + 1)
             let c_z = self.emit_const(0)
+            self.emit_prof_panic_pc_if_needed()
             discard self.emit_rt_call("gantry_rt_panic_raise", [st_ptr, c_tag, c_z], 0)
         }
         Ok((self.emit_const(0), front.TY_VOID))

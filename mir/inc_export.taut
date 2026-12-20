@@ -1,0 +1,844 @@
+// mir/inc_export.taut — Split-Link MIR Dependency Export Snapshot & Main-Only Pipeline
+//
+// Enables sub-200ms incremental 1-line edits on large multi-package Go applications:
+//   1. `compute_dep_ownership_closure`: proves transitive self-containment of dep units
+//      (zero dep `.o` symbol may reference any `main_unit` symbol) and builds the exact
+//      `dep_fn_syms` / `dep_data_syms` partition.
+//   2. `DepMirSnapshot`: compact binary codec (via `front.DepBinWriter`/`DepBinReader`) for
+//      dep globals, itab/RTTI/KSM0 registrations, multi-ret ABI exports, `!may_gc` summaries,
+//      and whole-program flags.
+//   3. `build_mir_main_only`: lowers, optimizes, certifies, and symbol-audits ONLY the root
+//      (`main`) package against the cached dep `.o`s, failing closed (`Err("INC_FALLBACK_...")`)
+//      on any missing dep symbol, new generic dep instantiation, or whole-program flag change.
+
+import std.collections
+import layout
+import front
+
+const DEP_MIR_MAGIC Int = 0x47444D31 // "GDM1"
+
+pub record DepFnAbi {
+    pub sym_name Text
+    pub cc       layout.CallConv
+    pub param_w  List[Int]
+    pub ret_ws   List[Int]
+}
+
+pub record DepMultiRetExport {
+    pub sym_name      Text
+    pub param_count   Int
+    pub total_sz      Int
+    pub n_slots       Int
+    pub reg_count     Int
+    pub slot_self_rel List[Int]
+    pub slot_reg_idx  List[Int]
+}
+
+pub record DepMirSnapshot {
+    pub dep_globals_map       collections.Map[Text, front.GoTypeId]
+    pub dep_static_inited     List[Text]
+    pub dep_mutated_globals   List[Text]
+    pub dep_static_gc_roots   List[(Text, Int)]
+    pub dep_itab_regs         List[ItabRegItem]
+    pub dep_itab_seen         List[Text]
+    pub dep_rtti_meth_regs    List[RttiMethodRegItem]
+    pub dep_ksm0_entries      List[(Int, List[Int])]
+    pub dep_defined_syms      List[Text]
+    pub dep_fn_abis           List[DepFnAbi]
+    pub dep_defined_data_syms List[Text]
+    pub dep_nongc_syms        List[Text]
+    pub dep_mret_exports      List[DepMultiRetExport]
+    pub dep_init_sym          Text
+    pub dep_uses_recover      Bool
+    pub dep_uses_go_spawn     Bool
+    pub dep_uses_blocking_c   Bool
+    pub dep_has_coros         Bool
+    pub dep_uses_func_table   Bool
+    pub dep_mir_fns_count     Int
+}
+
+impl DepMirSnapshot {
+    pub pure fn encode(self) Bytes {
+        var w = front.DepBinWriter.new(65536)
+        w.u32(DEP_MIR_MAGIC)
+        let gks = self.dep_globals_map.keys()
+        w.u32(len(gks))
+        var i = 0
+        while i < len(gks) {
+            let k = gks[i]
+            w.text(k)
+            w.i64(self.dep_globals_map.get(k).unwrap_or(front.TY_INT).raw())
+            i += 1
+        }
+        w.text_list(self.dep_static_inited)
+        w.text_list(self.dep_mutated_globals)
+        w.u32(len(self.dep_static_gc_roots))
+        i = 0
+        while i < len(self.dep_static_gc_roots) {
+            let (sym, sz) = self.dep_static_gc_roots[i]
+            w.text(sym)
+            w.i64(sz)
+            i += 1
+        }
+        w.u32(len(self.dep_itab_regs))
+        i = 0
+        while i < len(self.dep_itab_regs) {
+            let it = self.dep_itab_regs[i]
+            w.i64(it.type_tag.raw())
+            w.i64(it.method_hash.raw())
+            w.text(it.wrapper_sym)
+            i += 1
+        }
+        w.text_list(self.dep_itab_seen)
+        w.u32(len(self.dep_rtti_meth_regs))
+        i = 0
+        while i < len(self.dep_rtti_meth_regs) {
+            let rm = self.dep_rtti_meth_regs[i]
+            w.i64(rm.recv_tag.raw())
+            w.text(rm.name)
+            w.text(rm.expr_sym)
+            w.i64(rm.expr_fn_tag.raw())
+            w.text(rm.bound_sym)
+            w.i64(rm.bound_fn_tag.raw())
+            w.text(rm.call_tramp_sym)
+            i += 1
+        }
+        w.u32(len(self.dep_ksm0_entries))
+        i = 0
+        while i < len(self.dep_ksm0_entries) {
+            let (fsz, slots) = self.dep_ksm0_entries[i]
+            w.i64(fsz)
+            w.u32(len(slots))
+            var si = 0
+            while si < len(slots) {
+                w.i64(slots[si])
+                si += 1
+            }
+            i += 1
+        }
+        w.text_list(self.dep_defined_syms)
+        w.u32(len(self.dep_fn_abis))
+        i = 0
+        while i < len(self.dep_fn_abis) {
+            let ab = self.dep_fn_abis[i]
+            w.text(ab.sym_name)
+            w.u8(ab.cc.tag().as(Int))
+            w.u32(len(ab.param_w))
+            var pi = 0
+            while pi < len(ab.param_w) {
+                w.u8(ab.param_w[pi])
+                pi += 1
+            }
+            w.u32(len(ab.ret_ws))
+            var ri = 0
+            while ri < len(ab.ret_ws) {
+                w.u8(ab.ret_ws[ri])
+                ri += 1
+            }
+            i += 1
+        }
+        w.text_list(self.dep_defined_data_syms)
+        w.text_list(self.dep_nongc_syms)
+        w.u32(len(self.dep_mret_exports))
+        i = 0
+        while i < len(self.dep_mret_exports) {
+            let ex = self.dep_mret_exports[i]
+            w.text(ex.sym_name)
+            w.u32(ex.param_count)
+            w.i64(ex.total_sz)
+            w.u32(ex.n_slots)
+            w.u32(ex.reg_count)
+            w.u32(len(ex.slot_self_rel))
+            var oi = 0
+            while oi < len(ex.slot_self_rel) {
+                w.i64(ex.slot_self_rel[oi])
+                oi += 1
+            }
+            w.u32(len(ex.slot_reg_idx))
+            oi = 0
+            while oi < len(ex.slot_reg_idx) {
+                w.i64(ex.slot_reg_idx[oi])
+                oi += 1
+            }
+            i += 1
+        }
+        w.text(self.dep_init_sym)
+        w.bool(self.dep_uses_recover)
+        w.bool(self.dep_uses_go_spawn)
+        w.bool(self.dep_uses_blocking_c)
+        w.bool(self.dep_has_coros)
+        w.bool(self.dep_uses_func_table)
+        w.u32(self.dep_mir_fns_count)
+        w.buf
+    }
+
+    pub pure fn decode(raw Bytes) Option[DepMirSnapshot] {
+        var r = front.DepBinReader.new(raw)
+        let magic = r.u32()
+        if !r.is_ok() || magic != DEP_MIR_MAGIC {
+            return None
+        }
+        let ng = r.u32()
+        if !r.is_ok() || ng < 0 || ng > 200000 { return None }
+        var dep_globals_map = collections.Map[Text, front.GoTypeId].new()
+        var i = 0
+        while i < ng && r.is_ok() {
+            let k = r.text()
+            dep_globals_map.set(k, front.GoTypeId.from(r.i64()))
+            i += 1
+        }
+        let dep_static_inited = r.text_list()
+        let dep_mutated_globals = r.text_list()
+        let nsr = r.u32()
+        if !r.is_ok() || nsr < 0 || nsr > 100000 { return None }
+        var dep_static_gc_roots List[(Text, Int)] = []
+        i = 0
+        while i < nsr && r.is_ok() {
+            let sym = r.text()
+            let sz = r.i64()
+            dep_static_gc_roots.push((sym, sz))
+            i += 1
+        }
+        let nit = r.u32()
+        if !r.is_ok() || nit < 0 || nit > 200000 { return None }
+        var dep_itab_regs List[ItabRegItem] = []
+        i = 0
+        while i < nit && r.is_ok() {
+            let tg = r.i64()
+            let mh = r.i64()
+            let ws = r.text()
+            if tg < 0 || mh < 0 { return None }
+            dep_itab_regs.push(ItabRegItem {
+                    type_tag = layout.TypeTag.from(tg),
+                    method_hash = layout.MethodHash.from(mh),
+                    wrapper_sym = ws,
+            })
+            i += 1
+        }
+        let dep_itab_seen = r.text_list()
+        let nrm = r.u32()
+        if !r.is_ok() || nrm < 0 || nrm > 100000 { return None }
+        var dep_rtti_meth_regs List[RttiMethodRegItem] = []
+        i = 0
+        while i < nrm && r.is_ok() {
+            let rtag = r.i64()
+            let nm = r.text()
+            let es = r.text()
+            let eft = r.i64()
+            let bs = r.text()
+            let bft = r.i64()
+            let cts = r.text()
+            if rtag < 0 || eft < 0 || bft < 0 { return None }
+            dep_rtti_meth_regs.push(RttiMethodRegItem {
+                    recv_tag = layout.TypeTag.from(rtag),
+                    name = nm,
+                    expr_sym = es,
+                    expr_fn_tag = layout.TypeTag.from(eft),
+                    bound_sym = bs,
+                    bound_fn_tag = layout.TypeTag.from(bft),
+                    call_tramp_sym = cts,
+            })
+            i += 1
+        }
+        let nksm = r.u32()
+        if !r.is_ok() || nksm < 0 || nksm > 200000 { return None }
+        var dep_ksm0_entries List[(Int, List[Int])] = []
+        i = 0
+        while i < nksm && r.is_ok() {
+            let fsz = r.i64()
+            let ns = r.u32()
+            if !r.is_ok() || ns < 0 || ns > 10000 { return None }
+            var slots List[Int] = []
+            var si = 0
+            while si < ns && r.is_ok() {
+                slots.push(r.i64())
+                si += 1
+            }
+            dep_ksm0_entries.push((fsz, slots))
+            i += 1
+        }
+        let dep_defined_syms = r.text_list()
+        let nab = r.u32()
+        if !r.is_ok() || nab < 0 || nab > 200000 { return None }
+        var dep_fn_abis List[DepFnAbi] = []
+        i = 0
+        while i < nab && r.is_ok() {
+            let nm = r.text()
+            let cc_raw = r.u8()
+            let cc = match layout.CallConv.from_tag(cc_raw.as!(UInt8)) {
+                Some(c) => c
+                None => { return None }
+            }
+            let np = r.u32()
+            if !r.is_ok() || np < 0 || np > 256 { return None }
+            var pw List[Int] = []
+            var pi = 0
+            while pi < np && r.is_ok() {
+                pw.push(r.u8())
+                pi += 1
+            }
+            let nr = r.u32()
+            if !r.is_ok() || nr < 0 || nr > 16 { return None }
+            var rws List[Int] = []
+            var ri = 0
+            while ri < nr && r.is_ok() {
+                rws.push(r.u8())
+                ri += 1
+            }
+            dep_fn_abis.push(DepFnAbi { sym_name = nm, cc, param_w = pw, ret_ws = rws })
+            i += 1
+        }
+        let dep_defined_data_syms = r.text_list()
+        let dep_nongc_syms = r.text_list()
+        let nmr = r.u32()
+        if !r.is_ok() || nmr < 0 || nmr > 100000 { return None }
+        var dep_mret_exports List[DepMultiRetExport] = []
+        i = 0
+        while i < nmr && r.is_ok() {
+            let s = r.text()
+            let pc = r.u32()
+            let tsz = r.i64()
+            let nsl = r.u32()
+            let rc = r.u32()
+            let n1 = r.u32()
+            if !r.is_ok() || n1 < 0 || n1 > 64 { return None }
+            var ssr List[Int] = []
+            var oi = 0
+            while oi < n1 && r.is_ok() {
+                ssr.push(r.i64())
+                oi += 1
+            }
+            let n2 = r.u32()
+            if !r.is_ok() || n2 < 0 || n2 > 64 { return None }
+            var sri List[Int] = []
+            oi = 0
+            while oi < n2 && r.is_ok() {
+                sri.push(r.i64())
+                oi += 1
+            }
+            dep_mret_exports.push(DepMultiRetExport {
+                    sym_name = s,
+                    param_count = pc,
+                    total_sz = tsz,
+                    n_slots = nsl,
+                    reg_count = rc,
+                    slot_self_rel = ssr,
+                    slot_reg_idx = sri,
+            })
+            i += 1
+        }
+        let dep_init_sym = r.text()
+        let dep_uses_recover = r.bool()
+        let dep_uses_go_spawn = r.bool()
+        let dep_uses_blocking_c = r.bool()
+        let dep_has_coros = r.bool()
+        let dep_uses_func_table = r.bool()
+        let dep_mir_fns_count = r.u32()
+        if !r.is_ok() {
+            return None
+        }
+        Some(DepMirSnapshot {
+                dep_globals_map,
+                dep_static_inited,
+                dep_mutated_globals,
+                dep_static_gc_roots,
+                dep_itab_regs,
+                dep_itab_seen,
+                dep_rtti_meth_regs,
+                dep_ksm0_entries,
+                dep_defined_syms,
+                dep_fn_abis,
+                dep_defined_data_syms,
+                dep_nongc_syms,
+                dep_mret_exports,
+                dep_init_sym,
+                dep_uses_recover,
+                dep_uses_go_spawn,
+                dep_uses_blocking_c,
+                dep_has_coros,
+                dep_uses_func_table,
+                dep_mir_fns_count,
+        })
+    }
+}
+
+pure fn is_promotable_synth_fn(sym Text) Bool {
+    (sym.starts_with("__gantry_")
+        && sym != "__gantry_go_main"
+        && sym != "__gantry_init_globals"
+        && !sym.starts_with("__gantry_init_globals_")
+        && !sym.starts_with("__gantry_init_main_"))
+        || sym.starts_with("gom_os_")
+        || sym.starts_with("gom_runtime_")
+        || sym.starts_with("go_os_")
+        || sym.starts_with("go_runtime_")
+}
+
+/// Computes the exact self-contained transitive closure of dependency-owned functions and
+/// data/global blobs right after MIR optimization passes complete.
+/// Uses STRICT exact symbol ownership sets (`dep_fn_syms`/`dep_data_syms` vs
+/// `main_owned_fn_syms`/`main_owned_data_syms`) — NEVER prefix matching (so main-package
+/// symbols like `p_table` / `p_helper` can never be misclassified as dependency symbols!).
+/// Guarantees the Dep Self-Containment Theorem: zero dep `.o` unit may reference any symbol
+/// defined only in `main_unit.o` (if violated, disables `m.dep_split_enabled` fail-closed).
+impl MirModule {
+    pub pure fn finalize_dep_split_snapshot(inout self) {
+        if !self.dep_split_enabled {
+            return
+        }
+        var fn_idx = collections.Map[Text, Int].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            fn_idx.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+        var ro_idx = collections.Map[Text, Int].new()
+        var ri = 0
+        while ri < len(self.rodata) {
+            ro_idx.set(self.rodata[ri].sym_name, ri)
+            ri += 1
+        }
+        var glob_set = collections.Set[Text].new()
+        var gi = 0
+        while gi < len(self.globals) {
+            glob_set.insert(self.globals[gi].name)
+            gi += 1
+        }
+        var main_fn_set = collections.Set[Text].new()
+        var i = 0
+        while i < len(self.main_owned_fn_syms) {
+            main_fn_set.insert(self.main_owned_fn_syms[i])
+            i += 1
+        }
+        var main_data_set = collections.Set[Text].new()
+        i = 0
+        while i < len(self.main_owned_data_syms) {
+            main_data_set.insert(self.main_owned_data_syms[i])
+            i += 1
+        }
+
+        // 1. Seed `dep_fn_set` and `dep_data_set` strictly from exact ownership lists
+        var dep_fn_set = collections.Set[Text].new()
+        var work_fns List[Text] = []
+        i = 0
+        while i < len(self.dep_fn_syms) {
+            let s = self.dep_fn_syms[i]
+            if main_fn_set.contains(s) {
+                self.dep_split_enabled = false
+                return
+            }
+            if fn_idx.has(s) && !dep_fn_set.contains(s) {
+                dep_fn_set.insert(s)
+                work_fns.push(s)
+            }
+            i += 1
+        }
+
+        var dep_data_set = collections.Set[Text].new()
+        var work_ro List[Text] = []
+        dep_data_set.insert(RT_STATE_SYM)
+        i = 0
+        while i < len(self.dep_data_syms) {
+            let ds = self.dep_data_syms[i]
+            if main_data_set.contains(ds) {
+                self.dep_split_enabled = false
+                return
+            }
+            if (glob_set.contains(ds) || ro_idx.has(ds)) && !dep_data_set.contains(ds) {
+                dep_data_set.insert(ds)
+                if ro_idx.has(ds) {
+                    work_ro.push(ds)
+                }
+            }
+            i += 1
+        }
+
+        // 2. Transitive BFS over dep functions & dep rodata relocations
+        var wi = 0
+        var wri = 0
+        while wi < len(work_fns) || wri < len(work_ro) {
+            while wi < len(work_fns) {
+                let fnm = work_fns[wi]
+                wi += 1
+                match fn_idx.get(fnm) {
+                    Some(idx) => {
+                        let f = self.funcs[idx]
+                        var ii = 0
+                        while ii < len(f.insts) {
+                            let ins = f.insts[ii]
+                            if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
+                                let tgt = ins.sym_name
+                                if fn_idx.has(tgt) {
+                                    if !dep_fn_set.contains(tgt) {
+                                        if !main_fn_set.contains(tgt) && is_promotable_synth_fn(tgt) {
+                                            dep_fn_set.insert(tgt)
+                                            work_fns.push(tgt)
+                                        } else {
+                                            // Dep function references a main-owned or non-dep function -> fail closed!
+                                            self.dep_split_enabled = false
+                                            return
+                                        }
+                                    }
+                                } else if ro_idx.has(tgt) {
+                                    if main_data_set.contains(tgt)
+                                        || tgt.match("__gantry_rtti_table" | "__gantry_ksm0_table" |
+                                        "__gantry_func_table")
+                                    {
+                                        self.dep_split_enabled = false
+                                        return
+                                    }
+                                    if !dep_data_set.contains(tgt) {
+                                        dep_data_set.insert(tgt)
+                                        work_ro.push(tgt)
+                                    }
+                                } else if glob_set.contains(tgt) {
+                                    if main_data_set.contains(tgt) {
+                                        self.dep_split_enabled = false
+                                        return
+                                    }
+                                    if !dep_data_set.contains(tgt) {
+                                        dep_data_set.insert(tgt)
+                                    }
+                                }
+                            }
+                            ii += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            while wri < len(work_ro) {
+                let rnm = work_ro[wri]
+                wri += 1
+                match ro_idx.get(rnm) {
+                    Some(ridx) => {
+                        let rels = self.rodata[ridx].relocs
+                        var rj = 0
+                        while rj < len(rels) {
+                            let tgt = rels[rj].target_sym
+                            if fn_idx.has(tgt) {
+                                if !dep_fn_set.contains(tgt) {
+                                    if !main_fn_set.contains(tgt) && is_promotable_synth_fn(tgt) {
+                                        dep_fn_set.insert(tgt)
+                                        work_fns.push(tgt)
+                                    } else {
+                                        self.dep_split_enabled = false
+                                        return
+                                    }
+                                }
+                            } else if ro_idx.has(tgt) {
+                                if main_data_set.contains(tgt) {
+                                    self.dep_split_enabled = false
+                                    return
+                                }
+                                if !dep_data_set.contains(tgt) {
+                                    dep_data_set.insert(tgt)
+                                    work_ro.push(tgt)
+                                }
+                            } else if glob_set.contains(tgt) {
+                                if main_data_set.contains(tgt) {
+                                    self.dep_split_enabled = false
+                                    return
+                                }
+                                if !dep_data_set.contains(tgt) {
+                                    dep_data_set.insert(tgt)
+                                }
+                            }
+                            rj += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // 3. Rebuild clean canonical `self.dep_fn_syms`, `dep_fn_abis`, and `self.dep_data_syms`
+        var out_fns List[Text] = []
+        var out_abis List[DepFnAbi] = []
+        fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            if dep_fn_set.contains(f.name) {
+                out_fns.push(f.name)
+                var pw List[Int] = []
+                var pwi = 0
+                while pwi < f.param_count {
+                    pw.push(if pwi < len(f.param_w) { f.param_w[pwi] } else { 8 })
+                    pwi += 1
+                }
+                var rws List[Int] = []
+                if len(f.ret_ws) >= 2 {
+                    rws = f.ret_ws
+                } else if f.ret_w != 0 {
+                    rws.push(f.ret_w)
+                }
+                out_abis.push(DepFnAbi { sym_name = f.name, cc = f.cc, param_w = pw, ret_ws = rws })
+            }
+            fi += 1
+        }
+        var abi = 0
+        while abi < len(self.asm_bridges) {
+            let br = self.asm_bridges[abi]
+            if !dep_fn_set.contains(br.go_sym) {
+                out_fns.push(br.go_sym)
+                out_abis.push(DepFnAbi {
+                        sym_name = br.go_sym,
+                        cc = layout.CallConv.Go,
+                        param_w = br.param_kir_w,
+                        ret_ws = br.ret_kir_w,
+                })
+            }
+            abi += 1
+        }
+        var out_data List[Text] = []
+        ri = 0
+        while ri < len(self.rodata) {
+            let nm = self.rodata[ri].sym_name
+            if dep_data_set.contains(nm) {
+                out_data.push(nm)
+            }
+            ri += 1
+        }
+        gi = 0
+        while gi < len(self.globals) {
+            let nm = self.globals[gi].name
+            if dep_data_set.contains(nm) {
+                out_data.push(nm)
+            }
+            gi += 1
+        }
+        self.dep_fn_syms = out_fns
+        self.dep_data_syms = out_data
+
+        // Filter `dep_mret_exports` and `dep_nongc_syms` to surviving dep functions only
+        var filt_mret List[DepMultiRetExport] = []
+        var mi = 0
+        while mi < len(self.dep_mret_exports) {
+            if dep_fn_set.contains(self.dep_mret_exports[mi].sym_name) {
+                filt_mret.push(self.dep_mret_exports[mi])
+            }
+            mi += 1
+        }
+        self.dep_mret_exports = filt_mret
+
+        var filt_ngc List[Text] = []
+        var ngi = 0
+        while ngi < len(self.dep_nongc_syms) {
+            if dep_fn_set.contains(self.dep_nongc_syms[ngi]) {
+                filt_ngc.push(self.dep_nongc_syms[ngi])
+            }
+            ngi += 1
+        }
+        self.dep_nongc_syms = filt_ngc
+
+        // Patch the encoded `dep_mir_snap_raw` with the finalized post-pass `dep_defined_syms`,
+        // `dep_defined_data_syms`, `dep_mret_exports`, `dep_nongc_syms`, `dep_has_coros`, and count!
+        if self.dep_mir_snap_raw.len() > 0 {
+            match DepMirSnapshot.decode(self.dep_mir_snap_raw) {
+                Some(snap_in) => {
+                    var snap = snap_in
+                    snap.dep_defined_syms = out_fns
+                    snap.dep_fn_abis = out_abis
+                    snap.dep_defined_data_syms = out_data
+                    snap.dep_nongc_syms = filt_ngc
+                    snap.dep_mret_exports = filt_mret
+                    snap.dep_has_coros = self.dep_has_coros
+                    snap.dep_mir_fns_count = len(out_fns)
+                    self.dep_mir_snap_raw = snap.encode()
+                }
+                None => {
+                    self.dep_split_enabled = false
+                }
+            }
+        }
+    }
+}
+
+/// Removes any synthetic functions/globals/rodata emitted during main-only lowering that are
+/// ALREADY defined in the cached dep `.o`s (turning them into clean extern references).
+pure fn strip_dep_owned_duplicates_from_main(inout m MirModule, snap DepMirSnapshot) {
+    var dep_fns = collections.Set[Text].new()
+    var i = 0
+    while i < len(snap.dep_defined_syms) {
+        dep_fns.insert(snap.dep_defined_syms[i])
+        i += 1
+    }
+    var dep_data = collections.Set[Text].new()
+    i = 0
+    while i < len(snap.dep_defined_data_syms) {
+        dep_data.insert(snap.dep_defined_data_syms[i])
+        i += 1
+    }
+
+    var kept_fns List[MirFunc] = []
+    i = 0
+    while i < len(m.funcs) {
+        if !dep_fns.contains(m.funcs[i].name) {
+            kept_fns.push(m.funcs[i])
+        }
+        i += 1
+    }
+    m.funcs = kept_fns
+
+    var kept_ro List[MirDataBlob] = []
+    i = 0
+    while i < len(m.rodata) {
+        if !dep_data.contains(m.rodata[i].sym_name) {
+            kept_ro.push(m.rodata[i])
+        }
+        i += 1
+    }
+    m.rodata = kept_ro
+
+    var kept_globs List[MirGlobal] = []
+    i = 0
+    while i < len(m.globals) {
+        if !dep_data.contains(m.globals[i].name) {
+            kept_globs.push(m.globals[i])
+        }
+        i += 1
+    }
+    m.globals = kept_globs
+}
+
+/// Fail-closed symbol completeness audit for `main_unit`: guarantees every `Call`, `SymAddr`,
+/// and `MirDataReloc` target resolves to `main_unit`, cached dep `.o`s, or runtime/libc externs.
+impl MirModule {
+    pub pure fn audit_main_only_symbol_completeness(self, snap DepMirSnapshot) Result[Bool, Text] {
+        var known = collections.Set[Text].new()
+        known.insert("gantry_hw_atomic_load_i64")
+        known.insert("gantry_hw_atomic_store_i64")
+        known.insert("gantry_hw_atomic_add_i64")
+        known.insert("gantry_hw_atomic_cas_i64")
+        known.insert("_setjmp")
+        known.insert("setjmp")
+        known.insert("__gantry_gc_keep_alive")
+        var i = 0
+        while i < len(self.funcs) {
+            known.insert(self.funcs[i].name)
+            i += 1
+        }
+        i = 0
+        while i < len(self.rodata) {
+            known.insert(self.rodata[i].sym_name)
+            i += 1
+        }
+        i = 0
+        while i < len(self.globals) {
+            known.insert(self.globals[i].name)
+            i += 1
+        }
+        i = 0
+        while i < len(self.strings) {
+            known.insert(self.strings[i].sym_name)
+            i += 1
+        }
+        i = 0
+        while i < len(self.externs) {
+            known.insert(self.externs[i].name)
+            i += 1
+        }
+        i = 0
+        while i < len(snap.dep_defined_syms) {
+            known.insert(snap.dep_defined_syms[i])
+            i += 1
+        }
+        i = 0
+        while i < len(snap.dep_defined_data_syms) {
+            known.insert(snap.dep_defined_data_syms[i])
+            i += 1
+        }
+
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
+                    let s = ins.sym_name
+                    if !known.contains(s) && !s.starts_with("gantry_rt_") {
+                        return Err(f"INC_FALLBACK_MISSING_SYM:{s}")
+                    }
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+        var ri = 0
+        while ri < len(self.rodata) {
+            let rels = self.rodata[ri].relocs
+            var rj = 0
+            while rj < len(rels) {
+                let s = rels[rj].target_sym
+                if !known.contains(s) && !s.starts_with("gantry_rt_") {
+                    return Err(f"INC_FALLBACK_MISSING_RELOC:{s}")
+                }
+                rj += 1
+            }
+            ri += 1
+        }
+        Ok(true)
+    }
+}
+
+/// Compiles ONLY the root (`main`) package to optimized, certified Go-MIR against a verified
+/// `DepMirSnapshot`, failing closed with `Err("INC_FALLBACK_...")` on any incompatibility.
+pub fn build_mir_main_only(
+    prog front.CheckedProgram,
+    snap DepMirSnapshot,
+    verify_certs Bool
+) Result[(MirModule, PassSummary), Text] {
+    if snap.dep_uses_func_table || snap.dep_has_coros {
+        return Err("INC_FALLBACK_WHOLE_PROG")
+    }
+    let main_uses_rec = scan_prog_uses_recover(prog)
+    if !snap.dep_uses_recover && main_uses_rec {
+        return Err("INC_FALLBACK_NEW_RECOVER")
+    }
+    var b = MirBuilder.new(prog)
+    b.inc_main_only = true
+    b.cur_lowering_is_dep = false
+    b.prog_uses_recover = snap.dep_uses_recover || main_uses_rec
+    b.uses_go_spawn = snap.dep_uses_go_spawn
+    b.uses_blocking_c_call = snap.dep_uses_blocking_c
+    b.globals_map = snap.dep_globals_map
+    var i = 0
+    while i < len(snap.dep_static_inited) {
+        b.static_inited_globals.insert(snap.dep_static_inited[i])
+        i += 1
+    }
+    i = 0
+    while i < len(snap.dep_mutated_globals) {
+        b.mutated_globals.insert(snap.dep_mutated_globals[i])
+        i += 1
+    }
+    b.static_gc_roots = snap.dep_static_gc_roots
+    b.itab_regs = snap.dep_itab_regs
+    i = 0
+    while i < len(snap.dep_itab_seen) {
+        b.itab_seen.insert(snap.dep_itab_seen[i])
+        i += 1
+    }
+    b.rtti_meth_regs = snap.dep_rtti_meth_regs
+    b.ksm0_entries = snap.dep_ksm0_entries
+
+    var m = b.build_module_main_only(snap)?
+    if !snap.dep_uses_go_spawn && b.uses_go_spawn {
+        return Err("INC_FALLBACK_NEW_GO_SPAWN")
+    }
+    if b.prof.uses_func_table {
+        return Err("INC_FALLBACK_FUNC_TABLE")
+    }
+    strip_dep_owned_duplicates_from_main(m, snap)
+
+    // Register exact dep function ABI signatures (including multi-ret `ret_ws`) for KBC externs
+    m.dep_extern_abis = snap.dep_fn_abis
+
+    let summary = m.run_passes_main_only(snap, verify_certs)?
+    if m.dep_has_coros {
+        return Err("INC_FALLBACK_MAIN_CORO")
+    }
+    discard m.audit_main_only_symbol_completeness(snap)?
+    Ok((m, summary))
+}

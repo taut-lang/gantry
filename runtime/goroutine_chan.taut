@@ -154,8 +154,8 @@ pub record GoChanLayout {
     coro_rcv_head WaitNodePtr
     coro_rcv_tail WaitNodePtr
     coro_wait_cnt Int
-    pad0          Int
-    pad1          Int
+    bubble        Int
+    bub_dur_pack  Int // packed `(dur_claimed << 32) | dur_parked` (guarded by `ch.mtx`)
 }
 
 // Channel object offsets (448 bytes, derived at comptime via `.type.offset_of`/`.type.size`)
@@ -168,6 +168,8 @@ pub const CH_OFF_COUNT         Int = GoChanLayout.type.offset_of(count)
 pub const CH_OFF_HEAD          Int = GoChanLayout.type.offset_of(head)
 pub const CH_OFF_TAIL          Int = GoChanLayout.type.offset_of(tail)
 pub const CH_OFF_CLOSED        Int = GoChanLayout.type.offset_of(closed)
+pub const CH_OFF_BUBBLE        Int = GoChanLayout.type.offset_of(bubble)
+pub const CH_OFF_BUB_DUR       Int = GoChanLayout.type.offset_of(bub_dur_pack)
 pub const CH_OFF_BUF_PTR       Int = GoChanLayout.type.offset_of(buf_ptr)
 pub const CH_OFF_UNBUF_ST      Int = GoChanLayout.type.offset_of(unbuf_st)
 pub const CH_OFF_UNBUF_RCV     Int = GoChanLayout.type.offset_of(unbuf_rcv)
@@ -586,6 +588,7 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn go_done(self) {
         if self.is_null() { return }
+        self.synctest_on_go_done()
         self.panic_thread_release()
         if self.read_i64(RT_OFF_CONC_INIT) == 0 { return }
         let sm = self.mutex_at(RT_OFF_SEL_MTX)
@@ -638,17 +641,72 @@ impl RtStateHandle {
         ch.write_i64(CH_OFF_HEAD, 0)
         ch.write_i64(CH_OFF_TAIL, 0)
         ch.write_i64(CH_OFF_CLOSED, 0)
-        let buf_slots = if c > 0 { c } else { 1 }
-        let buf = rt_alloc_zero(buf_slots.wrapping_mul(esz))
+        let buf_bytes = if c > 0 {
+            c.wrapping_mul(esz)
+        } else {
+            ((esz.wrapping_add(7)) & (-8)).wrapping_add(96)
+        }
+        let buf = rt_alloc_zero(buf_bytes)
         ch.write_i64(CH_OFF_BUF_PTR, buf)
+        if c == 0 {
+            ch.unbuf_ack_cond().init()
+        }
         ch.write_i64(CH_OFF_UNBUF_ST, 0)
         ch.write_i64(CH_OFF_UNBUF_RCV, 0)
         ch.write_i64(CH_OFF_RT_STATE, self.raw())
+        ch.write_i64(CH_OFF_BUBBLE, self.synctest_cur_bubble())
         ch
     }
 }
 
+/// Exact `P + C == W` channel-waiter handoff under `ch.mtx`: prevents a timer callback from
+/// advancing fake time before a woken channel receiver resumes, with ZERO counter leaks!
+fn rt_ch_cond_wait(ch ChanPtr, st RtStateHandle, cnd CondPtr, mtx MutexPtr) {
+    let ch_b = ch.read_i64(CH_OFF_BUBBLE)
+    let dur_b = if ch_b != 0 && ch_b == st.synctest_cur_bubble() {
+        let pk = ch.read_i64(CH_OFF_BUB_DUR)
+        let parked = pk & 0xFFFFFFFF
+        let claimed = (pk >> 32) & 0xFFFFFFFF
+        ch.write_i64(CH_OFF_BUB_DUR, (claimed << 32) | (parked.wrapping_add(1) & 0xFFFFFFFF))
+        st.synctest_enter_durable()
+    } else {
+        0
+    }
+    cnd.wait(mtx)
+    if dur_b != 0 {
+        let pk = ch.read_i64(CH_OFF_BUB_DUR)
+        let parked = pk & 0xFFFFFFFF
+        let claimed = (pk >> 32) & 0xFFFFFFFF
+        if claimed > 0 {
+            ch.write_i64(CH_OFF_BUB_DUR, (claimed.wrapping_sub(1) << 32) | parked)
+        } else if parked > 0 {
+            ch.write_i64(CH_OFF_BUB_DUR, parked.wrapping_sub(1))
+            rt_synctest_leave_durable(dur_b)
+        }
+    }
+}
+
+/// Atomically claims `want` parked durable waiters on `ch` (under `ch.mtx`) and unblocks them
+/// in `ch.bubble` immediately BEFORE signaling `cnd`!
+fn rt_ch_claim_woken_locked(ch ChanPtr, want Int) {
+    let ch_b = ch.read_i64(CH_OFF_BUBBLE)
+    if ch_b == 0 || want <= 0 { return }
+    let pk = ch.read_i64(CH_OFF_BUB_DUR)
+    let parked = pk & 0xFFFFFFFF
+    if parked <= 0 { return }
+    let claimed = (pk >> 32) & 0xFFFFFFFF
+    let k = if want < parked { want } else { parked }
+    ch.write_i64(CH_OFF_BUB_DUR, (claimed.wrapping_add(k) << 32) | parked.wrapping_sub(k))
+    rt_synctest_leave_durable_n(ch_b, k)
+}
+
 impl ChanPtr {
+    pub fn unbuf_ack_cond(self) CondPtr {
+        let esz = self.read_i64(CH_OFF_ELEM_SZ)
+        let off = (esz.wrapping_add(7)) & (-8)
+        CondPtr.from(self.read_i64(CH_OFF_BUF_PTR).wrapping_add(off))
+    }
+
     pub fn len(self) Int {
         if self.is_null() { return 0 }
         let mtx = self.mutex_at(CH_OFF_MTX)
@@ -685,7 +743,9 @@ impl ChanPtr {
             let ws = self.read_i64(CH_OFF_WAIT_SND)
             let wr = self.read_i64(CH_OFF_WAIT_RCV)
             let sw = self.read_i64(CH_OFF_SEL_WAIT)
+            if ws > 0 || wr > 0 { rt_ch_claim_woken_locked(self, 1000000) }
             if ws > 0 { cs.broadcast() }
+            if self.read_i64(CH_OFF_CAP) == 0 { self.unbuf_ack_cond().broadcast() }
             if wr > 0 { cr.broadcast() }
             mtx.unlock()
             if sw > 0 && rt_kernels.chan_needs_wake(sw) {
@@ -752,7 +812,7 @@ impl ChanPtr {
                     mtx.lock()
                 } else {
                     self.write_i64(CH_OFF_WAIT_SND, self.read_i64(CH_OFF_WAIT_SND).wrapping_add(1))
-                    cs.wait(mtx)
+                    rt_ch_cond_wait(self, st, cs, mtx)
                     let ws0 = self.read_i64(CH_OFF_WAIT_SND)
                     if ws0 > 0 { self.write_i64(CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
                 }
@@ -776,7 +836,10 @@ impl ChanPtr {
             let wr = self.read_i64(CH_OFF_WAIT_RCV)
             let ws_c = self.read_i64(CH_OFF_WAIT_SND)
             let sw = self.read_i64(CH_OFF_SEL_WAIT)
-            if wr > 0 && rt_kernels.chan_needs_wake(wr) { cr.signal() }
+            if wr > 0 && rt_kernels.chan_needs_wake(wr) {
+                rt_ch_claim_woken_locked(self, 1)
+                cr.signal()
+            }
             if woke_r0 != 0 && ws_c > 0 { cs.broadcast() }
             mtx.unlock()
             if sw > 0 && rt_kernels.chan_needs_wake(sw) { rt_select_notify(st) }
@@ -790,7 +853,7 @@ impl ChanPtr {
                 mtx.lock()
             } else {
                 self.write_i64(CH_OFF_WAIT_SND, self.read_i64(CH_OFF_WAIT_SND).wrapping_add(1))
-                cs.wait(mtx)
+                rt_ch_cond_wait(self, st, cs, mtx)
                 let ws0 = self.read_i64(CH_OFF_WAIT_SND)
                 if ws0 > 0 { self.write_i64(CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
             }
@@ -808,12 +871,16 @@ impl ChanPtr {
         discard st.coro_wake_one(self, 0)
         let wr1 = self.read_i64(CH_OFF_WAIT_RCV)
         let sw1 = self.read_i64(CH_OFF_SEL_WAIT)
-        if wr1 > 0 { cr.broadcast() }
+        if wr1 > 0 {
+            rt_ch_claim_woken_locked(self, 1)
+            cr.signal()
+        }
         if sw1 > 0 {
             mtx.unlock()
             rt_select_notify(st)
             mtx.lock()
         }
+        let c_ack = self.unbuf_ack_cond()
         while self.read_i64(CH_OFF_UNBUF_ST) == 1 && self.read_i64(CH_OFF_CLOSED) == 0 {
             if st.coro_has_runnable() != 0 {
                 mtx.unlock()
@@ -821,7 +888,7 @@ impl ChanPtr {
                 mtx.lock()
             } else {
                 self.write_i64(CH_OFF_WAIT_SND, self.read_i64(CH_OFF_WAIT_SND).wrapping_add(1))
-                cs.wait(mtx)
+                rt_ch_cond_wait(self, st, c_ack, mtx)
                 let ws1 = self.read_i64(CH_OFF_WAIT_SND)
                 if ws1 > 0 { self.write_i64(CH_OFF_WAIT_SND, ws1.wrapping_sub(1)) }
             }
@@ -829,7 +896,10 @@ impl ChanPtr {
         let fst = self.read_i64(CH_OFF_UNBUF_ST)
         self.write_i64(CH_OFF_UNBUF_ST, 0)
         let woke_s1 = st.coro_wake_one(self, 1)
-        if self.read_i64(CH_OFF_WAIT_SND) > 0 { cs.broadcast() }
+        if self.read_i64(CH_OFF_WAIT_SND) > 0 {
+            rt_ch_claim_woken_locked(self, 1)
+            cs.signal()
+        }
         if woke_s1 != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 { cr.broadcast() }
         mtx.unlock()
         if fst != 2 {
@@ -902,7 +972,7 @@ impl ChanPtr {
                     mtx.lock()
                 } else {
                     self.write_i64(CH_OFF_WAIT_RCV, self.read_i64(CH_OFF_WAIT_RCV).wrapping_add(1))
-                    cr.wait(mtx)
+                    rt_ch_cond_wait(self, st, cr, mtx)
                     let wr0 = self.read_i64(CH_OFF_WAIT_RCV)
                     if wr0 > 0 { self.write_i64(CH_OFF_WAIT_RCV, wr0.wrapping_sub(1)) }
                 }
@@ -954,7 +1024,7 @@ impl ChanPtr {
                 mtx.lock()
             } else {
                 self.write_i64(CH_OFF_WAIT_RCV, self.read_i64(CH_OFF_WAIT_RCV).wrapping_add(1))
-                cr.wait(mtx)
+                rt_ch_cond_wait(self, st, cr, mtx)
                 let wr1 = self.read_i64(CH_OFF_WAIT_RCV)
                 if wr1 > 0 { self.write_i64(CH_OFF_WAIT_RCV, wr1.wrapping_sub(1)) }
             }
@@ -974,7 +1044,14 @@ impl ChanPtr {
             }
             self.write_i64(CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
             let woke_s2 = st.coro_wake_one(self, 1)
-            if self.read_i64(CH_OFF_WAIT_SND) > 0 { cs.broadcast() }
+            if self.read_i64(CH_OFF_WAIT_SND) > 0 {
+                rt_ch_claim_woken_locked(self, 1)
+                if ust == 1 {
+                    self.unbuf_ack_cond().signal()
+                } else {
+                    cs.signal()
+                }
+            }
             if woke_s2 != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 { cr.broadcast() }
             let sw2 = self.read_i64(CH_OFF_SEL_WAIT)
             mtx.unlock()
@@ -1050,7 +1127,7 @@ impl ChanPtr {
                 mtx.lock()
             } else {
                 self.write_i64(CH_OFF_WAIT_SND, self.read_i64(CH_OFF_WAIT_SND).wrapping_add(1))
-                cs.wait(mtx)
+                rt_ch_cond_wait(self, st, cs, mtx)
                 let ws0 = self.read_i64(CH_OFF_WAIT_SND)
                 if ws0 > 0 { self.write_i64(CH_OFF_WAIT_SND, ws0.wrapping_sub(1)) }
             }
@@ -1144,7 +1221,7 @@ impl ChanPtr {
                 mtx.lock()
             } else {
                 self.write_i64(CH_OFF_WAIT_RCV, self.read_i64(CH_OFF_WAIT_RCV).wrapping_add(1))
-                cr.wait(mtx)
+                rt_ch_cond_wait(self, st, cr, mtx)
                 let wr0 = self.read_i64(CH_OFF_WAIT_RCV)
                 if wr0 > 0 { self.write_i64(CH_OFF_WAIT_RCV, wr0.wrapping_sub(1)) }
             }
@@ -1208,6 +1285,7 @@ impl ChanPtr {
                 let nxt = tail.wrapping_add(1)
                 self.write_i64(CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
                 self.write_i64(CH_OFF_COUNT, cnt.wrapping_add(1))
+                rt_ch_claim_woken_locked(self, 1000000)
                 discard st.coro_wake_one(self, 0)
                 cr.broadcast()
                 mtx.unlock()
@@ -1239,7 +1317,7 @@ impl ChanPtr {
                         return 0
                     }
                     self.write_i64(CH_OFF_WAIT_SND, self.read_i64(CH_OFF_WAIT_SND).wrapping_add(1))
-                    cs.wait(mtx)
+                    rt_ch_cond_wait(self, st, self.unbuf_ack_cond(), mtx)
                     let ws_tr = self.read_i64(CH_OFF_WAIT_SND)
                     if ws_tr > 0 { self.write_i64(CH_OFF_WAIT_SND, ws_tr.wrapping_sub(1)) }
                 }
@@ -1302,7 +1380,11 @@ impl ChanPtr {
             if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
             self.write_i64(CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
             discard st.coro_wake_one(self, 1)
-            cs.broadcast()
+            if ust == 1 {
+                self.unbuf_ack_cond().signal()
+            } else {
+                cs.broadcast()
+            }
             mtx.unlock()
             rt_select_notify(st)
             return 1
@@ -1337,6 +1419,7 @@ fn rt_select_unbuf_reg(state RtStateHandle, cases_ptr Int, n_cases Int, delta In
                 let nxt = cur.wrapping_add(delta)
                 ch.write_i64(CH_OFF_UNBUF_RCV, if nxt < 0 { 0 } else { nxt })
                 cs.broadcast()
+                ch.unbuf_ack_cond().broadcast()
                 woke_unbuf = true
             }
             mtx.unlock()
@@ -1404,7 +1487,23 @@ impl RtStateHandle {
             }
             sm.lock()
             if self.read_i64(RT_OFF_SEL_EPOCH) == ep {
+                let cur_b = self.synctest_cur_bubble()
+                var all_bub = cur_b != 0
+                if all_bub {
+                    var si = 0
+                    while si < n_cases {
+                        let cp = cases_ptr.wrapping_add(si.wrapping_mul(coro_abi.SC_STRIDE))
+                        let sch = ChanPtr.from(rt_read_i64(cp, coro_abi.SC_OFF_CH))
+                        if !sch.is_null() && sch.read_i64(CH_OFF_BUBBLE) != cur_b {
+                            all_bub = false
+                            break
+                        }
+                        si = si.wrapping_add(1)
+                    }
+                }
+                let dur_b = if all_bub { self.synctest_enter_durable() } else { 0 }
                 sc.wait(sm)
+                if dur_b != 0 { rt_synctest_leave_durable(dur_b) }
             }
             sm.unlock()
         }
@@ -1535,9 +1634,48 @@ impl RtStateHandle {
     }
 }
 
+const RW_WAIT_BIT Int = 0x4000000000000000
+
 impl RtStateHandle {
     pub fn sync_rw_rlock(self, rw_ptr Int) {
         if rw_ptr == 0 || self.is_null() { return }
+        match AlignedAtomicAddr8.try_at(rw_ptr, 0) {
+            Some(st) => {
+                var spin = 0
+                while spin < 32 {
+                    let cur = st.load_i64()
+                    if cur >= 0 && cur < RW_WAIT_BIT {
+                        if st.cas_i64(cur, cur.wrapping_add(1)) == cur {
+                            return
+                        }
+                    } else if cur >= RW_WAIT_BIT {
+                        break
+                    }
+                    spin = spin.wrapping_add(1)
+                }
+                let stripe = rt_sync_stripe_addr(self, rw_ptr)
+                let mtx = stripe
+                let cnd = stripe.cond_after()
+                mtx.lock()
+                while true {
+                    let cur = st.load_i64()
+                    if cur >= 0 {
+                        if st.cas_i64(cur, cur.wrapping_add(1)) == cur {
+                            break
+                        }
+                    } else if cur == -1 {
+                        if st.cas_i64(-1, -2) == -1 {
+                            cnd.wait(mtx)
+                        }
+                    } else {
+                        cnd.wait(mtx)
+                    }
+                }
+                mtx.unlock()
+                return
+            }
+            None => {}
+        }
         let stripe = rt_sync_stripe_addr(self, rw_ptr)
         let mtx = stripe
         let cnd = stripe.cond_after()
@@ -1553,6 +1691,49 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn sync_rw_runlock(self, rw_ptr Int) {
         if rw_ptr == 0 || self.is_null() { return }
+        match AlignedAtomicAddr8.try_at(rw_ptr, 0) {
+            Some(st) => {
+                while true {
+                    let cur = st.load_i64()
+                    if cur > 0 && cur < RW_WAIT_BIT {
+                        if st.cas_i64(cur, cur.wrapping_sub(1)) == cur {
+                            return
+                        }
+                    } else {
+                        break
+                    }
+                }
+                let stripe = rt_sync_stripe_addr(self, rw_ptr)
+                let mtx = stripe
+                let cnd = stripe.cond_after()
+                mtx.lock()
+                while true {
+                    let cur = st.load_i64()
+                    if cur > RW_WAIT_BIT {
+                        let nxt = cur.wrapping_sub(1)
+                        if nxt == RW_WAIT_BIT {
+                            if st.cas_i64(cur, 0) == cur {
+                                cnd.broadcast()
+                                break
+                            }
+                        } else {
+                            if st.cas_i64(cur, nxt) == cur {
+                                break
+                            }
+                        }
+                    } else if cur > 0 && cur < RW_WAIT_BIT {
+                        if st.cas_i64(cur, cur.wrapping_sub(1)) == cur {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                mtx.unlock()
+                return
+            }
+            None => {}
+        }
         let stripe = rt_sync_stripe_addr(self, rw_ptr)
         let mtx = stripe
         let cnd = stripe.cond_after()
@@ -1569,6 +1750,47 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn sync_rw_lock(self, rw_ptr Int) {
         if rw_ptr == 0 || self.is_null() { return }
+        match AlignedAtomicAddr8.try_at(rw_ptr, 0) {
+            Some(st) => {
+                if st.cas_i64(0, -1) == 0 {
+                    return
+                }
+                var spin = 0
+                while spin < 32 {
+                    if st.load_i64() == 0 && st.cas_i64(0, -1) == 0 {
+                        return
+                    }
+                    spin = spin.wrapping_add(1)
+                }
+                let stripe = rt_sync_stripe_addr(self, rw_ptr)
+                let mtx = stripe
+                let cnd = stripe.cond_after()
+                mtx.lock()
+                while true {
+                    let cur = st.load_i64()
+                    if cur == 0 {
+                        if st.cas_i64(0, -2) == 0 {
+                            break
+                        }
+                    } else if cur == -1 {
+                        if st.cas_i64(-1, -2) == -1 {
+                            cnd.wait(mtx)
+                        }
+                    } else if cur == -2 {
+                        cnd.wait(mtx)
+                    } else if cur > 0 && cur < RW_WAIT_BIT {
+                        if st.cas_i64(cur, cur | RW_WAIT_BIT) == cur {
+                            cnd.wait(mtx)
+                        }
+                    } else {
+                        cnd.wait(mtx)
+                    }
+                }
+                mtx.unlock()
+                return
+            }
+            None => {}
+        }
         let stripe = rt_sync_stripe_addr(self, rw_ptr)
         let mtx = stripe
         let cnd = stripe.cond_after()
@@ -1584,6 +1806,22 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn sync_rw_unlock(self, rw_ptr Int) {
         if rw_ptr == 0 || self.is_null() { return }
+        match AlignedAtomicAddr8.try_at(rw_ptr, 0) {
+            Some(st) => {
+                if st.cas_i64(-1, 0) == -1 {
+                    return
+                }
+                let stripe = rt_sync_stripe_addr(self, rw_ptr)
+                let mtx = stripe
+                let cnd = stripe.cond_after()
+                mtx.lock()
+                st.store_i64(0)
+                cnd.broadcast()
+                mtx.unlock()
+                return
+            }
+            None => {}
+        }
         let stripe = rt_sync_stripe_addr(self, rw_ptr)
         let mtx = stripe
         let cnd = stripe.cond_after()
@@ -1597,6 +1835,9 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn sync_wg_add(self, wg_ptr Int, delta Int) {
         if wg_ptr == 0 || self.is_null() { return }
+        if delta > 0 && self.read_i64(RT_OFF_SYNCTEST_PTR) != 0 {
+            discard rt_synctest_associate(self.raw(), wg_ptr)
+        }
         // Lock-free fast path when running purely single-threaded / stackless coroutines
         if self.read_i64(RT_OFF_MT_EVER) == 0 {
             let cur0 = rt_read_i64(wg_ptr, 0)
@@ -1636,6 +1877,7 @@ impl RtStateHandle {
         let stripe = rt_sync_stripe_addr(self, wg_ptr)
         let mtx = stripe
         let cnd = stripe.cond_after()
+        let is_dur_wg = self.read_i64(RT_OFF_SYNCTEST_PTR) != 0 && rt_synctest_is_associated(self.raw(), wg_ptr) != 0
         mtx.lock()
         while rt_read_i64(wg_ptr, 0) > 0 {
             if self.coro_has_runnable() != 0 {
@@ -1643,7 +1885,9 @@ impl RtStateHandle {
                 discard self.coro_drive_one()
                 mtx.lock()
             } else {
+                let dur_b = if is_dur_wg { self.synctest_enter_durable() } else { 0 }
                 cnd.wait(mtx)
+                if dur_b != 0 { rt_synctest_leave_durable(dur_b) }
             }
         }
         mtx.unlock()

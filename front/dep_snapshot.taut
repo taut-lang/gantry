@@ -1,0 +1,933 @@
+// front/dep_snapshot.taut — Binary Dependency Export Snapshot (`.gdep` Frontend State)
+//
+// Captures the exact post-dependency frontend semantic state (types, constants, function/method
+// signatures, linknames, global variable types, and lightweight bodyless dep decl stubs) so that
+// root-package-only 1-line edits skip lexing, parsing, and checking all unchanged dependency
+// packages while preserving 100% bit-for-bit identical `GoTypeId`s, `TypeTag`s, and semantics.
+//
+// Strictly fail-closed: any unknown import, root type/method signature delta, root special
+// directive (`cgo`/`embed`/`linkname`/`.s`/dot-import), generic dep instantiation, or corrupt
+// snapshot payload returns `Err("INC_FALLBACK_...")` to trigger a full rebuild.
+
+import std.collections
+import std.crypto
+import std.os.fs
+import std.text
+import layout
+import toolchain
+
+const DEP_FRONT_MAGIC Int = 0x47444631 // "GDF1"
+
+pub record DepFuncStubHeader {
+    pub name       Text
+    pub recv_name  Text
+    pub recv_ptr   Bool
+    pub is_generic Bool
+    pub noinline   Bool
+}
+
+pub record DepFrontSnapshot {
+    pub dep_func_count         Int
+    pub dep_val_count          Int
+    pub dep_type_count         Int
+    pub dep_init_count         Int
+    pub dep_directive_count    Int
+    pub dep_next_type_tag      Int
+    pub dep_next_clos_id       Int
+    pub dep_only_dirs          List[Text]
+    pub dep_only_embed_dirs    List[Text]
+    pub dep_only_files         List[Text]
+    pub dep_import_prefixes    List[(Text, Text)]
+    pub main_sig_hash          Text
+    pub sem_types              List[SemType]
+    pub named_types            collections.Map[Text, GoTypeId]
+    pub type_underlying        collections.Map[Int, Int]
+    pub const_ints             collections.Map[Text, Int]
+    pub const_floats           collections.Map[Text, Int]
+    pub const_complex          collections.Map[Text, (Int, Int)]
+    pub const_bigs             collections.Map[Text, BigNum]
+    pub const_strs             collections.Map[Text, Text]
+    pub const_types            collections.Map[Text, GoTypeId]
+    pub linknames              collections.Map[Text, LinknameInfo]
+    pub cgo_imports            collections.Map[Text, Text]
+    pub asm_defined_fns        collections.Map[Text, AsmSymbolInfo]
+    pub fn_sigs                collections.Map[Text, GoTypeId]
+    pub methods                List[SemMethod]
+    pub global_env             collections.Map[Text, GoTypeId]
+    pub dep_func_stubs         List[DepFuncStubHeader]
+    pub dep_generic_type_names List[Text]
+    pub gantry_pkg_alias       Text
+    pub unsafe_pkg_alias       Text
+    pub structs_pkg_alias      Text
+    pub fmt_pkg_alias          Text
+    pub reflect_pkg_alias      Text
+    pub cgo_objs               List[Text]
+    pub cgo_ldflags            List[Text]
+    pub cgo_blocking_fns       List[Text]
+}
+
+// =========================================================================
+// Binary Reader / Writer Primitives (Fail-Closed Bounds Checked)
+// =========================================================================
+pub record DepBinWriter {
+    pub buf Bytes
+}
+
+pub record DepBinReader {
+    data Bytes
+    pos  Int
+    ok   Bool
+}
+
+impl DepBinWriter {
+    pub pure fn new(cap Int) DepBinWriter {
+        let c = if cap > 0 { cap } else { 256 }
+        DepBinWriter { buf = Bytes.with_capacity(c) }
+    }
+
+    pub pure fn u8(inout self, v Int) {
+        self.buf.push((v & 255).as(UInt8))
+    }
+
+    pub pure fn bool(inout self, v Bool) {
+        self.buf.push(if v { 1u8 } else { 0u8 })
+    }
+
+    pub pure fn u32(inout self, v Int) {
+        self.buf.push_u32_le(v)
+    }
+
+    pub pure fn i64(inout self, v Int) {
+        self.buf.push_u64_le(v)
+    }
+
+    pub pure fn text(inout self, s Text) {
+        let raw = s.to_bytes()
+        self.buf.push_u32_le(raw.len())
+        self.buf.append(raw)
+    }
+
+    pub pure fn text_list(inout self, xs List[Text]) {
+        self.u32(len(xs))
+        var i = 0
+        while i < len(xs) {
+            self.text(xs[i])
+            i += 1
+        }
+    }
+
+    pub pure fn bytes_blob(inout self, bs Bytes) {
+        self.u32(bs.len())
+        self.buf.append(bs)
+    }
+}
+
+impl DepBinReader {
+    pub pure fn new(data Bytes) DepBinReader {
+        DepBinReader { data, pos = 0, ok = true }
+    }
+
+    pub pure fn is_ok(self) Bool {
+        self.ok
+    }
+
+    pub pure fn u8(inout self) Int {
+        if !self.ok || self.pos < 0 || self.pos + 1 > self.data.len() {
+            self.ok = false
+            return 0
+        }
+        let v = self.data.get(self.pos).as(Int)
+        self.pos += 1
+        v
+    }
+
+    pub pure fn bool(inout self) Bool {
+        self.u8() != 0
+    }
+
+    pub pure fn u32(inout self) Int {
+        if !self.ok || self.pos < 0 || self.pos + 4 > self.data.len() {
+            self.ok = false
+            return 0
+        }
+        let v = self.data.read_u32_le(self.pos).as(Int)
+        self.pos += 4
+        v
+    }
+
+    pub pure fn i64(inout self) Int {
+        if !self.ok || self.pos < 0 || self.pos + 8 > self.data.len() {
+            self.ok = false
+            return 0
+        }
+        let v = self.data.read_u64_le(self.pos).wrapping_as(Int)
+        self.pos += 8
+        v
+    }
+
+    pub pure fn text(inout self) Text {
+        let n = self.u32()
+        if !self.ok || n < 0 || self.pos < 0 || self.pos + n > self.data.len() {
+            self.ok = false
+            return ""
+        }
+        if n == 0 {
+            return ""
+        }
+        var out = Bytes.with_capacity(n)
+        out.append_range(self.data, self.pos, n)
+        self.pos += n
+        out.to_text()
+    }
+
+    pub pure fn text_list(inout self) List[Text] {
+        let n = self.u32()
+        if !self.ok || n < 0 || n > 200000 {
+            self.ok = false
+            return []
+        }
+        var out List[Text] = []
+        var i = 0
+        while i < n && self.ok {
+            out.push(self.text())
+            i += 1
+        }
+        out
+    }
+
+    pub pure fn bytes_blob(inout self) Bytes {
+        let n = self.u32()
+        if !self.ok || n < 0 || self.pos < 0 || self.pos + n > self.data.len() {
+            self.ok = false
+            return Bytes.new(0)
+        }
+        var out = Bytes.with_capacity(if n > 0 { n } else { 1 })
+        if n > 0 {
+            out.append_range(self.data, self.pos, n)
+            self.pos += n
+        }
+        out
+    }
+}
+
+// =========================================================================
+// Canonical Root Type/Const/Method Signature Fingerprint (Protects Devirt & Layouts)
+// =========================================================================
+const MAX_SIG_NODES Int = 16384
+const MAX_SIG_TYPE_DEPTH Int = 64
+
+/// Iteratively hashes the complete expression AST rooted at `root_eid` with ZERO depth truncation.
+/// Covers ALL expression children (`lhs`, `rhs`, `extra`, `max_expr`, `args`, `kv_keys`, `type_id`,
+/// `type_args`) and fails closed (returns `false`) if the sanity node budget (`MAX_SIG_NODES`) is exceeded.
+pure fn append_expr_ast_sig(
+    f GoFile,
+    root_eid ExprId,
+    inout tb text.TextBuilder,
+    inout budget Int
+) Bool {
+    if !root_eid.is_valid() || root_eid.idx() >= len(f.exprs) {
+        tb.push("_")
+        return true
+    }
+    // Stack tags: 1 = visit ExprId, 0 = emit ")", 2 = emit "K<idx>(", 3 = emit "M("
+    var stk List[(Int, Int)] = [(1, root_eid.idx())]
+    while len(stk) > 0 {
+        let top = stk[len(stk) - 1]
+        discard stk.pop()
+        if top.0 == 0 {
+            tb.push(")")
+            continue
+        }
+        if top.0 == 2 {
+            tb.push(f"K{top.1}(")
+            continue
+        }
+        if top.0 == 3 {
+            tb.push("M(")
+            continue
+        }
+        budget -= 1
+        if budget < 0 {
+            return false
+        }
+        let ei = top.1
+        if ei < 0 || ei >= len(f.exprs) {
+            tb.push("_")
+            continue
+        }
+        let e = f.exprs[ei]
+        tb.push(f"E({e.kind.tag()}:{e.op.tag()}:{e.int_val}:{e.text}:")
+        if e.type_id.is_valid() {
+            tb.push("t(")
+            if !append_type_ast_sig(f, e.type_id, tb, 0, budget) {
+                return false
+            }
+            tb.push(")")
+        }
+        var tai = 0
+        while tai < len(e.type_args) {
+            tb.push("ta(")
+            if !append_type_ast_sig(f, e.type_args[tai], tb, 0, budget) {
+                return false
+            }
+            tb.push(")")
+            tai += 1
+        }
+        stk.push((0, 0))
+        // Push children in reverse order so LIFO pops them in canonical forward order
+        var ki = len(e.kv_keys) - 1
+        while ki >= 0 {
+            if e.kv_keys[ki].is_valid() {
+                stk.push((0, 0))
+                stk.push((1, e.kv_keys[ki].idx()))
+                stk.push((2, ki))
+            }
+            ki -= 1
+        }
+        var ai = len(e.args) - 1
+        while ai >= 0 {
+            if e.args[ai].is_valid() {
+                stk.push((1, e.args[ai].idx()))
+            }
+            ai -= 1
+        }
+        if e.max_expr.is_valid() {
+            stk.push((0, 0))
+            stk.push((1, e.max_expr.idx()))
+            stk.push((3, 0))
+        }
+        if e.extra.is_valid() { stk.push((1, e.extra.idx())) }
+        if e.rhs.is_valid() { stk.push((1, e.rhs.idx())) }
+        if e.lhs.is_valid() { stk.push((1, e.lhs.idx())) }
+    }
+    true
+}
+
+pure fn append_type_ast_sig(
+    f GoFile,
+    tid AstTypeId,
+    inout tb text.TextBuilder,
+    depth Int,
+    inout budget Int
+) Bool {
+    if depth > MAX_SIG_TYPE_DEPTH {
+        return false
+    }
+    budget -= 1
+    if budget < 0 {
+        return false
+    }
+    if tid.is_none() || tid.idx() >= len(f.types) {
+        tb.push("_")
+        return true
+    }
+    let tn = f.types[tid.idx()]
+    tb.push(f"{tn.kind.tag()}:")
+    if !tn.pkg_name.is_empty() {
+        tb.push(f"{tn.pkg_name}.")
+    }
+    tb.push(f"{tn.name}|")
+    if tn.elem_ty.is_valid() {
+        tb.push("e(")
+        if !append_type_ast_sig(f, tn.elem_ty, tb, depth + 1, budget) { return false }
+        tb.push(")")
+    }
+    if tn.key_ty.is_valid() {
+        tb.push("k(")
+        if !append_type_ast_sig(f, tn.key_ty, tb, depth + 1, budget) { return false }
+        tb.push(")")
+    }
+    if tn.len_expr.is_valid() {
+        tb.push("L(")
+        if !append_expr_ast_sig(f, tn.len_expr, tb, budget) { return false }
+        tb.push(")")
+    }
+    var i = 0
+    while i < len(tn.fields) {
+        let fd = tn.fields[i]
+        tb.push(f"f({fd.name},{if fd.embedded { 1 } else { 0 }},{fd.tag}:")
+        if !append_type_ast_sig(f, fd.type_id, tb, depth + 1, budget) { return false }
+        tb.push(")")
+        i += 1
+    }
+    i = 0
+    while i < len(tn.methods) {
+        let m = tn.methods[i]
+        tb.push(f"m({m.name}:")
+        var pi = 0
+        while pi < len(m.params) {
+            if !append_type_ast_sig(f, m.params[pi].type_id, tb, depth + 1, budget) { return false }
+            tb.push(",")
+            pi += 1
+        }
+        tb.push("->")
+        var ri = 0
+        while ri < len(m.results) {
+            if !append_type_ast_sig(f, m.results[ri].type_id, tb, depth + 1, budget) { return false }
+            tb.push(",")
+            ri += 1
+        }
+        tb.push(")")
+        i += 1
+    }
+    i = 0
+    while i < len(tn.params) {
+        if !append_type_ast_sig(f, tn.params[i].type_id, tb, depth + 1, budget) { return false }
+        tb.push(",")
+        i += 1
+    }
+    if len(tn.results) > 0 {
+        tb.push("->")
+        i = 0
+        while i < len(tn.results) {
+            if !append_type_ast_sig(f, tn.results[i].type_id, tb, depth + 1, budget) { return false }
+            tb.push(",")
+            i += 1
+        }
+    }
+    i = 0
+    while i < len(tn.type_args) {
+        tb.push("a(")
+        if !append_type_ast_sig(f, tn.type_args[i], tb, depth + 1, budget) { return false }
+        tb.push(")")
+        i += 1
+    }
+    true
+}
+
+/// Iteratively collects all identifier names inside `root_eid` with ZERO depth truncation.
+/// Returns `false` (fail-closed) if `budget` is exhausted.
+pure fn collect_expr_ident_names(
+    f GoFile,
+    root_eid ExprId,
+    inout out collections.Set[Text],
+    inout budget Int
+) Bool {
+    if !root_eid.is_valid() || root_eid.idx() >= len(f.exprs) {
+        return true
+    }
+    var stk List[Int] = [root_eid.idx()]
+    while len(stk) > 0 {
+        let ei = stk[len(stk) - 1]
+        discard stk.pop()
+        budget -= 1
+        if budget < 0 { return false }
+        if ei < 0 || ei >= len(f.exprs) { continue }
+        let e = f.exprs[ei]
+        if e.kind == ExprKind.Ident && !e.text.is_empty() {
+            out.insert(e.text)
+        }
+        if e.type_id.is_valid() {
+            if !collect_type_len_idents(f, e.type_id, out, 0, budget) { return false }
+        }
+        var tai = 0
+        while tai < len(e.type_args) {
+            if !collect_type_len_idents(f, e.type_args[tai], out, 0, budget) { return false }
+            tai += 1
+        }
+        if e.lhs.is_valid() { stk.push(e.lhs.idx()) }
+        if e.rhs.is_valid() { stk.push(e.rhs.idx()) }
+        if e.extra.is_valid() { stk.push(e.extra.idx()) }
+        if e.max_expr.is_valid() { stk.push(e.max_expr.idx()) }
+        var i = 0
+        while i < len(e.args) {
+            if e.args[i].is_valid() { stk.push(e.args[i].idx()) }
+            i += 1
+        }
+        var ki = 0
+        while ki < len(e.kv_keys) {
+            if e.kv_keys[ki].is_valid() { stk.push(e.kv_keys[ki].idx()) }
+            ki += 1
+        }
+    }
+    true
+}
+
+pure fn collect_type_len_idents(
+    f GoFile,
+    tid AstTypeId,
+    inout out collections.Set[Text],
+    depth Int,
+    inout budget Int
+) Bool {
+    if depth > MAX_SIG_TYPE_DEPTH { return false }
+    budget -= 1
+    if budget < 0 { return false }
+    if tid.is_none() || tid.idx() >= len(f.types) {
+        return true
+    }
+    let tn = f.types[tid.idx()]
+    if tn.elem_ty.is_valid() && !collect_type_len_idents(f, tn.elem_ty, out, depth + 1, budget) { return false }
+    if tn.key_ty.is_valid() && !collect_type_len_idents(f, tn.key_ty, out, depth + 1, budget) { return false }
+    if tn.len_expr.is_valid() && !collect_expr_ident_names(f, tn.len_expr, out, budget) { return false }
+    var i = 0
+    while i < len(tn.fields) {
+        if !collect_type_len_idents(f, tn.fields[i].type_id, out, depth + 1, budget) { return false }
+        i += 1
+    }
+    i = 0
+    while i < len(tn.methods) {
+        let m = tn.methods[i]
+        var pi = 0
+        while pi < len(m.params) {
+            if !collect_type_len_idents(f, m.params[pi].type_id, out, depth + 1, budget) { return false }
+            pi += 1
+        }
+        var ri = 0
+        while ri < len(m.results) {
+            if !collect_type_len_idents(f, m.results[ri].type_id, out, depth + 1, budget) { return false }
+            ri += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(tn.params) {
+        if !collect_type_len_idents(f, tn.params[i].type_id, out, depth + 1, budget) { return false }
+        i += 1
+    }
+    i = 0
+    while i < len(tn.results) {
+        if !collect_type_len_idents(f, tn.results[i].type_id, out, depth + 1, budget) { return false }
+        i += 1
+    }
+    i = 0
+    while i < len(tn.type_args) {
+        if !collect_type_len_idents(f, tn.type_args[i], out, depth + 1, budget) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Computes a deterministic SHA-256 fingerprint over ALL type declarations, method
+/// signatures, and transitively layout-referenced constant declarations (`type T [N]int`)
+/// in root package files. Returns `""` (fail-closed -> snapshot miss) if any AST exceeds
+/// the sanity traversal budget; never silently truncates expression or type signatures!
+pub fn compute_main_sig_hash(pkg_files List[GoFile]) Text {
+    var budget = MAX_SIG_NODES
+    // 1. Collect all identifier names referenced in array lengths of root types & method signatures
+    var need_consts = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(pkg_files) {
+        let f = pkg_files[fi]
+        var ti = 0
+        while ti < len(f.type_decls) {
+            let td = f.type_decls[ti]
+            var tpi = 0
+            while tpi < len(td.type_params) {
+                if !collect_type_len_idents(f, td.type_params[tpi].constraint_ty, need_consts, 0, budget) {
+                    return ""
+                }
+                tpi += 1
+            }
+            if !collect_type_len_idents(f, td.type_id, need_consts, 0, budget) {
+                return ""
+            }
+            ti += 1
+        }
+        var fdi = 0
+        while fdi < len(f.func_decls) {
+            let fd = f.func_decls[fdi]
+            match fd.recv {
+                Some(rv) => {
+                    if !collect_type_len_idents(f, rv.type_id, need_consts, 0, budget) { return "" }
+                    var pi = 0
+                    while pi < len(fd.params) {
+                        if !collect_type_len_idents(f, fd.params[pi].type_id, need_consts, 0, budget) { return "" }
+                        pi += 1
+                    }
+                    var ri = 0
+                    while ri < len(fd.results) {
+                        if !collect_type_len_idents(f, fd.results[ri].type_id, need_consts, 0, budget) { return "" }
+                        ri += 1
+                    }
+                }
+                None => {}
+            }
+            fdi += 1
+        }
+        fi += 1
+    }
+
+    // 2. Transitive closure over top-level `const` decl groups (including full `iota` groups!)
+    var needed_const_keys = collections.Set[Text].new()
+    if need_consts.len() > 0 {
+        var changed = true
+        while changed {
+            changed = false
+            fi = 0
+            while fi < len(pkg_files) {
+                let f = pkg_files[fi]
+                var vi = 0
+                while vi < len(f.val_decls) {
+                    if f.val_decls[vi].is_const && f.val_decls[vi].is_top_level {
+                        let g_start = vi
+                        var g_end = vi + 1
+                        while g_end < len(f.val_decls)
+                            && f.val_decls[g_end].is_const
+                            && f.val_decls[g_end].is_top_level
+                            && !f.val_decls[g_end].const_group_start
+                        {
+                            g_end += 1
+                        }
+                        let gkey = f"{fi}:{g_start}"
+                        if !needed_const_keys.contains(gkey) {
+                            var hits = false
+                            var gi = g_start
+                            while gi < g_end && !hits {
+                                let vd = f.val_decls[gi]
+                                var ni = 0
+                                while ni < len(vd.names) {
+                                    if need_consts.contains(vd.names[ni]) {
+                                        hits = true
+                                        break
+                                    }
+                                    ni += 1
+                                }
+                                gi += 1
+                            }
+                            if hits {
+                                needed_const_keys.insert(gkey)
+                                changed = true
+                                var gi2 = g_start
+                                while gi2 < g_end {
+                                    let vd = f.val_decls[gi2]
+                                    if vd.type_id.is_valid() {
+                                        if !collect_type_len_idents(f, vd.type_id, need_consts, 0, budget) {
+                                            return ""
+                                        }
+                                    }
+                                    var ei = 0
+                                    while ei < len(vd.values) {
+                                        if !collect_expr_ident_names(f, vd.values[ei], need_consts, budget) {
+                                            return ""
+                                        }
+                                        ei += 1
+                                    }
+                                    gi2 += 1
+                                }
+                            }
+                        }
+                        vi = g_end
+                    } else {
+                        vi += 1
+                    }
+                }
+                fi += 1
+            }
+        }
+    }
+
+    var tb = text.TextBuilder.new()
+    fi = 0
+    while fi < len(pkg_files) {
+        let f = pkg_files[fi]
+        var vi = 0
+        while vi < len(f.val_decls) {
+            if f.val_decls[vi].is_const && f.val_decls[vi].is_top_level {
+                let g_start = vi
+                var g_end = vi + 1
+                while g_end < len(f.val_decls)
+                    && f.val_decls[g_end].is_const
+                    && f.val_decls[g_end].is_top_level
+                    && !f.val_decls[g_end].const_group_start
+                {
+                    g_end += 1
+                }
+                if needed_const_keys.contains(f"{fi}:{g_start}") {
+                    var gi = g_start
+                    while gi < g_end {
+                        let vd = f.val_decls[gi]
+                        tb.push(f"C:{if vd.const_group_start { 1 } else { 0 }}:")
+                        if !append_type_ast_sig(f, vd.type_id, tb, 0, budget) { return "" }
+                        tb.push(":")
+                        var ni = 0
+                        while ni < len(vd.names) {
+                            tb.push(f"{vd.names[ni]},")
+                            ni += 1
+                        }
+                        tb.push("=")
+                        var ei = 0
+                        while ei < len(vd.values) {
+                            if !append_expr_ast_sig(f, vd.values[ei], tb, budget) { return "" }
+                            tb.push(",")
+                            ei += 1
+                        }
+                        tb.push("\n")
+                        gi += 1
+                    }
+                }
+                vi = g_end
+            } else {
+                vi += 1
+            }
+        }
+        var ti = 0
+        while ti < len(f.type_decls) {
+            let td = f.type_decls[ti]
+            tb.push(f"T:{td.name}:{if td.is_alias { 1 } else { 0 }}:{if td.is_top_level { 1 } else { 0 }}:")
+            var tpi = 0
+            while tpi < len(td.type_params) {
+                tb.push(f"tp({td.type_params[tpi].name}:")
+                if !append_type_ast_sig(f, td.type_params[tpi].constraint_ty, tb, 0, budget) { return "" }
+                tb.push(")")
+                tpi += 1
+            }
+            if !append_type_ast_sig(f, td.type_id, tb, 0, budget) { return "" }
+            tb.push("\n")
+            ti += 1
+        }
+        var fdi = 0
+        while fdi < len(f.func_decls) {
+            let fd = f.func_decls[fdi]
+            match fd.recv {
+                Some(rv) => {
+                    tb.push(f"M:{fd.name}:r(")
+                    if !append_type_ast_sig(f, rv.type_id, tb, 0, budget) { return "" }
+                    tb.push("):p(")
+                    var pi = 0
+                    while pi < len(fd.params) {
+                        if !append_type_ast_sig(f, fd.params[pi].type_id, tb, 0, budget) { return "" }
+                        tb.push(",")
+                        pi += 1
+                    }
+                    tb.push(")->(")
+                    var ri = 0
+                    while ri < len(fd.results) {
+                        if !append_type_ast_sig(f, fd.results[ri].type_id, tb, 0, budget) { return "" }
+                        tb.push(",")
+                        ri += 1
+                    }
+                    tb.push(")\n")
+                }
+                None => {}
+            }
+            fdi += 1
+        }
+        fi += 1
+    }
+    crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(tb.finish().to_bytes()))
+}
+
+// =========================================================================
+// Binary Codec for `DepFrontSnapshot`
+// =========================================================================
+pure fn encode_tid_list(inout w DepBinWriter, xs List[GoTypeId]) {
+    w.u32(len(xs))
+    var i = 0
+    while i < len(xs) {
+        w.i64(xs[i].raw())
+        i += 1
+    }
+}
+
+pure fn decode_tid_list(inout r DepBinReader) List[GoTypeId] {
+    let n = r.u32()
+    if !r.ok || n < 0 || n > 100000 {
+        r.ok = false
+        return []
+    }
+    var out List[GoTypeId] = []
+    var i = 0
+    while i < n && r.ok {
+        out.push(GoTypeId.from(r.i64()))
+        i += 1
+    }
+    out
+}
+
+pure fn encode_tid_map(inout w DepBinWriter, m collections.Map[Text, GoTypeId]) {
+    let ks = m.keys()
+    w.u32(len(ks))
+    var i = 0
+    while i < len(ks) {
+        let k = ks[i]
+        w.text(k)
+        w.i64(m.get(k).unwrap_or(GoTypeId.none()).raw())
+        i += 1
+    }
+}
+
+pure fn decode_tid_map(inout r DepBinReader) collections.Map[Text, GoTypeId] {
+    var out = collections.Map[Text, GoTypeId].new()
+    let n = r.u32()
+    if !r.ok || n < 0 || n > 200000 {
+        r.ok = false
+        return out
+    }
+    var i = 0
+    while i < n && r.ok {
+        let k = r.text()
+        let v = GoTypeId.from(r.i64())
+        out.set(k, v)
+        i += 1
+    }
+    out
+}
+
+pure fn decode_pow2_align(raw Int) Option[layout.Pow2Align] {
+    match raw {
+        1 => Some(1)
+        2 => Some(2)
+        4 => Some(4)
+        8 => Some(8)
+        16 => Some(16)
+        _ => None
+    }
+}
+
+pure fn encode_sem_type(inout w DepBinWriter, st SemType) {
+    w.u8(st.kind.tag().as(Int))
+    w.text(st.name)
+    w.i64(st.elem_ty.raw())
+    w.i64(st.key_ty.raw())
+    w.i64(st.array_len)
+    w.u8(st.cc.tag().as(Int))
+    encode_tid_list(w, st.param_tys)
+    encode_tid_list(w, st.result_tys)
+    w.u32(len(st.fields))
+    var fi = 0
+    while fi < len(st.fields) {
+        let fd = st.fields[fi]
+        w.text(fd.name)
+        w.i64(fd.type_id.raw())
+        w.i64(fd.offset.raw())
+        w.bool(fd.embedded)
+        w.text(fd.tag)
+        fi += 1
+    }
+    w.text_list(st.iface_meths)
+    encode_tid_list(w, st.iface_meth_rets)
+    encode_tid_list(w, st.iface_meth_sigs)
+    encode_tid_list(w, st.type_arg_tids)
+    w.i64(st.type_layout.size)
+    w.u8(st.type_layout.align)
+    w.i64(st.type_layout.ptr_bytes)
+    w.bool(st.type_layout.has_pointers)
+    w.bool(st.type_layout.host_layout)
+    w.u32(len(st.type_layout.offsets))
+    var oi = 0
+    while oi < len(st.type_layout.offsets) {
+        w.i64(st.type_layout.offsets[oi].raw())
+        oi += 1
+    }
+    w.i64(st.type_id_tag.raw())
+    w.bool(st.is_blocking)
+}
+
+pure fn decode_sem_type(inout r DepBinReader) Option[SemType] {
+    let kind_raw = r.u8()
+    let kind = match layout.GoKind.from_tag(kind_raw.as!(UInt8)) {
+        Some(k) => k
+        None => {
+            r.ok = false
+            return None
+        }
+    }
+    let name = r.text()
+    let elem_ty = GoTypeId.from(r.i64())
+    let key_ty = GoTypeId.from(r.i64())
+    let array_len = r.i64()
+    let cc_raw = r.u8()
+    let cc = match layout.CallConv.from_tag(cc_raw.as!(UInt8)) {
+        Some(c) => c
+        None => {
+            r.ok = false
+            return None
+        }
+    }
+    let param_tys = decode_tid_list(r)
+    let result_tys = decode_tid_list(r)
+    let n_fields = r.u32()
+    if !r.ok || n_fields < 0 || n_fields > 50000 {
+        r.ok = false
+        return None
+    }
+    var fields List[SemField] = []
+    var fi = 0
+    while fi < n_fields && r.ok {
+        let fnm = r.text()
+        let ftid = GoTypeId.from(r.i64())
+        let foff = r.i64()
+        let femb = r.bool()
+        let ftag = r.text()
+        if foff < 0 {
+            r.ok = false
+            return None
+        }
+        fields.push(SemField {
+                name = fnm,
+                type_id = ftid,
+                offset = layout.FieldOffset.from(foff),
+                embedded = femb,
+                tag = ftag,
+        })
+        fi += 1
+    }
+    let iface_meths = r.text_list()
+    let iface_meth_rets = decode_tid_list(r)
+    let iface_meth_sigs = decode_tid_list(r)
+    let type_arg_tids = decode_tid_list(r)
+    let sz = r.i64()
+    let al_raw = r.u8()
+    let pb = r.i64()
+    let has_ptrs = r.bool()
+    let host_lay = r.bool()
+    let n_offs = r.u32()
+    if !r.ok || n_offs < 0 || n_offs > 50000 {
+        r.ok = false
+        return None
+    }
+    var offs List[layout.FieldOffset] = []
+    var oi = 0
+    while oi < n_offs && r.ok {
+        let ov = r.i64()
+        if ov < 0 {
+            r.ok = false
+            return None
+        }
+        offs.push(layout.FieldOffset.from(ov))
+        oi += 1
+    }
+    let tag_raw = r.i64()
+    let is_blk = r.bool()
+    if !r.ok {
+        return None
+    }
+    let al = match decode_pow2_align(al_raw) {
+        Some(a) => a
+        None => {
+            r.ok = false
+            return None
+        }
+    }
+    if sz < 0 || (sz % al) != 0 || pb < 0 || pb > sz || tag_raw < 0 {
+        r.ok = false
+        return None
+    }
+    let tl = layout.TypeLayout {
+        size = sz,
+        align = al,
+        ptr_bytes = pb,
+        has_pointers = has_ptrs,
+        host_layout = host_lay,
+        offsets = offs,
+    }
+    Some(SemType {
+            kind,
+            name,
+            elem_ty,
+            key_ty,
+            array_len,
+            cc,
+            param_tys,
+            result_tys,
+            fields,
+            iface_meths,
+            iface_meth_rets,
+            iface_meth_sigs,
+            type_arg_tids,
+            type_layout = tl,
+            type_id_tag = layout.TypeTag.from(tag_raw),
+            is_blocking = is_blk,
+    })
+}

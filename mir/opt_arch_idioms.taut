@@ -1,0 +1,987 @@
+// mir/opt_arch_idioms.taut — General Architecture-Idiom MIR Optimizations
+//   1. `elide_outer_guarded_slice_bces`: outer `len(p) >= K` -> inner loop BCE elision
+//   2. `combine_endian_byte_loads`: contiguous 4B/8B BE/LE byte-load OR-tree combining
+//   3. `annotate_i32_alu_chains`: fail-closed 32-bit demanded-width (`aux = 4`) annotation
+
+import std.collections
+
+const BSWAP_INTRIN_ID Int = 14
+
+pure fn idiom_dom(idom List[Int], a Int, b Int) Bool {
+    if a == b { return true }
+    var cur = b
+    var guard = 0
+    while cur >= 0 && cur < len(idom) && guard <= len(idom) {
+        if cur == a { return true }
+        let nxt = idom[cur]
+        if nxt == cur { break }
+        cur = nxt
+        guard += 1
+    }
+    false
+}
+
+pure fn idiom_const_int(f MirFunc, v MirVReg) Option[Int] {
+    if v.is_none() || v.idx() >= len(f.insts) {
+        return None
+    }
+    let ins = f.insts[v.idx()]
+    if ins.op == MirOp.ConstInt {
+        Some(ins.int_val)
+    } else {
+        None
+    }
+}
+
+/// Checks that `slot` (`Alloca`) never escapes (only accessed via `Load`, `Store` addr, or `PtrAddImm`).
+pure fn idiom_slot_is_local_only(f MirFunc, slot MirVReg) Bool {
+    let ni = len(f.insts)
+    if slot.is_none() || slot.idx() >= ni || f.insts[slot.idx()].op != MirOp.Alloca {
+        return false
+    }
+    var derived = collections.Set[Int].new()
+    derived.insert(slot.idx())
+    var changed = true
+    while changed {
+        changed = false
+        var i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && derived.contains(ins.a0.idx()) {
+                if !derived.contains(i) {
+                    derived.insert(i)
+                    changed = true
+                }
+            }
+            i += 1
+        }
+    }
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Nop {
+            i += 1
+            continue
+        }
+        var uses_slot = false
+        if ins.a0.is_valid() && derived.contains(ins.a0.idx()) { uses_slot = true }
+        if ins.a1.is_valid() && derived.contains(ins.a1.idx()) { uses_slot = true }
+        var ai = 0
+        while ai < len(ins.args) {
+            if ins.args[ai].is_valid() && derived.contains(ins.args[ai].idx()) {
+                return false
+            }
+            ai += 1
+        }
+        if uses_slot {
+            if ins.op.match(MirOp.Load | MirOp.PtrAddImm) {
+                // Local load or derived field address only
+            } else if ins.op == MirOp.Store {
+                if ins.a1.is_valid() && derived.contains(ins.a1.idx()) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Matches `Load(PtrAddImm(slot, off))` or `Load(slot)` (when `off == 0`).
+pure fn idiom_match_slot_load(f MirFunc, v MirVReg, req_off Int) Option[MirVReg] {
+    if v.is_none() || v.idx() >= len(f.insts) {
+        return None
+    }
+    let ins = f.insts[v.idx()]
+    if ins.op != MirOp.Load || ins.aux != 8 || ins.a0.is_none() || ins.a0.idx() >= len(f.insts) {
+        return None
+    }
+    let addr = f.insts[ins.a0.idx()]
+    if req_off == 0 && addr.op == MirOp.Alloca {
+        return Some(ins.a0)
+    }
+    if addr.op == MirOp.PtrAddImm && addr.int_val == req_off && addr.a0.is_valid()
+        && addr.a0.idx() < len(f.insts) && f.insts[addr.a0.idx()].op == MirOp.Alloca {
+        return Some(addr.a0)
+    }
+    None
+}
+
+/// Parses an affine index expression `a * iv + c` (`a >= 1`, `c >= 0`) over pre-increment
+/// induction load `iv_v` or a provably pre-increment load of `iv_slot`.
+pure fn idiom_match_affine(
+    f MirFunc,
+    v MirVReg,
+    iv_v MirVReg,
+    iv_slot MirVReg,
+    inst_bb List[Int],
+    inst_pos List[Int],
+    in_inner List[Bool],
+    iv_killed_entry List[Bool],
+    iv_store_pos List[Int],
+    depth Int
+) Option[(Int, Int)] {
+    if depth > 6 || v.is_none() || v.idx() >= len(f.insts) { return None }
+    if v == iv_v { return Some((1, 0)) }
+    match idiom_match_slot_load(f, v, 0) {
+        Some(s) if s == iv_slot => {
+            let lb = inst_bb[v.idx()]
+            if lb >= 0 && in_inner[lb] && !iv_killed_entry[lb]
+                && (iv_store_pos[lb] < 0 || inst_pos[v.idx()] < iv_store_pos[lb])
+            {
+                return Some((1, 0))
+            }
+            return None
+        }
+        _ => {}
+    }
+    let ins = f.insts[v.idx()]
+    if ins.op == MirOp.Add {
+        let (sub, c) = match idiom_const_int(f, ins.a1) {
+            Some(cv) => (ins.a0, cv)
+            None => match idiom_const_int(f, ins.a0) {
+                Some(cv) => (ins.a1, cv)
+                None => { return None }
+            }
+        }
+        if c < 0 || c > 1048576 { return None }
+        match idiom_match_affine(
+            f,
+            sub,
+            iv_v,
+            iv_slot,
+            inst_bb,
+            inst_pos,
+            in_inner,
+            iv_killed_entry,
+            iv_store_pos,
+            depth + 1
+        ) {
+            Some((a, c0)) if c0 + c <= 1048576 => Some((a, c0 + c))
+            _ => None
+        }
+    } else if ins.op == MirOp.Mul || ins.op == MirOp.Shl {
+        let (sub, k) = if ins.op == MirOp.Shl {
+            match idiom_const_int(f, ins.a1) {
+                Some(sh) if sh >= 0 && sh <= 6 => (ins.a0, 1 << sh)
+                _ => { return None }
+            }
+        } else {
+            match idiom_const_int(f, ins.a1) {
+                Some(kv) => (ins.a0, kv)
+                None => match idiom_const_int(f, ins.a0) {
+                    Some(kv) => (ins.a1, kv)
+                    None => { return None }
+                }
+            }
+        }
+        if k < 1 || k > 64 { return None }
+        match idiom_match_affine(
+            f,
+            sub,
+            iv_v,
+            iv_slot,
+            inst_bb,
+            inst_pos,
+            in_inner,
+            iv_killed_entry,
+            iv_store_pos,
+            depth + 1
+        ) {
+            Some((a, c0)) if a * k <= 64 && c0 * k <= 1048576 => Some((a * k, c0 * k))
+            _ => None
+        }
+    } else {
+        None
+    }
+}
+
+pure fn idiom_store_targets_slot_off(f MirFunc, ins MirInst, slot MirVReg, req_off Int) Bool {
+    if ins.op != MirOp.Store || ins.a0.is_none() || ins.a0.idx() >= len(f.insts) {
+        return false
+    }
+    if req_off == 0 && ins.a0 == slot {
+        return true
+    }
+    let addr = f.insts[ins.a0.idx()]
+    addr.op == MirOp.PtrAddImm && addr.a0 == slot && addr.int_val == req_off
+}
+
+/// Pass 1: Propagates dominating outer `len(slice) >= K` guards into inner fixed-count loops
+/// (`0 <= i < HI`) to eliminate redundant slice bounds checks (`a*i + c < K`).
+impl MirFunc {
+    pub pure fn elide_outer_guarded_slice_bces(inout self) Int {
+        let nb = len(self.blocks)
+        let ni = len(self.insts)
+        if nb < 4 || ni < 16 {
+            return 0
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        var inst_pos = List.filled(ni, -1)
+        var pb = 0
+        while pb < nb {
+            let bi = self.blocks[pb].insts
+            var pi = 0
+            while pi < len(bi) {
+                let vid = bi[pi].idx()
+                if vid >= 0 && vid < ni { inst_pos[vid] = pi }
+                pi += 1
+            }
+            pb += 1
+        }
+        var eliminated = 0
+
+        // 1. Collect all outer lower-bound guards: `(outer_cond_bb, then_bb, slice_slot, min_len)`
+        var guards List[(Int, Int, MirVReg, Int)] = []
+        var b = 0
+        while b < nb {
+            if cfg.reach[b] && cfg.term_op[b] == MirOp.Branch {
+                let b_insts = self.blocks[b].insts
+                if len(b_insts) > 0 {
+                    let term = self.insts[b_insts[len(b_insts) - 1].idx()]
+                    let cond_v = term.a0
+                    if cond_v.is_valid() && cond_v.idx() < ni {
+                        let cmp = self.insts[cond_v.idx()]
+                        let is_sge = cmp.op == MirOp.CmpSge
+                        let is_sgt = cmp.op == MirOp.CmpSgt
+                        if is_sge || is_sgt {
+                            match (idiom_match_slot_load(self, cmp.a0, 8), idiom_const_int(self, cmp.a1)) {
+                                (Some(sl_slot), Some(kv)) if term.target_bb.is_valid() => {
+                                    let min_k = if is_sge { kv } else { kv + 1 }
+                                    if min_k > 0 && min_k <= 1048576 && idiom_slot_is_local_only(self, sl_slot) {
+                                        guards.push((b, term.target_bb.idx(), sl_slot, min_k))
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            b += 1
+        }
+        if len(guards) == 0 {
+            return 0
+        }
+
+        // 2. For each outer guard, find dominated inner counted loops (`iv` in `LO..HI`)
+        var gi = 0
+        while gi < len(guards) {
+            let (outer_cond_bb, then_bb, sl_slot, min_k) = guards[gi]
+            // Collect blocks that store to `sl_slot+8`
+            var sl_store_bbs = collections.Set[Int].new()
+            var si = 0
+            while si < ni {
+                let ins = self.insts[si]
+                if cfg.inst_bb[si] >= 0 && idiom_store_targets_slot_off(self, ins, sl_slot, 8) {
+                    sl_store_bbs.insert(cfg.inst_bb[si])
+                }
+                si += 1
+            }
+
+            var hdr = 0
+            while hdr < nb {
+                if hdr != outer_cond_bb && cfg.reach[hdr] && cfg.term_op[hdr] == MirOp.Branch
+                    && idiom_dom(cfg.idom, then_bb, hdr)
+                {
+                    let h_insts = self.blocks[hdr].insts
+                    let term = self.insts[h_insts[len(h_insts) - 1].idx()]
+                    let cond_v = term.a0
+                    if cond_v.is_valid() && cond_v.idx() < ni && term.target_bb.is_valid()
+                        && term.false_bb.is_valid()
+                    {
+                        let cmp = self.insts[cond_v.idx()]
+                        let is_slt = cmp.op == MirOp.CmpSlt
+                        let is_sle = cmp.op == MirOp.CmpSle
+                        if is_slt || is_sle {
+                            match (idiom_match_slot_load(self, cmp.a0, 0), idiom_const_int(self, cmp.a1)) {
+                                (Some(iv_slot), Some(raw_hi)) => {
+                                    let hi_excl = if is_slt { raw_hi } else { raw_hi + 1 }
+                                    let body_bb = term.target_bb.idx()
+                                    if hi_excl > 0 && hi_excl <= 1048576
+                                        && idiom_slot_is_local_only(self, iv_slot)
+                                        && !sl_store_bbs.contains(hdr)
+                                    {
+                                        // Find natural loop blocks of `hdr` via reverse DFS from backedge preds
+                                        var in_inner = List.filled(nb, false)
+                                        in_inner[hdr] = true
+                                        var rwork List[Int] = []
+                                        var pi = 0
+                                        while pi < len(cfg.preds[hdr]) {
+                                            let pr = cfg.preds[hdr][pi]
+                                            if idiom_dom(cfg.idom, hdr, pr) && !in_inner[pr] {
+                                                in_inner[pr] = true
+                                                rwork.push(pr)
+                                            }
+                                            pi += 1
+                                        }
+                                        while len(rwork) > 0 {
+                                            let cur = rwork[len(rwork) - 1]
+                                            discard rwork.pop()
+                                            var pk = 0
+                                            while pk < len(cfg.preds[cur]) {
+                                                let p2 = cfg.preds[cur][pk]
+                                                if !in_inner[p2] {
+                                                    in_inner[p2] = true
+                                                    rwork.push(p2)
+                                                }
+                                                pk += 1
+                                            }
+                                        }
+                                        // Check `body_bb` is in inner loop and NO block in inner loop stores `sl_slot+8`
+                                        var inner_ok = in_inner[body_bb]
+                                        var bi = 0
+                                        while inner_ok && bi < nb {
+                                            if in_inner[bi] && sl_store_bbs.contains(bi) {
+                                                inner_ok = false
+                                            }
+                                            bi += 1
+                                        }
+                                        // Also ensure NO store to `sl_slot+8` lies on any path `then_bb -> hdr`
+                                        // (reachability backwards from `hdr` stopping at `then_bb`)
+                                        if inner_ok {
+                                            var seen_up = List.filled(nb, false)
+                                            var uwork List[Int] = []
+                                            seen_up[then_bb] = true
+                                            var upi = 0
+                                            while upi < len(cfg.preds[hdr]) {
+                                                let p0 = cfg.preds[hdr][upi]
+                                                if !in_inner[p0] && !seen_up[p0] {
+                                                    seen_up[p0] = true
+                                                    uwork.push(p0)
+                                                }
+                                                upi += 1
+                                            }
+                                            while inner_ok && len(uwork) > 0 {
+                                                let cur = uwork[len(uwork) - 1]
+                                                discard uwork.pop()
+                                                if sl_store_bbs.contains(cur) {
+                                                    inner_ok = false
+                                                    break
+                                                }
+                                                var upk = 0
+                                                while upk < len(cfg.preds[cur]) {
+                                                    let p2 = cfg.preds[cur][upk]
+                                                    if !seen_up[p2] {
+                                                        seen_up[p2] = true
+                                                        uwork.push(p2)
+                                                    }
+                                                    upk += 1
+                                                }
+                                            }
+                                            if sl_store_bbs.contains(then_bb) {
+                                                inner_ok = false
+                                            }
+                                        }
+                                        // Verify `iv_slot` stores: single non-negative init dominating `hdr`
+                                        // + monotonic `+1` step inside `in_inner`, tracking earliest in-loop
+                                        // store pos & forward kill set so post-increment reloads NEVER inherit
+                                        // the header's `iv < hi_excl` range!
+                                        var init_lo = -1
+                                        var iv_ok = inner_ok
+                                        var iv_load_v = cmp.a0
+                                        var iv_store_pos = List.filled(nb, -1)
+                                        var iv_kill_q List[Int] = []
+                                        var st_i = 0
+                                        while iv_ok && st_i < ni {
+                                            let ins = self.insts[st_i]
+                                            let sb = cfg.inst_bb[st_i]
+                                            if sb >= 0 && idiom_store_targets_slot_off(self, ins, iv_slot, 0) {
+                                                if in_inner[sb] {
+                                                    let sp = inst_pos[st_i]
+                                                    if sp >= 0 && (iv_store_pos[sb] < 0 || sp < iv_store_pos[sb]) {
+                                                        iv_store_pos[sb] = sp
+                                                    }
+                                                    iv_kill_q.push(sb)
+                                                    // Must be `Add(iv_load_v_or_same_slot, 1)`
+                                                    var step_ok = false
+                                                    if ins.a1.is_valid() && ins.a1.idx() < ni {
+                                                        let add_i = self.insts[ins.a1.idx()]
+                                                        if add_i.op == MirOp.Add {
+                                                            let c1 = idiom_const_int(self, add_i.a1).unwrap_or(-1)
+                                                            if c1 == 1 {
+                                                                match idiom_match_slot_load(self, add_i.a0, 0) {
+                                                                    Some(s2) if s2 == iv_slot => { step_ok = true }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if !step_ok {
+                                                        iv_ok = false
+                                                    }
+                                                } else if idiom_dom(cfg.idom, sb, hdr) {
+                                                    match idiom_const_int(self, ins.a1) {
+                                                        Some(lo) if lo >= 0 && init_lo < 0 => { init_lo = lo }
+                                                        _ => { iv_ok = false }
+                                                    }
+                                                } else {
+                                                    iv_ok = false
+                                                }
+                                            }
+                                            st_i += 1
+                                        }
+                                        if iv_ok && init_lo >= 0 && init_lo < hi_excl {
+                                            // Propagate post-increment kill inside `in_inner` without crossing `hdr`
+                                            var iv_killed_entry = List.filled(nb, false)
+                                            var kqi = 0
+                                            while kqi < len(iv_kill_q) {
+                                                let kb = iv_kill_q[kqi]
+                                                kqi += 1
+                                                let ksuccs = cfg.succs[kb]
+                                                var ksi = 0
+                                                while ksi < len(ksuccs) {
+                                                    let nxt = ksuccs[ksi]
+                                                    if nxt >= 0 && nxt < nb && in_inner[nxt] && nxt != hdr
+                                                        && !iv_killed_entry[nxt] {
+                                                        iv_killed_entry[nxt] = true
+                                                        iv_kill_q.push(nxt)
+                                                    }
+                                                    ksi += 1
+                                                }
+                                            }
+                                            // Prove & eliminate every pre-increment `CmpUge(a*iv + c, load(sl_slot+8))` inside `in_inner`!
+                                            var ci = 0
+                                            while ci < ni {
+                                                let cb = cfg.inst_bb[ci]
+                                                if cb >= 0 && in_inner[cb] && cb != hdr {
+                                                    let cins = self.insts[ci]
+                                                    if cins.op == MirOp.CmpUge {
+                                                        match idiom_match_slot_load(self, cins.a1, 8) {
+                                                            Some(s_chk) if s_chk == sl_slot => {
+                                                                match idiom_match_affine(
+                                                                    self, cins.a0, iv_load_v, iv_slot, cfg.inst_bb,
+                                                                    inst_pos, in_inner, iv_killed_entry, iv_store_pos, 0
+                                                                ) {
+                                                                    Some((a, c)) if a * init_lo + c >= 0
+                                                                        && a * (hi_excl - 1) + c < min_k => {
+                                                                        var rep = cins
+                                                                        rep.op = MirOp.ConstInt
+                                                                        rep.a0 = VNONE
+                                                                        rep.a1 = VNONE
+                                                                        rep.int_val = 0
+                                                                        self.insts[ci] = rep
+                                                                        eliminated += 1
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                                ci += 1
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                hdr += 1
+            }
+            gi += 1
+        }
+        eliminated
+    }
+}
+
+// =========================================================================
+// Pass 2: Contiguous 4-Byte / 8-Byte Big-Endian & Little-Endian Load Combining
+// =========================================================================
+record ByteLoadLeaf {
+    ld_v     MirVReg
+    ld_pos   Int
+    addr_v   MirVReg
+    base_ptr MirVReg
+    base_off MirVReg
+    delta    Int
+    shift    Int
+}
+
+pure fn idiom_strip_byte_mask(f MirFunc, v MirVReg) MirVReg {
+    var cur = v
+    var steps = 0
+    while steps < 4 && cur.is_valid() && cur.idx() < len(f.insts) {
+        let ins = f.insts[cur.idx()]
+        if ins.op == MirOp.BitAnd {
+            match idiom_const_int(f, ins.a1) {
+                Some(m) if m.match(255 | 65535 | 4294967295) => {
+                    cur = ins.a0
+                    steps += 1
+                    continue
+                }
+                _ => {}
+            }
+            match idiom_const_int(f, ins.a0) {
+                Some(m) if m.match(255 | 65535 | 4294967295) => {
+                    cur = ins.a1
+                    steps += 1
+                    continue
+                }
+                _ => {}
+            }
+        }
+        break
+    }
+    cur
+}
+
+pure fn idiom_unwrap_addr(f MirFunc, addr MirVReg) (MirVReg, MirVReg, Int) {
+    var cur = addr
+    var delta = 0
+    var steps = 0
+    while steps < 6 && cur.is_valid() && cur.idx() < len(f.insts) {
+        let ins = f.insts[cur.idx()]
+        if ins.op == MirOp.PtrAddImm {
+            delta += ins.int_val
+            cur = ins.a0
+            steps += 1
+            continue
+        }
+        if ins.op == MirOp.PtrAdd {
+            let base = ins.a0
+            let idx = ins.a1
+            if idx.is_valid() && idx.idx() < len(f.insts) {
+                let iins = f.insts[idx.idx()]
+                if iins.op == MirOp.ConstInt {
+                    return (base, VNONE, delta + iins.int_val)
+                }
+                if iins.op == MirOp.Add {
+                    match idiom_const_int(f, iins.a1) {
+                        Some(c) => { return (base, iins.a0, delta + c) }
+                        None => match idiom_const_int(f, iins.a0) {
+                            Some(c) => { return (base, iins.a1, delta + c) }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            return (base, idx, delta)
+        }
+        break
+    }
+    (cur, VNONE, delta)
+}
+
+pure fn idiom_collect_byte_or_leaves(
+    f MirFunc,
+    v MirVReg,
+    bb_idx Int,
+    inst_bb List[Int],
+    inst_pos List[Int],
+    inout out List[ByteLoadLeaf],
+    depth Int
+) Bool {
+    if depth > 10 || len(out) > 8 || v.is_none() || v.idx() >= len(f.insts) {
+        return false
+    }
+    let u = idiom_strip_byte_mask(f, v)
+    if u.is_none() || u.idx() >= len(f.insts) || inst_bb[u.idx()] != bb_idx {
+        return false
+    }
+    let ins = f.insts[u.idx()]
+    if ins.op == MirOp.BitOr {
+        return idiom_collect_byte_or_leaves(f, ins.a0, bb_idx, inst_bb, inst_pos, out, depth + 1)
+            && idiom_collect_byte_or_leaves(f, ins.a1, bb_idx, inst_bb, inst_pos, out, depth + 1)
+    }
+    var sh = 0
+    var cand = u
+    if ins.op == MirOp.Shl {
+        match idiom_const_int(f, ins.a1) {
+            Some(sv) if sv >= 0 && sv <= 56 && (sv % 8) == 0 => {
+                sh = sv
+                cand = idiom_strip_byte_mask(f, ins.a0)
+            }
+            _ => { return false }
+        }
+    }
+    if cand.is_none() || cand.idx() >= len(f.insts) || inst_bb[cand.idx()] != bb_idx {
+        return false
+    }
+    let ld = f.insts[cand.idx()]
+    if ld.op != MirOp.Load || ld.aux != 1 || ld.int_val != 0 || ld.a0.is_none() {
+        return false
+    }
+    let (bp, bo, dl) = idiom_unwrap_addr(f, ld.a0)
+    out.push(ByteLoadLeaf {
+            ld_v = cand,
+            ld_pos = inst_pos[cand.idx()],
+            addr_v = ld.a0,
+            base_ptr = bp,
+            base_off = bo,
+            delta = dl,
+            shift = sh,
+    })
+    true
+}
+
+pure fn idiom_is_mem_clobber(op MirOp) Bool {
+    op.match(MirOp.Store | MirOp.MemCopy | MirOp.Call | MirOp.CallIndirect | MirOp.SetJmp | MirOp.AtomicStore |
+        MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas)
+}
+
+impl MirFunc {
+    /// Pass 2: Combines contiguous same-block 4-byte / 8-byte BE & LE byte-load OR trees
+    /// into single `Load(4|8)` (+ `BitIntrin(Bswap)` for big-endian).
+    pub pure fn combine_endian_byte_loads(inout self) Int {
+        let nb = len(self.blocks)
+        let ni = len(self.insts)
+        if nb == 0 || ni < 12 {
+            return 0
+        }
+        var inst_bb = List.filled(ni, -1)
+        var inst_pos = List.filled(ni, -1)
+        var b = 0
+        while b < nb {
+            let bl = self.blocks[b].insts
+            var p = 0
+            while p < len(bl) {
+                let id = bl[p].idx()
+                if id >= 0 && id < ni {
+                    inst_bb[id] = b
+                    inst_pos[id] = p
+                }
+                p += 1
+            }
+            b += 1
+        }
+
+        // Only attempt combination on root `BitOr`s (whose parent is NOT another `BitOr`)
+        var used_in_or = List.filled(ni, false)
+        var i = 0
+        while i < ni {
+            let ins = self.insts[i]
+            if ins.op == MirOp.BitOr {
+                if ins.a0.is_valid() && ins.a0.idx() < ni { used_in_or[ins.a0.idx()] = true }
+                if ins.a1.is_valid() && ins.a1.idx() < ni { used_in_or[ins.a1.idx()] = true }
+            }
+            i += 1
+        }
+
+        var combined = 0
+        b = 0
+        while b < nb {
+            var pos = 0
+            while pos < len(self.blocks[b].insts) {
+                let vid = self.blocks[b].insts[pos]
+                let vi = vid.idx()
+                if vi >= 0 && vi < ni && self.insts[vi].op == MirOp.BitOr && !used_in_or[vi] {
+                    var leaves List[ByteLoadLeaf] = []
+                    if idiom_collect_byte_or_leaves(self, vid, b, inst_bb, inst_pos, leaves, 0)
+                        && (len(leaves) == 4 || len(leaves) == 8)
+                    {
+                        let width = len(leaves)
+                        let bp0 = leaves[0].base_ptr
+                        let bo0 = leaves[0].base_off
+                        var min_d = leaves[0].delta
+                        var min_pos = leaves[0].ld_pos
+                        var addr_min = leaves[0].addr_v
+                        var same_base = true
+                        var li = 1
+                        while li < width {
+                            if leaves[li].base_ptr != bp0 || leaves[li].base_off != bo0 {
+                                same_base = false
+                                break
+                            }
+                            if leaves[li].delta < min_d {
+                                min_d = leaves[li].delta
+                                addr_min = leaves[li].addr_v
+                            }
+                            if leaves[li].ld_pos < min_pos {
+                                min_pos = leaves[li].ld_pos
+                            }
+                            li += 1
+                        }
+                        if same_base && min_pos >= 0 && min_pos < pos {
+                            // Verify zero memory clobbers between earliest byte load and this `BitOr`
+                            var clobbered = false
+                            var ck = min_pos + 1
+                            while ck < pos {
+                                let cv = self.blocks[b].insts[ck].idx()
+                                if cv >= 0 && cv < len(self.insts) && idiom_is_mem_clobber(self.insts[cv].op) {
+                                    clobbered = true
+                                    break
+                                }
+                                ck += 1
+                            }
+                            if !clobbered {
+                                // Check exact LE or BE shift layout across contiguous `min_d .. min_d + width - 1`
+                                var seen_le = List.filled(width, false)
+                                var seen_be = List.filled(width, false)
+                                var le_ok = true
+                                var be_ok = true
+                                li = 0
+                                while li < width {
+                                    let d = leaves[li].delta - min_d
+                                    if d < 0 || d >= width {
+                                        le_ok = false
+                                        be_ok = false
+                                        break
+                                    }
+                                    if leaves[li].shift == d * 8 {
+                                        seen_le[d] = true
+                                    } else {
+                                        le_ok = false
+                                    }
+                                    if leaves[li].shift == (width - 1 - d) * 8 {
+                                        seen_be[d] = true
+                                    } else {
+                                        be_ok = false
+                                    }
+                                    li += 1
+                                }
+                                var k = 0
+                                while k < width {
+                                    if !seen_le[k] { le_ok = false }
+                                    if !seen_be[k] { be_ok = false }
+                                    k += 1
+                                }
+                                if le_ok || be_ok {
+                                    // Record the combined replacement BEFORE killing single-use dead byte loads
+                                    if le_ok {
+                                        var rep = self.insts[vi]
+                                        rep.op = MirOp.Load
+                                        rep.a0 = addr_min
+                                        rep.a1 = VNONE
+                                        rep.aux = width
+                                        rep.int_val = 0
+                                        self.insts[vi] = rep
+                                    } else {
+                                        let new_id = MirVReg.from(len(self.insts))
+                                        var nld = MirInst.new(MirOp.Load, addr_min, VNONE, width, 0, "")
+                                        nld.id = new_id
+                                        self.insts.push(nld)
+                                        inst_bb.push(b)
+                                        inst_pos.push(pos)
+                                        var nbl List[MirVReg] = []
+                                        var bi2 = 0
+                                        while bi2 < len(self.blocks[b].insts) {
+                                            if bi2 == pos {
+                                                nbl.push(new_id)
+                                            }
+                                            nbl.push(self.blocks[b].insts[bi2])
+                                            bi2 += 1
+                                        }
+                                        self.blocks[b].insts = nbl
+                                        pos += 1
+                                        var rep = self.insts[vi]
+                                        rep.op = MirOp.BitIntrin
+                                        rep.a0 = new_id
+                                        rep.a1 = VNONE
+                                        rep.aux = BSWAP_INTRIN_ID
+                                        rep.int_val = width * 8
+                                        self.insts[vi] = rep
+                                    }
+                                    // Prune pure tree nodes (`BitOr`/`Shl`/`BitAnd`) first so constituent byte
+                                    // loads that were ONLY used by this combined tree become 0-use dead loads!
+                                    discard self.prune_dead_pure_insts()
+                                    // Re-count uses of the `width` constituent byte loads; NOP any 0-use byte load
+                                    var ld_used = List.filled(width, false)
+                                    var ui = 0
+                                    while ui < len(self.insts) {
+                                        let uins = self.insts[ui]
+                                        if uins.op != MirOp.Nop {
+                                            var lk = 0
+                                            while lk < width {
+                                                let lv = leaves[lk].ld_v
+                                                if uins.a0 == lv || uins.a1 == lv { ld_used[lk] = true }
+                                                var uai = 0
+                                                while uai < len(uins.args) {
+                                                    if uins.args[uai] == lv { ld_used[lk] = true }
+                                                    uai += 1
+                                                }
+                                                lk += 1
+                                            }
+                                        }
+                                        ui += 1
+                                    }
+                                    var lk2 = 0
+                                    while lk2 < width {
+                                        if !ld_used[lk2] {
+                                            var dld = self.insts[leaves[lk2].ld_v.idx()]
+                                            dld.op = MirOp.Nop
+                                            dld.a0 = VNONE
+                                            dld.a1 = VNONE
+                                            self.insts[leaves[lk2].ld_v.idx()] = dld
+                                        }
+                                        lk2 += 1
+                                    }
+                                    combined += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += 1
+            }
+            b += 1
+        }
+        combined
+    }
+}
+
+// =========================================================================
+// Pass 3: 32-Bit Demanded-Width ALU Chain Annotation (`aux = 4` -> `KTY_I32`)
+// =========================================================================
+pure fn idiom_is_u32_const(f MirFunc, v MirVReg) Bool {
+    match idiom_const_int(f, v) {
+        Some(m) => m >= 0 && m <= 4294967295
+        None => false
+    }
+}
+
+pure fn idiom_is_i32_alu_cand(op MirOp) Bool {
+    op.match(MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.BitNot | MirOp.Shl |
+        MirOp.LShr)
+}
+
+impl MirFunc {
+    /// Marks pure ALU instructions whose upper 32 bits are provably unobserved (`aux = 4`)
+    /// so KBC lowers 32-bit `ror w`/`eor w`/`add w`/`lsr w` natively in `KTY_I32`.
+    pub pure fn annotate_i32_alu_chains(inout self) Int {
+        let ni = len(self.insts)
+        if ni < 4 {
+            return 0
+        }
+        // 1. Forward: compute `is_zext32[v]` (guaranteed upper 32 bits == 0)
+        var is_zext32 = List.filled(ni, false)
+        var changed = true
+        var iter = 0
+        while changed && iter < 8 {
+            changed = false
+            iter += 1
+            var i = 0
+            while i < ni {
+                if !is_zext32[i] {
+                    let ins = self.insts[i]
+                    let ok = if ins.op == MirOp.Load {
+                        ins.int_val == 0 && ins.aux.match(1 | 2 | 4)
+                    } else if ins.op == MirOp.BitIntrin {
+                        ins.int_val == 32
+                    } else if ins.op == MirOp.ConstInt {
+                        ins.int_val >= 0 && ins.int_val <= 4294967295
+                    } else if ins.op == MirOp.BitAnd {
+                        (ins.a0.is_valid() && ins.a0.idx() < ni && is_zext32[ins.a0.idx()])
+                            || (ins.a1.is_valid() && ins.a1.idx() < ni && is_zext32[ins.a1.idx()])
+                    } else if ins.op.match(MirOp.BitOr | MirOp.BitXor) {
+                        ins.a0.is_valid() && ins.a0.idx() < ni && is_zext32[ins.a0.idx()]
+                            && ins.a1.is_valid() && ins.a1.idx() < ni && is_zext32[ins.a1.idx()]
+                    } else if ins.op == MirOp.LShr {
+                        ins.a0.is_valid() && ins.a0.idx() < ni && is_zext32[ins.a0.idx()]
+                    } else {
+                        false
+                    }
+                    if ok {
+                        is_zext32[i] = true
+                        changed = true
+                    }
+                }
+                i += 1
+            }
+        }
+
+        // 2. Backward: compute `only_low32[v]` (upper 32 bits never observed by any consumer).
+        //    Walk reverse instruction order for fast single-pass DAG convergence; FAIL CLOSED
+        //    (discard all narrowing!) if the fixpoint does not strictly converge within 32 iters!
+        var only_low32 = List.filled(ni, false)
+        var has_use = List.filled(ni, false)
+        var i = 0
+        while i < ni {
+            let ins = self.insts[i]
+            if idiom_is_i32_alu_cand(ins.op) {
+                var cand_ok = true
+                if ins.op == MirOp.Shl {
+                    let sh = idiom_const_int(self, ins.a1).unwrap_or(-1)
+                    if sh < 0 || sh >= 32 { cand_ok = false }
+                } else if ins.op == MirOp.LShr {
+                    let sh = idiom_const_int(self, ins.a1).unwrap_or(-1)
+                    if sh < 0 || sh >= 32 || ins.a0.is_none() || ins.a0.idx() >= ni || !is_zext32[ins.a0.idx()] {
+                        cand_ok = false
+                    }
+                }
+                only_low32[i] = cand_ok
+            }
+            i += 1
+        }
+
+        changed = true
+        iter = 0
+        while changed && iter < 32 {
+            changed = false
+            iter += 1
+            i = ni - 1
+            while i >= 0 {
+                let u = self.insts[i]
+                if u.op == MirOp.Nop {
+                    i -= 1
+                    continue
+                }
+                if u.a0.is_valid() && u.a0.idx() < ni {
+                    let v = u.a0.idx()
+                    has_use[v] = true
+                    if only_low32[v] {
+                        let safe_a0 = (u.op == MirOp.BitIntrin && u.int_val == 32)
+                            || (u.op == MirOp.BitAnd && (only_low32[i] || idiom_is_u32_const(self, u.a1)))
+                            || (u.op.match(MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.BitOr | MirOp.BitXor |
+                                MirOp.BitNot | MirOp.Shl) && only_low32[i])
+                            || (u.op == MirOp.LShr && only_low32[i] && is_zext32[v])
+                        if !safe_a0 {
+                            only_low32[v] = false
+                            changed = true
+                        }
+                    }
+                }
+                if u.a1.is_valid() && u.a1.idx() < ni {
+                    let v = u.a1.idx()
+                    has_use[v] = true
+                    if only_low32[v] {
+                        let safe_a1 = (u.op == MirOp.Store && u.aux.match(1 | 2 | 4) && u.a0 != u.a1)
+                            || (u.op == MirOp.BitIntrin && u.int_val == 32)
+                            || (u.op == MirOp.BitAnd && (only_low32[i] || idiom_is_u32_const(self, u.a0)))
+                            || (u.op.match(MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.BitOr | MirOp.BitXor)
+                            && only_low32[i])
+                        if !safe_a1 {
+                            only_low32[v] = false
+                            changed = true
+                        }
+                    }
+                }
+                // Any `args` use (Call / CallIndirect / Ret / AtomicCas) demands full 64-bit value
+                var ai = 0
+                while ai < len(u.args) {
+                    let av = u.args[ai]
+                    if av.is_valid() && av.idx() < ni {
+                        has_use[av.idx()] = true
+                        if only_low32[av.idx()] {
+                            only_low32[av.idx()] = false
+                            changed = true
+                        }
+                    }
+                    ai += 1
+                }
+                i -= 1
+            }
+        }
+        if changed {
+            return 0
+        }
+
+        var marked = 0
+        i = 0
+        while i < ni {
+            if only_low32[i] && has_use[i] {
+                var ins = self.insts[i]
+                ins.aux = 4
+                self.insts[i] = ins
+                marked += 1
+            }
+            i += 1
+        }
+        marked
+    }
+}

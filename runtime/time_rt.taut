@@ -30,8 +30,11 @@ pub const TMR_OFF_PERIOD Int = 24
 pub const TMR_OFF_FCODE  Int = 32
 pub const TMR_OFF_FENV   Int = 40
 pub const TMR_OFF_ARG    Int = 48
-pub const TMR_OFF_STATE  Int = 56
-pub const TMR_OFF_GEN    Int = 64
+pub const TMR_OFF_STATE    Int = 56
+pub const TMR_OFF_GEN      Int = 64
+pub const TMR_OFF_BUBBLE   Int = 72
+pub const TMR_OFF_RT_STATE Int = 80
+pub const TMR_OFF_FIRING   Int = 88
 
 @target(os = "macos")
 extern "C" fn getuid() UInt32
@@ -43,6 +46,8 @@ extern "C" fn getgid() UInt32
 extern "C" fn getegid() UInt32
 @target(os = "macos")
 extern "C" fn getpid() CInt
+@target(os = "macos")
+extern "C" fn getppid() CInt
 @target(os = "macos")
 extern "C" fn getcwd(buf MutPtr[UInt8], sz USize) MutPtr[UInt8]
 @target(os = "macos")
@@ -66,6 +71,8 @@ extern "C" fn getgid() UInt32
 extern "C" fn getegid() UInt32
 @target(os = "linux")
 extern "C" fn getpid() CInt
+@target(os = "linux")
+extern "C" fn getppid() CInt
 @target(os = "linux")
 extern "C" fn getcwd(buf MutPtr[UInt8], sz USize) MutPtr[UInt8]
 @target(os = "linux")
@@ -98,6 +105,7 @@ pub fn rt_os_getid(which Int) Int {
         1 => (unsafe { geteuid() }.as(Int)) & 0xFFFFFFFF
         2 => (unsafe { getgid() }.as(Int)) & 0xFFFFFFFF
         3 => (unsafe { getegid() }.as(Int)) & 0xFFFFFFFF
+        5 => unsafe { getppid() }.as(Int)
         _ => unsafe { getpid() }.as(Int)
     }
 }
@@ -109,6 +117,7 @@ pub fn rt_os_getid(which Int) Int {
         1 => (unsafe { geteuid() }.as(Int)) & 0xFFFFFFFF
         2 => (unsafe { getgid() }.as(Int)) & 0xFFFFFFFF
         3 => (unsafe { getegid() }.as(Int)) & 0xFFFFFFFF
+        5 => unsafe { getppid() }.as(Int)
         _ => unsafe { getpid() }.as(Int)
     }
 }
@@ -608,11 +617,29 @@ pub fn rt_time_wall_now(out_tup Int) {
 // =========================================================================
 impl RtStateHandle {
     pub fn timer_spawn_detached(self, worker_fn Int, timer_ptr Int) {
+        self.timer_spawn_detached_inner(worker_fn, timer_ptr, false)
+    }
+
+    fn timer_spawn_detached_inner(self, worker_fn Int, timer_ptr Int, already_reg Bool) {
         if worker_fn == 0 || timer_ptr == 0 { return }
         if !self.is_null() && self.read_i64(RT_OFF_CONC_INIT) == 0 {
             self.conc_init()
         }
+        var bub_used = 0
         if !self.is_null() {
+            let prev_b = rt_read_i64(timer_ptr, TMR_OFF_BUBBLE)
+            let b = if prev_b != 0 { prev_b } else { self.synctest_cur_bubble() }
+            bub_used = b
+            rt_write_i64(timer_ptr, TMR_OFF_BUBBLE, b)
+            rt_write_i64(timer_ptr, TMR_OFF_RT_STATE, self.raw())
+            if b == 0 {
+                rt_write_i64(timer_ptr, TMR_OFF_FIRING, 0)
+            } else if !already_reg {
+                let wns = unsafe { gantry_hw_atomic_load_i64(timer_ptr.wrapping_add(TMR_OFF_WHEN)) }
+                if !rt_synctest_timer_reg_and_inc(b, timer_ptr, wns) {
+                    return
+                }
+            }
             self.record_main_tid_before_mt()
             let sm = self.mutex_at(RT_OFF_SEL_MTX)
             sm.lock()
@@ -626,6 +653,9 @@ impl RtStateHandle {
         }
         let rc = rt_os_spawn_detached(worker_fn, timer_ptr)
         if rc != 0 && !self.is_null() {
+            if bub_used != 0 {
+                rt_synctest_timer_spawn_failed(bub_used, timer_ptr)
+            }
             let sm = self.mutex_at(RT_OFF_SEL_MTX)
             sm.lock()
             let cur = self.read_i64(RT_OFF_GO_ACTIVE)
@@ -639,6 +669,10 @@ impl RtStateHandle {
 /// Returns: `0` = stopped/exited, `1` = fire one-shot & exit, `2` = fire periodic & continue.
 pub fn rt_timer_wait_step(timer_ptr Int) Int {
     if timer_ptr == 0 { return 0 }
+    let bub = rt_read_i64(timer_ptr, TMR_OFF_BUBBLE)
+    if bub != 0 {
+        return rt_synctest_timer_wait_step(timer_ptr, bub)
+    }
     let st_addr = timer_ptr.wrapping_add(TMR_OFF_STATE)
     while true {
         let st = unsafe { gantry_hw_atomic_load_i64(st_addr) }
@@ -671,28 +705,44 @@ pub fn rt_timer_wait_step(timer_ptr Int) Int {
 
 pub fn rt_timer_stop(timer_ptr Int) Int {
     if timer_ptr == 0 { return 0 }
+    let bub = rt_read_i64(timer_ptr, TMR_OFF_BUBBLE)
+    if bub != 0 {
+        return rt_synctest_timer_stop(bub, timer_ptr)
+    }
     let st_addr = timer_ptr.wrapping_add(TMR_OFF_STATE)
     var cur = unsafe { gantry_hw_atomic_load_i64(st_addr) }
+    var res = 0
     while cur == 1 {
         let prev = unsafe { gantry_hw_atomic_cas_i64(st_addr, 1, 2) }
         if prev == 1 {
-            return 1
+            res = 1
+            break
         }
         cur = prev
     }
-    unsafe { gantry_hw_atomic_store_i64(st_addr, 2) }
-    0
+    if res == 0 {
+        unsafe { gantry_hw_atomic_store_i64(st_addr, 2) }
+    }
+    res
 }
 
 pub fn rt_timer_reset(state Int, timer_ptr Int, when_ns Int, period_ns Int) Int {
     if timer_ptr == 0 { return 0 }
+    let bub = rt_read_i64(timer_ptr, TMR_OFF_BUBBLE)
+    let worker_fn = rt_read_i64(timer_ptr, TMR_OFF_GEN)
+    if bub != 0 {
+        let r = rt_synctest_timer_reset(bub, timer_ptr, when_ns, period_ns)
+        if (r & 2) != 0 && worker_fn != 0 {
+            RtStateHandle.from(state).timer_spawn_detached_inner(worker_fn, timer_ptr, true)
+        }
+        return r & 1
+    }
     let st_addr = timer_ptr.wrapping_add(TMR_OFF_STATE)
     let was_active = if unsafe { gantry_hw_atomic_load_i64(st_addr) } == 1 { 1 } else { 0 }
     unsafe { gantry_hw_atomic_store_i64(timer_ptr.wrapping_add(TMR_OFF_WHEN), when_ns) }
     unsafe { gantry_hw_atomic_store_i64(timer_ptr.wrapping_add(TMR_OFF_PERIOD), period_ns) }
     let prev = unsafe { gantry_hw_atomic_load_i64(st_addr) }
     unsafe { gantry_hw_atomic_store_i64(st_addr, 1) }
-    let worker_fn = rt_read_i64(timer_ptr, TMR_OFF_GEN)
     if prev != 1 && worker_fn != 0 {
         RtStateHandle.from(state).timer_spawn_detached(worker_fn, timer_ptr)
     }

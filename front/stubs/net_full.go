@@ -951,14 +951,67 @@ func (l *TCPListener) SyscallConn() (syscall.RawConn, error) { return nil, sysca
 type pipeAddr struct{}
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string { return "pipe" }
+type pipeDeadline struct {
+	mu     sync.Mutex
+	timer  *time.Timer
+	cancel chan struct{}
+	closed bool
+}
+func makePipeDeadline() pipeDeadline {
+	return pipeDeadline{cancel: make(chan struct{})}
+}
+func (d *pipeDeadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	if t.IsZero() {
+		if d.closed {
+			d.cancel = make(chan struct{})
+			d.closed = false
+		}
+		return
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		if !d.closed {
+			close(d.cancel)
+			d.closed = true
+		}
+		return
+	}
+	if d.closed {
+		d.cancel = make(chan struct{})
+		d.closed = false
+	}
+	ch := d.cancel
+	d.timer = time.AfterFunc(dur, func() {
+		d.mu.Lock()
+		if d.cancel == ch && !d.closed {
+			close(ch)
+			d.closed = true
+		}
+		d.mu.Unlock()
+	})
+}
+func (d *pipeDeadline) wait() chan struct{} {
+	d.mu.Lock()
+	ch := d.cancel
+	d.mu.Unlock()
+	return ch
+}
 type pipeConn struct {
-	wrCh chan []byte
-	wrAck chan int
-	rdCh chan []byte
-	rdAck chan int
-	localDone chan struct{}
-	remoteDone chan struct{}
-	once sync.Once
+	wrCh          chan []byte
+	wrAck         chan int
+	rdCh          chan []byte
+	rdAck         chan int
+	localDone     chan struct{}
+	remoteDone    chan struct{}
+	readDeadline  pipeDeadline
+	writeDeadline pipeDeadline
+	once          sync.Once
 }
 func Pipe() (Conn, Conn) {
 	cb1 := make(chan []byte)
@@ -967,13 +1020,15 @@ func Pipe() (Conn, Conn) {
 	cn2 := make(chan int)
 	d1 := make(chan struct{})
 	d2 := make(chan struct{})
-	c1 := &pipeConn{rdCh: cb1, rdAck: cn1, wrCh: cb2, wrAck: cn2, localDone: d1, remoteDone: d2}
-	c2 := &pipeConn{rdCh: cb2, rdAck: cn2, wrCh: cb1, wrAck: cn1, localDone: d2, remoteDone: d1}
+	c1 := &pipeConn{rdCh: cb1, rdAck: cn1, wrCh: cb2, wrAck: cn2, localDone: d1, remoteDone: d2, readDeadline: makePipeDeadline(), writeDeadline: makePipeDeadline()}
+	c2 := &pipeConn{rdCh: cb2, rdAck: cn2, wrCh: cb1, wrAck: cn1, localDone: d2, remoteDone: d1, readDeadline: makePipeDeadline(), writeDeadline: makePipeDeadline()}
 	return c1, c2
 }
 func (p *pipeConn) Read(b []byte) (int, error) {
+	rd := p.readDeadline.wait()
 	select {
 	case <-p.localDone: return 0, io.ErrClosedPipe
+	case <-rd: return 0, &OpError{Op: "read", Net: "pipe", Err: os.ErrDeadlineExceeded}
 	default:
 	}
 	select {
@@ -985,12 +1040,16 @@ func (p *pipeConn) Read(b []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	case <-p.remoteDone:
 		return 0, io.EOF
+	case <-rd:
+		return 0, &OpError{Op: "read", Net: "pipe", Err: os.ErrDeadlineExceeded}
 	}
 }
 func (p *pipeConn) Write(b []byte) (int, error) {
+	wd := p.writeDeadline.wait()
 	select {
 	case <-p.localDone: return 0, io.ErrClosedPipe
 	case <-p.remoteDone: return 0, io.ErrClosedPipe
+	case <-wd: return 0, &OpError{Op: "write", Net: "pipe", Err: os.ErrDeadlineExceeded}
 	default:
 	}
 	total := 0
@@ -1004,16 +1063,33 @@ func (p *pipeConn) Write(b []byte) (int, error) {
 			return total, io.ErrClosedPipe
 		case <-p.remoteDone:
 			return total, io.ErrClosedPipe
+		case <-wd:
+			return total, &OpError{Op: "write", Net: "pipe", Err: os.ErrDeadlineExceeded}
 		}
 	}
 	return total, nil
 }
-func (p *pipeConn) Close() error { p.once.Do(func() { close(p.localDone) }); return nil }
+func (p *pipeConn) Close() error {
+	p.once.Do(func() { close(p.localDone) })
+	p.readDeadline.set(time.Time{})
+	p.writeDeadline.set(time.Time{})
+	return nil
+}
 func (p *pipeConn) LocalAddr() Addr { return pipeAddr{} }
 func (p *pipeConn) RemoteAddr() Addr { return pipeAddr{} }
-func (p *pipeConn) SetDeadline(t time.Time) error { return nil }
-func (p *pipeConn) SetReadDeadline(t time.Time) error { return nil }
-func (p *pipeConn) SetWriteDeadline(t time.Time) error { return nil }
+func (p *pipeConn) SetDeadline(t time.Time) error {
+	p.readDeadline.set(t)
+	p.writeDeadline.set(t)
+	return nil
+}
+func (p *pipeConn) SetReadDeadline(t time.Time) error {
+	p.readDeadline.set(t)
+	return nil
+}
+func (p *pipeConn) SetWriteDeadline(t time.Time) error {
+	p.writeDeadline.set(t)
+	return nil
+}
 
 type KeepAliveConfig struct { Enable bool; Idle time.Duration; Interval time.Duration; Count int }
 

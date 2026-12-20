@@ -316,6 +316,35 @@ impl MirBuilder {
         }
     }
 
+    pub pure fn has_generic_method_on_tid(self, struct_ty front.GoTypeId, mname Text, depth Int) Bool {
+        if depth > 16 || struct_ty.is_none() || struct_ty.idx() >= len(self.prog.sem_types) {
+            return false
+        }
+        let st = self.prog.sem_types[struct_ty.idx()]
+        if self.find_generic_method_decl(st.name, mname).is_some() {
+            return true
+        }
+        if st.kind == layout.GoKind.Struct {
+            var fi = 0
+            while fi < len(st.fields) {
+                let f = st.fields[fi]
+                if f.embedded && f.type_id.is_valid() && f.type_id.idx() < len(self.prog.sem_types) {
+                    let fst = self.prog.sem_types[f.type_id.idx()]
+                    let ety = if fst.kind == layout.GoKind.Pointer && fst.elem_ty.is_valid() {
+                        fst.elem_ty
+                    } else {
+                        f.type_id
+                    }
+                    if self.has_generic_method_on_tid(ety, mname, depth + 1) {
+                        return true
+                    }
+                }
+                fi += 1
+            }
+        }
+        false
+    }
+
     pure fn find_generic_method_decl(self, sname Text, mname Text) Option[(front.DeclId, Text)] {
         var fi = 0
         while fi < len(self.prog.file.func_decls) {
@@ -484,7 +513,24 @@ impl MirBuilder {
             }
         }
         match found {
-            Some((eff_recv, eff_sty, eff_sname, fi, base_generic)) => {
+            Some((eff_recv_raw, eff_sty, eff_sname, fi, base_generic)) => {
+                let fd_gm = self.prog.file.func_decls[fi.idx()]
+                let gm_ptr_recv = match fd_gm.recv {
+                    Some(rv) => rv.type_id.is_valid() && rv.type_id.idx() < len(self.prog.file.types)
+                        && self.prog.file.types[rv.type_id.idx()].kind == front.TypeNodeKind.Pointer
+                    None => false
+                }
+                let eff_recv = if eff_sty == struct_ty && !gm_ptr_recv
+                    && rst.kind == layout.GoKind.Pointer && !is_agg_type(self.prog, struct_ty)
+                {
+                    self.emit_load_w(
+                        eff_recv_raw,
+                        scalar_mem_width(self.prog, struct_ty),
+                        scalar_is_signed(self.prog, struct_ty),
+                    )
+                } else {
+                    eff_recv_raw
+                }
                 let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
                     fi,
                     base_generic,
@@ -516,6 +562,76 @@ impl MirBuilder {
         }
     }
 
+    /// Purely searches embedded struct/pointer fields for a promoted generic method using
+    /// Go's breadth-first (shallowest-depth) selector promotion without emitting MIR, returning
+    /// the exact hop list `(field_offset, is_ptr)` on match.
+    pure fn find_embedded_generic_method_path(
+        self,
+        struct_ty front.GoTypeId,
+        mname Text,
+        depth Int,
+        max_depth Int,
+        inout seen collections.Set[Int]
+    ) Option[(List[(Int, Bool)], front.GoTypeId, Text, front.DeclId, Text)] {
+        if depth >= max_depth || depth > 32 || struct_ty.is_none() || struct_ty.idx() >= len(self.prog.sem_types) {
+            return None
+        }
+        if seen.contains(struct_ty.idx()) {
+            return None
+        }
+        seen.insert(struct_ty.idx())
+        var queue List[(front.GoTypeId, List[(Int, Bool)], Int)] = [(struct_ty, [], depth)]
+        var qi = 0
+        while qi < len(queue) {
+            let (cur_ty, cur_hops, cur_depth) = queue[qi]
+            qi += 1
+            if cur_depth >= max_depth || cur_depth > 32 || cur_ty.is_none()
+                || cur_ty.idx() >= len(self.prog.sem_types) {
+                continue
+            }
+            let st = self.prog.sem_types[cur_ty.idx()]
+            if st.kind != layout.GoKind.Struct {
+                continue
+            }
+            // Pass 1 at this BFS depth: check ALL direct embedded fields before descending!
+            var next_nodes List[(front.GoTypeId, List[(Int, Bool)], Int)] = []
+            var fi = 0
+            while fi < len(st.fields) {
+                let f = st.fields[fi]
+                if f.embedded && f.type_id.is_valid() && f.type_id.idx() < len(self.prog.sem_types) {
+                    let fst = self.prog.sem_types[f.type_id.idx()]
+                    let is_ptr = fst.kind == layout.GoKind.Pointer && fst.elem_ty.is_valid()
+                    let ety = if is_ptr { fst.elem_ty } else { f.type_id }
+                    let ename = self.prog.sem_types[ety.idx()].name
+                    var hops List[(Int, Bool)] = []
+                    var hi = 0
+                    while hi < len(cur_hops) {
+                        hops.push(cur_hops[hi])
+                        hi += 1
+                    }
+                    hops.push((f.offset.raw(), is_ptr))
+                    match self.find_generic_method_decl(ename, mname) {
+                        Some((fidx, bg)) => { return Some((hops, ety, ename, fidx, bg)) }
+                        None => {}
+                    }
+                    if cur_depth + 1 < max_depth && !seen.contains(ety.idx()) {
+                        seen.insert(ety.idx())
+                        next_nodes.push((ety, hops, cur_depth + 1))
+                    }
+                }
+                fi += 1
+            }
+            var ni = 0
+            while ni < len(next_nodes) {
+                queue.push(next_nodes[ni])
+                ni += 1
+            }
+        }
+        None
+    }
+
+    /// Finds a promoted generic method along embedded fields and emits nil-checked pointer hops
+    /// ONLY along the winning path (never panicking on unrelated sibling nil embedded pointers!).
     pure fn find_embedded_generic_method(
         inout self,
         base_ptr MirVReg,
@@ -525,43 +641,30 @@ impl MirBuilder {
         max_depth Int,
         inout seen collections.Set[Int]
     ) Option[(MirVReg, front.GoTypeId, Text, front.DeclId, Text)] {
-        if depth >= max_depth || depth > 32 || struct_ty.is_none() || struct_ty.idx() >= len(self.prog.sem_types) {
-            return None
-        }
-        if seen.contains(struct_ty.idx()) {
-            return None
-        }
-        seen.insert(struct_ty.idx())
-        let st = self.prog.sem_types[struct_ty.idx()]
-        if st.kind != layout.GoKind.Struct {
-            return None
-        }
-        var fi = 0
-        while fi < len(st.fields) {
-            let f = st.fields[fi]
-            if f.embedded && f.type_id.is_valid() && f.type_id.idx() < len(self.prog.sem_types) {
-                let fst = self.prog.sem_types[f.type_id.idx()]
-                let faddr = self.emit_ptr_add_imm(base_ptr, f.offset.raw())
-                let (ep, ety) = if fst.kind == layout.GoKind.Pointer && fst.elem_ty.is_valid() {
-                    (self.emit_load_w(faddr, 8, 0), fst.elem_ty)
-                } else {
-                    (faddr, f.type_id)
-                }
-                let ename = self.prog.sem_types[ety.idx()].name
-                match self.find_generic_method_decl(ename, mname) {
-                    Some((fidx, bg)) => { return Some((ep, ety, ename, fidx, bg)) }
-                    None => {}
-                }
-                if depth + 1 < max_depth {
-                    match self.find_embedded_generic_method(ep, ety, mname, depth + 1, max_depth, seen) {
-                        Some(res) => { return Some(res) }
-                        None => {}
+        match self.find_embedded_generic_method_path(struct_ty, mname, depth, max_depth, seen) {
+            Some((hops, ety, ename, fidx, bg)) => {
+                var cur = base_ptr
+                var hi = 0
+                while hi < len(hops) {
+                    let (off, is_ptr) = hops[hi]
+                    let faddr = self.emit_ptr_add_imm(cur, off)
+                    if is_ptr {
+                        cur = self.emit_load_w(faddr, 8, 0)
+                        if hi + 1 < len(hops) {
+                            self.emit_nil_panic_guard(
+                                cur,
+                                "runtime error: invalid memory address or nil pointer dereference"
+                            )
+                        }
+                    } else {
+                        cur = faddr
                     }
+                    hi += 1
                 }
+                Some((cur, ety, ename, fidx, bg))
             }
-            fi += 1
+            None => None
         }
-        None
     }
 
     pub pure fn find_embedded_iface_field(
@@ -664,21 +767,58 @@ impl MirBuilder {
         sel_e front.ExprNode,
         explicit_targs List[front.GoTypeId]
     ) Result[Option[(MirVReg, front.GoTypeId)], Text] {
-        // Case A: Generic Method Expression `S[T1, T2].m` or `S[T1, T2].n[T3, T4]`
+        // Case A: Generic Method Expression `S[T1, T2].m`, `(*S[K, V]).M`, or promoted embedded `T[X].N`
         if self.is_type_operand_expr(sel_e.lhs) {
             let target_tid = self.resolve_expr_as_type(sel_e.lhs)
             if target_tid.is_none() || target_tid.idx() >= len(self.prog.sem_types) { return Ok(None) }
             let tst = self.prog.sem_types[target_tid.idx()]
-            let base_tid = if tst.kind == layout.GoKind.Pointer
-                && tst.elem_ty.is_valid() { tst.elem_ty } else { target_tid }
+            let is_ptr_expr = tst.kind == layout.GoKind.Pointer && tst.elem_ty.is_valid()
+            let base_tid = if is_ptr_expr { tst.elem_ty } else { target_tid }
+            if !self.has_generic_method_on_tid(base_tid, sel_e.text, 0) {
+                return Ok(None)
+            }
             let sname = self.prog.sem_types[base_tid.idx()].name
-            match self.find_generic_method_decl(sname, sel_e.text) {
-                Some((fi, base_generic)) => {
+            let saved_fn = self.cur_fn
+            let saved_bb = self.cur_bb
+            let saved_gcf = self.gc_frame_slot
+            self.gc_frame_slot = VNONE
+            let tsym = f"__gantry_gmexpr_{sel_e.text}_{self.fresh_id()}"
+            var tf = MirFunc.new(tsym, layout.CallConv.Go, 2, 0)
+            let bb = tf.add_block("entry")
+            self.cur_fn = tf
+            self.cur_bb = bb
+            let raw_recv = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+            let resolved = match self.find_generic_method_decl(sname, sel_e.text) {
+                Some((fi, bg)) => Some((raw_recv, base_tid, sname, fi, bg))
+                None => {
+                    var seen_g = collections.Set[Int].new()
+                    self.find_embedded_generic_method(raw_recv, base_tid, sel_e.text, 0, 32, seen_g)
+                }
+            }
+            match resolved {
+                Some((eff_recv_raw, eff_sty, eff_sname, fi, base_generic)) => {
+                    let fd_gm = self.prog.file.func_decls[fi.idx()]
+                    let gm_ptr_recv = match fd_gm.recv {
+                        Some(rv) => rv.type_id.is_valid() && rv.type_id.idx() < len(self.prog.file.types)
+                            && self.prog.file.types[rv.type_id.idx()].kind == front.TypeNodeKind.Pointer
+                        None => false
+                    }
+                    let eff_recv = if eff_sty == base_tid && is_ptr_expr && !gm_ptr_recv
+                        && !is_agg_type(self.prog, base_tid)
+                    {
+                        self.emit_load_w(
+                            eff_recv_raw,
+                            scalar_mem_width(self.prog, base_tid),
+                            scalar_is_signed(self.prog, base_tid),
+                        )
+                    } else {
+                        eff_recv_raw
+                    }
                     let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
                         fi,
                         base_generic,
-                        base_tid,
-                        sname,
+                        eff_sty,
+                        eff_sname,
                         explicit_targs,
                         [],
                     )
@@ -690,67 +830,101 @@ impl MirBuilder {
                     }
                     let fty = self.prog.intern_func_type(expr_ptys, rlist, layout.CallConv.Go, false)
                     let rw = if len(rlist) > 0 { 8 } else { 0 }
-                    let tsym = f"__gantry_gmexpr_{mangled}_{self.fresh_id()}"
-                    var tf = MirFunc.new(tsym, layout.CallConv.Go, 1 + len(expr_ptys), rw)
-                    let bb = tf.add_block("entry")
-                    var cargs List[MirVReg] = []
-                    var cw List[Int] = []
-                    var ai = 0
+                    self.cur_fn.param_count = 1 + len(expr_ptys)
+                    self.cur_fn.param_w = List.filled(1 + len(expr_ptys), 8)
+                    self.cur_fn.ret_w = rw
+                    var cargs List[MirVReg] = [eff_recv]
+                    var cw List[Int] = [8]
+                    var ai = 1
                     while ai < len(expr_ptys) {
-                        cargs.push(tf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1 + ai, "")))
+                        cargs.push(self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1 + ai, "")))
                         cw.push(8)
                         ai += 1
                     }
                     var ci = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, mangled)
                     ci.args = cargs
                     ci.arg_w = cw
-                    let rv = tf.emit(bb, ci)
-                    discard tf.emit(bb, MirInst.new(MirOp.Ret, if rw > 0 { rv } else { -1 }, VNONE, rw, 0, ""))
-                    self.pending_funcs.push(tf)
+                    let rv = self.emit(ci)
+                    discard self.emit(MirInst.new(MirOp.Ret, if rw > 0 { rv } else { VNONE }, VNONE, rw, 0, ""))
+                    self.pending_funcs.push(self.cur_fn)
+                    self.cur_fn = saved_fn
+                    self.cur_bb = saved_bb
+                    self.gc_frame_slot = saved_gcf
                     let clos = self.emit_static_zero_env_closure(tsym)
                     return Ok(Some((clos, fty)))
                 }
-                None => { return Ok(None) }
+                None => {
+                    self.cur_fn = saved_fn
+                    self.cur_bb = saved_bb
+                    self.gc_frame_slot = saved_gcf
+                    return Ok(None)
+                }
             }
         }
-        // Case B: Generic Method Value `S[T1, T2]{}.m` or `S[T1, T2]{}.n[T3, T4]`
-        // Pre-check receiver type and generic method existence WITHOUT emitting MIR to prevent
-        // duplicate lowering on non-generic index/selector chains (e.g. `$GOROOT/test/torture.go`).
+        // Case B: Generic Method Value `S[T1, T2]{}.m`, `b1.m1` (direct or promoted embedded generic method!)
         let pre_rty = self.infer_expr_sem_type_no_emit(sel_e.lhs)
         if pre_rty.is_none() || pre_rty.idx() >= len(self.prog.sem_types) { return Ok(None) }
         let pre_rst = self.prog.sem_types[pre_rty.idx()]
         let pre_base = if pre_rst.kind == layout.GoKind.Pointer
             && pre_rst.elem_ty.is_valid() { pre_rst.elem_ty } else { pre_rty }
-        let pre_sname = self.prog.sem_types[pre_base.idx()].name
-        match self.find_generic_method_decl(pre_sname, sel_e.text) {
-            None => { return Ok(None) }
-            Some(_) => {}
+        if !self.has_generic_method_on_tid(pre_base, sel_e.text, 0) {
+            return Ok(None)
         }
         let (rval, rty) = self.lower_expr(sel_e.lhs)?
         if rty.is_none() || rty.idx() >= len(self.prog.sem_types) { return Ok(None) }
         let rst = self.prog.sem_types[rty.idx()]
         let base_tid = if rst.kind == layout.GoKind.Pointer && rst.elem_ty.is_valid() { rst.elem_ty } else { rty }
         let sname = self.prog.sem_types[base_tid.idx()].name
-        match self.find_generic_method_decl(sname, sel_e.text) {
-            Some((fi, base_generic)) => {
+        let resolved_b = match self.find_generic_method_decl(sname, sel_e.text) {
+            Some((fi, bg)) => Some((rval, base_tid, sname, fi, bg))
+            None => {
+                if rst.kind == layout.GoKind.Pointer {
+                    self.emit_nil_panic_guard(rval, "runtime error: invalid memory address or nil pointer dereference")
+                }
+                var seen_b = collections.Set[Int].new()
+                self.find_embedded_generic_method(rval, base_tid, sel_e.text, 0, 32, seen_b)
+            }
+        }
+        match resolved_b {
+            Some((eff_rval, eff_sty, eff_sname, fi, base_generic)) => {
                 let (mangled, _, ptys, rlist) = self.build_generic_method_spec(
                     fi,
                     base_generic,
-                    base_tid,
-                    sname,
+                    eff_sty,
+                    eff_sname,
                     explicit_targs,
                     [],
                 )
                 let fty = self.prog.intern_func_type(ptys, rlist, layout.CallConv.Go, false)
                 let rw = if len(rlist) > 0 { 8 } else { 0 }
+                let fd_gm = self.prog.file.func_decls[fi.idx()]
+                let gm_ptr_recv = match fd_gm.recv {
+                    Some(rv) if rv.type_id.is_valid() && rv.type_id.idx() < len(self.prog.file.types) =>
+                    self.prog.file.types[rv.type_id.idx()].kind == front.TypeNodeKind.Pointer
+                    _ => false
+                }
                 let env_ptr = self.emit_heap_alloc(16)
-                let recv_copy = if is_agg_type(self.prog, rty) {
-                    let sz = type_byte_size(self.prog, rty)
+                // Always nil-check `eff_rval` before copying/loading a value receiver reached via
+                // `*T` OR via an embedded pointer field (`type S struct { *Inner }; fn := s.M`)!
+                let need_nil_chk = !gm_ptr_recv && (rst.kind == layout.GoKind.Pointer || eff_sty != base_tid)
+                if need_nil_chk {
+                    self.emit_nil_panic_guard(eff_rval, "runtime error: invalid memory address or nil pointer dereference")
+                }
+                let recv_copy = if !gm_ptr_recv && is_agg_type(self.prog, eff_sty) {
+                    let sz = type_byte_size(self.prog, eff_sty)
                     let h = self.emit_heap_alloc(sz)
-                    self.emit_copy_agg(h, rval, sz)
+                    self.emit_copy_agg(h, eff_rval, sz)
                     h
+                } else if !gm_ptr_recv && !is_agg_type(self.prog, eff_sty)
+                    && (eff_sty != base_tid || rst.kind == layout.GoKind.Pointer)
+                {
+                    self.emit_load_w(
+                        eff_rval,
+                        scalar_mem_width(self.prog, eff_sty),
+                        scalar_is_signed(self.prog, eff_sty)
+                    )
                 } else {
-                    rval
+                    eff_rval
                 }
                 self.emit_store_w(env_ptr, recv_copy, 8)
                 self.emit_store_off_const_w(env_ptr, 8, 0, 8)

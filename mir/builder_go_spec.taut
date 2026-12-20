@@ -71,7 +71,7 @@ impl MirBuilder {
         esz Int,
         has_cap Bool
     ) {
-        let max_elems = if esz > 0 { 536870912 / esz } else { 536870912 }
+        let max_elems = if esz > 0 { 536870912 / esz } else { 9223372036854775807 }
         let z = self.emit_const(0)
         let c_max = self.emit_const(max_elems)
 
@@ -174,6 +174,7 @@ impl MirBuilder {
                 false
             }
             ExprKind.Star => self.is_type_operand_expr(e.lhs)
+            ExprKind.Unary if e.op == front.TokKind.Star => self.is_type_operand_expr(e.lhs)
             ExprKind.Paren => self.is_type_operand_expr(e.lhs)
             _ => false
         }
@@ -300,14 +301,8 @@ impl MirBuilder {
         let is_ptr_expr = target_st.kind == layout.GoKind.Pointer && target_st.elem_ty.is_valid()
         let base_tid = if is_ptr_expr { target_st.elem_ty } else { target_tid }
         let base_name = self.prog.sem_types[base_tid.idx()].name
-        if base_name == "reflect.Type" && len(arg_exprs) >= 1 {
+        if (base_name == "reflect.Type" || base_name == "reflect.Value") && len(arg_exprs) >= 1 {
             let (rv, _) = self.lower_expr_with_hint(arg_exprs[0], target_tid)?
-            var rest_args List[front.ExprId] = []
-            var rai = 1
-            while rai < len(arg_exprs) {
-                rest_args.push(arg_exprs[rai])
-                rai += 1
-            }
             match self.try_lower_rtti_method_call(rv, target_tid, cn.text, rest_args)? {
                 Some(pair) => { return Ok(Some(pair)) }
                 None => {}
@@ -396,7 +391,33 @@ impl MirBuilder {
                 let raw_rv = self.emit(ci)
                 Ok(Some((self.materialize_call_return(raw_rv, rlist), ret_ty)))
             }
-            None => Ok(None)
+            None => {
+                let has_emb_if = self.prog.find_embedded_iface_method_depth(base_tid, cn.text, 0) >= 0
+                let has_gen_m = self.has_generic_method_on_tid(base_tid, cn.text, 0)
+                if !has_emb_if && !has_gen_m {
+                    return Ok(None)
+                }
+                let (rv, rty) = self.lower_expr_with_hint(arg_exprs[0], target_tid)?
+                if has_gen_m {
+                    match self.lower_generic_method_call_with_recv(rv, rty, cn.text, [], rest_args, has_dots)? {
+                        Some(pair) => { return Ok(Some(pair)) }
+                        None => {}
+                    }
+                }
+                if has_emb_if {
+                    if is_ptr_expr {
+                        self.emit_nil_panic_guard(rv, "runtime error: invalid memory address or nil pointer dereference")
+                    }
+                    match self.find_embedded_iface_field(rv, base_tid, cn.text, 0) {
+                        Some((if_ptr, if_ty)) => {
+                            let res = self.lower_iface_method_call(if_ptr, if_ty, cn.text, rest_args, has_dots)?
+                            return Ok(Some(res))
+                        }
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -699,7 +720,102 @@ impl MirBuilder {
                 self.emit_store_off_const_w(clos, 8, 0, 8)
                 Ok(Some((clos, fty)))
             }
-            None => self.try_lower_generic_method_val_or_expr(e, [])
+            None => {
+                if self.prog.find_embedded_iface_method_depth(base_tid, e.text, 0) >= 0 {
+                    // Promoted method expression on struct embedding an interface (`T.M` / `(*T).M`)!
+                    let saved_fn = self.cur_fn
+                    let saved_bb = self.cur_bb
+                    let saved_gcf = self.gc_frame_slot
+                    self.gc_frame_slot = VNONE
+                    // Probe interface type using a temporary thunk `tf`
+                    let tsym = f"__gantry_eimexpr_{e.text}_{self.fresh_id()}"
+                    var tf = MirFunc.new(tsym, layout.CallConv.Go, 2, 0)
+                    let bb = tf.add_block("entry")
+                    self.cur_fn = tf
+                    self.cur_bb = bb
+                    let recv_p = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+                    if is_ptr_expr {
+                        self.emit_nil_panic_guard(
+                            recv_p,
+                            "runtime error: invalid memory address or nil pointer dereference",
+                        )
+                    }
+                    match self.find_embedded_iface_field(recv_p, base_tid, e.text, 0) {
+                        Some((iface_p, if_ty)) => {
+                            var ptys List[front.GoTypeId] = [target_tid]
+                            var m_ptys List[front.GoTypeId] = []
+                            var rtys List[front.GoTypeId] = []
+                            var m_var = false
+                            match self.lookup_iface_method_sig(if_ty, e.text) {
+                                Some((iptys, irtys, ivar)) => {
+                                    m_ptys = iptys
+                                    m_var = ivar
+                                    var pi = 0
+                                    while pi < len(iptys) {
+                                        ptys.push(iptys[pi])
+                                        pi += 1
+                                    }
+                                    var ri = 0
+                                    while ri < len(irtys) {
+                                        if irtys[ri].is_valid() && irtys[ri] != front.TY_VOID {
+                                            rtys.push(irtys[ri])
+                                        }
+                                        ri += 1
+                                    }
+                                }
+                                None => {}
+                            }
+                            let fty = self.prog.intern_func_type(ptys, rtys, layout.CallConv.Go, m_var)
+                            let rw = if len(rtys) > 0 { 8 } else { 0 }
+                            self.cur_fn.param_count = 1 + len(ptys)
+                            self.cur_fn.param_w = List.filled(1 + len(ptys), 8)
+                            self.cur_fn.ret_w = rw
+                            let mh = iface_method_sig_hash(self.prog, e.text, m_ptys, rtys, m_var)
+                            self.used_iface_mhashes.insert(mh)
+                            let tag = self.emit_load_w(iface_p, 8, 0)
+                            self.emit_nil_panic_guard(
+                                tag,
+                                "runtime error: invalid memory address or nil pointer dereference",
+                            )
+                            let data = self.emit_load_off_w(iface_p, 8, 8, 0)
+                            let st_p = self.emit_rt_state_ptr()
+                            let c_mh = self.emit_const(mh.raw())
+                            let fptr = self.emit_rt_call("gantry_rt_itab_lookup", [st_p, tag, c_mh], 8)
+                            self.emit_nil_panic_guard(
+                                fptr,
+                                "runtime error: invalid memory address or nil pointer dereference",
+                            )
+                            var cargs List[MirVReg] = [data]
+                            var cw List[Int] = [8]
+                            var ai = 1
+                            while ai < len(ptys) {
+                                cargs.push(self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, ai + 1, "")))
+                                cw.push(8)
+                                ai += 1
+                            }
+                            var ci = MirInst.new(MirOp.CallIndirect, fptr, VNONE, rw, 0, "")
+                            ci.args = cargs
+                            ci.arg_w = cw
+                            let rv = self.emit(ci)
+                            discard self.emit(MirInst.new(MirOp.Ret, if rw > 0 { rv } else { VNONE }, VNONE, rw, 0, ""))
+                            self.pending_funcs.push(self.cur_fn)
+                            self.cur_fn = saved_fn
+                            self.cur_bb = saved_bb
+                            self.gc_frame_slot = saved_gcf
+                            let clos = self.emit_alloca(16, 8)
+                            self.emit_store_sym_addr(clos, tsym)
+                            self.emit_store_off_const_w(clos, 8, 0, 8)
+                            return Ok(Some((clos, fty)))
+                        }
+                        None => {
+                            self.cur_fn = saved_fn
+                            self.cur_bb = saved_bb
+                            self.gc_frame_slot = saved_gcf
+                        }
+                    }
+                }
+                self.try_lower_generic_method_val_or_expr(e, [])
+            }
         }
     }
 
@@ -867,6 +983,219 @@ impl MirBuilder {
                 self.tparam_env.set(td.name, target_tid)
             }
         }
+    }
+
+    /// Exact Go Spec §Assignments 2-phase tuple assignment (`lhs_0, lhs_1, ... = rhs...`):
+    ///   Phase 1A (left-to-right): pre-evaluate LHS subexpressions (map bases+keys, slice/array bases+indices,
+    ///     pointer bases for `*p` and `p.f`) WITHOUT panicking on nil pointer deref or slice/array OOB yet!
+    ///   Phase 1B (left-to-right): evaluate all RHS expressions (or single multi-value RHS call/map/assert/chan).
+    ///   Phase 2  (left-to-right): perform deferred nil/bounds checks and store RHS values into LHS targets.
+    pub pure fn lower_tuple_assign_stmt(inout self, s front.StmtNode) Result[Bool, Text] {
+        let n_lhs = len(s.lhs_list)
+        // Kinds: 0=blank, 1=direct addr, 2=deferred assign_lhs_expr, 3=Star(*p), 4=MapIndex(m[k]),
+        //        5=SeqIndex(s[i]), 6=PtrSelector(p.f)
+        var kinds List[Int] = []
+        var v0_list List[MirVReg] = []
+        var v1_list List[MirVReg] = []
+        var v2_list List[MirVReg] = []
+        var ty_list List[front.GoTypeId] = []
+        var field_names List[Text] = []
+
+        var li = 0
+        while li < n_lhs {
+            var cur_lhs = s.lhs_list[li]
+            while cur_lhs.is_valid() && cur_lhs.idx() < len(self.prog.file.exprs)
+                && self.prog.file.exprs[cur_lhs.idx()].kind == ExprKind.Paren
+            {
+                cur_lhs = self.prog.file.exprs[cur_lhs.idx()].lhs
+            }
+            let le = self.prog.file.exprs[cur_lhs.idx()]
+            if le.kind == ExprKind.Ident && (le.text == "_" || le.text.ends_with("___")) {
+                kinds.push(0)
+                v0_list.push(VNONE)
+                v1_list.push(VNONE)
+                v2_list.push(VNONE)
+                ty_list.push(front.TY_VOID)
+                field_names.push("")
+            } else if le.kind == ExprKind.Star {
+                let (pv, pty) = self.lower_expr(le.lhs)?
+                let pst = self.prog.sem_types[pty.idx()]
+                let ety = if pst.kind == layout.GoKind.Pointer && pst.elem_ty.is_valid() {
+                    pst.elem_ty
+                } else {
+                    front.TY_INT
+                }
+                kinds.push(3)
+                v0_list.push(pv)
+                v1_list.push(VNONE)
+                v2_list.push(VNONE)
+                ty_list.push(ety)
+                field_names.push("")
+            } else if le.kind == ExprKind.Index {
+                let (bval, bty) = self.lower_expr(le.lhs)?
+                if bty.is_valid() && bty.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[bty.idx()].kind == layout.GoKind.Map
+                {
+                    self.root_container_base(bval, bty)
+                    let mst = self.prog.sem_types[bty.idx()]
+                    let kty = if mst.key_ty.is_valid() { mst.key_ty } else { front.TY_INT }
+                    let (ka, kb) = self.lower_map_key_pair(le.rhs, kty)?
+                    if sem_type_has_gc_ptrs(self.prog, kty) || is_agg_type(self.prog, kty) {
+                        self.register_gc_root_slot(ka, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
+                    }
+                    kinds.push(4)
+                    v0_list.push(bval)
+                    v1_list.push(ka)
+                    v2_list.push(kb)
+                    ty_list.push(bty)
+                    field_names.push("")
+                } else {
+                    self.root_container_base(bval, bty)
+                    let eff_bval = if bty.is_valid() && bty.idx() < len(self.prog.sem_types)
+                        && self.prog.sem_types[bty.idx()].kind == layout.GoKind.Slice
+                    {
+                        let snap = self.emit_alloca(24, 8)
+                        self.emit_copy_agg(snap, bval, 24)
+                        self.register_gc_root_slot(snap, bty, false, self.cur_scope_depth)
+                        snap
+                    } else {
+                        bval
+                    }
+                    let (iv, _) = self.lower_expr(le.rhs)?
+                    kinds.push(5)
+                    v0_list.push(eff_bval)
+                    v1_list.push(iv)
+                    v2_list.push(VNONE)
+                    ty_list.push(bty)
+                    field_names.push("")
+                }
+            } else if le.kind == ExprKind.Selector {
+                let bty_peek = self.infer_expr_sem_type_no_emit(le.lhs)
+                if bty_peek.is_valid() && bty_peek.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[bty_peek.idx()].kind == layout.GoKind.Pointer
+                {
+                    let (pv, pty) = self.lower_expr(le.lhs)?
+                    kinds.push(6)
+                    v0_list.push(pv)
+                    v1_list.push(VNONE)
+                    v2_list.push(VNONE)
+                    ty_list.push(pty)
+                    field_names.push(le.text)
+                } else {
+                    let (addr, lty) = self.lower_lvalue(s.lhs_list[li])?
+                    kinds.push(1)
+                    v0_list.push(addr)
+                    v1_list.push(VNONE)
+                    v2_list.push(VNONE)
+                    ty_list.push(lty)
+                    field_names.push("")
+                }
+            } else if le.kind == ExprKind.Ident
+                && !self.locals.has(le.text)
+                && !self.globals_map.has(le.text)
+            {
+                kinds.push(2)
+                v0_list.push(VNONE)
+                v1_list.push(VNONE)
+                v2_list.push(VNONE)
+                ty_list.push(front.TY_VOID)
+                field_names.push("")
+            } else {
+                let (addr, lty) = self.lower_lvalue(s.lhs_list[li])?
+                kinds.push(1)
+                v0_list.push(addr)
+                v1_list.push(VNONE)
+                v2_list.push(VNONE)
+                ty_list.push(lty)
+                field_names.push("")
+            }
+            li += 1
+        }
+
+        // Phase 1B: Evaluate RHS expressions left-to-right!
+        var rvals List[MirVReg] = []
+        var rtys List[front.GoTypeId] = []
+        if len(s.rhs_list) == 1 {
+            let (mv, mt) = self.lower_multi_rhs(s.rhs_list[0], n_lhs)?
+            rvals = mv
+            rtys = mt
+        } else {
+            var ri = 0
+            while ri < len(s.rhs_list) {
+                var hint = front.GoTypeId.none()
+                if ri < n_lhs {
+                    hint = self.peek_lhs_type(s.lhs_list[ri])
+                }
+                let (v, t) = self.lower_expr_with_hint(s.rhs_list[ri], hint)?
+                if len(s.rhs_list) > 1 && is_agg_type(self.prog, t) {
+                    let sz = type_byte_size(self.prog, t)
+                    let tmp = self.emit_alloca(sz, 8)
+                    self.emit_copy_agg(tmp, v, sz)
+                    rvals.push(tmp)
+                } else {
+                    rvals.push(v)
+                }
+                rtys.push(t)
+                ri += 1
+            }
+        }
+
+        // Phase 2: Perform deferred nil/bounds checks and store left-to-right!
+        li = 0
+        while li < n_lhs && li < len(rvals) {
+            let k = kinds[li]
+            if k == 1 {
+                self.store_value_coerced(v0_list[li], ty_list[li], rvals[li], rtys[li])
+            } else if k == 2 {
+                self.assign_lhs_expr(s.lhs_list[li], rvals[li], rtys[li], false)?
+            } else if k == 3 {
+                self.emit_nil_panic_guard(v0_list[li], "runtime error: invalid memory address or nil pointer dereference")
+                self.store_value_coerced(v0_list[li], ty_list[li], rvals[li], rtys[li])
+            } else if k == 4 {
+                self.lower_map_set_with_key_pair(
+                    v0_list[li],
+                    ty_list[li],
+                    v1_list[li],
+                    v2_list[li],
+                    rvals[li],
+                    rtys[li]
+                )
+            } else if k == 5 {
+                let bval = v0_list[li]
+                let idx = v1_list[li]
+                let bty = ty_list[li]
+                var bst = self.prog.sem_types[bty.idx()]
+                if bst.kind == layout.GoKind.Pointer && bst.elem_ty.is_valid()
+                    && self.prog.sem_types[bst.elem_ty.idx()].kind == layout.GoKind.Array
+                {
+                    self.emit_nil_panic_guard(bval, "runtime error: invalid memory address or nil pointer dereference")
+                    bst = self.prog.sem_types[bst.elem_ty.idx()]
+                }
+                let ety = if bst.elem_ty.is_valid() { bst.elem_ty } else { front.TY_INT }
+                let esz = type_byte_size(self.prog, ety)
+                if bst.kind == layout.GoKind.Slice {
+                    let slen = self.emit_load_off_w(bval, 8, 8, 1)
+                    self.emit_bounds_panic_guard(idx, slen, "runtime error: index out of range")
+                } else if bst.kind == layout.GoKind.Array {
+                    let c_alen = self.emit_const(bst.array_len)
+                    self.emit_bounds_panic_guard(idx, c_alen, "runtime error: index out of range")
+                }
+                let base_ptr = if bst.kind == layout.GoKind.Slice { self.emit_load_w(bval, 8, 0) } else { bval }
+                let boff = self.emit_scale_index(idx, esz)
+                let dst = self.emit(MirInst.new(MirOp.PtrAdd, base_ptr, boff, 0, 0, ""))
+                self.store_value_coerced(dst, ety, rvals[li], rtys[li])
+            } else if k == 6 {
+                self.emit_nil_panic_guard(v0_list[li], "runtime error: invalid memory address or nil pointer dereference")
+                match self.lower_field_addr(v0_list[li], ty_list[li], field_names[li], 0) {
+                    Some((faddr, fty)) => {
+                        self.store_value_coerced(faddr, fty, rvals[li], rtys[li])
+                    }
+                    None => { return Err(f"unknown field `{field_names[li]}` in tuple assignment") }
+                }
+            }
+            li += 1
+        }
+        Ok(true)
     }
 
     pub pure fn lower_parallel_assign_stmt(
@@ -1382,7 +1711,14 @@ impl MirBuilder {
         if s.init_stmt.is_valid() {
             self.lower_stmt(s.init_stmt)?
         }
-        let (iface_val, _) = self.lower_expr(s.cond_expr)?
+        let (iface_val, cond_ty) = self.lower_expr(s.cond_expr)?
+        let fallback_ty = if cond_ty.is_valid()
+            && self.prog.sem_types[cond_ty.idx()].kind == layout.GoKind.Interface
+        {
+            cond_ty
+        } else {
+            front.TY_ANY
+        }
         let dyn_tag = self.emit_load_w(iface_val, 8, 0)
         let dyn_data = self.emit_load_off_w(iface_val, 8, 8, 0)
         let end_bb = self.cur_fn.add_block("tsw_end")
@@ -1402,15 +1738,16 @@ impl MirBuilder {
             }
             let body_bb = self.cur_fn.add_block(f"tsw_case_{ci}")
             let next_bb = self.cur_fn.add_block(f"tsw_next_{ci}")
-            let single_ty = if len(cc.type_ids) == 1 {
+            let is_single_non_nil = if len(cc.type_ids) == 1 {
                 let tn0 = self.prog.file.types[cc.type_ids[0].idx()]
-                if tn0.kind == front.TypeNodeKind.Ident && tn0.name == "nil" {
-                    front.TY_ANY
-                } else {
-                    self.resolve_ast_type(cc.type_ids[0])
-                }
+                !(tn0.kind == front.TypeNodeKind.Ident && tn0.name == "nil")
             } else {
-                front.TY_ANY
+                false
+            }
+            let single_ty = if is_single_non_nil {
+                self.resolve_ast_type(cc.type_ids[0])
+            } else {
+                fallback_ty
             }
             var ti = 0
             while ti < len(cc.type_ids) {
@@ -1432,7 +1769,7 @@ impl MirBuilder {
             let case_depth = self.cur_scope_depth
             self.cur_scope_depth = self.cur_scope_depth.enter()
             if !s.text.is_empty() && s.text != "_" {
-                if len(cc.type_ids) == 1 && single_ty != front.TY_ANY {
+                if is_single_non_nil {
                     let st_s = self.prog.sem_types[single_ty.idx()]
                     if st_s.kind == layout.GoKind.Interface {
                         self.define_or_assign_var(s.text, single_ty, iface_val, single_ty, true)
@@ -1440,7 +1777,7 @@ impl MirBuilder {
                         self.define_or_assign_var(s.text, single_ty, dyn_data, single_ty, true)
                     }
                 } else {
-                    self.define_or_assign_var(s.text, front.TY_ANY, iface_val, front.TY_ANY, true)
+                    self.define_or_assign_var(s.text, fallback_ty, iface_val, fallback_ty, true)
                 }
             }
             self.loop_stack.push(LoopTargets {
@@ -1467,7 +1804,7 @@ impl MirBuilder {
         if def_idx >= 0 {
             let dc = s.cases[def_idx]
             if !s.text.is_empty() && s.text != "_" {
-                self.define_or_assign_var(s.text, front.TY_ANY, iface_val, front.TY_ANY, true)
+                self.define_or_assign_var(s.text, fallback_ty, iface_val, fallback_ty, true)
             }
             self.loop_stack.push(LoopTargets {
                     continue_bb = end_bb,

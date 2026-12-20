@@ -192,9 +192,62 @@ pub pure fn is_gantry_builtin_pkg(imp_path Text) Bool {
         "internal/buildcfg" | "runtime" | "github.com/taut-lang/gantry")
 }
 
+pure fn unwrap_dag_comp_type(
+    types List[TypeNode],
+    td_map collections.Map[Text, AstTypeId],
+    ext_types List[TypeNode],
+    ext_td_map collections.Map[Text, AstTypeId],
+    start_ext Bool,
+    start_tid AstTypeId
+) (Bool, AstTypeId) {
+    var cur_ext = start_ext
+    var cur_tid = start_tid
+    var hops = 0
+    while hops < 16 && cur_tid.is_valid() {
+        let arena_len = if cur_ext { len(ext_types) } else { len(types) }
+        if cur_tid.idx() >= arena_len {
+            break
+        }
+        let tn = if cur_ext { ext_types[cur_tid.idx()] } else { types[cur_tid.idx()] }
+        if tn.kind == TypeNodeKind.Pointer && tn.elem_ty.is_valid() {
+            cur_tid = tn.elem_ty
+        } else if tn.kind.match(TypeNodeKind.Ident | TypeNodeKind.GenericInst) && !tn.name.is_empty() {
+            if !cur_ext {
+                match td_map.get(tn.name) {
+                    Some(nxt) => {
+                        cur_tid = nxt
+                        hops += 1
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            match ext_td_map.get(tn.name) {
+                Some(nxt) => {
+                    cur_ext = true
+                    cur_tid = nxt
+                }
+                None => { break }
+            }
+        } else {
+            break
+        }
+        hops += 1
+    }
+    (cur_ext, cur_tid)
+}
+
 /// Collects identifier references inside expression tree `root_eid` into `ref_list` (deduped via `refs`).
+/// Recursively unwraps arbitrarily nested anonymous & named containers (`[][]S{{{Field: 1}}}`,
+/// `[][]pkg.S{{{Field: 1}}}`, `[]M[int]{{k: 1}}`) across both local and imported type tables so
+/// struct field names NEVER create bogus global deps while map/slice/array keys ALWAYS keep deps!
 pure fn collect_expr_ident_refs(
     exprs List[ExprNode],
+    types List[TypeNode],
+    td_map collections.Map[Text, AstTypeId],
+    ext_types List[TypeNode],
+    ext_td_map collections.Map[Text, AstTypeId],
+    struct_type_names collections.Set[Text],
     root_eid ExprId,
     inout refs collections.Set[Text],
     inout ref_list List[Text]
@@ -203,6 +256,7 @@ pure fn collect_expr_ident_refs(
         return
     }
     var stack List[ExprId] = [root_eid]
+    var elided_ty = collections.Map[Int, (Bool, AstTypeId)].new()
     while len(stack) > 0 {
         let idx = len(stack) - 1
         let eid = stack[idx]
@@ -215,10 +269,60 @@ pure fn collect_expr_ident_refs(
             refs.insert(e.text)
             ref_list.push(e.text)
         }
+        if (e.kind == ExprKind.Paren || (e.kind == ExprKind.Unary && e.op == TokKind.Amp)) && e.lhs.is_valid() {
+            match elided_ty.get(eid.idx()) {
+                Some(et) => { elided_ty.set(e.lhs.idx(), et) }
+                None => {}
+            }
+        }
         if e.lhs.is_valid() { stack.push(e.lhs) }
         if e.rhs.is_valid() { stack.push(e.rhs) }
         if e.extra.is_valid() { stack.push(e.extra) }
         if e.max_expr.is_valid() { stack.push(e.max_expr) }
+        var kv_keys_are_struct_fields = false
+        if e.kind == ExprKind.CompositeLit {
+            let (has_eff, eff_ext, eff_tid) = if e.type_id.is_valid() {
+                (true, false, e.type_id)
+            } else {
+                match elided_ty.get(eid.idx()) {
+                    Some((ex, et)) => (true, ex, et)
+                    None => (false, false, AstTypeId.none())
+                }
+            }
+            if has_eff {
+                let (u_ext, u_tid) = unwrap_dag_comp_type(types, td_map, ext_types, ext_td_map, eff_ext, eff_tid)
+                let arena_len = if u_ext { len(ext_types) } else { len(types) }
+                if u_tid.is_valid() && u_tid.idx() < arena_len {
+                    let utn = if u_ext { ext_types[u_tid.idx()] } else { types[u_tid.idx()] }
+                    if utn.kind == TypeNodeKind.Struct {
+                        kv_keys_are_struct_fields = true
+                    } else if utn.kind.match(TypeNodeKind.Slice | TypeNodeKind.Array | TypeNodeKind.Map) {
+                        if utn.elem_ty.is_valid() {
+                            var ai2 = 0
+                            while ai2 < len(e.args) {
+                                if e.args[ai2].is_valid() {
+                                    elided_ty.set(e.args[ai2].idx(), (u_ext, utn.elem_ty))
+                                }
+                                ai2 += 1
+                            }
+                        }
+                        if utn.kind == TypeNodeKind.Map && utn.key_ty.is_valid() {
+                            var ki2 = 0
+                            while ki2 < len(e.kv_keys) {
+                                if e.kv_keys[ki2].is_valid() {
+                                    elided_ty.set(e.kv_keys[ki2].idx(), (u_ext, utn.key_ty))
+                                }
+                                ki2 += 1
+                            }
+                        }
+                    } else if utn.kind.match(TypeNodeKind.Ident | TypeNodeKind.GenericInst)
+                        && struct_type_names.contains(utn.name)
+                    {
+                        kv_keys_are_struct_fields = true
+                    }
+                }
+            }
+        }
         var i = 0
         while i < len(e.args) {
             if e.args[i].is_valid() { stack.push(e.args[i]) }
@@ -226,7 +330,12 @@ pure fn collect_expr_ident_refs(
         }
         i = 0
         while i < len(e.kv_keys) {
-            if e.kv_keys[i].is_valid() { stack.push(e.kv_keys[i]) }
+            let keid = e.kv_keys[i]
+            if keid.is_valid() && keid.idx() < len(exprs) {
+                if !kv_keys_are_struct_fields || exprs[keid.idx()].kind != ExprKind.Ident {
+                    stack.push(keid)
+                }
+            }
             i += 1
         }
     }
@@ -240,6 +349,15 @@ pure fn collect_expr_ident_refs(
 /// appears before `var C = _C` and `var _C = &RangeTable{...}`!
 impl GoFile {
     pub pure fn sort_pkg_val_decls_by_dep(inout self) {
+        self.sort_pkg_val_decls_by_dep_with_ext([], [], collections.Set[Text].new())
+    }
+
+    pub pure fn sort_pkg_val_decls_by_dep_with_ext(
+        inout self,
+        ext_type_decls List[TypeDeclItem],
+        ext_types List[TypeNode],
+        ext_struct_names collections.Set[Text]
+    ) {
         let total = len(self.val_decls)
         // Record exact Go spec boundary: every `func init()` in this package runs immediately after
         // all `val_decls` of this package have been initialized (and before any importing package's `var`s).
@@ -289,7 +407,65 @@ impl GoFile {
             vi += 1
         }
 
-        // Build dependency list for each var decl `vi`
+        // Resolve package-declared struct type names (chasing named aliases/definitions) so named
+        // map/slice/array literals `M{k: 1}` keep their key dependency on `k` while struct literals
+        // `S{Field: 1}` do not spuriously depend on a package var sharing a field name.
+        var td_map = collections.Map[Text, AstTypeId].new()
+        var tdi = 0
+        while tdi < len(self.type_decls) {
+            let td = self.type_decls[tdi]
+            if td.is_top_level && !td.name.is_empty() {
+                td_map.set(td.name, td.type_id)
+            }
+            tdi += 1
+        }
+        var ext_td_map = collections.Map[Text, AstTypeId].new()
+        var etdi = 0
+        while etdi < len(ext_type_decls) {
+            let td = ext_type_decls[etdi]
+            if td.is_top_level && !td.name.is_empty() {
+                ext_td_map.set(td.name, td.type_id)
+            }
+            etdi += 1
+        }
+        var struct_type_names = ext_struct_names
+        tdi = 0
+        while tdi < len(self.type_decls) {
+            let td = self.type_decls[tdi]
+            if td.is_top_level && !td.name.is_empty() {
+                let (u_ext, u_tid) = unwrap_dag_comp_type(
+                    self.types, td_map, ext_types, ext_td_map, false, td.type_id
+                )
+                let alen = if u_ext { len(ext_types) } else { len(self.types) }
+                if u_tid.is_valid() && u_tid.idx() < alen {
+                    let utn = if u_ext { ext_types[u_tid.idx()] } else { self.types[u_tid.idx()] }
+                    if utn.kind == TypeNodeKind.Struct {
+                        struct_type_names.insert(td.name)
+                    }
+                }
+            }
+            tdi += 1
+        }
+        etdi = 0
+        while etdi < len(ext_type_decls) {
+            let td = ext_type_decls[etdi]
+            if td.is_top_level && !td.name.is_empty() {
+                let (u_ext, u_tid) = unwrap_dag_comp_type(
+                    self.types, td_map, ext_types, ext_td_map, true, td.type_id
+                )
+                let alen = if u_ext { len(ext_types) } else { len(self.types) }
+                if u_tid.is_valid() && u_tid.idx() < alen {
+                    let utn = if u_ext { ext_types[u_tid.idx()] } else { self.types[u_tid.idx()] }
+                    if utn.kind == TypeNodeKind.Struct {
+                        struct_type_names.insert(td.name)
+                    }
+                }
+            }
+            etdi += 1
+        }
+
+        // Build dependency list for each var decl `vi` (direct ident refs; transitive function/method
+        // deps with full Go lexical shadowing are ordered in `mir/builder_time_abi.taut`).
         var deps List[List[Int]] = []
         vi = 0
         while vi < nv {
@@ -298,7 +474,10 @@ impl GoFile {
             var ref_keys List[Text] = []
             var ei = 0
             while ei < len(vd.values) {
-                collect_expr_ident_refs(self.exprs, vd.values[ei], refs, ref_keys)
+                collect_expr_ident_refs(
+                    self.exprs, self.types, td_map, ext_types, ext_td_map, struct_type_names,
+                    vd.values[ei], refs, ref_keys
+                )
                 ei += 1
             }
             var dlist List[Int] = []

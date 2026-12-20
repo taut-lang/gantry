@@ -101,8 +101,10 @@ pub record CheckedProgram {
     pub unsafe_pkg_alias  Text
     pub structs_pkg_alias Text
     pub fmt_pkg_alias     Text
-    pub reflect_pkg_alias Text
-    pub build_excluded    Bool
+    pub reflect_pkg_alias  Text
+    pub build_excluded     Bool
+    pub dep_sem_types_end  Int = 0
+    pub dep_front_snap_raw Bytes = Bytes.new(0)
 }
 
 impl CheckedProgram {
@@ -550,6 +552,7 @@ record Checker {
     capturing_vars       collections.Set[Text] // local vars currently holding capturing closures
     next_type_tag        layout.TypeTag
     next_clos_id         ClosureId
+    dep_generic_type_set collections.Set[Text] = collections.Set[Text].new()
 }
 
 pure fn scan_asm_text_symbols(asm_files List[AsmSourceFile]) collections.Map[Text, AsmSymbolInfo] {
@@ -849,25 +852,32 @@ impl Checker {
     }
 
     // =========================================================================
-    // Main Entrypoint: Check File
+    // Main Entrypoint: Check File (with Exact Dep/Main Phase Split for `.gdep`)
     // =========================================================================
-    pure fn check_all(inout self) Result[CheckedProgram, Text] {
-        // 1. Check directives (`//go:build`, `//go:linkname ... C.* / stdcall.*`)
-        self.check_directives()?
+    pure fn check_decl_range(
+        inout self,
+        dir_lo Int,
+        dir_hi Int,
+        val_lo Int,
+        val_hi Int,
+        type_lo Int,
+        type_hi Int,
+        fn_lo Int,
+        fn_hi Int
+    ) Result[Bool, Text] {
+        // 1. Directives (`//go:build`, `//go:linkname`, `//export`)
+        self.check_directives_range(dir_lo, dir_hi)?
         if self.prog.build_excluded {
-            return Ok(self.prog)
+            return Ok(true)
         }
 
         // 2. Evaluate top-level `const` declarations (with Go `iota` & implicit repeats)
-        self.eval_top_consts()?
+        self.eval_top_consts_range(val_lo, val_hi)?
 
-        // 3. Resolve all non-generic named types & type aliases (including `gantry.CFunc[F]`)
-        // Pre-allocate placeholder slots FIRST so mutually-recursive & self-recursive pointer
-        // structs (`sync`, `internal/abi`, `container/list`) resolve cleanly, AND resolve
-        // forward value references (e.g. `CaseRange.Delta d` where `type d [3]rune` is declared later)
-        // on demand in exact topological order!
-        var ti = 0
-        while ti < len(self.prog.file.type_decls) {
+        // 3. Resolve all non-generic named types & type aliases
+        let safe_tlo = if type_lo >= 0 { type_lo } else { 0 }
+        var ti = safe_tlo
+        while ti < type_hi {
             let td = self.prog.file.type_decls[ti]
             if td.is_top_level && len(td.type_params) == 0 && !self.prog.named_types.has(td.name) {
                 let tag = self.alloc_tag()
@@ -881,8 +891,8 @@ impl Checker {
             }
             ti += 1
         }
-        ti = 0
-        while ti < len(self.prog.file.type_decls) {
+        ti = safe_tlo
+        while ti < type_hi {
             let td = self.prog.file.type_decls[ti]
             if td.is_top_level && len(td.type_params) == 0 {
                 discard self.resolve_named_type_decl(DeclId.from(ti))?
@@ -890,12 +900,13 @@ impl Checker {
             ti += 1
         }
 
-        // 3b. Bind declared nominal types for typed top-level `const` groups (e.g. `const _ token = iota`)
-        self.resolve_top_const_types()?
+        // 3b. Bind declared nominal types for typed top-level `const` groups
+        self.resolve_top_const_types_range(val_lo, val_hi)?
 
         // 4. Register top-level function & method signatures
-        var fi = 0
-        while fi < len(self.prog.file.func_decls) {
+        let safe_flo = if fn_lo >= 0 { fn_lo } else { 0 }
+        var fi = safe_flo
+        while fi < fn_hi {
             let fd = self.prog.file.func_decls[fi]
             if len(fd.type_params) == 0 {
                 let sig_tid = self.resolve_func_sig(fd)?
@@ -918,9 +929,9 @@ impl Checker {
             fi += 1
         }
 
-        // 5. Register package-level `var` declarations (and validate `//go:linkname V C.* / stdcall.*`)
-        var vi = 0
-        while vi < len(self.prog.file.val_decls) {
+        // 5. Register package-level `var` declarations
+        var vi = val_lo
+        while vi < val_hi {
             let vd = self.prog.file.val_decls[vi]
             if !vd.is_const && vd.is_top_level {
                 var vt = TY_INT
@@ -942,7 +953,6 @@ impl Checker {
                             var upd = ln
                             upd.is_extern_var = true
                             self.prog.linknames.set(vname, upd)
-                            // Function-typed extern C/stdcall var uses 1-word native pointer layout
                             if self.prog.sem_types[vt.idx()].kind == layout.GoKind.Func {
                                 var nst = self.prog.sem_types[vt.idx()]
                                 nst.cc = ln.cc
@@ -958,27 +968,155 @@ impl Checker {
             }
             vi += 1
         }
-        // 5b. Re-evaluate top-level `const`s that depend on types or package vars (e.g. `unsafe.Sizeof((*byte)(nil))`, `len(b.a)`)
-        self.eval_top_consts()?
+        // 5b. Re-evaluate top-level `const`s that depend on types or package vars
+        self.eval_top_consts_range(val_lo, val_hi)?
 
-        // 6. Validate function bodies: CFunc/StdcallFunc closure checks, closure captures,
-        //    loop-var capture marking, and trampoline discovery!
-        fi = 0
-        while fi < len(self.prog.file.func_decls) {
+        // 6. Validate function bodies
+        fi = fn_lo
+        while fi < fn_hi {
             let fd = self.prog.file.func_decls[fi]
             if fd.has_body && len(fd.type_params) == 0 {
                 self.check_func_body(fd)?
             }
             fi += 1
         }
+        Ok(true)
+    }
 
+    pure fn capture_dep_front_snapshot(self) DepFrontSnapshot {
+        let f = self.prog.file
+        var stubs List[DepFuncStubHeader] = []
+        var fi = 0
+        while fi < f.dep_func_count && fi < len(f.func_decls) {
+            let fd = f.func_decls[fi]
+            let (rname, rptr) = match fd.recv {
+                Some(rv) => self.extract_recv_name(rv.type_id)
+                None => ("", false)
+            }
+            stubs.push(DepFuncStubHeader {
+                    name = fd.name,
+                    recv_name = rname,
+                    recv_ptr = rptr,
+                    is_generic = len(fd.type_params) > 0,
+                    noinline = fd.noinline,
+            })
+            fi += 1
+        }
+        var gen_types List[Text] = []
+        var ti = 0
+        while ti < f.dep_type_count && ti < len(f.type_decls) {
+            let td = f.type_decls[ti]
+            if td.is_top_level && len(td.type_params) > 0 {
+                gen_types.push(td.name)
+            }
+            ti += 1
+        }
+        DepFrontSnapshot {
+            dep_func_count = f.dep_func_count,
+            dep_val_count = f.dep_val_count,
+            dep_type_count = f.dep_type_count,
+            dep_init_count = f.dep_init_count,
+            dep_directive_count = f.dep_directive_count,
+            dep_next_type_tag = self.next_type_tag.raw(),
+            dep_next_clos_id = self.next_clos_id.raw(),
+            dep_only_dirs = f.dep_only_dirs,
+            dep_only_embed_dirs = f.dep_only_embed_dirs,
+            dep_only_files = f.dep_only_files,
+            dep_import_prefixes = f.dep_import_prefixes,
+            main_sig_hash = f.main_sig_hash,
+            sem_types = self.prog.sem_types,
+            named_types = self.prog.named_types,
+            type_underlying = self.prog.type_underlying,
+            const_ints = self.prog.const_ints,
+            const_floats = self.prog.const_floats,
+            const_complex = self.prog.const_complex,
+            const_bigs = self.prog.const_bigs,
+            const_strs = self.prog.const_strs,
+            const_types = self.prog.const_types,
+            linknames = self.prog.linknames,
+            cgo_imports = self.prog.cgo_imports,
+            asm_defined_fns = self.prog.asm_defined_fns,
+            fn_sigs = self.prog.fn_sigs,
+            methods = self.prog.methods,
+            global_env = self.global_env,
+            dep_func_stubs = stubs,
+            dep_generic_type_names = gen_types,
+            gantry_pkg_alias = self.prog.gantry_pkg_alias,
+            unsafe_pkg_alias = self.prog.unsafe_pkg_alias,
+            structs_pkg_alias = self.prog.structs_pkg_alias,
+            fmt_pkg_alias = self.prog.fmt_pkg_alias,
+            reflect_pkg_alias = self.prog.reflect_pkg_alias,
+            cgo_objs = f.cgo_objs,
+            cgo_ldflags = f.cgo_ldflags,
+            cgo_blocking_fns = f.cgo_blocking_fns,
+        }
+    }
+
+    pure fn check_all(inout self) Result[CheckedProgram, Text] {
+        let f = self.prog.file
+        let n_dir = len(f.directives)
+        let n_val = len(f.val_decls)
+        let n_type = len(f.type_decls)
+        let n_fn = len(f.func_decls)
+        let split_deps = f.dep_func_count > 0 && !f.root_has_special
+            && f.dep_func_count <= n_fn
+            && f.dep_val_count <= n_val
+            && f.dep_type_count <= n_type
+            && f.dep_directive_count <= n_dir
+        if split_deps {
+            // Restrict Phase-A `type_decl_map` strictly to dep types so dep checking is 100% pure!
+            var dep_td_map = collections.Map[Text, DeclId].new()
+            var dti = 0
+            while dti < f.dep_type_count {
+                if f.type_decls[dti].is_top_level {
+                    dep_td_map.set(f.type_decls[dti].name, DeclId.from(dti))
+                }
+                dti += 1
+            }
+            self.type_decl_map = dep_td_map
+            discard self.check_decl_range(
+                0,
+                f.dep_directive_count,
+                0,
+                f.dep_val_count,
+                0,
+                f.dep_type_count,
+                0,
+                f.dep_func_count,
+            )?
+            if self.prog.build_excluded {
+                return Ok(self.prog)
+            }
+            self.prog.dep_sem_types_end = len(self.prog.sem_types)
+            self.prog.dep_front_snap_raw = self.capture_dep_front_snapshot().encode()
+            // Restore root type decls for Phase B (Main Only)
+            var rti = f.dep_type_count
+            while rti < n_type {
+                if f.type_decls[rti].is_top_level {
+                    self.type_decl_map.set(f.type_decls[rti].name, DeclId.from(rti))
+                }
+                rti += 1
+            }
+            discard self.check_decl_range(
+                f.dep_directive_count,
+                n_dir,
+                f.dep_val_count,
+                n_val,
+                f.dep_type_count,
+                n_type,
+                f.dep_func_count,
+                n_fn,
+            )?
+            return Ok(self.prog)
+        }
+        discard self.check_decl_range(0, n_dir, 0, n_val, 0, n_type, 0, n_fn)?
         Ok(self.prog)
     }
 
-    pure fn check_directives(inout self) Result[Bool, Text] {
+    pure fn check_directives_range(inout self, lo Int, hi Int) Result[Bool, Text] {
         let bctx = toolchain.BuildContext.new(self.prog.target.goos, self.prog.target.goarch, 24, false)
-        var i = 0
-        while i < len(self.prog.file.directives) {
+        var i = lo
+        while i < hi && i < len(self.prog.file.directives) {
             let d = self.prog.file.directives[i]
             match d.kind {
                 DirectiveKind.Build => {
@@ -1051,14 +1189,14 @@ impl Checker {
         Ok(true)
     }
 
-    pure fn eval_top_consts(inout self) Result[Bool, Text] {
+    pure fn eval_top_consts_range(inout self, lo Int, hi Int) Result[Bool, Text] {
         // Run 2 passes so cross-file forward const references resolve regardless of file order
         var pass = 0
         while pass < 2 {
             var iota_val = 0
             var prev_vals List[ExprId] = []
-            var i = 0
-            while i < len(self.prog.file.val_decls) {
+            var i = lo
+            while i < hi && i < len(self.prog.file.val_decls) {
                 let vd = self.prog.file.val_decls[i]
                 if !vd.is_const || !vd.is_top_level {
                     i += 1
@@ -1090,11 +1228,11 @@ impl Checker {
         Ok(true)
     }
 
-    pure fn resolve_top_const_types(inout self) Result[Bool, Text] {
+    pure fn resolve_top_const_types_range(inout self, lo Int, hi Int) Result[Bool, Text] {
         var prev_type_id = AstTypeId.none()
         var prev_inferred_cts List[GoTypeId] = []
-        var i = 0
-        while i < len(self.prog.file.val_decls) {
+        var i = lo
+        while i < hi && i < len(self.prog.file.val_decls) {
             let vd = self.prog.file.val_decls[i]
             if !vd.is_const || !vd.is_top_level {
                 i += 1
@@ -1318,7 +1456,15 @@ impl Checker {
                     }
                 }
                 let elay = self.prog.sem_types[elem.idx()].type_layout
-                discard layout.TypeLayout.go_array(elay, cnt)?
+                if cnt < 0 {
+                    return Err("negative array length")
+                }
+                if cnt > 0 && elay.size > 0 {
+                    let max_arr_bytes = if self.prog.target.pointer_size == 8 { 1125899906842624 } else { layout.MAX_LAYOUT_SIZE }
+                    if elay.size > max_arr_bytes / cnt {
+                        return Err("array layout size overflow")
+                    }
+                }
                 Ok(self.prog.intern_array_type(elem, cnt))
             }
             TypeNodeKind.Map => {
@@ -1511,6 +1657,9 @@ impl Checker {
                     return Ok(self.add_sem_type(native_st))
                 }
                 // User generic struct / Go 1.24 generic type alias instantiation!
+                if self.dep_generic_type_set.contains(tn.name) {
+                    return Err(f"INC_FALLBACK_GENERIC_TYPE:{tn.name}")
+                }
                 match self.type_decl_map.get(tn.name) {
                     Some(td_idx) => {
                         let td = self.prog.file.type_decls[td_idx.idx()]
@@ -1534,11 +1683,7 @@ impl Checker {
                             self.type_param_env = saved_env
                             return alias_res
                         }
-                        let inst_name = if nominal_name.is_empty() {
-                            mangle_generic_name(td.name, resolved_args, self.prog.sem_types)
-                        } else {
-                            nominal_name
-                        }
+                        let inst_name = mangle_generic_name(td.name, resolved_args, self.prog.sem_types)
                         match self.prog.named_types.get(inst_name) {
                             Some(existing) => {
                                 if self.resolving_type_decls.contains(inst_name)
@@ -1613,7 +1758,119 @@ impl Checker {
                 let elem = self.resolve_type_node(tn.elem_ty, "")?
                 Ok(self.prog.intern_slice_type(elem))
             }
+            TypeNodeKind.PreResolved => {
+                if tn.pre_tid >= 0 && tn.pre_tid < len(self.prog.sem_types) {
+                    Ok(GoTypeId.from(tn.pre_tid))
+                } else {
+                    Ok(TY_INT)
+                }
+            }
             _ => Ok(TY_ANY)
         }
+    }
+}
+
+/// Checks ONLY the root (`main`) package declarations on top of a verified `DepFrontSnapshot`.
+impl GoFile {
+    pub pure fn check_main_only_with_snapshot(
+        self,
+        target layout.TargetSpec,
+        snap DepFrontSnapshot
+    ) Result[CheckedProgram, Text] {
+        var gantry_alias = snap.gantry_pkg_alias
+        var unsafe_alias = snap.unsafe_pkg_alias
+        var structs_alias = snap.structs_pkg_alias
+        var fmt_alias = snap.fmt_pkg_alias
+        var reflect_alias = snap.reflect_pkg_alias
+        var ii = 0
+        while ii < len(self.imports) {
+            let imp = self.imports[ii]
+            if imp.alias != "_" {
+                if imp.path == "github.com/taut-lang/gantry" {
+                    gantry_alias = imp.alias
+                } else if imp.path == "unsafe" {
+                    unsafe_alias = imp.alias
+                } else if imp.path == "structs" {
+                    structs_alias = imp.alias
+                } else if imp.path == "fmt" {
+                    fmt_alias = imp.alias
+                } else if imp.path == "reflect" {
+                    reflect_alias = imp.alias
+                }
+            }
+            ii += 1
+        }
+
+        var td_map = collections.Map[Text, DeclId].new()
+        var ti = 0
+        while ti < len(self.type_decls) {
+            if self.type_decls[ti].is_top_level {
+                td_map.set(self.type_decls[ti].name, DeclId.from(ti))
+            }
+            ti += 1
+        }
+        var dep_gen_set = collections.Set[Text].new()
+        var gti = 0
+        while gti < len(snap.dep_generic_type_names) {
+            dep_gen_set.insert(snap.dep_generic_type_names[gti])
+            gti += 1
+        }
+
+        let prog = CheckedProgram {
+            file = self,
+            target,
+            sem_types = snap.sem_types,
+            named_types = snap.named_types,
+            type_underlying = snap.type_underlying,
+            const_ints = snap.const_ints,
+            const_floats = snap.const_floats,
+            const_complex = snap.const_complex,
+            const_bigs = snap.const_bigs,
+            const_strs = snap.const_strs,
+            const_types = snap.const_types,
+            linknames = snap.linknames,
+            cgo_imports = snap.cgo_imports,
+            asm_defined_fns = snap.asm_defined_fns,
+            fn_sigs = snap.fn_sigs,
+            methods = snap.methods,
+            closures = [],
+            captured_vars = collections.Set[Text].new(),
+            trampoline_fns = [],
+            gantry_pkg_alias = gantry_alias,
+            unsafe_pkg_alias = unsafe_alias,
+            structs_pkg_alias = structs_alias,
+            fmt_pkg_alias = fmt_alias,
+            reflect_pkg_alias = reflect_alias,
+            build_excluded = false,
+            dep_sem_types_end = len(snap.sem_types),
+            dep_front_snap_raw = Bytes.new(0),
+        }
+        var chk = Checker {
+            prog,
+            type_decl_map = td_map,
+            resolved_type_decls = collections.Set[Text].new(),
+            resolving_type_decls = collections.Set[Text].new(),
+            active_resolving = 0,
+            has_stale_placeholder = false,
+            type_param_env = collections.Map[Text, GoTypeId].new(),
+            global_env = snap.global_env,
+            local_env = collections.Map[Text, GoTypeId].new(),
+            local_const_strs = collections.Map[Text, Text].new(),
+            capturing_vars = collections.Set[Text].new(),
+            next_type_tag = layout.TypeTag.from(if snap.dep_next_type_tag >= 0 { snap.dep_next_type_tag } else { 100 }),
+            next_clos_id = ClosureId.from(if snap.dep_next_clos_id >= 0 { snap.dep_next_clos_id } else { 0 }),
+            dep_generic_type_set = dep_gen_set,
+        }
+        discard chk.check_decl_range(
+            0,
+            len(chk.prog.file.directives),
+            0,
+            len(chk.prog.file.val_decls),
+            0,
+            len(chk.prog.file.type_decls),
+            len(snap.dep_func_stubs),
+            len(chk.prog.file.func_decls),
+        )?
+        Ok(chk.prog)
     }
 }
