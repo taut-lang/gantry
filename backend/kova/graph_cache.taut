@@ -1,0 +1,446 @@
+// backend/kova/graph_cache.taut — Content-Addressed Transitive Build-Graph Artifact Cache
+//
+// Provides fail-closed sub-100ms warm builds for stdlib-heavy and multi-package Go applications:
+//   - Keyed by SHA-256 over:
+//       (GANTRY_GRAPH_CACHE_ABI, canonical input path, target triple, opt flag, verify_certs,
+//        self gantry binary size+mtime, Kova toolchain fingerprint, runtime_lto size+mtime,
+//        resolved stdlib/toolchain env)
+//   - Stores an integrity-sealed manifest listing:
+//       1. Every visited package directory (`DIR`) + SHA-256 of its sorted source filenames
+//       2. Every `//go:embed` directory (`EDIR`) + SHA-256 of its sorted entries
+//       3. Every transitively read file (`FILE`: `.go`, `.s`, `go.mod`, `.c`, `.h`, embeds) + exact byte SHA-256
+//       4. Exact content-addressed `.o`/`.obj` paths (`OBJ`, `CGO_OBJ`) + `CGO_LDFLAG`s + metadata
+//   - On lookup, re-verifies EVERY `DIR`, `EDIR`, `FILE` (exact content SHA-256), and `.o` file;
+//     any single byte edit, added/deleted source file, flag/env change, or evicted `.o` fails closed!
+//   - Atomic temp-write + `fs.rename` for safe concurrent builds; opt-out via `--no-cache` / `GANTRY_NO_CACHE=1`.
+
+import std.crypto
+import std.os.env
+import std.os.fs
+import std.text
+import std.time
+
+pub const GANTRY_GRAPH_CACHE_ABI Text = "gantry-graph-v1"
+const GRAPH_MANIFEST_HDR Text = "GANTRY_GRAPH_CACHE_V1"
+
+/// Content-addressed build-graph manifest cache configuration.
+pub record GraphCache {
+    pub enabled     Bool
+    pub root_dir    Text
+    pub compiler_fp Text
+}
+
+/// Metadata & object list recovered on a verified build-graph cache hit.
+pub record GraphCacheEntry {
+    pub display_path Text
+    pub mir_fns      Int
+    pub certs_total  Int
+    pub obj_paths    List[Text]
+    pub cgo_objs     List[Text]
+    pub cgo_ldflags  List[Text]
+}
+
+/// Input specification for storing a newly built transitive graph manifest.
+pub record GraphStoreSpec {
+    pub display_path   Text
+    pub mir_fns        Int
+    pub certs_total    Int
+    pub dep_dirs       List[Text]
+    pub dep_embed_dirs List[Text]
+    pub dep_files      List[Text]
+    pub obj_paths      List[Text]
+    pub cgo_objs       List[Text]
+    pub cgo_ldflags    List[Text]
+}
+
+pure fn gc_is_abs_path(p Text) Bool {
+    p.starts_with("/")
+        || p.starts_with("\\")
+        || (p.len() >= 2 && p[1..2] == ":")
+}
+
+pure fn gc_resolve_abs(cwd Text, p Text) Text {
+    if p.is_empty() || gc_is_abs_path(p) {
+        return p
+    }
+    if cwd.is_empty() {
+        return p
+    }
+    if cwd.ends_with("/") || cwd.ends_with("\\") {
+        f"{cwd}{p}"
+    } else {
+        f"{cwd}/{p}"
+    }
+}
+
+pure fn gc_text_gt(a Text, b Text) Bool {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    var i = 0
+    while i < lim {
+        let ba = a.byte_at(i).as(Int)
+        let bb = b.byte_at(i).as(Int)
+        if ba != bb {
+            return ba > bb
+        }
+        i += 1
+    }
+    na > nb
+}
+
+pure fn gc_sort_texts(xs List[Text]) List[Text] {
+    var out = xs
+    var i = 1
+    while i < len(out) {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && gc_text_gt(out[j], key) {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+pure fn gc_is_source_entry(name Text) Bool {
+    name.ends_with(".go")
+        || name.ends_with(".s")
+        || name.ends_with(".S")
+        || name.ends_with(".c")
+        || name.ends_with(".h")
+        || name == "go.mod"
+}
+
+pure fn gc_parse_int(s Text) Int {
+    let t = s.trim()
+    if t.is_empty() { return 0 }
+    var acc = 0
+    var i = 0
+    while i < t.len() {
+        let b = t.byte_at(i).as(Int)
+        if b < 48 || b > 57 { return 0 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+fn gc_hash_file_contents(path Text) Option[Text] {
+    if !fs.is_file(path) {
+        return None
+    }
+    match fs.read_bytes(path) {
+        Ok(bs) => Some(crypto.crypto_bytes_to_hex(fast_sha256_bytes(bs)))
+        Err(_) => None
+    }
+}
+
+fn gc_hash_dir_listing(dir_path Text, all_entries Bool) Option[Text] {
+    if !fs.is_dir(dir_path) {
+        return None
+    }
+    let entries = gc_sort_texts(fs.read_dir(dir_path))
+    var buf = Bytes.with_capacity(256)
+    var i = 0
+    while i < len(entries) {
+        let e = entries[i]
+        if e != "." && e != ".." && (all_entries || gc_is_source_entry(e)) {
+            push_len_prefixed_text(buf, e)
+        }
+        i += 1
+    }
+    Some(crypto.crypto_bytes_to_hex(fast_sha256_bytes(buf)))
+}
+
+fn gc_stat_fp(path Text) Text {
+    if path.is_empty() || !fs.is_file(path) {
+        return "missing"
+    }
+    let st = fs.stat(path)
+    f"{st.size}:{st.mtime_ms}"
+}
+
+impl GraphCache {
+    pub pure fn new(enabled Bool, root_dir Text, compiler_fp Text) GraphCache {
+        GraphCache { enabled, root_dir, compiler_fp }
+    }
+
+    /// Discovers the persistent build-graph cache directory and builds a fail-closed toolchain fingerprint.
+    pub fn discover(no_cache_flag Bool, self_exe Text, kova_fp Text, rt_lto_path Text) GraphCache {
+        let disabled = no_cache_flag
+            || env.Env.get("GANTRY_NO_CACHE").unwrap_or("") == "1"
+            || env.Env.get("PLUMB_NO_CACHE").unwrap_or("") == "1"
+        if disabled {
+            return GraphCache { enabled = false, root_dir = "", compiler_fp = "" }
+        }
+        let custom = env.Env.get("GANTRY_CACHE_DIR").unwrap_or("")
+        let root = if !custom.is_empty() {
+            f"{custom}/graph_v1"
+        } else {
+            f"{host_home_dir()}/.cache/gantry/graph_v1"
+        }
+        let exe_fp = gc_stat_fp(self_exe)
+        let rt_fp = gc_stat_fp(rt_lto_path)
+        let fp = f"exe={exe_fp}|kova={kova_fp}|rt={rt_fp}"
+        GraphCache { enabled = true, root_dir = root, compiler_fp = fp }
+    }
+
+    /// Computes a deterministic SHA-256 lookup key for an input path + build options + environment.
+    pub fn compute_key(self, input_path Text, opts BuildOptions) Text {
+        let cwd = env.Env.cwd()
+        let abs_in = gc_resolve_abs(cwd, input_path)
+        let goroot_env = env.Env.get("GANTRY_GOROOT").unwrap_or(env.Env.get("GOROOT").unwrap_or(""))
+        let gotoolchain = env.Env.get("GOTOOLCHAIN").unwrap_or("")
+        let stdlib_asm = env.Env.get("GANTRY_STDLIB_ASM").unwrap_or("")
+        let godebug = env.Env.get("GODEBUG").unwrap_or("")
+        let link_mode = env.Env.get("GANTRY_LINK_MODE").unwrap_or(env.Env.get("PLUMB_LINK_MODE").unwrap_or(""))
+
+        var pre = Bytes.with_capacity(512)
+        push_len_prefixed_text(pre, GANTRY_GRAPH_CACHE_ABI)
+        push_len_prefixed_text(pre, abs_in)
+        push_len_prefixed_text(pre, opts.target.kova_target)
+        push_len_prefixed_text(pre, opts.opt_flag)
+        push_len_prefixed_text(pre, if opts.verify_certs { "v1" } else { "v0" })
+        push_len_prefixed_text(pre, opts.stdlib_dir)
+        push_len_prefixed_text(pre, goroot_env)
+        push_len_prefixed_text(pre, gotoolchain)
+        push_len_prefixed_text(pre, stdlib_asm)
+        push_len_prefixed_text(pre, godebug)
+        push_len_prefixed_text(pre, link_mode)
+        push_len_prefixed_text(pre, self.compiler_fp)
+        crypto.crypto_bytes_to_hex(fast_sha256_bytes(pre))
+    }
+
+    pub pure fn shard_dir_for(self, key_hex Text) Text {
+        let sub = if key_hex.len() >= 2 { key_hex[..2] } else { "00" }
+        f"{self.root_dir}/{sub}"
+    }
+
+    pub pure fn manifest_path_for(self, key_hex Text) Text {
+        f"{self.shard_dir_for(key_hex)}/{key_hex}.gcache"
+    }
+
+    /// Attempts a fail-closed content-verified cache hit for `key_hex`.
+    /// Returns `None` on any missing/corrupt manifest, directory listing delta, file byte mismatch, or evicted `.o`.
+    pub fn try_hit(self, key_hex Text) Option[GraphCacheEntry] {
+        if !self.enabled || key_hex.is_empty() {
+            return None
+        }
+        let mpath = self.manifest_path_for(key_hex)
+        if !fs.is_file(mpath) {
+            return None
+        }
+        let raw = match fs.read(mpath) {
+            Ok(s) => s
+            Err(_) => { return None }
+        }
+        let lines = raw.split("\n")
+        if len(lines) < 4 || lines[0] != GRAPH_MANIFEST_HDR {
+            return None
+        }
+        // Verify manifest integrity seal (`END\t<sha256>`) over all preceding lines.
+        let body_tb = text.TextBuilder.new()
+        var end_sig = ""
+        var end_line_idx = -1
+        var i = 0
+        while i < len(lines) {
+            let ln = lines[i]
+            if ln.starts_with("END\t") {
+                end_sig = ln[4..].trim()
+                end_line_idx = i
+                break
+            }
+            body_tb.push(ln)
+            body_tb.push("\n")
+            i += 1
+        }
+        if end_line_idx <= 1 || end_sig.is_empty() {
+            return None
+        }
+        // Fail closed on any trailing content after the `END\t<sha256>` seal line.
+        var ti = end_line_idx + 1
+        while ti < len(lines) {
+            if !lines[ti].is_empty() {
+                return None
+            }
+            ti += 1
+        }
+        let expected_sig = crypto.crypto_bytes_to_hex(fast_sha256_bytes(body_tb.finish().to_bytes()))
+        if expected_sig != end_sig {
+            return None
+        }
+
+        var display_path = ""
+        var mir_fns = 0
+        var certs_total = 0
+        var has_meta = false
+        var file_checks = 0
+        var obj_paths List[Text] = []
+        var cgo_objs List[Text] = []
+        var cgo_ldflags List[Text] = []
+
+        i = 1
+        while i < end_line_idx {
+            let ln = lines[i]
+            if ln.is_empty() {
+                i += 1
+                continue
+            }
+            let parts = ln.split("\t")
+            if len(parts) < 2 {
+                return None
+            }
+            let tag = parts[0]
+            if tag == "META" {
+                if len(parts) != 4 { return None }
+                mir_fns = gc_parse_int(parts[1])
+                certs_total = gc_parse_int(parts[2])
+                display_path = parts[3]
+                has_meta = true
+            } else if tag == "DIR" {
+                if len(parts) != 3 { return None }
+                let want_h = parts[1]
+                let dpath = parts[2]
+                match gc_hash_dir_listing(dpath, false) {
+                    Some(got_h) if got_h == want_h => {}
+                    _ => { return None }
+                }
+            } else if tag == "EDIR" {
+                if len(parts) != 3 { return None }
+                let want_h = parts[1]
+                let dpath = parts[2]
+                match gc_hash_dir_listing(dpath, true) {
+                    Some(got_h) if got_h == want_h => {}
+                    _ => { return None }
+                }
+            } else if tag == "FILE" {
+                if len(parts) != 3 { return None }
+                let want_h = parts[1]
+                let fpath = parts[2]
+                match gc_hash_file_contents(fpath) {
+                    Some(got_h) if got_h == want_h => {
+                        file_checks += 1
+                    }
+                    _ => { return None }
+                }
+            } else if tag == "OBJ" {
+                if len(parts) != 2 { return None }
+                let op = parts[1]
+                if op.is_empty() || !fs.is_file(op) || fs.stat(op).size <= 0 {
+                    return None
+                }
+                obj_paths.push(op)
+            } else if tag == "CGO_OBJ" {
+                if len(parts) != 2 { return None }
+                let cop = parts[1]
+                if cop.is_empty() || !fs.is_file(cop) || fs.stat(cop).size <= 0 {
+                    return None
+                }
+                cgo_objs.push(cop)
+            } else if tag == "CGO_LDFLAG" {
+                if len(parts) != 2 { return None }
+                cgo_ldflags.push(parts[1])
+            } else {
+                // Unknown record tag -> fail closed!
+                return None
+            }
+            i += 1
+        }
+        if !has_meta || file_checks == 0 || len(obj_paths) == 0 {
+            return None
+        }
+        Some(GraphCacheEntry {
+                display_path,
+                mir_fns,
+                certs_total,
+                obj_paths,
+                cgo_objs,
+                cgo_ldflags,
+        })
+    }
+
+    /// Atomically persists a content-hashed build-graph manifest for `key_hex`.
+    pub fn store(self, key_hex Text, spec GraphStoreSpec) Bool {
+        if !self.enabled || key_hex.is_empty() || len(spec.obj_paths) == 0 || len(spec.dep_files) == 0 {
+            return false
+        }
+        let cwd = env.Env.cwd()
+        let tb = text.TextBuilder.new()
+        tb.push(f"{GRAPH_MANIFEST_HDR}\n")
+        tb.push(f"META\t{spec.mir_fns}\t{spec.certs_total}\t{spec.display_path}\n")
+
+        var i = 0
+        while i < len(spec.dep_dirs) {
+            let abs_d = gc_resolve_abs(cwd, spec.dep_dirs[i])
+            match gc_hash_dir_listing(abs_d, false) {
+                Some(h) => { tb.push(f"DIR\t{h}\t{abs_d}\n") }
+                None => { return false }
+            }
+            i += 1
+        }
+        i = 0
+        while i < len(spec.dep_embed_dirs) {
+            let abs_d = gc_resolve_abs(cwd, spec.dep_embed_dirs[i])
+            match gc_hash_dir_listing(abs_d, true) {
+                Some(h) => { tb.push(f"EDIR\t{h}\t{abs_d}\n") }
+                None => { return false }
+            }
+            i += 1
+        }
+        i = 0
+        while i < len(spec.dep_files) {
+            let abs_f = gc_resolve_abs(cwd, spec.dep_files[i])
+            match gc_hash_file_contents(abs_f) {
+                Some(h) => { tb.push(f"FILE\t{h}\t{abs_f}\n") }
+                None => { return false }
+            }
+            i += 1
+        }
+        i = 0
+        while i < len(spec.obj_paths) {
+            let abs_o = gc_resolve_abs(cwd, spec.obj_paths[i])
+            if !fs.is_file(abs_o) || fs.stat(abs_o).size <= 0 {
+                return false
+            }
+            tb.push(f"OBJ\t{abs_o}\n")
+            i += 1
+        }
+        i = 0
+        while i < len(spec.cgo_objs) {
+            let abs_c = gc_resolve_abs(cwd, spec.cgo_objs[i])
+            if !fs.is_file(abs_c) || fs.stat(abs_c).size <= 0 {
+                return false
+            }
+            tb.push(f"CGO_OBJ\t{abs_c}\n")
+            i += 1
+        }
+        i = 0
+        while i < len(spec.cgo_ldflags) {
+            tb.push(f"CGO_LDFLAG\t{spec.cgo_ldflags[i]}\n")
+            i += 1
+        }
+
+        let body = tb.finish()
+        let sig = crypto.crypto_bytes_to_hex(fast_sha256_bytes(body.to_bytes()))
+        let full = f"{body}END\t{sig}\n"
+        let shard_dir = self.shard_dir_for(key_hex)
+        let final_path = self.manifest_path_for(key_hex)
+        discard fs.mkdir_all(shard_dir)
+        let tmp = f"{final_path}.{time.monotonic_ns()}.tmp"
+        match fs.write(tmp, full) {
+            Ok(_) => {}
+            Err(_) => {
+                discard fs.remove_file(tmp)
+                return false
+            }
+        }
+        if fs.rename(tmp, final_path) {
+            return true
+        }
+        discard fs.remove_file(tmp)
+        false
+    }
+}

@@ -17,6 +17,8 @@ pub const RT_OFF_MEM_PROF_RATE    Int = 202568 // 8B -> `runtime.MemProfileRate`
 pub const RT_OFF_MEM_PROF_PTR     Int = 202576 // 8B -> `MemProfState*`
 pub const RT_OFF_CALL_STACK_BASE  Int = 202592 // 64 * 8B = 512B shadow call stack (`func_id`s)
 pub const RT_OFF_RAND_STATE       Int = 220400 // 8B SplitMix64 state for `runtime.rand` (`math/rand`)
+pub const RT_OFF_TRACE_STATE_PTR  Int = 221040 // 8B -> `TraceState*` for `runtime/trace`
+pub const RT_OFF_CPU_PROF_PTR     Int = 221048 // 8B -> `CpuProfState*` for `runtime/pprof` SIGPROF sampler
 
 // =========================================================================
 // 1. Cross-OS External POSIX & Win64 Bindings
@@ -47,6 +49,14 @@ extern "C" fn lstat(path CStr, buf MutPtr[CVoid]) CInt
 extern "C" fn fileno(stream FileStreamPtr) CInt
 @target(os = "macos")
 extern "C" fn pread(fd CInt, buf MutPtr[CVoid], count USize, offset ISize) ISize
+@target(os = "macos")
+extern "C" fn dlopen(path CStr, mode CInt) MutPtr[CVoid]
+@target(os = "macos")
+extern "C" fn dlsym(handle MutPtr[CVoid], symbol CStr) MutPtr[CVoid]
+@target(os = "macos")
+extern "C" fn dlerror() CStr
+@target(os = "macos")
+extern "C" fn setitimer(which CInt, new_val Ptr[CVoid], old_val MutPtr[CVoid]) CInt
 
 @target(os = "linux")
 extern "C" fn access(path CStr, mode CInt) CInt
@@ -72,6 +82,14 @@ extern "C" fn __errno_location() Ptr[CInt]
 extern "C" fn fileno(stream FileStreamPtr) CInt
 @target(os = "linux")
 extern "C" fn pread(fd CInt, buf MutPtr[CVoid], count USize, offset ISize) ISize
+@target(os = "linux")
+extern "C" fn dlopen(path CStr, mode CInt) MutPtr[CVoid]
+@target(os = "linux")
+extern "C" fn dlsym(handle MutPtr[CVoid], symbol CStr) MutPtr[CVoid]
+@target(os = "linux")
+extern "C" fn dlerror() CStr
+@target(os = "linux")
+extern "C" fn setitimer(which CInt, new_val Ptr[CVoid], old_val MutPtr[CVoid]) CInt
 @target(os = "windows")
 extern "C" fn _access(path CStr, mode CInt) CInt
 @target(os = "windows")
@@ -1396,6 +1414,20 @@ impl RtStateHandle {
 impl RtStateHandle {
     pub fn panic_fault(self) {
         if self.is_null() { return }
+        // Snapshot the live shadow call stack before SJLJ unwind so `runtime.Caller` inside
+        // a recovering `defer` observes the faulting call frames (e.g. `fixedbugs/issue11656.go`).
+        let depth = self.read_i64(RT_OFF_CALL_STACK_LEN)
+        let capped = if depth > 64 { 64 } else if depth < 0 { 0 } else { depth }
+        var out_n = 0
+        var k = capped.wrapping_sub(1)
+        while k >= 0 && out_n < 32 {
+            let fid = self.read_i64(RT_OFF_CALL_STACK_BASE.wrapping_add(k.wrapping_mul(8)))
+            let pc = PROF_SYNTH_PC_BIT | ((fid & 0xFFFFFF) << 24)
+            self.write_i64(RT_OFF_PANIC_SNAP_BASE.wrapping_add(out_n.wrapping_mul(8)), pc)
+            out_n = out_n.wrapping_add(1)
+            k = k.wrapping_sub(1)
+        }
+        self.write_i64(RT_OFF_PANIC_SNAP_LEN, out_n)
         let msg = rt_alloc_uninit(40)
         // "runtime error: invalid memory address"
         rt_write_u8(msg, 0, 114); rt_write_u8(msg, 1, 117); rt_write_u8(msg, 2, 110)
@@ -1583,3 +1615,282 @@ impl RtStateHandle {
         discard rt_deser_val_key(self, dp, buf, 0, slen, out_raw, 0)
     }
 }
+
+// =========================================================================
+// 7. Cross-OS POSIX `plugin` (`dlopen`/`dlsym`/`dlerror`) & `SIGPROF` Helpers
+// =========================================================================
+fn rt_cstr_byte_len(p Int) Int {
+    if p == 0 { return 0 }
+    var n = 0
+    while n < 4096 && rt_read_u8(p, n) != 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+fn rt_write_cstr_lit(dst Int, off Int, src CStr, slen Int) Int {
+    if slen > 0 {
+        discard rt_copy_bytes(dst.wrapping_add(off), src.as(Int), slen)
+    }
+    off.wrapping_add(slen)
+}
+
+@target(os = "macos")
+pub fn rt_plugin_open(path_ptr Int, path_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        rt_write_i64(out_err_hdr, 0, 0)
+        rt_write_i64(out_err_hdr, 8, 0)
+    }
+    let plen = if path_len > 0 && path_len < 65536 { path_len } else { 0 }
+    let cpath = rt_alloc_uninit(plen.wrapping_add(1))
+    if plen > 0 && path_ptr != 0 {
+        discard rt_copy_bytes(cpath, path_ptr, plen)
+    }
+    rt_write_u8(cpath, plen, 0)
+    // RTLD_NOW = 2 on macOS
+    let h = unsafe { dlopen(cpath.as(CStr), 2i32) }.as(Int)
+    rt_free_raw(cpath)
+    if h != 0 {
+        return h
+    }
+    if out_err_hdr != 0 {
+        let ep = unsafe { dlerror() }.as(Int)
+        let elen = rt_cstr_byte_len(ep)
+        let pfx = c"plugin.Open(\""
+        let mid = c"\"): "
+        let fallback = c"file not found"
+        let use_el = if elen > 0 { elen } else { 14 }
+        let total = 13.wrapping_add(plen).wrapping_add(4).wrapping_add(use_el)
+        let buf = rt_alloc_uninit(total)
+        var pos = rt_write_cstr_lit(buf, 0, pfx, 13)
+        if plen > 0 && path_ptr != 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), path_ptr, plen)
+            pos = pos.wrapping_add(plen)
+        }
+        pos = rt_write_cstr_lit(buf, pos, mid, 4)
+        if elen > 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), ep, elen)
+            pos = pos.wrapping_add(elen)
+        } else {
+            pos = rt_write_cstr_lit(buf, pos, fallback, 14)
+        }
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, pos)
+    }
+    0
+}
+
+@target(os = "linux")
+pub fn rt_plugin_open(path_ptr Int, path_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        rt_write_i64(out_err_hdr, 0, 0)
+        rt_write_i64(out_err_hdr, 8, 0)
+    }
+    let plen = if path_len > 0 && path_len < 65536 { path_len } else { 0 }
+    let cpath = rt_alloc_uninit(plen.wrapping_add(1))
+    if plen > 0 && path_ptr != 0 {
+        discard rt_copy_bytes(cpath, path_ptr, plen)
+    }
+    rt_write_u8(cpath, plen, 0)
+    // RTLD_NOW = 2 on Linux
+    let h = unsafe { dlopen(cpath.as(CStr), 2i32) }.as(Int)
+    rt_free_raw(cpath)
+    if h != 0 {
+        return h
+    }
+    if out_err_hdr != 0 {
+        let ep = unsafe { dlerror() }.as(Int)
+        let elen = rt_cstr_byte_len(ep)
+        let pfx = c"plugin.Open(\""
+        let mid = c"\"): "
+        let fallback = c"file not found"
+        let use_el = if elen > 0 { elen } else { 14 }
+        let total = 13.wrapping_add(plen).wrapping_add(4).wrapping_add(use_el)
+        let buf = rt_alloc_uninit(total)
+        var pos = rt_write_cstr_lit(buf, 0, pfx, 13)
+        if plen > 0 && path_ptr != 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), path_ptr, plen)
+            pos = pos.wrapping_add(plen)
+        }
+        pos = rt_write_cstr_lit(buf, pos, mid, 4)
+        if elen > 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), ep, elen)
+            pos = pos.wrapping_add(elen)
+        } else {
+            pos = rt_write_cstr_lit(buf, pos, fallback, 14)
+        }
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, pos)
+    }
+    0
+}
+
+@target(os = "windows")
+pub fn rt_plugin_open(_path_ptr Int, _path_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        let msg = c"plugin: not implemented"
+        let buf = rt_alloc_uninit(23)
+        discard rt_write_cstr_lit(buf, 0, msg, 23)
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, 23)
+    }
+    0
+}
+
+@target(os = "macos")
+pub fn rt_plugin_lookup(handle Int, sym_ptr Int, sym_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        rt_write_i64(out_err_hdr, 0, 0)
+        rt_write_i64(out_err_hdr, 8, 0)
+    }
+    let slen = if sym_len > 0 && sym_len < 65536 { sym_len } else { 0 }
+    if handle != 0 && slen > 0 && sym_ptr != 0 {
+        let csym = rt_alloc_uninit(slen.wrapping_add(1))
+        discard rt_copy_bytes(csym, sym_ptr, slen)
+        rt_write_u8(csym, slen, 0)
+        let addr = unsafe { dlsym(handle.as(MutPtr[CVoid]), csym.as(CStr)) }.as(Int)
+        rt_free_raw(csym)
+        if addr != 0 {
+            return addr
+        }
+    }
+    if out_err_hdr != 0 {
+        let pfx = c"plugin: symbol "
+        let sfx = c" not found"
+        let total = 15.wrapping_add(slen).wrapping_add(10)
+        let buf = rt_alloc_uninit(total)
+        var pos = rt_write_cstr_lit(buf, 0, pfx, 15)
+        if slen > 0 && sym_ptr != 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), sym_ptr, slen)
+            pos = pos.wrapping_add(slen)
+        }
+        pos = rt_write_cstr_lit(buf, pos, sfx, 10)
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, pos)
+    }
+    0
+}
+
+@target(os = "linux")
+pub fn rt_plugin_lookup(handle Int, sym_ptr Int, sym_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        rt_write_i64(out_err_hdr, 0, 0)
+        rt_write_i64(out_err_hdr, 8, 0)
+    }
+    let slen = if sym_len > 0 && sym_len < 65536 { sym_len } else { 0 }
+    if handle != 0 && slen > 0 && sym_ptr != 0 {
+        let csym = rt_alloc_uninit(slen.wrapping_add(1))
+        discard rt_copy_bytes(csym, sym_ptr, slen)
+        rt_write_u8(csym, slen, 0)
+        let addr = unsafe { dlsym(handle.as(MutPtr[CVoid]), csym.as(CStr)) }.as(Int)
+        rt_free_raw(csym)
+        if addr != 0 {
+            return addr
+        }
+    }
+    if out_err_hdr != 0 {
+        let pfx = c"plugin: symbol "
+        let sfx = c" not found"
+        let total = 15.wrapping_add(slen).wrapping_add(10)
+        let buf = rt_alloc_uninit(total)
+        var pos = rt_write_cstr_lit(buf, 0, pfx, 15)
+        if slen > 0 && sym_ptr != 0 {
+            discard rt_copy_bytes(buf.wrapping_add(pos), sym_ptr, slen)
+            pos = pos.wrapping_add(slen)
+        }
+        pos = rt_write_cstr_lit(buf, pos, sfx, 10)
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, pos)
+    }
+    0
+}
+
+@target(os = "windows")
+pub fn rt_plugin_lookup(_handle Int, _sym_ptr Int, _sym_len Int, out_err_hdr Int) Int {
+    if out_err_hdr != 0 {
+        let msg = c"plugin: not implemented"
+        let buf = rt_alloc_uninit(23)
+        discard rt_write_cstr_lit(buf, 0, msg, 23)
+        rt_write_i64(out_err_hdr, 0, buf)
+        rt_write_i64(out_err_hdr, 8, 23)
+    }
+    0
+}
+
+@target(os = "macos")
+pub fn rt_sigprof_configure(hz Int, handler_fn Int) {
+    let itv = rt_alloc_zero(32)
+    if hz > 0 && handler_fn != 0 {
+        // macOS struct sigaction (16B): off 0 = sa_sigaction, off 8 = sa_mask (4B), off 12 = sa_flags (4B)
+        // SA_SIGINFO (0x40) | SA_RESTART (0x02) = 0x42 = 66, SIGPROF = 27
+        let sa = rt_alloc_zero(32)
+        rt_write_i64(sa, 0, handler_fn)
+        rt_write_u8(sa, 12, 66)
+        unsafe { discard sigaction(27i32, sa.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+        rt_free_raw(sa)
+        let usec = if hz >= 1000 { 1000 } else { 1000000 / hz }
+        rt_write_i64(itv, 8, usec)
+        rt_write_i64(itv, 24, usec)
+        // ITIMER_PROF = 2
+        unsafe { discard setitimer(2i32, itv.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    } else {
+        unsafe { discard setitimer(2i32, itv.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    }
+    rt_free_raw(itv)
+}
+
+@target(os = "linux")
+pub fn rt_sigprof_configure(hz Int, handler_fn Int) {
+    let itv = rt_alloc_zero(32)
+    if hz > 0 && handler_fn != 0 {
+        // Linux glibc struct sigaction (152B): off 0 = sa_sigaction, off 136 = sa_flags (4B)
+        // SA_SIGINFO (0x04) | SA_RESTART (0x10000000) -> byte 136 = 4, byte 139 = 16; SIGPROF = 27
+        let sa = rt_alloc_zero(160)
+        rt_write_i64(sa, 0, handler_fn)
+        rt_write_u8(sa, 136, 4)
+        rt_write_u8(sa, 139, 16)
+        unsafe { discard sigaction(27i32, sa.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+        rt_free_raw(sa)
+        let usec = if hz >= 1000 { 1000 } else { 1000000 / hz }
+        rt_write_i64(itv, 8, usec)
+        rt_write_i64(itv, 24, usec)
+        unsafe { discard setitimer(2i32, itv.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    } else {
+        unsafe { discard setitimer(2i32, itv.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    }
+    rt_free_raw(itv)
+}
+
+@target(os = "windows")
+pub fn rt_sigprof_configure(_hz Int, _handler_fn Int) {}
+
+@target(os = "macos", arch = "aarch64")
+pub fn rt_uctx_get_pc(uctx Int) Int {
+    if uctx == 0 { return 0 }
+    let mc = rt_read_i64(uctx, 48)
+    if mc == 0 { return 0 }
+    rt_read_i64(mc, 272)
+}
+
+@target(os = "macos", arch = "x86_64")
+pub fn rt_uctx_get_pc(uctx Int) Int {
+    if uctx == 0 { return 0 }
+    let mc = rt_read_i64(uctx, 48)
+    if mc == 0 { return 0 }
+    rt_read_i64(mc, 144)
+}
+
+@target(os = "linux", arch = "x86_64")
+pub fn rt_uctx_get_pc(uctx Int) Int {
+    if uctx == 0 { return 0 }
+    rt_read_i64(uctx, 168)
+}
+
+@target(os = "linux", arch = "aarch64")
+pub fn rt_uctx_get_pc(uctx Int) Int {
+    if uctx == 0 { return 0 }
+    rt_read_i64(uctx, 440)
+}
+
+@target(os = "windows")
+pub fn rt_uctx_get_pc(_uctx Int) Int { 0 }
