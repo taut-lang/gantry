@@ -45,6 +45,7 @@ impl MirModule {
             var f = self.funcs[fi]
             elide_dead_gc_frames(f, may_gc)
             promoted += promote_entry_ssa_locals(f)
+            promoted += promote_non_escaping_gc_allocs(f)
             folded += fold_constants_in_func(f)
             folded += simplify_bool_branches(f)
             folded += merge_trivial_blocks(f)
@@ -106,6 +107,7 @@ impl MirModule {
                 let touched = len(f.ret_ws) >= 2 || (fi < len(pre_mret_len) && len(f.insts) != pre_mret_len[fi])
                 if touched {
                     promoted += promote_entry_ssa_locals(f)
+                    promoted += promote_non_escaping_gc_allocs(f)
                     folded += fold_constants_in_func(f)
                     folded += simplify_bool_branches(f)
                     folded += f.run_prove_pass_with_ro(ro_params)
@@ -206,6 +208,7 @@ impl MirModule {
             let is_dirty = inlined > 0 && (prev_ni != len(f.insts) || dirty_names.contains(f.name))
             if is_dirty {
                 promoted += promote_entry_ssa_locals(f)
+                promoted += promote_non_escaping_gc_allocs(f)
                 folded += fold_constants_in_func(f)
                 folded += simplify_bool_branches(f)
                 let p1 = f.run_prove_pass_with_ro(ro_params)
@@ -427,103 +430,6 @@ impl MirModule {
 }
 
 /// DFS Call-Graph Reachability Dead-Function Pruning:
-/// Keeps `@main`, all C/stdcall exports & callback trampolines, and every function transitively
-/// referenced by `MirOp.Call`, `MirOp.SymAddr`, or `MirDataReloc` — cutting large GOROOT stdlib
-/// imports (`strings`, `bytes`, `go/version`) by ~80% in KIR size, compile time, and peak RSS!
-pure fn prune_unreachable_funcs(inout m MirModule) {
-    prune_unreachable_funcs_with_roots(m, collections.Set[Text].new())
-}
-
-pure fn prune_unreachable_funcs_with_roots(
-    inout m MirModule,
-    extra_roots collections.Set[Text]
-) {
-    let nf = len(m.funcs)
-    if nf <= 4 {
-        return
-    }
-    var sym_to_idx = collections.Map[Text, MirFuncId].new()
-    var has_main = false
-    var i = 0
-    while i < nf {
-        sym_to_idx.set(m.funcs[i].name, MirFuncId.from(i))
-        if m.funcs[i].name == "main" {
-            has_main = true
-        }
-        i += 1
-    }
-    if !has_main {
-        return
-    }
-    var visited = List.filled(nf, false)
-    var visited_cnt = 0
-    var work List[MirFuncId] = []
-    i = 0
-    while i < nf {
-        let f = m.funcs[i]
-        let fid = MirFuncId.from(i)
-        if f.name == "main" || f.is_cabi_tramp || f.cc != layout.CallConv.Go
-            || extra_roots.contains(f.name) {
-            if !visited[i] {
-                visited[i] = true
-                visited_cnt += 1
-                work.push(fid)
-            }
-        }
-        i += 1
-    }
-    // Include any function symbols referenced from static `.rodata`/`.data` relocations
-    var bi = 0
-    while bi < len(m.rodata) {
-        var ri = 0
-        while ri < len(m.rodata[bi].relocs) {
-            match sym_to_idx.get(m.rodata[bi].relocs[ri].target_sym) {
-                Some(ti) if !visited[ti.idx()] => {
-                    visited[ti.idx()] = true
-                    visited_cnt += 1
-                    work.push(ti)
-                }
-                _ => {}
-            }
-            ri += 1
-        }
-        bi += 1
-    }
-    // Iterative DFS over `Call` & `SymAddr` targets
-    while len(work) > 0 {
-        let cur = work[len(work) - 1]
-        discard work.pop()
-        let f = m.funcs[cur.idx()]
-        var ii = 0
-        while ii < len(f.insts) {
-            let ins = f.insts[ii]
-            if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
-                match sym_to_idx.get(ins.sym_name) {
-                    Some(ti) if !visited[ti.idx()] => {
-                        visited[ti.idx()] = true
-                        visited_cnt += 1
-                        work.push(ti)
-                    }
-                    _ => {}
-                }
-            }
-            ii += 1
-        }
-    }
-    if visited_cnt == nf {
-        return
-    }
-    var live List[MirFunc] = []
-    i = 0
-    while i < nf {
-        if visited[i] {
-            live.push(m.funcs[i])
-        }
-        i += 1
-    }
-    m.funcs = live
-}
-
 pure fn is_cmp_op(op MirOp) Bool {
     match op {
         MirOp.CmpEq
@@ -951,6 +857,20 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
         i += 1
     }
     f.insts = new_insts
+    if len(f.esc_certs) > 0 {
+        var kept_esc List[EscapeCert] = []
+        var eci = 0
+        while eci < len(f.esc_certs) {
+            let ec = f.esc_certs[eci]
+            if ec.alloca_inst_id.is_valid() && ec.alloca_inst_id.idx() < ni
+                && !dead_allocas[ec.alloca_inst_id.idx()]
+            {
+                kept_esc.push(ec)
+            }
+            eci += 1
+        }
+        f.esc_certs = kept_esc
+    }
     if has_rep {
         rewrite_bce_certs_with_dense_rep(f, rep)
     }
@@ -1463,10 +1383,19 @@ impl MirModule {
 pure fn analyze_escape_in_func(inout f MirFunc) {
     let escaped = f.build_escape_flags()
     let ni = len(f.insts)
+    var existing = List.filled(ni, false)
+    var ei = 0
+    while ei < len(f.esc_certs) {
+        let aid = f.esc_certs[ei].alloca_inst_id
+        if aid.is_valid() && aid.idx() < ni {
+            existing[aid.idx()] = true
+        }
+        ei += 1
+    }
     var i = 0
     while i < ni {
         let ins = f.insts[i]
-        if ins.op == MirOp.Alloca && !escaped[i] && escape_stack_size_valid(ins.int_val) {
+        if ins.op == MirOp.Alloca && !escaped[i] && !existing[i] && escape_stack_size_valid(ins.int_val) {
             f.esc_certs.push(EscapeCert {
                     alloca_inst_id = ins.id,
                     byte_size = ins.int_val,
