@@ -1,0 +1,751 @@
+// runtime/synctest_rt.taut — Pure-Taut Go 1.25-1.27 `testing/synctest` Isolated Bubble Runtime
+//
+// Implements per-bubble isolated fake clocks (starting at 2000-01-01 00:00:00 UTC = 946684800s),
+// durable-block tracking (`time.Sleep`, bubbled `chan` / `select`, bubbled `sync.WaitGroup`,
+// `sync.Cond.Wait`), non-durable external synchronization (`sync.Mutex`, unbubbled channels,
+// package-global `sync.WaitGroup`), independent concurrent bubbles, and fake `time.Timer`/`Ticker`.
+//
+// Zero overhead when unused: guarded by a single `RT_OFF_SYNCTEST_PTR == 0` load fast path.
+
+import std.ffi
+
+// 2000-01-01 00:00:00 UTC in Unix nanoseconds
+const SYNCTEST_EPOCH_NS Int = 946684800000000000
+
+// Global SynctestManager layout (112B, pointed to by `RT_OFF_SYNCTEST_PTR`)
+@ffi.repr(C)
+record SynctestMgrLayout {
+    mtx       [UInt8; 96]
+    tids_ptr  Int
+    assoc_ptr Int
+}
+
+const STM_BYTES     Int = SynctestMgrLayout.type.size
+const STM_OFF_MTX   Int = SynctestMgrLayout.type.offset_of(mtx)
+const STM_OFF_TIDS  Int = SynctestMgrLayout.type.offset_of(tids_ptr)
+const STM_OFF_ASSOC Int = SynctestMgrLayout.type.offset_of(assoc_ptr)
+const STM_TID_SLOTS Int = 256
+const STM_ASC_SLOTS Int = 1024
+
+// SynctestBubble layout (272B, one per active `synctest.Run` bubble)
+@ffi.repr(C)
+record SynctestBubbleLayout {
+    mtx             [UInt8; 96]
+    cond            [UInt8; 96]
+    now_ns          Int
+    total           Int
+    durably_blocked Int
+    waiting         Int
+    root_done       Int
+    acq_count       Int
+    timers_ptr      Int
+    timers_cap      Int
+    timer_firing    Int
+    reserved        Int
+}
+
+const SB_BYTES       Int = SynctestBubbleLayout.type.size
+const SB_OFF_MTX     Int = SynctestBubbleLayout.type.offset_of(mtx)
+const SB_OFF_COND    Int = SynctestBubbleLayout.type.offset_of(cond)
+const SB_OFF_NOW     Int = SynctestBubbleLayout.type.offset_of(now_ns)
+const SB_OFF_TOTAL   Int = SynctestBubbleLayout.type.offset_of(total)
+const SB_OFF_DURABLE Int = SynctestBubbleLayout.type.offset_of(durably_blocked)
+const SB_OFF_WAITING Int = SynctestBubbleLayout.type.offset_of(waiting)
+const SB_OFF_RDONE   Int = SynctestBubbleLayout.type.offset_of(root_done)
+const SB_OFF_ACQ     Int = SynctestBubbleLayout.type.offset_of(acq_count)
+const SB_OFF_TIMERS  Int = SynctestBubbleLayout.type.offset_of(timers_ptr)
+const SB_OFF_TCAP    Int = SynctestBubbleLayout.type.offset_of(timers_cap)
+const SB_OFF_TFIRING Int = SynctestBubbleLayout.type.offset_of(timer_firing)
+const SB_MAX_TIMERS  Int = 64
+
+fn st_ensure_mgr(st RtStateHandle) Int {
+    if st.is_null() { return 0 }
+    let slot = st.raw().wrapping_add(RT_OFF_SYNCTEST_PTR)
+    var mgr = unsafe { gantry_hw_atomic_load_i64(slot) }
+    if mgr != 0 { return mgr }
+    let fresh = rt_alloc_zero(STM_BYTES)
+    if fresh == 0 { return 0 }
+    MutexPtr.from(fresh.wrapping_add(STM_OFF_MTX)).init()
+    let tids = rt_alloc_zero(STM_TID_SLOTS.wrapping_mul(16))
+    let asc = rt_alloc_zero(STM_ASC_SLOTS.wrapping_mul(16))
+    rt_write_i64(fresh, STM_OFF_TIDS, tids)
+    rt_write_i64(fresh, STM_OFF_ASSOC, asc)
+    let prev = unsafe { gantry_hw_atomic_cas_i64(slot, 0, fresh) }
+    if prev != 0 {
+        rt_free_raw(tids)
+        rt_free_raw(asc)
+        rt_free_raw(fresh)
+        return prev
+    }
+    fresh
+}
+
+impl RtStateHandle {
+    pub fn synctest_cur_bubble(self) Int {
+        if self.is_null() { return 0 }
+        let mgr = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_SYNCTEST_PTR)) }
+        if mgr == 0 { return 0 }
+        let tid = rt_cur_thread_id()
+        let mtx = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+        mtx.lock()
+        let tids = rt_read_i64(mgr, STM_OFF_TIDS)
+        var found = 0
+        if tids != 0 {
+            var i = 0
+            while i < STM_TID_SLOTS {
+                let off = i.wrapping_mul(16)
+                if rt_read_i64(tids, off) == tid {
+                    found = rt_read_i64(tids, off.wrapping_add(8))
+                    break
+                }
+                i = i.wrapping_add(1)
+            }
+        }
+        mtx.unlock()
+        found
+    }
+
+    pub fn synctest_set_thread_bubble(self, b Int) {
+        if self.is_null() { return }
+        let mgr = st_ensure_mgr(self)
+        if mgr == 0 { return }
+        let tid = rt_cur_thread_id()
+        let mtx = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+        mtx.lock()
+        let tids = rt_read_i64(mgr, STM_OFF_TIDS)
+        if tids != 0 {
+            var empty = -1
+            var i = 0
+            while i < STM_TID_SLOTS {
+                let off = i.wrapping_mul(16)
+                let t = rt_read_i64(tids, off)
+                if t == tid {
+                    if b == 0 {
+                        rt_write_i64(tids, off, 0)
+                        rt_write_i64(tids, off.wrapping_add(8), 0)
+                    } else {
+                        rt_write_i64(tids, off.wrapping_add(8), b)
+                    }
+                    mtx.unlock()
+                    return
+                }
+                if t == 0 && empty < 0 {
+                    empty = i
+                }
+                i = i.wrapping_add(1)
+            }
+            if b != 0 && empty >= 0 {
+                let off = empty.wrapping_mul(16)
+                rt_write_i64(tids, off, tid)
+                rt_write_i64(tids, off.wrapping_add(8), b)
+            }
+        }
+        mtx.unlock()
+    }
+}
+
+fn st_check_idle_locked(b Int) {
+    if b == 0 { return }
+    if rt_read_i64(b, SB_OFF_ACQ) > 0 || rt_read_i64(b, SB_OFF_TFIRING) > 0 {
+        return
+    }
+    let tot = rt_read_i64(b, SB_OFF_TOTAL)
+    let dur = rt_read_i64(b, SB_OFF_DURABLE)
+    let wt = rt_read_i64(b, SB_OFF_WAITING)
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    if wt != 0 {
+        if dur >= tot.wrapping_sub(1) {
+            cnd.broadcast()
+        }
+        return
+    }
+    if rt_read_i64(b, SB_OFF_RDONE) != 0 {
+        if tot <= 1 {
+            cnd.broadcast()
+        }
+        return
+    }
+    if tot > 0 && dur >= tot {
+        let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+        let tcap = rt_read_i64(b, SB_OFF_TCAP)
+        if tbl == 0 || tcap <= 0 { return }
+        var has_next = false
+        var best_ns = 0
+        var i = 0
+        while i < tcap {
+            let ent = tbl.wrapping_add(i.wrapping_mul(32))
+            if rt_read_i64(ent, 0) != 0 && rt_read_i64(ent, 24) == 0 {
+                let fns = rt_read_i64(ent, 8)
+                if !has_next || fns < best_ns {
+                    has_next = true
+                    best_ns = fns
+                }
+            }
+            i = i.wrapping_add(1)
+        }
+        if has_next {
+            let cur_ns = rt_read_i64(b, SB_OFF_NOW)
+            let new_ns = if best_ns > cur_ns { best_ns } else { cur_ns }
+            rt_write_i64(b, SB_OFF_NOW, new_ns)
+            var fired_go = 0
+            i = 0
+            while i < tcap {
+                let ent = tbl.wrapping_add(i.wrapping_mul(32))
+                let knd = rt_read_i64(ent, 0)
+                if knd != 0 && rt_read_i64(ent, 24) == 0 && rt_read_i64(ent, 8) <= new_ns {
+                    rt_write_i64(ent, 24, 1)
+                    if knd == 2 {
+                        fired_go = fired_go.wrapping_add(1)
+                    }
+                }
+                i = i.wrapping_add(1)
+            }
+            if fired_go > 0 {
+                rt_write_i64(b, SB_OFF_TFIRING, rt_read_i64(b, SB_OFF_TFIRING).wrapping_add(fired_go))
+            }
+            cnd.broadcast()
+        }
+    }
+}
+
+pub fn rt_synctest_bubble_enter(state Int) Int {
+    let st = RtStateHandle.from(state)
+    if st.is_null() { return 0 }
+    if st.read_i64(RT_OFF_CONC_INIT) == 0 {
+        st.conc_init()
+    }
+    st.record_main_tid_before_mt()
+    unsafe { gantry_hw_atomic_store_i64(st.raw().wrapping_add(RT_OFF_MT_EVER), 1) }
+    discard st_ensure_mgr(st)
+    let b = rt_alloc_zero(SB_BYTES)
+    if b == 0 { return 0 }
+    MutexPtr.from(b.wrapping_add(SB_OFF_MTX)).init()
+    CondPtr.from(b.wrapping_add(SB_OFF_COND)).init()
+    rt_write_i64(b, SB_OFF_NOW, SYNCTEST_EPOCH_NS)
+    rt_write_i64(b, SB_OFF_TOTAL, 1)
+    let timers = rt_alloc_zero(SB_MAX_TIMERS.wrapping_mul(32))
+    rt_write_i64(b, SB_OFF_TIMERS, timers)
+    rt_write_i64(b, SB_OFF_TCAP, SB_MAX_TIMERS)
+    st.synctest_set_thread_bubble(b)
+    b
+}
+
+pub fn rt_synctest_bubble_exit(state Int, b Int) {
+    let st = RtStateHandle.from(state)
+    if b == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    mtx.lock()
+    rt_write_i64(b, SB_OFF_RDONE, 1)
+    cnd.broadcast()
+    while rt_read_i64(b, SB_OFF_TOTAL) > 1 || rt_read_i64(b, SB_OFF_TFIRING) > 0 {
+        cnd.wait(mtx)
+    }
+    mtx.unlock()
+    st.synctest_set_thread_bubble(0)
+    // Clear pointer associations pointing to `b`
+    if !st.is_null() {
+        let mgr = unsafe { gantry_hw_atomic_load_i64(st.raw().wrapping_add(RT_OFF_SYNCTEST_PTR)) }
+        if mgr != 0 {
+            let mm = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+            mm.lock()
+            let asc = rt_read_i64(mgr, STM_OFF_ASSOC)
+            if asc != 0 {
+                var i = 0
+                while i < STM_ASC_SLOTS {
+                    let off = i.wrapping_mul(16)
+                    if rt_read_i64(asc, off.wrapping_add(8)) == b {
+                        rt_write_i64(asc, off, 0)
+                        rt_write_i64(asc, off.wrapping_add(8), 0)
+                    }
+                    i = i.wrapping_add(1)
+                }
+            }
+            mm.unlock()
+        }
+    }
+    let timers = rt_read_i64(b, SB_OFF_TIMERS)
+    if timers != 0 { rt_free_raw(timers) }
+    rt_free_raw(b)
+}
+
+pub fn rt_synctest_wait(state Int) {
+    let st = RtStateHandle.from(state)
+    let b = st.synctest_cur_bubble()
+    if b == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    mtx.lock()
+    rt_write_i64(b, SB_OFF_WAITING, 1)
+    while rt_read_i64(b, SB_OFF_DURABLE) < rt_read_i64(b, SB_OFF_TOTAL).wrapping_sub(1)
+        || rt_read_i64(b, SB_OFF_ACQ) > 0
+        || rt_read_i64(b, SB_OFF_TFIRING) > 0
+    {
+        cnd.wait(mtx)
+    }
+    rt_write_i64(b, SB_OFF_WAITING, 0)
+    st_check_idle_locked(b)
+    mtx.unlock()
+}
+
+pub fn rt_synctest_is_in_bubble(state Int) Int {
+    if RtStateHandle.from(state).synctest_cur_bubble() != 0 { 1 } else { 0 }
+}
+
+pub fn rt_synctest_on_go_spawn(state Int) Int {
+    let st = RtStateHandle.from(state)
+    let b = st.synctest_cur_bubble()
+    if b == 0 { return 0 }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    rt_write_i64(b, SB_OFF_TOTAL, rt_read_i64(b, SB_OFF_TOTAL).wrapping_add(1))
+    mtx.unlock()
+    b
+}
+
+pub fn rt_synctest_attach_thread(state Int, b Int) {
+    if b == 0 { return }
+    RtStateHandle.from(state).synctest_set_thread_bubble(b)
+}
+
+impl RtStateHandle {
+    pub fn synctest_on_go_done(self) {
+        let b = self.synctest_cur_bubble()
+        if b == 0 { return }
+        self.synctest_set_thread_bubble(0)
+        let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+        let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+        mtx.lock()
+        let tot = rt_read_i64(b, SB_OFF_TOTAL)
+        if tot > 0 {
+            rt_write_i64(b, SB_OFF_TOTAL, tot.wrapping_sub(1))
+        }
+        st_check_idle_locked(b)
+        cnd.broadcast()
+        mtx.unlock()
+    }
+
+    pub fn synctest_enter_durable(self) Int {
+        let b = self.synctest_cur_bubble()
+        if b == 0 { return 0 }
+        let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+        mtx.lock()
+        rt_write_i64(b, SB_OFF_DURABLE, rt_read_i64(b, SB_OFF_DURABLE).wrapping_add(1))
+        st_check_idle_locked(b)
+        mtx.unlock()
+        b
+    }
+}
+
+pub fn rt_synctest_leave_durable(b Int) {
+    if b == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let d = rt_read_i64(b, SB_OFF_DURABLE)
+    if d > 0 {
+        rt_write_i64(b, SB_OFF_DURABLE, d.wrapping_sub(1))
+    }
+    mtx.unlock()
+}
+
+/// Decrements `b.durably_blocked` by `k` atomically on behalf of `k` waiters just woken on a
+/// bubbled channel (under the channel's own mutex, guaranteeing `P + C == W` with zero leaks).
+pub fn rt_synctest_leave_durable_n(b Int, k Int) {
+    if b == 0 || k <= 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let d = rt_read_i64(b, SB_OFF_DURABLE)
+    let nd = if d > k { d.wrapping_sub(k) } else { 0 }
+    rt_write_i64(b, SB_OFF_DURABLE, nd)
+    mtx.unlock()
+}
+
+pub fn rt_synctest_now_ns(state Int) Int {
+    let b = RtStateHandle.from(state).synctest_cur_bubble()
+    if b == 0 { return rt_time_now_ns() }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let ns = rt_read_i64(b, SB_OFF_NOW)
+    mtx.unlock()
+    ns
+}
+
+pub fn rt_synctest_wall_now(state Int, out_tup Int) {
+    if out_tup == 0 { return }
+    let b = RtStateHandle.from(state).synctest_cur_bubble()
+    if b == 0 {
+        rt_time_wall_now(out_tup)
+        return
+    }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let ns = rt_read_i64(b, SB_OFF_NOW)
+    mtx.unlock()
+    let sec = ns / 1000000000
+    let nsec = ns.wrapping_sub(sec.wrapping_mul(1000000000))
+    rt_write_i64(out_tup, 0, sec)
+    rt_write_i64(out_tup, 8, nsec)
+    // `mono = 0` signals Go `time.Now()` to omit `hasMonotonic` (exact Go 1.27 synctest semantics!)
+    rt_write_i64(out_tup, 16, 0)
+}
+
+pub fn rt_synctest_sleep_ns(state Int, d Int) {
+    let st = RtStateHandle.from(state)
+    let b = st.synctest_cur_bubble()
+    if b == 0 {
+        rt_time_sleep_ns(d)
+        return
+    }
+    if d <= 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    mtx.lock()
+    let fire_ns = rt_read_i64(b, SB_OFF_NOW).wrapping_add(d)
+    let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+    let tcap = rt_read_i64(b, SB_OFF_TCAP)
+    var slot = -1
+    if tbl != 0 {
+        var i = 0
+        while i < tcap {
+            if rt_read_i64(tbl, i.wrapping_mul(32)) == 0 {
+                slot = i
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    if slot >= 0 {
+        let ent = tbl.wrapping_add(slot.wrapping_mul(32))
+        rt_write_i64(ent, 0, 1)
+        rt_write_i64(ent, 8, fire_ns)
+        rt_write_i64(ent, 16, 0)
+        rt_write_i64(ent, 24, 0)
+        rt_write_i64(b, SB_OFF_DURABLE, rt_read_i64(b, SB_OFF_DURABLE).wrapping_add(1))
+        st_check_idle_locked(b)
+        while rt_read_i64(ent, 24) == 0 && rt_read_i64(b, SB_OFF_RDONE) == 0 {
+            cnd.wait(mtx)
+        }
+        rt_write_i64(ent, 0, 0)
+        rt_write_i64(ent, 24, 0)
+        let cur_d = rt_read_i64(b, SB_OFF_DURABLE)
+        if cur_d > 0 { rt_write_i64(b, SB_OFF_DURABLE, cur_d.wrapping_sub(1)) }
+    }
+    mtx.unlock()
+}
+
+pub fn rt_synctest_timer_reg(b Int, timer_ptr Int, fire_ns Int) {
+    if b == 0 || timer_ptr == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+    let tcap = rt_read_i64(b, SB_OFF_TCAP)
+    if tbl != 0 {
+        var free_i = -1
+        var i = 0
+        while i < tcap {
+            let ent = tbl.wrapping_add(i.wrapping_mul(32))
+            let k = rt_read_i64(ent, 0)
+            if k == 2 && rt_read_i64(ent, 16) == timer_ptr {
+                rt_write_i64(ent, 8, fire_ns)
+                rt_write_i64(ent, 24, 0)
+                st_check_idle_locked(b)
+                mtx.unlock()
+                return
+            }
+            if k == 0 && free_i < 0 { free_i = i }
+            i = i.wrapping_add(1)
+        }
+        if free_i >= 0 {
+            let ent = tbl.wrapping_add(free_i.wrapping_mul(32))
+            rt_write_i64(ent, 0, 2)
+            rt_write_i64(ent, 8, fire_ns)
+            rt_write_i64(ent, 16, timer_ptr)
+            rt_write_i64(ent, 24, 0)
+            st_check_idle_locked(b)
+        }
+    }
+    mtx.unlock()
+}
+
+pub fn rt_synctest_timer_unreg(b Int, timer_ptr Int) {
+    if b == 0 || timer_ptr == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    mtx.lock()
+    let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+    let tcap = rt_read_i64(b, SB_OFF_TCAP)
+    if tbl != 0 {
+        var i = 0
+        while i < tcap {
+            let ent = tbl.wrapping_add(i.wrapping_mul(32))
+            if rt_read_i64(ent, 0) == 2 && rt_read_i64(ent, 16) == timer_ptr {
+                rt_write_i64(ent, 0, 0)
+                rt_write_i64(ent, 16, 0)
+                rt_write_i64(ent, 24, 0)
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    cnd.broadcast()
+    mtx.unlock()
+}
+
+pub fn rt_synctest_timer_wait_step(timer_ptr Int, b Int) Int {
+    let st_raw = rt_read_i64(timer_ptr, TMR_OFF_RT_STATE)
+    let st = RtStateHandle.from(st_raw)
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    // `TMR_OFF_FIRING` bit 0 = currently firing callback, bit 1 = worker thread alive
+    let f0 = rt_read_i64(timer_ptr, TMR_OFF_FIRING)
+    if (f0 & 1) != 0 {
+        rt_write_i64(timer_ptr, TMR_OFF_FIRING, f0 & (~1))
+        st.synctest_set_thread_bubble(0)
+        mtx.lock()
+        let tf = rt_read_i64(b, SB_OFF_TFIRING)
+        if tf > 0 { rt_write_i64(b, SB_OFF_TFIRING, tf.wrapping_sub(1)) }
+        st_check_idle_locked(b)
+        cnd.broadcast()
+        mtx.unlock()
+    }
+    let st_addr = timer_ptr.wrapping_add(TMR_OFF_STATE)
+    mtx.lock()
+    while true {
+        if unsafe { gantry_hw_atomic_load_i64(st_addr) } != 1 || rt_read_i64(b, SB_OFF_RDONE) != 0 {
+            let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+            let tcap = rt_read_i64(b, SB_OFF_TCAP)
+            if tbl != 0 {
+                var i = 0
+                while i < tcap {
+                    let ent = tbl.wrapping_add(i.wrapping_mul(32))
+                    if rt_read_i64(ent, 0) == 2 && rt_read_i64(ent, 16) == timer_ptr {
+                        rt_write_i64(ent, 0, 0)
+                        rt_write_i64(ent, 16, 0)
+                        rt_write_i64(ent, 24, 0)
+                        break
+                    }
+                    i = i.wrapping_add(1)
+                }
+            }
+            rt_write_i64(timer_ptr, TMR_OFF_FIRING, 0)
+            mtx.unlock()
+            return 0
+        }
+        let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+        let tcap = rt_read_i64(b, SB_OFF_TCAP)
+        var my_ent = 0
+        if tbl != 0 {
+            var i = 0
+            while i < tcap {
+                let ent = tbl.wrapping_add(i.wrapping_mul(32))
+                if rt_read_i64(ent, 0) == 2 && rt_read_i64(ent, 16) == timer_ptr {
+                    my_ent = ent
+                    break
+                }
+                i = i.wrapping_add(1)
+            }
+        }
+        if my_ent != 0 && rt_read_i64(my_ent, 24) != 0 {
+            let per = unsafe { gantry_hw_atomic_load_i64(timer_ptr.wrapping_add(TMR_OFF_PERIOD)) }
+            let now_ns = rt_read_i64(b, SB_OFF_NOW)
+            if per > 0 {
+                let nxt = now_ns.wrapping_add(per)
+                unsafe { gantry_hw_atomic_store_i64(timer_ptr.wrapping_add(TMR_OFF_WHEN), nxt) }
+                rt_write_i64(my_ent, 8, nxt)
+                rt_write_i64(my_ent, 24, 0)
+                rt_write_i64(timer_ptr, TMR_OFF_FIRING, 3)
+                mtx.unlock()
+                st.synctest_set_thread_bubble(b)
+                return 2
+            }
+            rt_write_i64(my_ent, 0, 0)
+            rt_write_i64(my_ent, 16, 0)
+            rt_write_i64(my_ent, 24, 0)
+            if unsafe { gantry_hw_atomic_cas_i64(st_addr, 1, 3) } == 1 {
+                rt_write_i64(timer_ptr, TMR_OFF_FIRING, 3)
+                mtx.unlock()
+                st.synctest_set_thread_bubble(b)
+                return 1
+            }
+            let tf = rt_read_i64(b, SB_OFF_TFIRING)
+            if tf > 0 { rt_write_i64(b, SB_OFF_TFIRING, tf.wrapping_sub(1)) }
+            st_check_idle_locked(b)
+            rt_write_i64(timer_ptr, TMR_OFF_FIRING, 0)
+            mtx.unlock()
+            return 0
+        }
+        cnd.wait(mtx)
+    }
+    0
+}
+
+pub fn rt_synctest_timer_reset(b Int, timer_ptr Int, when_ns Int) Bool {
+    if b == 0 || timer_ptr == 0 { return false }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+    mtx.lock()
+    let tbl = rt_read_i64(b, SB_OFF_TIMERS)
+    let tcap = rt_read_i64(b, SB_OFF_TCAP)
+    if tbl != 0 {
+        var free_i = -1
+        var found = false
+        var i = 0
+        while i < tcap {
+            let ent = tbl.wrapping_add(i.wrapping_mul(32))
+            let k = rt_read_i64(ent, 0)
+            if k == 2 && rt_read_i64(ent, 16) == timer_ptr {
+                rt_write_i64(ent, 8, when_ns)
+                rt_write_i64(ent, 24, 0)
+                found = true
+                break
+            }
+            if k == 0 && free_i < 0 { free_i = i }
+            i = i.wrapping_add(1)
+        }
+        if !found && free_i >= 0 {
+            let ent = tbl.wrapping_add(free_i.wrapping_mul(32))
+            rt_write_i64(ent, 0, 2)
+            rt_write_i64(ent, 8, when_ns)
+            rt_write_i64(ent, 16, timer_ptr)
+            rt_write_i64(ent, 24, 0)
+        }
+    }
+    let alive = (rt_read_i64(timer_ptr, TMR_OFF_FIRING) & 2) != 0
+    if !alive {
+        rt_write_i64(timer_ptr, TMR_OFF_FIRING, 2)
+    }
+    st_check_idle_locked(b)
+    cnd.broadcast()
+    mtx.unlock()
+    !alive
+}
+
+pub fn rt_synctest_timer_worker_done(state Int, timer_ptr Int) {
+    if timer_ptr == 0 { return }
+    let b = rt_read_i64(timer_ptr, TMR_OFF_BUBBLE)
+    if b != 0 {
+        let f = rt_read_i64(timer_ptr, TMR_OFF_FIRING)
+        let was_firing = (f & 1) != 0
+        if was_firing {
+            RtStateHandle.from(state).synctest_set_thread_bubble(0)
+        }
+        let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+        let cnd = CondPtr.from(b.wrapping_add(SB_OFF_COND))
+        mtx.lock()
+        rt_write_i64(timer_ptr, TMR_OFF_FIRING, 0)
+        if was_firing {
+            let tf = rt_read_i64(b, SB_OFF_TFIRING)
+            if tf > 0 { rt_write_i64(b, SB_OFF_TFIRING, tf.wrapping_sub(1)) }
+            st_check_idle_locked(b)
+        }
+        cnd.broadcast()
+        mtx.unlock()
+    }
+}
+
+/// Associates `p` with the current bubble iff `p` is on the GC heap or current thread stack
+/// (never associates package-level globals in `.bss`!). Returns 0=Unbubbled, 1=CurrentBubble, 2=OtherBubble.
+pub fn rt_synctest_associate(state Int, p Int) Int {
+    let st = RtStateHandle.from(state)
+    let b = st.synctest_cur_bubble()
+    if b == 0 || p == 0 { return 0 }
+    if !st.gc_is_heap_or_stack_ptr(p) { return 0 }
+    let mgr = st_ensure_mgr(st)
+    if mgr == 0 { return 0 }
+    let mtx = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+    mtx.lock()
+    let asc = rt_read_i64(mgr, STM_OFF_ASSOC)
+    var res = 0
+    if asc != 0 {
+        var empty = -1
+        var i = 0
+        while i < STM_ASC_SLOTS {
+            let off = i.wrapping_mul(16)
+            let ap = rt_read_i64(asc, off)
+            if ap == p {
+                let ab = rt_read_i64(asc, off.wrapping_add(8))
+                res = if ab == b { 1 } else { 2 }
+                mtx.unlock()
+                return res
+            }
+            if ap == 0 && empty < 0 { empty = i }
+            i = i.wrapping_add(1)
+        }
+        if empty >= 0 {
+            let off = empty.wrapping_mul(16)
+            rt_write_i64(asc, off, p)
+            rt_write_i64(asc, off.wrapping_add(8), b)
+            res = 1
+        }
+    }
+    mtx.unlock()
+    res
+}
+
+pub fn rt_synctest_disassociate(state Int, p Int) {
+    let st = RtStateHandle.from(state)
+    if st.is_null() || p == 0 { return }
+    let mgr = unsafe { gantry_hw_atomic_load_i64(st.raw().wrapping_add(RT_OFF_SYNCTEST_PTR)) }
+    if mgr == 0 { return }
+    let mtx = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+    mtx.lock()
+    let asc = rt_read_i64(mgr, STM_OFF_ASSOC)
+    if asc != 0 {
+        var i = 0
+        while i < STM_ASC_SLOTS {
+            let off = i.wrapping_mul(16)
+            if rt_read_i64(asc, off) == p {
+                rt_write_i64(asc, off, 0)
+                rt_write_i64(asc, off.wrapping_add(8), 0)
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    mtx.unlock()
+}
+
+pub fn rt_synctest_is_associated(state Int, p Int) Int {
+    let st = RtStateHandle.from(state)
+    let b = st.synctest_cur_bubble()
+    if b == 0 || p == 0 { return 0 }
+    let mgr = unsafe { gantry_hw_atomic_load_i64(st.raw().wrapping_add(RT_OFF_SYNCTEST_PTR)) }
+    if mgr == 0 { return 0 }
+    let mtx = MutexPtr.from(mgr.wrapping_add(STM_OFF_MTX))
+    mtx.lock()
+    let asc = rt_read_i64(mgr, STM_OFF_ASSOC)
+    var ok = 0
+    if asc != 0 {
+        var i = 0
+        while i < STM_ASC_SLOTS {
+            let off = i.wrapping_mul(16)
+            if rt_read_i64(asc, off) == p && rt_read_i64(asc, off.wrapping_add(8)) == b {
+                ok = 1
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    mtx.unlock()
+    ok
+}
+
+pub fn rt_synctest_acquire(state Int) Int {
+    let b = RtStateHandle.from(state).synctest_cur_bubble()
+    if b == 0 { return 0 }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    rt_write_i64(b, SB_OFF_ACQ, rt_read_i64(b, SB_OFF_ACQ).wrapping_add(1))
+    mtx.unlock()
+    b
+}
+
+pub fn rt_synctest_release(b Int) {
+    if b == 0 { return }
+    let mtx = MutexPtr.from(b.wrapping_add(SB_OFF_MTX))
+    mtx.lock()
+    let cur = rt_read_i64(b, SB_OFF_ACQ)
+    if cur > 0 { rt_write_i64(b, SB_OFF_ACQ, cur.wrapping_sub(1)) }
+    st_check_idle_locked(b)
+    mtx.unlock()
+}

@@ -1,0 +1,982 @@
+// mir/shim_os_ext.taut — Extended `os` & `runtime` MIR Shims (Deadlines, SyscallConn,
+//                        ReadFrom/WriteTo, CopyFS, SyscallError/LinkError, Linkname Hooks,
+//                        and Exact Go 1.14+ Slice-Bounds Diagnostics)
+
+import std.collections
+import layout
+import front
+
+impl MirBuilder {
+    /// Converts a Go `time.Time` pointer (`{ wall uint64, ext int64, loc *Location }`)
+    /// into Unix nanoseconds (`0` iff `t.IsZero()`).
+    pub pure fn emit_time_to_unix_ns(inout self, t_ptr MirVReg) MirVReg {
+        let out = self.emit_alloca(8, 8)
+        self.emit_store_const_w(out, 0, 8)
+        let wall = self.emit_load_w(t_ptr, 8, 0)
+        let ext = self.emit_load_off_w(t_ptr, 8, 8, 1)
+        let comb = self.emit(MirInst.new(MirOp.BitOr, wall, ext, 0, 0, ""))
+        let is_nz = self.emit_bin_imm(MirOp.CmpNe, comb, 0)
+        let nz_bb = self.cur_fn.add_block("t2ns_nz")
+        let mono_bb = self.cur_fn.add_block("t2ns_mono")
+        let wall_bb = self.cur_fn.add_block("t2ns_wall")
+        let join_bb = self.cur_fn.add_block("t2ns_join")
+        let fix0_bb = self.cur_fn.add_block("t2ns_fix0")
+        let done_bb = self.cur_fn.add_block("t2ns_done")
+        discard self.emit(MirInst.branch(is_nz, nz_bb, done_bb))
+
+        self.cur_bb = nz_bb
+        let sec_slot = self.emit_alloca(8, 8)
+        // `hasMonotonic` is bit 63 (sign bit of `i64`): `wall <s 0` iff monotonic bit is set.
+        let has_mono = self.emit_bin_imm(MirOp.CmpSlt, wall, 0)
+        discard self.emit(MirInst.branch(has_mono, mono_bb, wall_bb))
+
+        // Mono case: `unix_sec = ((wall << 1) >>u 31) - 2682288000`
+        self.cur_bb = mono_bb
+        let sh1 = self.emit_bin_imm(MirOp.Shl, wall, 1)
+        let wsec = self.emit_bin_imm(MirOp.LShr, sh1, 31)
+        let c_w2u = self.emit_const(2682288000)
+        let usec_m = self.emit(MirInst.new(MirOp.Sub, wsec, c_w2u, 0, 0, ""))
+        self.emit_store_w(sec_slot, usec_m, 8)
+        discard self.emit(MirInst.jump(join_bb))
+
+        // Wall-only case: `unix_sec = ext - 62135596800`
+        self.cur_bb = wall_bb
+        let c_u2i = self.emit_const(62135596800)
+        let usec_w = self.emit(MirInst.new(MirOp.Sub, ext, c_u2i, 0, 0, ""))
+        self.emit_store_w(sec_slot, usec_w, 8)
+        discard self.emit(MirInst.jump(join_bb))
+
+        self.cur_bb = join_bb
+        let usec = self.emit_load_w(sec_slot, 8, 1)
+        let nsec = self.emit_bin_imm(MirOp.BitAnd, wall, 0x3FFFFFFF)
+        let c_bil = self.emit_const(1000000000)
+        let ns0 = self.emit(MirInst.new(MirOp.Mul, usec, c_bil, 0, 0, ""))
+        let ns = self.emit(MirInst.new(MirOp.Add, ns0, nsec, 0, 0, ""))
+        self.emit_store_w(out, ns, 8)
+        let eq0 = self.emit_bin_imm(MirOp.CmpEq, ns, 0)
+        discard self.emit(MirInst.branch(eq0, fix0_bb, done_bb))
+
+        // Non-zero `time.Unix(0, 0)` must not collide with sentinel `0` ("clear deadline").
+        self.cur_bb = fix0_bb
+        self.emit_store_const_w(out, 1, 8)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = done_bb
+        self.emit_load_w(out, 8, 1)
+    }
+
+    /// Returns canonical `os.ErrNoDeadline` / `os.ErrDeadlineExceeded` error interface pointer
+    /// sharing identity with `os.Err*` selectors for `errors.Is` / `==`.
+    pub pure fn emit_os_sentinel_err(inout self, name Text, canon_msg Text) MirVReg {
+        let oserr_g = f"p_internal_oserror__{name}"
+        if self.globals_map.has(oserr_g) {
+            return self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, f"g_{oserr_g}"))
+        }
+        let fs_g = f"p_io_fs__{name}"
+        if self.globals_map.has(fs_g) {
+            return self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, f"g_{fs_g}"))
+        }
+        let gsym = f"__gantry_os_{name}_hdr"
+        self.mod.add_global(gsym, 16, 8)
+        let msg = self.emit_go_string_lit(canon_msg)
+        let hmsg = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, gsym))
+        self.emit_copy_agg(hmsg, msg, 16)
+        let boxed = self.emit_heap_alloc(16)
+        let err_tag = self.ensure_runtime_error_methods().raw()
+        self.emit_store_const_w(boxed, err_tag, 8)
+        self.emit_store_off_w(boxed, 8, hmsg, 8)
+        boxed
+    }
+
+    /// Synthesizes `__gantry_os_file_set_deadline_{0,1,2}(recv, t_ptr) -> error` used by both
+    /// direct `f.Set*Deadline(t)` calls and method values (`f.SetDeadline`).
+    pub pure fn ensure_os_file_set_deadline_fn(inout self, which Int) Text {
+        let sym = f"__gantry_os_file_set_deadline_{which}"
+        if self.tramp_seen.contains(sym) {
+            return sym
+        }
+        self.tramp_seen.insert(sym)
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_gcf = self.gc_frame_slot
+        self.gc_frame_slot = VNONE
+        var sf = MirFunc.new(sym, layout.CallConv.Go, 2, 8)
+        let entry_bb = sf.add_block("entry")
+        let err_bb = sf.add_block("no_dl")
+        let ok_bb = sf.add_block("dl_ok")
+        self.cur_fn = sf
+        self.cur_bb = entry_bb
+        let recv_p = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let t_p = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+        let fp = self.emit_load_w(recv_p, 8, 0)
+        let dl_ns = self.emit_time_to_unix_ns(t_p)
+        let st_ptr = self.emit_rt_state_ptr()
+        let c_w = self.emit_const(which)
+        let rc = self.emit_rt_call("gantry_rt_os_file_set_deadline", [st_ptr, fp, c_w, dl_ns], 8)
+        let is_bad = self.emit_bin_imm(MirOp.CmpSlt, rc, 0)
+        discard self.emit(MirInst.branch(is_bad, err_bb, ok_bb))
+
+        self.cur_bb = err_bb
+        let e_nd = self.emit_os_sentinel_err("ErrNoDeadline", "file type does not support deadline")
+        discard self.emit(MirInst.new(MirOp.Ret, e_nd, VNONE, 8, 0, ""))
+
+        self.cur_bb = ok_bb
+        let nil_err = self.emit_heap_alloc(16)
+        discard self.emit(MirInst.new(MirOp.Ret, nil_err, VNONE, 8, 0, ""))
+
+        self.pending_funcs.push(self.cur_fn)
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.gc_frame_slot = saved_gcf
+        sym
+    }
+
+    pub pure fn lower_os_file_set_deadline_method_val(
+        inout self,
+        base_val MirVReg,
+        mname Text
+    ) (MirVReg, front.GoTypeId) {
+        let which = if mname == "SetReadDeadline" { 1 } else if mname == "SetWriteDeadline" { 2 } else { 0 }
+        let sym = self.ensure_os_file_set_deadline_fn(which)
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let t_tid = self.prog.named_types.get("p_time__Time").unwrap_or(
+            self.prog.named_types.get("time.Time").unwrap_or(front.TY_ANY)
+        )
+        let clos = self.emit_alloca(16, 8)
+        self.emit_store_sym_addr(clos, sym)
+        self.emit_store_off_w(clos, 8, base_val, 8)
+        let fty = self.prog.intern_func_type([t_tid], [err_tid], layout.CallConv.Go, false)
+        (clos, fty)
+    }
+
+    /// Synthesizes `*os.rawConn` (`{ fd uintptr }`) implementing `syscall.RawConn` (`Control`, `Read`, `Write`).
+    pure fn ensure_os_rawconn_type_and_itabs(inout self) front.GoTypeId {
+        match self.prog.named_types.get("os.rawConn") {
+            Some(existing) => { return existing }
+            None => {}
+        }
+        let nid = len(self.prog.sem_types)
+        self.prog.sem_types.push(front.SemType {
+                kind = layout.GoKind.Struct,
+                name = "os.rawConn",
+                type_layout = layout.TypeLayout.scalar(8, self.prog.target),
+                elem_ty = front.GoTypeId.none(),
+                key_ty = front.GoTypeId.none(),
+                array_len = 0,
+                cc = layout.CallConv.Go,
+                param_tys = [],
+                result_tys = [],
+                fields = [
+                    front.SemField {
+                        name = "fd",
+                        type_id = front.TY_UINTPTR,
+                        offset = layout.FieldOffset.from(0),
+                        embedded = false,
+                        tag = "",
+                    }
+                ],
+                iface_meths = [],
+                iface_meth_rets = [],
+                iface_meth_sigs = [],
+                type_arg_tids = [],
+                type_id_tag = layout.TypeTag.from(800 + nid),
+        })
+        let tid = front.GoTypeId.from(nid)
+        self.prog.named_types.set("os.rawConn", tid)
+        let tag = layout.TypeTag.from(800 + nid)
+        let ptag = layout.TypeTag.from(100000 + tag.raw())
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+
+        // Control(f func(fd uintptr)) error; Read/Write(f func(fd uintptr) bool) error
+        let mnames = ["Control", "Read", "Write"]
+        let fn_ctrl_ty = self.prog.intern_func_type([front.TY_UINTPTR], [], layout.CallConv.Go, false)
+        let fn_rw_ty = self.prog.intern_func_type([front.TY_UINTPTR], [front.TY_BOOL], layout.CallConv.Go, false)
+        var mi = 0
+        while mi < len(mnames) {
+            let mn = mnames[mi]
+            let sym = f"gom_os_rawConn__{mn}"
+            if !self.tramp_seen.contains(sym) {
+                self.tramp_seen.insert(sym)
+                let saved_fn = self.cur_fn
+                let saved_bb = self.cur_bb
+                let saved_gcf = self.gc_frame_slot
+                self.gc_frame_slot = VNONE
+                var mf = MirFunc.new(sym, layout.CallConv.Go, 2, 8)
+                let eb = mf.add_block("entry")
+                self.cur_fn = mf
+                self.cur_bb = eb
+                let rc_p = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+                let fn_p = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+                let fd_v = self.emit_load_w(rc_p, 8, 0)
+                let code = self.emit_load_w(fn_p, 8, 0)
+                let env = self.emit_load_off_w(fn_p, 8, 8, 0)
+                let rw = if mn == "Control" { 0 } else { 8 }
+                var ci = MirInst.new(MirOp.CallIndirect, code, VNONE, rw, 1, "")
+                ci.args = [env, fd_v]
+                ci.arg_w = [8, 8]
+                discard self.emit(ci)
+                let nil_e = self.emit_heap_alloc(16)
+                discard self.emit(MirInst.new(MirOp.Ret, nil_e, VNONE, 8, 0, ""))
+                self.pending_funcs.push(self.cur_fn)
+                self.cur_fn = saved_fn
+                self.cur_bb = saved_bb
+                self.gc_frame_slot = saved_gcf
+            }
+            let fty = if mn == "Control" { fn_ctrl_ty } else { fn_rw_ty }
+            let mh = iface_method_sig_hash(self.prog, mn, [fty], [err_tid], false)
+            self.itab_regs.push(ItabRegItem { type_tag = tag, method_hash = mh, wrapper_sym = sym })
+            self.itab_regs.push(ItabRegItem { type_tag = ptag, method_hash = mh, wrapper_sym = sym })
+            mi += 1
+        }
+        tid
+    }
+
+    pure fn lower_os_file_read_from(
+        inout self,
+        recv_ptr MirVReg,
+        src_expr front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        self.ensure_os_file_methods()
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let reader_tid = self.prog.named_types.get("p_io__Reader").unwrap_or(front.TY_ANY)
+        let (rv, rty) = self.lower_expr(src_expr)?
+        let r_if = self.emit_alloca(16, 8)
+        self.store_value_coerced(r_if, reader_tid, rv, rty)
+        let r_tag = self.emit_load_w(r_if, 8, 0)
+        let r_dat = self.emit_load_off_w(r_if, 8, 8, 0)
+        let byte_sl_ty = self.make_slice_sem_ty(front.TY_UINT8)
+        let mh_read = iface_method_sig_hash(self.prog, "Read", [byte_sl_ty], [front.TY_INT, err_tid], false)
+        let st_ptr = self.emit_rt_state_ptr()
+        let c_mh = self.emit_const(mh_read.raw())
+        let fn_read = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, r_tag, c_mh], 8)
+        let tot_slot = self.emit_alloca(8, 8)
+        self.emit_store_const_w(tot_slot, 0, 8)
+        let err_slot = self.emit_heap_alloc(16)
+        let buf = self.emit_heap_alloc(4096)
+        let bsl = self.emit_alloca(24, 8)
+        self.emit_store_w(bsl, buf, 8)
+        self.emit_store_off_const_w(bsl, 8, 4096, 8)
+        self.emit_store_off_const_w(bsl, 16, 4096, 8)
+        let wsl = self.emit_alloca(24, 8)
+        self.emit_store_w(wsl, buf, 8)
+        self.emit_store_off_const_w(wsl, 16, 4096, 8)
+
+        let loop_bb = self.cur_fn.add_block("osrf_loop")
+        let wr_bb = self.cur_fn.add_block("osrf_wr")
+        let chk_err_bb = self.cur_fn.add_block("osrf_chk")
+        let set_err_bb = self.cur_fn.add_block("osrf_err")
+        let done_bb = self.cur_fn.add_block("osrf_done")
+        let has_fn = self.emit_bin_imm(MirOp.CmpNe, fn_read, 0)
+        discard self.emit(MirInst.branch(has_fn, loop_bb, done_bb))
+
+        self.cur_bb = loop_bb
+        var rcall = MirInst.new(MirOp.CallIndirect, fn_read, VNONE, 8, 1, "")
+        rcall.args = [r_dat, bsl]
+        rcall.arg_w = [8, 8]
+        let rtup = self.emit(rcall)
+        let nr = self.emit_load_w(rtup, 8, 1)
+        let rerr = self.emit_load_off_w(rtup, 8, 8, 0)
+        let has_n = self.emit_bin_imm(MirOp.CmpSgt, nr, 0)
+        discard self.emit(MirInst.branch(has_n, wr_bb, chk_err_bb))
+
+        self.cur_bb = wr_bb
+        self.emit_store_off_w(wsl, 8, nr, 8)
+        var wcall = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gom_os_File__Write")
+        wcall.args = [recv_ptr, wsl]
+        wcall.arg_w = [8, 8]
+        let wtup = self.emit(wcall)
+        let nw = self.emit_load_w(wtup, 8, 1)
+        let werr = self.emit_load_off_w(wtup, 8, 8, 0)
+        let prev_t = self.emit_load_w(tot_slot, 8, 1)
+        let next_t = self.emit(MirInst.new(MirOp.Add, prev_t, nw, 0, 0, ""))
+        self.emit_store_w(tot_slot, next_t, 8)
+        let werr_tag = self.emit_load_w(werr, 8, 0)
+        let werr_nz = self.emit_bin_imm(MirOp.CmpNe, werr_tag, 0)
+        let werr_bb = self.cur_fn.add_block("osrf_werr")
+        discard self.emit(MirInst.branch(werr_nz, werr_bb, chk_err_bb))
+
+        self.cur_bb = werr_bb
+        self.emit_copy_agg(err_slot, werr, 16)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = chk_err_bb
+        let rerr_tag = self.emit_load_w(rerr, 8, 0)
+        let rerr_nz = self.emit_bin_imm(MirOp.CmpNe, rerr_tag, 0)
+        let eof_chk_bb = self.cur_fn.add_block("osrf_eof")
+        discard self.emit(MirInst.branch(rerr_nz, eof_chk_bb, loop_bb))
+
+        self.cur_bb = eof_chk_bb
+        if self.globals_map.has("p_io__EOF") {
+            let g_eof = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "g_p_io__EOF"))
+            let is_eof = self.emit_rt_call("gantry_rt_any_eq", [st_ptr, rerr, g_eof], 8)
+            let eq_eof = self.emit_bin_imm(MirOp.CmpNe, is_eof, 0)
+            discard self.emit(MirInst.branch(eq_eof, done_bb, set_err_bb))
+        } else {
+            discard self.emit(MirInst.jump(done_bb))
+        }
+
+        self.cur_bb = set_err_bb
+        self.emit_copy_agg(err_slot, rerr, 16)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = done_bb
+        let tup = self.emit_heap_alloc(16)
+        let tot = self.emit_load_w(tot_slot, 8, 1)
+        self.emit_store_w(tup, tot, 8)
+        self.emit_store_off_w(tup, 8, err_slot, 8)
+        self.last_call_res_tys = [front.TY_INT64, err_tid]
+        Ok((tup, front.TY_INT64))
+    }
+
+    pure fn lower_os_file_write_to(
+        inout self,
+        recv_ptr MirVReg,
+        dst_expr front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        self.ensure_os_file_methods()
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let writer_tid = self.prog.named_types.get("p_io__Writer").unwrap_or(front.TY_ANY)
+        let (wv, wty) = self.lower_expr(dst_expr)?
+        let w_if = self.emit_alloca(16, 8)
+        self.store_value_coerced(w_if, writer_tid, wv, wty)
+        let w_tag = self.emit_load_w(w_if, 8, 0)
+        let w_dat = self.emit_load_off_w(w_if, 8, 8, 0)
+        let byte_sl_ty = self.make_slice_sem_ty(front.TY_UINT8)
+        let mh_write = iface_method_sig_hash(self.prog, "Write", [byte_sl_ty], [front.TY_INT, err_tid], false)
+        let st_ptr = self.emit_rt_state_ptr()
+        let c_mh = self.emit_const(mh_write.raw())
+        let fn_write = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, w_tag, c_mh], 8)
+        let tot_slot = self.emit_alloca(8, 8)
+        self.emit_store_const_w(tot_slot, 0, 8)
+        let err_slot = self.emit_heap_alloc(16)
+        let buf = self.emit_heap_alloc(4096)
+        let bsl = self.emit_alloca(24, 8)
+        self.emit_store_w(bsl, buf, 8)
+        self.emit_store_off_const_w(bsl, 8, 4096, 8)
+        self.emit_store_off_const_w(bsl, 16, 4096, 8)
+        let wsl = self.emit_alloca(24, 8)
+        self.emit_store_w(wsl, buf, 8)
+        self.emit_store_off_const_w(wsl, 16, 4096, 8)
+
+        let loop_bb = self.cur_fn.add_block("oswt_loop")
+        let wr_bb = self.cur_fn.add_block("oswt_wr")
+        let chk_bb = self.cur_fn.add_block("oswt_chk")
+        let err_bb = self.cur_fn.add_block("oswt_err")
+        let done_bb = self.cur_fn.add_block("oswt_done")
+        let has_fn = self.emit_bin_imm(MirOp.CmpNe, fn_write, 0)
+        discard self.emit(MirInst.branch(has_fn, loop_bb, done_bb))
+
+        self.cur_bb = loop_bb
+        var rcall = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gom_os_File__Read")
+        rcall.args = [recv_ptr, bsl]
+        rcall.arg_w = [8, 8]
+        let rtup = self.emit(rcall)
+        let nr = self.emit_load_w(rtup, 8, 1)
+        let rerr = self.emit_load_off_w(rtup, 8, 8, 0)
+        let has_n = self.emit_bin_imm(MirOp.CmpSgt, nr, 0)
+        discard self.emit(MirInst.branch(has_n, wr_bb, chk_bb))
+
+        self.cur_bb = wr_bb
+        self.emit_store_off_w(wsl, 8, nr, 8)
+        var wcall = MirInst.new(MirOp.CallIndirect, fn_write, VNONE, 8, 1, "")
+        wcall.args = [w_dat, wsl]
+        wcall.arg_w = [8, 8]
+        let wtup = self.emit(wcall)
+        let nw = self.emit_load_w(wtup, 8, 1)
+        let werr = self.emit_load_off_w(wtup, 8, 8, 0)
+        let prev_t = self.emit_load_w(tot_slot, 8, 1)
+        let next_t = self.emit(MirInst.new(MirOp.Add, prev_t, nw, 0, 0, ""))
+        self.emit_store_w(tot_slot, next_t, 8)
+        let werr_tag = self.emit_load_w(werr, 8, 0)
+        let werr_nz = self.emit_bin_imm(MirOp.CmpNe, werr_tag, 0)
+        let werr_bb = self.cur_fn.add_block("oswt_werr")
+        discard self.emit(MirInst.branch(werr_nz, werr_bb, chk_bb))
+
+        self.cur_bb = werr_bb
+        self.emit_copy_agg(err_slot, werr, 16)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = chk_bb
+        let rerr_tag = self.emit_load_w(rerr, 8, 0)
+        let rerr_nz = self.emit_bin_imm(MirOp.CmpNe, rerr_tag, 0)
+        let eof_bb = self.cur_fn.add_block("oswt_eof")
+        discard self.emit(MirInst.branch(rerr_nz, eof_bb, loop_bb))
+
+        self.cur_bb = eof_bb
+        if self.globals_map.has("p_io__EOF") {
+            let g_eof = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "g_p_io__EOF"))
+            let is_eof = self.emit_rt_call("gantry_rt_any_eq", [st_ptr, rerr, g_eof], 8)
+            let eq_eof = self.emit_bin_imm(MirOp.CmpNe, is_eof, 0)
+            discard self.emit(MirInst.branch(eq_eof, done_bb, err_bb))
+        } else {
+            discard self.emit(MirInst.jump(done_bb))
+        }
+
+        self.cur_bb = err_bb
+        self.emit_copy_agg(err_slot, rerr, 16)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = done_bb
+        let tup = self.emit_heap_alloc(16)
+        let tot = self.emit_load_w(tot_slot, 8, 1)
+        self.emit_store_w(tup, tot, 8)
+        self.emit_store_off_w(tup, 8, err_slot, 8)
+        self.last_call_res_tys = [front.TY_INT64, err_tid]
+        Ok((tup, front.TY_INT64))
+    }
+
+    pub pure fn lower_os_file_ext_method_full(
+        inout self,
+        recv_ptr MirVReg,
+        mname Text,
+        arg_exprs List[front.ExprId]
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        if mname.match("SetDeadline" | "SetReadDeadline" | "SetWriteDeadline") && len(arg_exprs) == 1 {
+            let which = if mname == "SetReadDeadline" { 1 } else if mname == "SetWriteDeadline" { 2 } else { 0 }
+            let (tv, _) = self.lower_expr(arg_exprs[0])?
+            let sym = self.ensure_os_file_set_deadline_fn(which)
+            var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, sym)
+            ci.args = [recv_ptr, tv]
+            ci.arg_w = [8, 8]
+            let res = self.emit(ci)
+            self.last_call_res_tys = [err_tid]
+            return Ok((res, err_tid))
+        }
+        if mname == "Chdir" {
+            let fp = self.emit_load_w(recv_ptr, 8, 0)
+            let rc = self.emit_rt_call("gantry_rt_os_file_chdir", [fp], 8)
+            let e = self.emit_posix_err_from_rc(rc, "chdir failed")
+            self.last_call_res_tys = [err_tid]
+            return Ok((e, err_tid))
+        }
+        if mname == "Chmod" && len(arg_exprs) == 1 {
+            let (mv, _) = self.lower_expr_with_hint(arg_exprs[0], front.TY_UINT32)?
+            let fp = self.emit_load_w(recv_ptr, 8, 0)
+            let rc = self.emit_rt_call("gantry_rt_os_file_chmod", [fp, mv], 8)
+            let e = self.emit_posix_err_from_rc(rc, "chmod failed")
+            self.last_call_res_tys = [err_tid]
+            return Ok((e, err_tid))
+        }
+        if mname == "SyscallConn" {
+            let rct = self.ensure_os_rawconn_type_and_itabs()
+            let rtag = self.prog.sem_types[rct.idx()].type_id_tag.raw()
+            let rc_iface_tid = self.prog.named_types.get("p_syscall__RawConn").unwrap_or(front.TY_ANY)
+            let fp = self.emit_load_w(recv_ptr, 8, 0)
+            let fd = self.emit_rt_call("gantry_rt_os_file_fd", [fp], 8)
+            let obj = self.emit_heap_alloc(8)
+            self.emit_store_w(obj, fd, 8)
+            let rc_if = self.emit_heap_alloc(16)
+            self.emit_store_const_w(rc_if, rtag, 8)
+            self.emit_store_off_w(rc_if, 8, obj, 8)
+            let nil_err = self.emit_heap_alloc(16)
+            let tup = self.emit_heap_alloc(16)
+            self.emit_store_w(tup, rc_if, 8)
+            self.emit_store_off_w(tup, 8, nil_err, 8)
+            self.last_call_res_tys = [rc_iface_tid, err_tid]
+            return Ok((tup, rc_iface_tid))
+        }
+        if mname == "ReadFrom" && len(arg_exprs) == 1 {
+            return self.lower_os_file_read_from(recv_ptr, arg_exprs[0])
+        }
+        if mname == "WriteTo" && len(arg_exprs) == 1 {
+            return self.lower_os_file_write_to(recv_ptr, arg_exprs[0])
+        }
+        var ai = 0
+        while ai < len(arg_exprs) {
+            discard self.lower_expr(arg_exprs[ai])?
+            ai += 1
+        }
+        let nil_err = self.emit_heap_alloc(16)
+        self.last_call_res_tys = [err_tid]
+        Ok((nil_err, err_tid))
+    }
+
+    /// `os.CopyFS(dir string, fsys fs.FS) error` — recursively copies `os.DirFS` trees.
+    pub pure fn lower_os_copy_fs(
+        inout self,
+        dst_expr front.ExprId,
+        fsys_expr front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let (dst_v, _) = self.lower_expr_with_hint(dst_expr, front.TY_STRING)?
+        let (fs_v, _) = self.lower_expr(fsys_expr)?
+        let src_hdr = self.emit_load_off_w(fs_v, 8, 8, 0)
+        let sp = self.emit_load_w(src_hdr, 8, 0)
+        let sl = self.emit_load_off_w(src_hdr, 8, 8, 0)
+        let dp = self.emit_load_w(dst_v, 8, 0)
+        let dl = self.emit_load_off_w(dst_v, 8, 8, 0)
+        let rc = self.emit_rt_call("gantry_rt_os_copy_dir", [sp, sl, dp, dl], 8)
+        let out_err = self.emit_posix_err_from_rc(rc, "copyfs failed")
+        self.last_call_res_tys = [err_tid]
+        Ok((out_err, err_tid))
+    }
+
+    /// Synthesizes & registers itab methods (`Error`, `Unwrap`, `Timeout`) for `os.SyscallError` & `os.LinkError`.
+    pub pure fn ensure_os_struct_err_itabs(inout self, sname Text) {
+        let mark = f"__gantry_os_itabs_{sname}"
+        if self.tramp_seen.contains(mark) {
+            return
+        }
+        self.tramp_seen.insert(mark)
+        let stid = match self.prog.named_types.get(sname) {
+            Some(t) => t
+            None => { return }
+        }
+        let tag = self.prog.sem_types[stid.idx()].type_id_tag
+        let ptag = layout.TypeTag.from(100000 + tag.raw())
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let is_link = sname == "os.LinkError"
+        let err_off = if is_link { 48 } else { 16 }
+        let pfx = if is_link { "gom_os_LinkError__" } else { "gom_os_SyscallError__" }
+
+        let mh_err = iface_method_sig_hash(self.prog, "Error", [], [front.TY_STRING], false)
+        let mh_unw = iface_method_sig_hash(self.prog, "Unwrap", [], [err_tid], false)
+        let mh_to = iface_method_sig_hash(self.prog, "Timeout", [], [front.TY_BOOL], false)
+
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_gcf = self.gc_frame_slot
+        self.gc_frame_slot = VNONE
+
+        // 1. Error() string
+        let esym = f"{pfx}Error"
+        var ef = MirFunc.new(esym, layout.CallConv.Go, 1, 8)
+        let e_bb = ef.add_block("entry")
+        self.cur_fn = ef
+        self.cur_bb = e_bb
+        let ep = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let st_ptr = self.emit_rt_state_ptr()
+        var acc = ep // offset 0 is `Syscall` or `Op` string header
+        if is_link {
+            let spc = self.emit_go_string_lit(" ")
+            let t1 = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, acc, spc, t1], 8)
+            let old_p = self.emit_ptr_add_imm(ep, 16)
+            let t2 = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, t1, old_p, t2], 8)
+            let t3 = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, t2, spc, t3], 8)
+            let new_p = self.emit_ptr_add_imm(ep, 32)
+            let t4 = self.emit_heap_alloc(16)
+            discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, t3, new_p, t4], 8)
+            acc = t4
+        }
+        let col = self.emit_go_string_lit(": ")
+        let with_col = self.emit_heap_alloc(16)
+        discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, acc, col, with_col], 8)
+        let inner_e = self.emit_ptr_add_imm(ep, err_off)
+        let etag = self.emit_load_w(inner_e, 8, 0)
+        let edat = self.emit_load_off_w(inner_e, 8, 8, 0)
+        let c_mhe = self.emit_const(mh_err.raw())
+        let f_err = self.emit_rt_call("gantry_rt_itab_lookup", [st_ptr, etag, c_mhe], 8)
+        let out_s = self.emit_heap_alloc(16)
+        self.emit_copy_agg(out_s, acc, 16)
+        let has_ef = self.emit_bin_imm(MirOp.CmpNe, f_err, 0)
+        let call_bb = self.cur_fn.add_block("ose_call")
+        let done_bb = self.cur_fn.add_block("ose_done")
+        discard self.emit(MirInst.branch(has_ef, call_bb, done_bb))
+        self.cur_bb = call_bb
+        var ic = MirInst.new(MirOp.CallIndirect, f_err, VNONE, 8, 1, "")
+        ic.args = [edat]
+        ic.arg_w = [8]
+        let inner_s = self.emit(ic)
+        discard self.emit_rt_call("gantry_rt_gc_str_concat", [st_ptr, with_col, inner_s, out_s], 8)
+        discard self.emit(MirInst.jump(done_bb))
+        self.cur_bb = done_bb
+        discard self.emit(MirInst.new(MirOp.Ret, out_s, VNONE, 8, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+
+        // 2. Unwrap() error
+        let usym = f"{pfx}Unwrap"
+        var uf = MirFunc.new(usym, layout.CallConv.Go, 1, 8)
+        let u_bb = uf.add_block("entry")
+        self.cur_fn = uf
+        self.cur_bb = u_bb
+        let up = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let uep = self.emit_ptr_add_imm(up, err_off)
+        let uout = self.emit_heap_alloc(16)
+        self.emit_copy_agg(uout, uep, 16)
+        discard self.emit(MirInst.new(MirOp.Ret, uout, VNONE, 8, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+
+        // 3. Timeout() bool
+        let tsym = f"{pfx}Timeout"
+        var tf = MirFunc.new(tsym, layout.CallConv.Go, 1, 8)
+        let t_bb = tf.add_block("entry")
+        self.cur_fn = tf
+        self.cur_bb = t_bb
+        let tp = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let tep = self.emit_ptr_add_imm(tp, err_off)
+        let tst = self.emit_rt_state_ptr()
+        let c4 = self.emit_const(4)
+        let to_v = self.emit_rt_call("gantry_rt_os_err_is", [tst, tep, c4], 8)
+        discard self.emit(MirInst.new(MirOp.Ret, to_v, VNONE, 8, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.gc_frame_slot = saved_gcf
+
+        self.itab_regs.push(ItabRegItem { type_tag = tag, method_hash = mh_err, wrapper_sym = esym })
+        self.itab_regs.push(ItabRegItem { type_tag = ptag, method_hash = mh_err, wrapper_sym = esym })
+        self.itab_regs.push(ItabRegItem { type_tag = tag, method_hash = mh_unw, wrapper_sym = usym })
+        self.itab_regs.push(ItabRegItem { type_tag = ptag, method_hash = mh_unw, wrapper_sym = usym })
+        self.itab_regs.push(ItabRegItem { type_tag = tag, method_hash = mh_to, wrapper_sym = tsym })
+        self.itab_regs.push(ItabRegItem { type_tag = ptag, method_hash = mh_to, wrapper_sym = tsym })
+    }
+
+    pub pure fn lower_os_struct_err_method(
+        inout self,
+        recv_ptr MirVReg,
+        sname Text,
+        mname Text
+    ) (MirVReg, front.GoTypeId) {
+        self.ensure_os_struct_err_itabs(sname)
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let pfx = if sname == "os.LinkError" { "gom_os_LinkError__" } else { "gom_os_SyscallError__" }
+        if mname == "Unwrap" {
+            var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, f"{pfx}Unwrap")
+            ci.args = [recv_ptr]
+            ci.arg_w = [8]
+            self.last_call_res_tys = [err_tid]
+            return (self.emit(ci), err_tid)
+        }
+        if mname == "Error" {
+            var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, f"{pfx}Error")
+            ci.args = [recv_ptr]
+            ci.arg_w = [8]
+            self.last_call_res_tys = [front.TY_STRING]
+            return (self.emit(ci), front.TY_STRING)
+        }
+        var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, f"{pfx}Timeout")
+        ci.args = [recv_ptr]
+        ci.arg_w = [8]
+        self.last_call_res_tys = [front.TY_BOOL]
+        (self.emit(ci), front.TY_BOOL)
+    }
+
+    /// `os.NewSyscallError(syscall string, err error) error`.
+    pub pure fn lower_os_new_syscall_error(
+        inout self,
+        sysc_expr front.ExprId,
+        err_expr front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let (sv, _) = self.lower_expr_with_hint(sysc_expr, front.TY_STRING)?
+        let (ev, ety) = self.lower_expr(err_expr)?
+        let eslot = self.emit_alloca(16, 8)
+        self.store_value_coerced(eslot, err_tid, ev, ety)
+        let out_err = self.emit_heap_alloc(16)
+        let etag = self.emit_load_w(eslot, 8, 0)
+        let is_nz = self.emit_bin_imm(MirOp.CmpNe, etag, 0)
+        let box_bb = self.cur_fn.add_block("nse_box")
+        let done_bb = self.cur_fn.add_block("nse_done")
+        discard self.emit(MirInst.branch(is_nz, box_bb, done_bb))
+
+        self.cur_bb = box_bb
+        self.ensure_os_struct_err_itabs("os.SyscallError")
+        let se_tid = self.prog.named_types.get("os.SyscallError").unwrap_or(front.TY_INT)
+        let se_ptag = 100000 + self.prog.sem_types[se_tid.idx()].type_id_tag.raw()
+        let se_obj = self.emit_heap_alloc(32)
+        self.emit_copy_agg(se_obj, sv, 16)
+        let se_err_p = self.emit_ptr_add_imm(se_obj, 16)
+        self.emit_copy_agg(se_err_p, eslot, 16)
+        self.emit_store_const_w(out_err, se_ptag, 8)
+        self.emit_store_off_w(out_err, 8, se_obj, 8)
+        discard self.emit(MirInst.jump(done_bb))
+
+        self.cur_bb = done_bb
+        self.last_call_res_tys = [err_tid]
+        Ok((out_err, err_tid))
+    }
+
+    /// `os.IsPermission(err)` (`kind=3`) and `os.IsTimeout(err)` (`kind=4`).
+    pub pure fn lower_os_is_err_kind(
+        inout self,
+        err_expr front.ExprId,
+        kind Int
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let (ev, ety) = self.lower_expr(err_expr)?
+        let eslot = self.emit_alloca(16, 8)
+        self.store_value_coerced(eslot, err_tid, ev, ety)
+        let st_ptr = self.emit_rt_state_ptr()
+        let ck = self.emit_const(kind)
+        let r = self.emit_rt_call("gantry_rt_os_err_is", [st_ptr, eslot, ck], 8)
+        self.last_call_res_tys = [front.TY_BOOL]
+        Ok((r, front.TY_BOOL))
+    }
+
+    /// `os.Chtimes(name string, atime, mtime time.Time) error`
+    pub pure fn lower_os_chtimes(
+        inout self,
+        name_e front.ExprId,
+        atime_e front.ExprId,
+        mtime_e front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let (s1, _) = self.lower_expr_with_hint(name_e, front.TY_STRING)?
+        let (at_v, _) = self.lower_expr(atime_e)?
+        let (mt_v, _) = self.lower_expr(mtime_e)?
+        let at_ns = self.emit_time_to_unix_ns(at_v)
+        let mt_ns = self.emit_time_to_unix_ns(mt_v)
+        let sp = self.emit_load_w(s1, 8, 0)
+        let sl = self.emit_load_off_w(s1, 8, 8, 0)
+        let rc = self.emit_rt_call("gantry_rt_os_chtimes", [sp, sl, at_ns, mt_ns], 8)
+        let e = self.emit_posix_err_from_rc(rc, "chtimes failed")
+        self.last_call_res_tys = [err_tid]
+        Ok((e, err_tid))
+    }
+
+    /// `os.Getgroups() ([]int, error)`
+    pub pure fn lower_os_getgroups(inout self) (MirVReg, front.GoTypeId) {
+        let err_tid = self.prog.named_types.get("error").unwrap_or(front.TY_ANY)
+        let is_tid = self.make_slice_sem_ty(front.TY_INT)
+        let sl = self.emit_heap_alloc(24)
+        let st_ptr = self.emit_rt_state_ptr()
+        let rc = self.emit_rt_call("gantry_rt_os_getgroups", [st_ptr, sl], 8)
+        let err_v = self.emit_posix_err_from_rc(rc, "getgroups failed")
+        let tup = self.emit_heap_alloc(16)
+        self.emit_store_w(tup, sl, 8)
+        self.emit_store_off_w(tup, 8, err_v, 8)
+        self.last_call_res_tys = [is_tid, err_tid]
+        (tup, is_tid)
+    }
+
+    /// `os.ExpandEnv(s string) string`
+    pub pure fn lower_os_expand_env(inout self, s_expr front.ExprId) Result[(MirVReg, front.GoTypeId), Text] {
+        let (sv, _) = self.lower_expr_with_hint(s_expr, front.TY_STRING)?
+        let sp = self.emit_load_w(sv, 8, 0)
+        let sl = self.emit_load_off_w(sv, 8, 8, 0)
+        let st_ptr = self.emit_rt_state_ptr()
+        let out_h = self.emit_heap_alloc(16)
+        discard self.emit_rt_call("gantry_rt_os_expand_env", [st_ptr, sp, sl, out_h], 0)
+        self.last_call_res_tys = [front.TY_STRING]
+        Ok((out_h, front.TY_STRING))
+    }
+
+    /// `os.Expand(s string, mapping func(string) string) string`
+    pub pure fn lower_os_expand(
+        inout self,
+        s_expr front.ExprId,
+        map_expr front.ExprId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let (sv, _) = self.lower_expr_with_hint(s_expr, front.TY_STRING)?
+        let (mv, _) = self.lower_expr(map_expr)?
+        let sym = "__gantry_os_expand_fn"
+        if !self.tramp_seen.contains(sym) {
+            self.tramp_seen.insert(sym)
+            let saved_fn = self.cur_fn
+            let saved_bb = self.cur_bb
+            let saved_gcf = self.gc_frame_slot
+            self.gc_frame_slot = VNONE
+            var ef = MirFunc.new(sym, layout.CallConv.Go, 2, 8)
+            let entry_bb = ef.add_block("entry")
+            self.cur_fn = ef
+            self.cur_bb = entry_bb
+            let p_s = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+            let p_m = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+            let sptr = self.emit_load_w(p_s, 8, 0)
+            let slen = self.emit_load_off_w(p_s, 8, 8, 1)
+            let mcode = self.emit_load_w(p_m, 8, 0)
+            let menv = self.emit_load_off_w(p_m, 8, 8, 0)
+            let cap = 4096
+            let obuf = self.emit_heap_alloc(cap)
+            let on_s = self.emit_alloca(8, 8)
+            let i_s = self.emit_alloca(8, 8)
+            let ks_s = self.emit_alloca(8, 8)
+            let kl_s = self.emit_alloca(8, 8)
+            let adv_s = self.emit_alloca(8, 8)
+            let j_s = self.emit_alloca(8, 8)
+            let khdr = self.emit_alloca(16, 8)
+            self.emit_store_const_w(on_s, 0, 8)
+            self.emit_store_const_w(i_s, 0, 8)
+
+            let loop_bb = self.cur_fn.add_block("exp_loop")
+            let body_bb = self.cur_fn.add_block("exp_body")
+            let dol_bb = self.cur_fn.add_block("exp_dol")
+            let brace_bb = self.cur_fn.add_block("exp_brace")
+            let brace_lp = self.cur_fn.add_block("exp_blp")
+            let brace_ok = self.cur_fn.add_block("exp_bok")
+            let ident_bb = self.cur_fn.add_block("exp_id")
+            let id_lp = self.cur_fn.add_block("exp_ilp")
+            let id_ok = self.cur_fn.add_block("exp_iok")
+            let map_bb = self.cur_fn.add_block("exp_map")
+            let cp_lp = self.cur_fn.add_block("exp_cplp")
+            let cp_bd = self.cur_fn.add_block("exp_cpbd")
+            let lit_bb = self.cur_fn.add_block("exp_lit")
+            let done_bb = self.cur_fn.add_block("exp_done")
+            discard self.emit(MirInst.jump(loop_bb))
+
+            self.cur_bb = loop_bb
+            let iv = self.emit_load_w(i_s, 8, 1)
+            let cont = self.emit(MirInst.new(MirOp.CmpSlt, iv, slen, 0, 0, ""))
+            discard self.emit(MirInst.branch(cont, body_bb, done_bb))
+
+            self.cur_bb = body_bb
+            let bp = self.emit(MirInst.new(MirOp.PtrAdd, sptr, iv, 0, 0, ""))
+            let ch = self.emit_load_w(bp, 1, 0)
+            let is_dol = self.emit_bin_imm(MirOp.CmpEq, ch, 36)
+            let ip1 = self.emit_bin_imm(MirOp.Add, iv, 1)
+            let has_nxt = self.emit(MirInst.new(MirOp.CmpSlt, ip1, slen, 0, 0, ""))
+            let try_dol = self.emit(MirInst.new(MirOp.BitAnd, is_dol, has_nxt, 0, 0, ""))
+            discard self.emit(MirInst.branch(try_dol, dol_bb, lit_bb))
+
+            self.cur_bb = dol_bb
+            let np = self.emit(MirInst.new(MirOp.PtrAdd, sptr, ip1, 0, 0, ""))
+            let nch = self.emit_load_w(np, 1, 0)
+            let is_br = self.emit_bin_imm(MirOp.CmpEq, nch, 123)
+            discard self.emit(MirInst.branch(is_br, brace_bb, ident_bb))
+
+            // `${NAME}`
+            self.cur_bb = brace_bb
+            let ip2 = self.emit_bin_imm(MirOp.Add, iv, 2)
+            self.emit_store_w(j_s, ip2, 8)
+            discard self.emit(MirInst.jump(brace_lp))
+            self.cur_bb = brace_lp
+            let jv = self.emit_load_w(j_s, 8, 1)
+            let j_in = self.emit(MirInst.new(MirOp.CmpSlt, jv, slen, 0, 0, ""))
+            let bchk_bb = self.cur_fn.add_block("exp_bchk")
+            let binc_bb = self.cur_fn.add_block("exp_binc")
+            discard self.emit(MirInst.branch(j_in, bchk_bb, lit_bb))
+            self.cur_bb = bchk_bb
+            let jp = self.emit(MirInst.new(MirOp.PtrAdd, sptr, jv, 0, 0, ""))
+            let jc = self.emit_load_w(jp, 1, 0)
+            let is_rb = self.emit_bin_imm(MirOp.CmpEq, jc, 125)
+            discard self.emit(MirInst.branch(is_rb, brace_ok, binc_bb))
+            self.cur_bb = binc_bb
+            let jn = self.emit_bin_imm(MirOp.Add, jv, 1)
+            self.emit_store_w(j_s, jn, 8)
+            discard self.emit(MirInst.jump(brace_lp))
+            self.cur_bb = brace_ok
+            let bkl = self.emit(MirInst.new(MirOp.Sub, jv, ip2, 0, 0, ""))
+            let j1 = self.emit_bin_imm(MirOp.Add, jv, 1)
+            let badv = self.emit(MirInst.new(MirOp.Sub, j1, iv, 0, 0, ""))
+            self.emit_store_w(ks_s, ip2, 8)
+            self.emit_store_w(kl_s, bkl, 8)
+            self.emit_store_w(adv_s, badv, 8)
+            discard self.emit(MirInst.jump(map_bb))
+
+            // `$NAME` (alphanumeric or `_`)
+            self.cur_bb = ident_bb
+            self.emit_store_w(j_s, ip1, 8)
+            discard self.emit(MirInst.jump(id_lp))
+            self.cur_bb = id_lp
+            let ij = self.emit_load_w(j_s, 8, 1)
+            let ij_in = self.emit(MirInst.new(MirOp.CmpSlt, ij, slen, 0, 0, ""))
+            let ichk_bb = self.cur_fn.add_block("exp_ichk")
+            let iinc_bb = self.cur_fn.add_block("exp_iinc")
+            discard self.emit(MirInst.branch(ij_in, ichk_bb, id_ok))
+            self.cur_bb = ichk_bb
+            let ijp = self.emit(MirInst.new(MirOp.PtrAdd, sptr, ij, 0, 0, ""))
+            let ic = self.emit_load_w(ijp, 1, 0)
+            let ge_A = self.emit_bin_imm(MirOp.CmpSge, ic, 65)
+            let le_Z = self.emit_bin_imm(MirOp.CmpSle, ic, 90)
+            let is_U = self.emit(MirInst.new(MirOp.BitAnd, ge_A, le_Z, 0, 0, ""))
+            let ge_a = self.emit_bin_imm(MirOp.CmpSge, ic, 97)
+            let le_z = self.emit_bin_imm(MirOp.CmpSle, ic, 122)
+            let is_L = self.emit(MirInst.new(MirOp.BitAnd, ge_a, le_z, 0, 0, ""))
+            let ge_0 = self.emit_bin_imm(MirOp.CmpSge, ic, 48)
+            let le_9 = self.emit_bin_imm(MirOp.CmpSle, ic, 57)
+            let is_D = self.emit(MirInst.new(MirOp.BitAnd, ge_0, le_9, 0, 0, ""))
+            let is_us = self.emit_bin_imm(MirOp.CmpEq, ic, 95)
+            let ul = self.emit(MirInst.new(MirOp.BitOr, is_U, is_L, 0, 0, ""))
+            let du = self.emit(MirInst.new(MirOp.BitOr, is_D, is_us, 0, 0, ""))
+            let is_vc = self.emit(MirInst.new(MirOp.BitOr, ul, du, 0, 0, ""))
+            discard self.emit(MirInst.branch(is_vc, iinc_bb, id_ok))
+            self.cur_bb = iinc_bb
+            let ijn = self.emit_bin_imm(MirOp.Add, ij, 1)
+            self.emit_store_w(j_s, ijn, 8)
+            discard self.emit(MirInst.jump(id_lp))
+            self.cur_bb = id_ok
+            let ikl = self.emit(MirInst.new(MirOp.Sub, ij, ip1, 0, 0, ""))
+            let has_id = self.emit_bin_imm(MirOp.CmpSgt, ikl, 0)
+            let id_set = self.cur_fn.add_block("exp_iset")
+            discard self.emit(MirInst.branch(has_id, id_set, lit_bb))
+            self.cur_bb = id_set
+            let iadv = self.emit(MirInst.new(MirOp.Sub, ij, iv, 0, 0, ""))
+            self.emit_store_w(ks_s, ip1, 8)
+            self.emit_store_w(kl_s, ikl, 8)
+            self.emit_store_w(adv_s, iadv, 8)
+            discard self.emit(MirInst.jump(map_bb))
+
+            // Invoke `mapping(key)` and append bytes
+            self.cur_bb = map_bb
+            let ks = self.emit_load_w(ks_s, 8, 1)
+            let kl = self.emit_load_w(kl_s, 8, 1)
+            let kptr = self.emit(MirInst.new(MirOp.PtrAdd, sptr, ks, 0, 0, ""))
+            self.emit_store_w(khdr, kptr, 8)
+            self.emit_store_off_w(khdr, 8, kl, 8)
+            var mc = MirInst.new(MirOp.CallIndirect, mcode, VNONE, 8, 1, "")
+            mc.args = [menv, khdr]
+            mc.arg_w = [8, 8]
+            let rstr = self.emit(mc)
+            let rptr = self.emit_load_w(rstr, 8, 0)
+            let rlen = self.emit_load_off_w(rstr, 8, 8, 1)
+            let ri_s = self.emit_alloca(8, 8)
+            self.emit_store_const_w(ri_s, 0, 8)
+            discard self.emit(MirInst.jump(cp_lp))
+
+            self.cur_bb = cp_lp
+            let riv = self.emit_load_w(ri_s, 8, 1)
+            let r_in = self.emit(MirInst.new(MirOp.CmpSlt, riv, rlen, 0, 0, ""))
+            let onv0 = self.emit_load_w(on_s, 8, 1)
+            let o_in = self.emit_bin_imm(MirOp.CmpSlt, onv0, cap)
+            let cp_ok = self.emit(MirInst.new(MirOp.BitAnd, r_in, o_in, 0, 0, ""))
+            let cp_end = self.cur_fn.add_block("exp_cpend")
+            discard self.emit(MirInst.branch(cp_ok, cp_bd, cp_end))
+
+            self.cur_bb = cp_bd
+            let rbp = self.emit(MirInst.new(MirOp.PtrAdd, rptr, riv, 0, 0, ""))
+            let rb = self.emit_load_w(rbp, 1, 0)
+            let obp = self.emit(MirInst.new(MirOp.PtrAdd, obuf, onv0, 0, 0, ""))
+            self.emit_store_w(obp, rb, 1)
+            let on1 = self.emit_bin_imm(MirOp.Add, onv0, 1)
+            self.emit_store_w(on_s, on1, 8)
+            let ri1 = self.emit_bin_imm(MirOp.Add, riv, 1)
+            self.emit_store_w(ri_s, ri1, 8)
+            discard self.emit(MirInst.jump(cp_lp))
+
+            self.cur_bb = cp_end
+            let adv = self.emit_load_w(adv_s, 8, 1)
+            let next_im = self.emit(MirInst.new(MirOp.Add, iv, adv, 0, 0, ""))
+            self.emit_store_w(i_s, next_im, 8)
+            discard self.emit(MirInst.jump(loop_bb))
+
+            // Literal byte copy
+            self.cur_bb = lit_bb
+            let onl = self.emit_load_w(on_s, 8, 1)
+            let ol_ok = self.emit_bin_imm(MirOp.CmpSlt, onl, cap)
+            let lw_bb = self.cur_fn.add_block("exp_lw")
+            let la_bb = self.cur_fn.add_block("exp_la")
+            discard self.emit(MirInst.branch(ol_ok, lw_bb, la_bb))
+            self.cur_bb = lw_bb
+            let lobp = self.emit(MirInst.new(MirOp.PtrAdd, obuf, onl, 0, 0, ""))
+            self.emit_store_w(lobp, ch, 1)
+            let onl1 = self.emit_bin_imm(MirOp.Add, onl, 1)
+            self.emit_store_w(on_s, onl1, 8)
+            discard self.emit(MirInst.jump(la_bb))
+            self.cur_bb = la_bb
+            self.emit_store_w(i_s, ip1, 8)
+            discard self.emit(MirInst.jump(loop_bb))
+
+            self.cur_bb = done_bb
+            let out_h = self.emit_heap_alloc(16)
+            let flen = self.emit_load_w(on_s, 8, 1)
+            self.emit_store_w(out_h, obuf, 8)
+            self.emit_store_off_w(out_h, 8, flen, 8)
+            discard self.emit(MirInst.new(MirOp.Ret, out_h, VNONE, 8, 0, ""))
+            self.pending_funcs.push(self.cur_fn)
+            self.cur_fn = saved_fn
+            self.cur_bb = saved_bb
+            self.gc_frame_slot = saved_gcf
+        }
+        var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, sym)
+        ci.args = [sv, mv]
+        ci.arg_w = [8, 8]
+        let res = self.emit(ci)
+        self.last_call_res_tys = [front.TY_STRING]
+        Ok((res, front.TY_STRING))
+    }
+}

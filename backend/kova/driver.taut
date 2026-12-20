@@ -5,6 +5,7 @@
 //   - In-process `libkova` (`dlopen` + ABI >= 700) for sub-ms KIR verification & object/Wasm emission
 //   - Kova ThinLTO + native Mach-O / ELF64 / PE-COFF dynamic linker (ZERO cc/ld/codesign/LLVM/go!)
 
+import std.crypto
 import std.os.env
 import std.os.fs
 import std.os.io
@@ -222,9 +223,15 @@ impl KovaDriver {
     /// Ensures the precompiled Pure-Taut runtime `.o`/`.obj` exists for `opts.target` (atomic write).
     pub fn ensure_rt_obj(self, out_path Text, opts BuildOptions) Result[Text, Text] {
         let obj_ext = if opts.target.is_windows { "obj" } else { "o" }
-        let rt_sz = fs.stat(self.runtime_lto).size
-        let rt_obj = f"{self.runtime_lto}.{rt_sz}.{opts.target.kova_target}.{obj_ext}"
-        if !fs.exists(rt_obj) {
+        let rt_tag = match fs.read_bytes(self.runtime_lto) {
+            Ok(raw) => {
+                let hex = crypto.crypto_bytes_to_hex(fast_sha256_bytes(raw))
+                if hex.len() >= 16 { hex[..16] } else { hex }
+            }
+            Err(_) => f"{fs.stat(self.runtime_lto).size}"
+        }
+        let rt_obj = f"{self.runtime_lto}.{rt_tag}.{self.toolchain_fingerprint()}.{opts.target.kova_target}.{obj_ext}"
+        if opts.no_cache || !fs.exists(rt_obj) {
             let rt_opts = BuildOptions {
                 target = opts.target,
                 opt_flag = "-O2",
@@ -355,6 +362,74 @@ impl KovaDriver {
         )
     }
 
+    /// Incremental main-only KBC compile + link against verified cached dep `.o`s (`.gdep` hit!).
+    pub fn build_executable_main_only_cached(
+        self,
+        m mir.MirModule,
+        inc IncDepEntry,
+        out_path Text,
+        opts BuildOptions,
+        gcache GraphCache,
+        gkey Text,
+        display_path Text,
+        certs_total Int
+    ) Result[Text, Text] {
+        let prof = env_get_gantry_drv("GANTRY_PROFILE", "PLUMB_PROFILE") == "1"
+        let tk0 = time.monotonic_ns()
+        let main_unit = emit_kbc_main_only_unit(m)?
+        let tk1 = time.monotonic_ns()
+        if prof {
+            io.eprintln(
+                f"[prof] inc_main_kbc: {((tk1 - tk0).as(Float)) / 1000000.0:.2f}ms bytes={main_unit.kbc.len()}"
+            )
+        }
+        let csum = self.compile_units_cached([main_unit], out_path, opts)?
+        let tk2 = time.monotonic_ns()
+        if prof {
+            io.eprintln(
+                f"[prof] inc_main_kova: {((tk2 - tk1).as(Float)) / 1000000.0:.2f}ms hits={csum.cache_hits}/1 compiled={csum.compiled_units}"
+            )
+        }
+        let rt_obj = self.ensure_rt_obj(out_path, opts)?
+        var unit_objs List[Text] = []
+        for _, dop in inc.dep_obj_paths { unit_objs.push(dop) }
+        for _, mop in csum.obj_paths { unit_objs.push(mop) }
+        var all_objs List[Text] = []
+        for _, op in unit_objs { all_objs.push(op) }
+        for _, co in inc.cgo_objs { all_objs.push(co) }
+        let lres = self.link_native_objects_with_flags(all_objs, rt_obj, inc.cgo_ldflags, out_path, opts)
+        for _, tp in csum.temp_paths {
+            discard fs.remove_file(tp)
+        }
+        discard lres?
+        let tk3 = time.monotonic_ns()
+        if prof {
+            io.eprintln(f"[prof] inc_main_link: {((tk3 - tk2).as(Float)) / 1000000.0:.2f}ms objs={len(all_objs)}")
+        }
+        if gcache.enabled && !gkey.is_empty() && len(csum.temp_paths) == 0 {
+            let total_fns = inc.mir_snap.dep_mir_fns_count + len(m.funcs)
+            discard gcache.store(
+                gkey,
+                GraphStoreSpec {
+                    display_path,
+                    mir_fns = total_fns,
+                    certs_total,
+                    dep_dirs = m.dep_dirs,
+                    dep_embed_dirs = m.dep_embed_dirs,
+                    dep_files = m.dep_files,
+                    obj_paths = unit_objs,
+                    cgo_objs = inc.cgo_objs,
+                    cgo_ldflags = inc.cgo_ldflags,
+                }
+            )
+        }
+        let total_u = len(unit_objs)
+        let dep_hits = len(inc.dep_obj_paths) + csum.cache_hits
+        Ok(
+            f"KOVA-INC-DEP-CACHE {opts.target.kova_target} -> {out_path} (units={total_u}, dep_hits={dep_hits}, compiled={csum.compiled_units}, j=1)"
+        )
+    }
+
     /// Direct Go-MIR -> binary `.kbc` v1 + SHA-256 per-package `.o` cache + parallel `-j` build pipeline.
     /// Keeps `--emit-kir` working identically and delegates Plan 9 `.s` modules to the KIR pipeline.
     pub fn build_executable_mir(
@@ -378,7 +453,13 @@ impl KovaDriver {
         certs_total Int
     ) Result[Text, Text] {
         let prof = env_get_gantry_drv("GANTRY_PROFILE", "PLUMB_PROFILE") == "1"
-        if !opts.emit_kir.is_empty() || has_active_p9_asm(m) {
+        let link_mode = env_get_gantry_drv("GANTRY_LINK_MODE", "PLUMB_LINK_MODE")
+        let is_host = opts.target.id == layout.host_target_id()
+        let has_cgo_native = len(m.cgo_objs) > 0 || len(m.cgo_ldflags) > 0
+        let use_obj_link = is_host && (link_mode != "kova-exe" || has_cgo_native)
+        let has_p9 = has_active_p9_asm(m)
+
+        if !opts.emit_kir.is_empty() || (has_p9 && !use_obj_link) {
             let tk0 = time.monotonic_ns()
             let kir_text = emit_kir_module_full(m)?
             if prof {
@@ -390,7 +471,7 @@ impl KovaDriver {
                     Err(e) => { return Err(f"writing `{opts.emit_kir}` failed: {e.message()}") }
                 }
             }
-            if has_active_p9_asm(m) {
+            if has_p9 && !use_obj_link {
                 let tmp_kir = if !opts.emit_kir.is_empty() { opts.emit_kir } else { f"{out_path}.gantry.kir" }
                 if opts.emit_kir.is_empty() {
                     match fs.write(tmp_kir, kir_text) {
@@ -432,14 +513,9 @@ impl KovaDriver {
             fi += 1
         }
 
-        let link_mode = env_get_gantry_drv("GANTRY_LINK_MODE", "PLUMB_LINK_MODE")
-        let is_host = opts.target.id == layout.host_target_id()
-        let has_cgo_native = len(m.cgo_objs) > 0 || len(m.cgo_ldflags) > 0
-        let use_obj_link = is_host && (link_mode != "kova-exe" || has_cgo_native)
-
         if use_obj_link {
             let tk0 = time.monotonic_ns()
-            let can_split = (len(m.funcs) > 24 || total_insts > 4000)
+            let can_split = (m.dep_split_enabled || len(m.funcs) > 24 || total_insts > 4000)
                 && opts.target.id != layout.TargetId.WindowsArm64
             let units = if can_split {
                 emit_kbc_units(m, 48, 24000)?
@@ -456,6 +532,18 @@ impl KovaDriver {
                 )
             }
             let csum = self.compile_units_cached(units, out_path, opts)?
+            var unit_objs List[Text] = []
+            for _, op in csum.obj_paths { unit_objs.push(op) }
+            var temp_objs List[Text] = []
+            for _, tp in csum.temp_paths { temp_objs.push(tp) }
+            if has_p9 {
+                let p9_kir = emit_p9_asm_kir_unit(m)?
+                let (p9_obj, p9_is_temp) = self.compile_kir_unit_cached(p9_kir, out_path, opts)?
+                unit_objs.push(p9_obj)
+                if p9_is_temp {
+                    temp_objs.push(p9_obj)
+                }
+            }
             let tk2 = time.monotonic_ns()
             if prof {
                 io.eprintln(
@@ -464,10 +552,10 @@ impl KovaDriver {
             }
             let rt_obj = self.ensure_rt_obj(out_path, opts)?
             var all_objs List[Text] = []
-            for _, op in csum.obj_paths { all_objs.push(op) }
+            for _, op in unit_objs { all_objs.push(op) }
             for _, co in m.cgo_objs { all_objs.push(co) }
             let lres = self.link_native_objects_with_flags(all_objs, rt_obj, m.cgo_ldflags, out_path, opts)
-            for _, tp in csum.temp_paths {
+            for _, tp in temp_objs {
                 discard fs.remove_file(tp)
             }
             discard lres?
@@ -475,7 +563,7 @@ impl KovaDriver {
             if prof {
                 io.eprintln(f"[prof] link: {((tk3 - tk2).as(Float)) / 1000000.0:.2f}ms")
             }
-            if gcache.enabled && !gkey.is_empty() && len(csum.temp_paths) == 0 && !has_active_p9_asm(m) {
+            if gcache.enabled && !gkey.is_empty() && len(temp_objs) == 0 {
                 let stored = gcache.store(
                     gkey,
                     GraphStoreSpec {
@@ -485,13 +573,49 @@ impl KovaDriver {
                         dep_dirs = m.dep_dirs,
                         dep_embed_dirs = m.dep_embed_dirs,
                         dep_files = m.dep_files,
-                        obj_paths = csum.obj_paths,
+                        obj_paths = unit_objs,
                         cgo_objs = m.cgo_objs,
                         cgo_ldflags = m.cgo_ldflags,
                     }
                 )
                 if prof {
                     io.eprintln(f"[prof] graph_cache_store: ok={stored} files={len(m.dep_files)} dirs={len(m.dep_dirs)}")
+                }
+                if m.dep_split_enabled && can_split && len(csum.obj_paths) >= 2
+                    && m.dep_front_snap_raw.len() > 0 && m.dep_mir_snap_raw.len() > 0
+                {
+                    // `csum.obj_paths[0..len-2]` are Dep Unit 0 + dep package units; last is Main Unit!
+                    var dep_objs List[Text] = []
+                    var doi = 0
+                    while doi + 1 < len(csum.obj_paths) {
+                        dep_objs.push(csum.obj_paths[doi])
+                        doi += 1
+                    }
+                    // Include any Plan 9 `.o` (always dep-owned since root has no `.s` in split mode)
+                    var uoi = len(csum.obj_paths)
+                    while uoi < len(unit_objs) {
+                        dep_objs.push(unit_objs[uoi])
+                        uoi += 1
+                    }
+                    let istored = gcache.store_inc_dep(
+                        gkey,
+                        IncDepStoreSpec {
+                            display_path,
+                            dep_only_dirs = m.dep_only_dirs,
+                            dep_only_embed_dirs = m.dep_only_embed_dirs,
+                            dep_only_files = m.dep_only_files,
+                            dep_obj_paths = dep_objs,
+                            cgo_objs = m.cgo_objs,
+                            cgo_ldflags = m.cgo_ldflags,
+                            front_snap_raw = m.dep_front_snap_raw,
+                            mir_snap_raw = m.dep_mir_snap_raw,
+                        }
+                    )
+                    if prof {
+                        io.eprintln(
+                            f"[prof] inc_dep_store: ok={istored} dep_objs={len(dep_objs)} front={m.dep_front_snap_raw.len()}B mir={m.dep_mir_snap_raw.len()}B"
+                        )
+                    }
                 }
             }
             return Ok(

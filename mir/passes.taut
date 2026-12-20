@@ -158,9 +158,41 @@ impl MirModule {
             fi += 1
         }
         let tp3 = time.monotonic_ns()
+        // When dep-split caching is active, preserve every dep symbol directly referenced by `main`
+        // BEFORE inlining so inlining a dep helper into `main` never dead-strips it from its dep `.o`!
+        var main_dep_roots = collections.Set[Text].new()
+        if self.dep_split_enabled {
+            if !self.dep_init_sym.is_empty() {
+                main_dep_roots.insert(self.dep_init_sym)
+            }
+            var dep_set0 = collections.Set[Text].new()
+            var dsi0 = 0
+            while dsi0 < len(self.dep_fn_syms) {
+                dep_set0.insert(self.dep_fn_syms[dsi0])
+                dsi0 += 1
+            }
+            var mfi0 = 0
+            while mfi0 < len(self.funcs) {
+                let mf0 = self.funcs[mfi0]
+                if !dep_set0.contains(mf0.name) {
+                    var ii0 = 0
+                    while ii0 < len(mf0.insts) {
+                        let ins0 = mf0.insts[ii0]
+                        if (ins0.op == MirOp.Call || ins0.op == MirOp.SymAddr)
+                            && !ins0.sym_name.is_empty()
+                            && dep_set0.contains(ins0.sym_name)
+                        {
+                            main_dep_roots.insert(ins0.sym_name)
+                        }
+                        ii0 += 1
+                    }
+                }
+                mfi0 += 1
+            }
+        }
         let inlined = self.inline_small_funcs(eff_may_gc)
         if inlined > 0 {
-            prune_unreachable_funcs(self)
+            prune_unreachable_funcs_with_roots(self, main_dep_roots)
             ro_params = self.compute_readonly_params()
         }
         let tp4 = time.monotonic_ns()
@@ -221,13 +253,36 @@ impl MirModule {
             }
             folded += self.elide_call_depth_with_certs()
         }
+        var has_synctest = false
+        var sti = 0
+        while sti < len(self.funcs) && !has_synctest {
+            let sf = self.funcs[sti]
+            var sii = 0
+            while sii < len(sf.insts) {
+                let ins = sf.insts[sii]
+                if ins.op == MirOp.Call
+                    && (ins.sym_name == "go_p_internal_synctest__Run"
+                    || ins.sym_name == "gantry_rt_synctest_bubble_enter")
+                {
+                    has_synctest = true
+                    break
+                }
+                sii += 1
+            }
+            sti += 1
+        }
         var coro_rep = self.analyze_coros()
-        let coro_low = self.lower_stackless_coros(coro_rep)
+        let coro_low = if !has_synctest {
+            self.lower_stackless_coros(coro_rep)
+        } else {
+            CoroLowerStats { lowered_fns = 0, rewritten_gos = 0, suspend_points = 0, layouts = [] }
+        }
         if verify_certs && coro_low.lowered_fns > 0 {
             discard self.verify_coro_lower_consistency(coro_low.layouts, coro_rep.plans)?
         }
         if coro_low.lowered_fns > 0 {
-            prune_unreachable_funcs(self)
+            prune_unreachable_funcs_with_roots(self, main_dep_roots)
+            self.dep_has_coros = true
         }
         // Post-inline, post-coro safepoint-only & shrink-wrapped GC shadow-stack lowering (`A4`):
         // runs BEFORE final load forwarding & escape cert generation so non-escaping pointer/slice/
@@ -260,6 +315,15 @@ impl MirModule {
                 discard prune_unreachable_blocks(f)
                 folded += merge_trivial_blocks(f)
             }
+            // Wave 8 Outer-Guarded Slice BCE Propagation (collapses inner-loop BCE chains
+            // into straight-line blocks BEFORE Load CSE & Endian Load Combining!)
+            let obce = f.elide_outer_guarded_slice_bces()
+            if obce > 0 {
+                folded += obce
+                folded += simplify_bool_branches(f)
+                discard prune_unreachable_blocks(f)
+                folded += merge_trivial_blocks(f)
+            }
             // Wave 2C Late Proof-Carrying Optimization Sweep:
             //   1. Dominator-tree pure GVN/CSE (`dom_pure_cse`)
             //   2. Proof-Carrying Dominated Redundant Load Forwarding (`LoadCseCert`)
@@ -279,12 +343,14 @@ impl MirModule {
                     folded += merge_trivial_blocks(f)
                 }
             }
-            let cse2 = if lcse > 0 { f.dom_pure_cse() } else { 0 }
+            let cld = f.combine_endian_byte_loads()
+            let cse2 = if lcse > 0 || cld > 0 { f.dom_pure_cse() } else { 0 }
             let hsym = f.hoist_loop_symaddrs()
             let radd = f.rebalance_add_chains()
             let dld = f.pco_dead_safe_loads()
             let dce = f.prune_dead_pure_insts()
-            folded += cse1 + lcse + cse2 + hsym + radd + dld + dce
+            let i32m = f.annotate_i32_alu_chains()
+            folded += cse1 + lcse + cld + cse2 + hsym + radd + dld + dce + i32m
             analyze_escape_in_func(f)
             self.funcs[fi] = f
             fi += 1
@@ -315,6 +381,23 @@ impl MirModule {
                 total_verified = 0,
             }
         }
+        if self.dep_split_enabled {
+            let final_may_gc = match post_gc_ana {
+                Some(ana) => ana.normal
+                None => self.compute_may_gc_funcs()
+            }
+            var ngc List[Text] = []
+            var ngi = 0
+            while ngi < len(self.funcs) {
+                let nm = self.funcs[ngi].name
+                if !final_may_gc.contains(nm) {
+                    ngc.push(nm)
+                }
+                ngi += 1
+            }
+            self.dep_nongc_syms = ngc
+            self.finalize_dep_split_snapshot()
+        }
         let tp8 = time.monotonic_ns()
         if prof {
             let ms = |a Int, b Int| ((b - a).as(Float)) / 1000000.0
@@ -332,6 +415,15 @@ impl MirModule {
                 cert_report = report,
         })
     }
+
+    pub fn run_passes_main_only(
+        inout self,
+        snap DepMirSnapshot,
+        verify_certs Bool
+    ) Result[PassSummary, Text] {
+        discard self.apply_external_multiret_rewrites(snap.dep_mret_exports)?
+        self.run_passes(verify_certs)
+    }
 }
 
 /// DFS Call-Graph Reachability Dead-Function Pruning:
@@ -339,6 +431,13 @@ impl MirModule {
 /// referenced by `MirOp.Call`, `MirOp.SymAddr`, or `MirDataReloc` — cutting large GOROOT stdlib
 /// imports (`strings`, `bytes`, `go/version`) by ~80% in KIR size, compile time, and peak RSS!
 pure fn prune_unreachable_funcs(inout m MirModule) {
+    prune_unreachable_funcs_with_roots(m, collections.Set[Text].new())
+}
+
+pure fn prune_unreachable_funcs_with_roots(
+    inout m MirModule,
+    extra_roots collections.Set[Text]
+) {
     let nf = len(m.funcs)
     if nf <= 4 {
         return
@@ -363,7 +462,8 @@ pure fn prune_unreachable_funcs(inout m MirModule) {
     while i < nf {
         let f = m.funcs[i]
         let fid = MirFuncId.from(i)
-        if f.name == "main" || f.is_cabi_tramp || f.cc != layout.CallConv.Go {
+        if f.name == "main" || f.is_cabi_tramp || f.cc != layout.CallConv.Go
+            || extra_roots.contains(f.name) {
             if !visited[i] {
                 visited[i] = true
                 visited_cnt += 1
@@ -988,6 +1088,7 @@ pure fn prune_unreachable_blocks(inout f MirFunc) Int {
         }
     }
     var hoisted_allocas List[MirVReg] = []
+    var pruned_ids = collections.Set[Int].new()
     var pruned = 0
     var b = 1
     while b < nb {
@@ -1002,6 +1103,7 @@ pure fn prune_unreachable_blocks(inout f MirFunc) Int {
                     // `if false { defer ... }` blocks) by hoisting them to `bb0` instead of NOPing!
                     hoisted_allocas.push(id)
                 } else {
+                    pruned_ids.insert(id.raw())
                     ins.op = MirOp.Nop
                     ins.a0 = VNONE
                     ins.a1 = VNONE
@@ -1020,6 +1122,30 @@ pure fn prune_unreachable_blocks(inout f MirFunc) Int {
             pruned += 1
         }
         b += 1
+    }
+    if pruned > 0 && len(f.load_cse_certs) > 0 {
+        var kept_lcse List[LoadCseCert] = []
+        var ci = 0
+        while ci < len(f.load_cse_certs) {
+            let c = f.load_cse_certs[ci]
+            if !pruned_ids.contains(c.killed_load_id.raw()) && !pruned_ids.contains(c.dom_load_id.raw()) {
+                kept_lcse.push(c)
+            }
+            ci += 1
+        }
+        f.load_cse_certs = kept_lcse
+    }
+    if pruned > 0 && len(f.dead_load_certs) > 0 {
+        var kept_dld List[DeadLoadCert] = []
+        var di = 0
+        while di < len(f.dead_load_certs) {
+            let c = f.dead_load_certs[di]
+            if !pruned_ids.contains(c.killed_load_id.raw()) {
+                kept_dld.push(c)
+            }
+            di += 1
+        }
+        f.dead_load_certs = kept_dld
     }
     if len(hoisted_allocas) > 0 {
         var b0 = f.blocks[0]

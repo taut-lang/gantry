@@ -23,6 +23,9 @@ impl MirBuilder {
             return Ok((self.emit_const(0), front.TY_INT))
         }
         let e = self.prog.file.exprs[eid.idx()]
+        if e.line > 0 {
+            self.prof.cur_expr_line = e.line
+        }
         match e.kind {
             front.ExprKind.IntLit => Ok(self.lower_int_lit_with_hint(e.int_val, hint_ty))
             front.ExprKind.FloatLit => self.lower_float_lit(e, hint_ty)
@@ -57,6 +60,11 @@ impl MirBuilder {
     }
 
     pure fn emit_go_string_lit(inout self, s Text) MirVReg {
+        if s.len() == 0 {
+            let hdr = self.emit_alloca(16, 8)
+            self.emit_zero_slot(hdr, 16)
+            return hdr
+        }
         let (sidx, sym) = self.mod.intern_string(s)
         let raw_ptr = self.emit(MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, sidx.idx(), sym))
         let slen = self.emit_const(s.to_bytes().len())
@@ -228,6 +236,48 @@ impl MirBuilder {
             }
             None => {}
         }
+        // Go 1.21+ reverse type inference for generic function values (`var f func(int) int = g1`, `g3(g1, 3)`):
+        if hint_ty.is_valid() && hint_ty.idx() < len(self.prog.sem_types)
+            && self.prog.sem_types[hint_ty.idx()].kind == layout.GoKind.Func
+        {
+            match self.find_generic_func_decl(name) {
+                Some(g_idx) => {
+                    let gfd = self.prog.file.func_decls[g_idx.idx()]
+                    let hst = self.prog.sem_types[hint_ty.idx()]
+                    var tp_names = collections.Set[Text].new()
+                    var tni = 0
+                    while tni < len(gfd.type_params) {
+                        tp_names.insert(gfd.type_params[tni].name)
+                        tni += 1
+                    }
+                    var tmap = collections.Map[Text, front.GoTypeId].new()
+                    var pi = 0
+                    while pi < len(gfd.params) && pi < len(hst.param_tys) {
+                        self.unify_type_node_for_tparams(gfd.params[pi].type_id, hst.param_tys[pi], tp_names, tmap)
+                        pi += 1
+                    }
+                    var ri = 0
+                    while ri < len(gfd.results) && ri < len(hst.result_tys) {
+                        self.unify_type_node_for_tparams(gfd.results[ri].type_id, hst.result_tys[ri], tp_names, tmap)
+                        ri += 1
+                    }
+                    var targs List[front.GoTypeId] = []
+                    var all_ok = true
+                    var ti = 0
+                    while ti < len(gfd.type_params) {
+                        match tmap.get(gfd.type_params[ti].name) {
+                            Some(tid) => { targs.push(tid) }
+                            None => { all_ok = false }
+                        }
+                        ti += 1
+                    }
+                    if all_ok && len(targs) == len(gfd.type_params) {
+                        return Ok(self.lower_generic_fn_value(g_idx, targs))
+                    }
+                }
+                None => {}
+            }
+        }
         Ok((self.emit_const(0), front.TY_INT))
     }
 
@@ -271,7 +321,11 @@ impl MirBuilder {
             front.TokKind.Amp => {
                 // `&T{...}` allocates static BSS during global init (writing directly into zero-initialized
                 // BSS with zero stack slot / zeroing / copy overhead!) or heap-allocates inside functions.
-                let sub = self.prog.file.exprs[e.lhs.idx()]
+                var sub_id = e.lhs
+                while self.prog.file.exprs[sub_id.idx()].kind == front.ExprKind.Paren {
+                    sub_id = self.prog.file.exprs[sub_id.idx()].lhs
+                }
+                let sub = self.prog.file.exprs[sub_id.idx()]
                 if sub.kind == front.ExprKind.CompositeLit {
                     if self.in_global_init {
                         let ty = self.resolve_composite_lit_type(sub, front.GoTypeId.none())
@@ -329,6 +383,37 @@ impl MirBuilder {
                 Ok((addr, self.make_ptr_sem_ty(ty)))
             }
             front.TokKind.Minus => {
+                // Go Spec §Constants: constant float `-0.0` (e.g. `-zero`, `-float64(zero)`, `-1e-10000`)
+                // canonicalizes to positive `+0.0` (only runtime `-v` produces IEEE-754 `-0.0`).
+                if !self.expr_refs_any_local_depth(e.lhs, 0) {
+                    let lhs_ty_peek = self.infer_expr_sem_type_no_emit(e.lhs)
+                    if is_float_type(self.prog, lhs_ty_peek) || is_float_type(self.prog, hint_ty) {
+                        match eval_const_float_expr(self.prog, e.lhs) {
+                            Some(fv) => {
+                                let res_f = 0.0 - fv
+                                let clean_f = if res_f == 0.0 { 0.0 } else { res_f }
+                                let eff_ty = if is_float_type(self.prog, lhs_ty_peek)
+                                    && lhs_ty_peek != front.TY_FLOAT64 {
+                                    lhs_ty_peek
+                                } else if is_float_type(self.prog, hint_ty) {
+                                    hint_ty
+                                } else if is_float_type(self.prog, lhs_ty_peek) {
+                                    lhs_ty_peek
+                                } else {
+                                    front.TY_FLOAT64
+                                }
+                                let bits64 = clean_f.to_bits().as(Int)
+                                let bits = if self.prog.sem_types[eff_ty.idx()].kind == layout.GoKind.Float32 {
+                                    front.f64_bits_to_f32_bits(bits64)
+                                } else {
+                                    bits64
+                                }
+                                return Ok((self.emit_const(bits), eff_ty))
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 let (v, ty) = self.lower_expr_with_hint(e.lhs, hint_ty)?
                 if is_float_type(self.prog, ty) {
                     return Ok(self.lower_float_unary(e.op, v, ty))
@@ -621,6 +706,16 @@ impl MirBuilder {
                     }
                 }
                 _ => {
+                    if scalar_is_signed(self.prog, rty) != 0 {
+                        let is_neg = self.emit_bin_imm(MirOp.CmpSlt, rv, 0)
+                        let neg_bb = self.cur_fn.add_block("sh_neg")
+                        let pos_bb = self.cur_fn.add_block("sh_pos")
+                        discard self.emit(MirInst.branch(is_neg, neg_bb, pos_bb))
+                        self.cur_bb = neg_bb
+                        self.emit_runtime_error_panic("runtime error: negative shift amount")
+                        discard self.emit(MirInst.new(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+                        self.cur_bb = pos_bb
+                    }
                     let sh_slot = self.emit_alloca(8, 8)
                     let c_bw = self.emit_const(bw)
                     let in_rng = self.emit(MirInst.new(MirOp.CmpUlt, rv, c_bw, 0, 0, ""))
@@ -764,6 +859,9 @@ impl MirBuilder {
 
     pure fn lower_lvalue(inout self, eid front.ExprId) Result[(MirVReg, front.GoTypeId), Text] {
         let e = self.prog.file.exprs[eid.idx()]
+        if e.line > 0 {
+            self.prof.cur_expr_line = e.line
+        }
         match e.kind {
             front.ExprKind.Paren => self.lower_lvalue(e.lhs)
             front.ExprKind.Ident => {
@@ -797,7 +895,8 @@ impl MirBuilder {
             front.ExprKind.Selector => self.lower_selector_lvalue(e)
             front.ExprKind.Index => {
                 let (bval, bty) = self.lower_expr(e.lhs)?
-                self.lower_index_lvalue_from_base(bval, bty, e.rhs)
+                let (lv_p, lv_t) = self.lower_index_lvalue_from_base_at(bval, bty, e.rhs, e.line)?
+                Ok((lv_p, lv_t))
             }
             _ => Err(f"line {e.line}: expression is not addressable")
         }
@@ -844,10 +943,23 @@ impl MirBuilder {
         bty front.GoTypeId,
         rhs_eid front.ExprId
     ) Result[(MirVReg, front.GoTypeId), Text] {
+        self.lower_index_lvalue_from_base_at(bval, bty, rhs_eid, 0)
+    }
+
+    pure fn lower_index_lvalue_from_base_at(
+        inout self,
+        bval MirVReg,
+        bty front.GoTypeId,
+        rhs_eid front.ExprId,
+        op_line Int
+    ) Result[(MirVReg, front.GoTypeId), Text] {
         if self.expr_index_may_gc(rhs_eid) {
             self.root_container_base(bval, bty)
         }
         let (idx, _) = self.lower_expr(rhs_eid)?
+        if op_line > 0 {
+            self.prof.cur_expr_line = op_line
+        }
         var bst = self.prog.sem_types[bty.idx()]
         if bst.kind == layout.GoKind.Pointer && bst.elem_ty.is_valid()
             && self.prog.sem_types[bst.elem_ty.idx()].kind == layout.GoKind.Array {
@@ -924,11 +1036,15 @@ impl MirBuilder {
         }
         if bst.kind == layout.GoKind.String {
             let (idx, _) = self.lower_expr(e.rhs)?
+            if e.line > 0 { self.prof.cur_expr_line = e.line }
             let sptr = self.emit_load_w(bval, 8, 0)
+            let slen = self.emit_load_off_w(bval, 8, 8, 1)
+            self.emit_bounds_panic_guard(idx, slen, "runtime error: index out of range")
             let bptr = self.emit(MirInst.new(MirOp.PtrAdd, sptr, idx, 0, 0, ""))
             return Ok((self.emit_load_w(bptr, 1, 0), front.TY_UINT8))
         }
         let (idx, _) = self.lower_expr(e.rhs)?
+        if e.line > 0 { self.prof.cur_expr_line = e.line }
         var idx_st = bst
         if idx_st.kind == layout.GoKind.Pointer && idx_st.elem_ty.is_valid()
             && self.prog.sem_types[idx_st.elem_ty.idx()].kind == layout.GoKind.Array {
@@ -985,9 +1101,22 @@ impl MirBuilder {
             if bounds_may_gc {
                 self.register_gc_root_slot(sptr, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
             }
-            let lo = if e.rhs.is_valid() { self.lower_expr(e.rhs)?.0 } else { self.emit_const(0) }
-            let hi = if e.extra.is_valid() { self.lower_expr(e.extra)?.0 } else { slen }
-            self.emit_slice_bounds_guard(lo, hi, slen)
+            var lo = self.emit_const(0)
+            var u_lo = false
+            if e.rhs.is_valid() {
+                let (lv, lty) = self.lower_expr(e.rhs)?
+                lo = lv
+                u_lo = scalar_is_signed(self.prog, lty) == 0
+            }
+            var hi = slen
+            var u_hi = false
+            if e.extra.is_valid() {
+                let (hv, hty) = self.lower_expr(e.extra)?
+                hi = hv
+                u_hi = scalar_is_signed(self.prog, hty) == 0
+            }
+            if e.line > 0 { self.prof.cur_expr_line = e.line }
+            self.emit_slice_bounds_guard_ex(lo, hi, slen, u_lo, u_hi, false)
             let nptr = self.emit(MirInst.new(MirOp.PtrAdd, sptr, lo, 0, 0, ""))
             let nlen = self.emit(MirInst.new(MirOp.Sub, hi, lo, 0, 0, ""))
             let out_s = self.emit_alloca(16, 8)
@@ -1015,22 +1144,42 @@ impl MirBuilder {
                 self.root_container_base(bval, bty)
             }
         }
-        let lo = if e.rhs.is_valid() { self.lower_expr(e.rhs)?.0 } else { self.emit_const(0) }
-        let hi = if e.extra.is_valid() { self.lower_expr(e.extra)?.0 } else { old_len }
+        let is_cap = bst.kind == layout.GoKind.Slice
+        var lo = self.emit_const(0)
+        var u_lo = false
+        if e.rhs.is_valid() {
+            let (lv, lty) = self.lower_expr(e.rhs)?
+            lo = lv
+            u_lo = scalar_is_signed(self.prog, lty) == 0
+        }
+        var hi = old_len
+        var u_hi = false
+        if e.extra.is_valid() {
+            let (hv, hty) = self.lower_expr(e.extra)?
+            hi = hv
+            u_hi = scalar_is_signed(self.prog, hty) == 0
+        }
         let ncap = if e.max_expr.is_valid() {
-            let max_v = self.lower_expr(e.max_expr)?.0
+            let (max_v, mty) = self.lower_expr(e.max_expr)?
+            let u_max = scalar_is_signed(self.prog, mty) == 0
             // Check `(hi, max_v, old_cap)` first so `0 <= max_v <= old_cap < 2^63` is established
             // before checking `(lo, hi, max_v)` (preserves `0 <= limit < 2^63` on every guard!).
-            self.emit_slice_bounds_guard(hi, max_v, old_cap)
-            self.emit_slice_bounds_guard(lo, hi, max_v)
+            if e.line > 0 { self.prof.cur_expr_line = e.line }
+            self.emit_slice_bounds_guard_ex(hi, max_v, old_cap, u_hi, u_max, is_cap)
+            self.emit_slice_bounds_guard_ex(lo, hi, max_v, u_lo, u_hi, is_cap)
             self.emit(MirInst.new(MirOp.Sub, max_v, lo, 0, 0, ""))
         } else {
-            self.emit_slice_bounds_guard(lo, hi, old_cap)
+            if e.line > 0 { self.prof.cur_expr_line = e.line }
+            self.emit_slice_bounds_guard_ex(lo, hi, old_cap, u_lo, u_hi, is_cap)
             self.emit(MirInst.new(MirOp.Sub, old_cap, lo, 0, 0, ""))
         }
         let c_esz = self.emit_const(esz)
         let lo_bytes = self.emit(MirInst.new(MirOp.Mul, lo, c_esz, 0, 0, ""))
-        let nptr = self.emit(MirInst.new(MirOp.PtrAdd, base_ptr, lo_bytes, 0, 0, ""))
+        // Go Spec & GC safety: when `ncap == 0`, never advance `data_ptr` past the end of the
+        // backing allocation (`slice[len:len:len]` keeps `base_ptr` without pointing to next object!).
+        let ncap_nz = self.emit_bin_imm(MirOp.CmpNe, ncap, 0)
+        let adj_lo = self.emit(MirInst.new(MirOp.Mul, lo_bytes, ncap_nz, 0, 0, ""))
+        let nptr = self.emit(MirInst.new(MirOp.PtrAdd, base_ptr, adj_lo, 0, 0, ""))
         let nlen = self.emit(MirInst.new(MirOp.Sub, hi, lo, 0, 0, ""))
         let out_sl = self.emit_alloca(24, 8)
         self.emit_store_w(out_sl, nptr, 8)
@@ -1192,21 +1341,31 @@ impl MirBuilder {
                 while i < len(e.args) {
                     var f_off = 0
                     var f_ty = front.TY_INT
+                    var is_blank = false
                     if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
                         let ke = self.prog.file.exprs[e.kv_keys[i].idx()]
-                        match self.prog.find_field_path(ty, ke.text) {
-                            Some((off, ft)) => {
-                                f_off = off.raw()
-                                f_ty = ft
+                        if ke.text == "_" {
+                            is_blank = true
+                        } else {
+                            match self.prog.find_field_path(ty, ke.text) {
+                                Some((off, ft)) => {
+                                    f_off = off.raw()
+                                    f_ty = ft
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     } else if i < len(st.fields) {
+                        if st.fields[i].name == "_" {
+                            is_blank = true
+                        }
                         f_off = st.fields[i].offset.raw()
                         f_ty = st.fields[i].type_id
                     }
                     let (fv, vty) = self.lower_expr_with_hint(e.args[i], f_ty)?
-                    self.store_value_coerced_off(slot, f_off, f_ty, fv, vty)
+                    if !is_blank {
+                        self.store_value_coerced_off(slot, f_off, f_ty, fv, vty)
+                    }
                     i += 1
                 }
                 Ok((slot, ty))
@@ -1371,11 +1530,20 @@ impl MirBuilder {
                     self.lower_chunked_map_lit_entries(mhdr, ty, vty, e)?
                     return Ok((mhdr, ty))
                 }
+                // Go Spec §Order of evaluation + GC safety: evaluate map key BEFORE value
+                // and root both `mhdr` and pointer-bearing keys across value evaluation (e.g. `abi/map.go`)!
+                if len(e.args) > 0 {
+                    self.register_gc_root_slot(mhdr, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
+                }
                 var i = 0
                 while i < len(e.args) {
                     if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        let (ka, kb) = self.lower_map_key_pair(e.kv_keys[i], kty)?
+                        if sem_type_has_gc_ptrs(self.prog, kty) || is_agg_type(self.prog, kty) {
+                            self.register_gc_root_slot(ka, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
+                        }
                         let (vv, v_actual) = self.lower_expr_with_hint(e.args[i], vty)?
-                        self.lower_map_set(mhdr, ty, e.kv_keys[i], vv, v_actual)?
+                        self.lower_map_set_with_key_pair(mhdr, ty, ka, kb, vv, v_actual)
                     }
                     i += 1
                 }

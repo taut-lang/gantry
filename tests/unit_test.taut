@@ -3451,3 +3451,202 @@ fn test_wave7_graph_cache_hit_and_negative_invalidation() {
 
     discard fs.remove_dir_all(root)
 }
+
+@test
+fn test_wave8_inc_dep_cache_positive_and_negative_invalidation() {
+    let stamp = time.monotonic_ns()
+    let root = f"/tmp/gantry_w8_inc_dep_test_{stamp}"
+    let cache_dir = f"{root}/cache"
+    let mod_dir = f"{root}/app"
+    let cmd_dir = f"{mod_dir}/cmd"
+    let dep_dir = f"{mod_dir}/pkg/calc"
+    let obj_dir = f"{root}/objs"
+    discard fs.mkdir_all(cache_dir)
+    discard fs.mkdir_all(cmd_dir)
+    discard fs.mkdir_all(dep_dir)
+    discard fs.mkdir_all(obj_dir)
+
+    let gomod = f"{mod_dir}/go.mod"
+    let dep_go = f"{dep_dir}/calc.go"
+    let main_go = f"{cmd_dir}/main.go"
+    let dep_obj = f"{obj_dir}/dep_unit0.o"
+    discard fs.write(gomod, "module inc_unit_test\n\ngo 1.26.0\n")
+    discard fs.write(
+        dep_go,
+        "package calc\n\nfunc Add(a, b int) int { return a + b }\nfunc Unused(x int) int { return x * 7 }\n"
+    )
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"inc_unit_test/pkg/calc\"\n\nconst salt = 1\nfunc main() { println(calc.Add(20, 22) + salt) }\n"
+    )
+    discard fs.write(dep_obj, "FAKE_DEP_OBJ_BYTES_W8")
+
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let opts = backend.kova.BuildOptions {
+        target = mac,
+        opt_flag = "-O2",
+        emit_mir = "",
+        emit_kir = "",
+        verify_certs = true,
+        stdlib_dir = "",
+        jobs = 1,
+        no_cache = false,
+    }
+    let gc = backend.kova.GraphCache.new(true, cache_dir, "exe=100:1|kova=abi700|rt=200:2")
+    let gkey = gc.compute_key(cmd_dir, opts)
+
+    // 1. Full compile produces valid dep-split `front_snap_raw` + `mir_snap_raw`
+    let (checked, _nf, _np) = match front.load_and_check_go_package(cmd_dir, mac) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let (mmod, _sum) = match mir.build_mir(checked, true) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert mmod.dep_split_enabled
+    assert mmod.dep_front_snap_raw.len() > 0
+    assert mmod.dep_mir_snap_raw.len() > 0
+
+    // 2. Store `.gdep` snapshot and verify positive hit
+    let ok_store = gc.store_inc_dep(
+        gkey,
+        backend.kova.IncDepStoreSpec {
+            display_path = main_go,
+            dep_only_dirs = mmod.dep_only_dirs,
+            dep_only_embed_dirs = mmod.dep_only_embed_dirs,
+            dep_only_files = mmod.dep_only_files,
+            dep_obj_paths = [dep_obj],
+            cgo_objs = [],
+            cgo_ldflags = [],
+            front_snap_raw = mmod.dep_front_snap_raw,
+            mir_snap_raw = mmod.dep_mir_snap_raw,
+        }
+    )
+    assert ok_store
+
+    // 3. Positive test: 1-line edit in `cmd/main.go` STILL hits `.gdep` and passes main-only front+MIR+cert!
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"inc_unit_test/pkg/calc\"\n\nconst salt = 99\nfunc main() { println(calc.Add(20, 22) + salt) }\n"
+    )
+    let hit = match gc.try_hit_inc_dep(gkey) {
+        Some(h) => h
+        None => {
+            assert false
+            return
+        }
+    }
+    let checked_inc = match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(c) => c
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    match mir.build_mir_main_only(checked_inc, hit.mir_snap, true) {
+        Ok((m_main, _)) => {
+            assert len(m_main.funcs) > 0
+            // Confirm `main_unit` KBC emission succeeds cleanly
+            match backend.kova.emit_kbc_main_only_unit(m_main) {
+                Ok(u) => { assert u.kbc.len() > 0 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. Negative test: editing `cmd/main.go` to add a new root `type` MUST fail closed (`INC_FALLBACK_MAIN_SIG_CHANGED`)
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"inc_unit_test/pkg/calc\"\n\ntype Extra struct { X int }\nfunc main() { println(calc.Add(1, 2)) }\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.starts_with("INC_FALLBACK_MAIN_SIG_CHANGED") }
+    }
+
+    // 5. Negative test: adding a new import in `cmd/main.go` MUST fail closed (`INC_FALLBACK_NEW_IMPORT`)
+    discard fs.write(
+        main_go,
+        "package main\n\nimport (\n\t\"inc_unit_test/pkg/calc\"\n\t\"unsafe\"\n)\nvar _ = unsafe.Sizeof(0)\nfunc main() { println(calc.Add(1, 2)) }\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.starts_with("INC_FALLBACK_NEW_IMPORT") }
+    }
+
+    // 6. Negative test: calling a previously pruned dep function `calc.Unused` MUST fail closed (`INC_FALLBACK_MISSING_SYM`)
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"inc_unit_test/pkg/calc\"\n\nconst salt = 1\nfunc main() { println(calc.Unused(6)) }\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(c_miss) => {
+            match mir.build_mir_main_only(c_miss, hit.mir_snap, true) {
+                Ok(_) => { assert false }
+                Err(msg) => { assert msg.starts_with("INC_FALLBACK_MISSING_SYM") }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 7. Negative test: introducing `recover()` when dep build had no recover MUST fail closed
+    discard fs.write(
+        main_go,
+        "package main\n\nimport \"inc_unit_test/pkg/calc\"\n\nconst salt = 1\nfunc main() { defer func() { _ = recover() }(); println(calc.Add(1, 2)) }\n"
+    )
+    match front.load_and_check_main_with_snapshot(cmd_dir, mac, hit.front_snap) {
+        Ok(c_rec) => {
+            match mir.build_mir_main_only(c_rec, hit.mir_snap, true) {
+                Ok(_) => { assert false }
+                Err(msg) => { assert msg.starts_with("INC_FALLBACK_NEW_RECOVER") }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 8. Negative test: 1-byte edit in dependency `pkg/calc/calc.go` MUST invalidate `.gdep`!
+    discard fs.write(
+        dep_go,
+        "package calc\n\nfunc Add(a, b int) int { return a + b + 1 }\nfunc Unused(x int) int { return x * 7 }\n"
+    )
+    assert gc.try_hit_inc_dep(gkey).is_none()
+    // Restore dep -> hits again
+    discard fs.write(
+        dep_go,
+        "package calc\n\nfunc Add(a, b int) int { return a + b }\nfunc Unused(x int) int { return x * 7 }\n"
+    )
+    assert gc.try_hit_inc_dep(gkey).is_some()
+
+    // 9. Negative test: adding a new `.go` file to dep dir MUST invalidate `.gdep`!
+    let extra_dep = f"{dep_dir}/extra.go"
+    discard fs.write(extra_dep, "package calc\n")
+    assert gc.try_hit_inc_dep(gkey).is_none()
+    discard fs.remove_file(extra_dep)
+    assert gc.try_hit_inc_dep(gkey).is_some()
+
+    // 10. Negative test: evicting dep `.o` MUST invalidate `.gdep`!
+    discard fs.remove_file(dep_obj)
+    assert gc.try_hit_inc_dep(gkey).is_none()
+    discard fs.write(dep_obj, "FAKE_DEP_OBJ_BYTES_W8")
+    assert gc.try_hit_inc_dep(gkey).is_some()
+
+    // 11. Negative test: tampering `.gdep` SHA-256 seal MUST fail closed!
+    let dpath = gc.inc_dep_path_for(gkey)
+    let raw_d = fs.read_bytes(dpath).unwrap_or(Bytes.new(0))
+    assert raw_d.len() > 40
+    var tampered = Bytes.with_capacity(raw_d.len())
+    tampered.append(raw_d)
+    tampered.set(10, (tampered.get(10) ^ 255u8))
+    discard fs.write_bytes(dpath, tampered)
+    assert gc.try_hit_inc_dep(gkey).is_none()
+
+    discard fs.remove_dir_all(root)
+}
