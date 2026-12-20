@@ -1,0 +1,667 @@
+// front/pkg_rewrite.taut — Cross-Package Symbol Rewriting & Flat-Arena AST Merging
+// Sibling file of `front/pkg_loader.taut` (D-26 package `front`).
+
+import std.collections
+
+/// Collects all top-level named types across `pkg_files` (+ `combined`) whose underlying AST
+/// type is a `Map`, `Slice`, or `Array` (chasing local aliases/definitions), so composite
+/// literals like `M{k: 1}` in imported packages qualify identifier keys `k` with `own_prefix`!
+pure fn collect_non_struct_comp_types(
+    pkg_files List[GoFile],
+    own_prefix Text,
+    combined GoFile
+) collections.Set[Text] {
+    var out = collections.Set[Text].new()
+    // 1. Imported packages already merged into `combined`
+    var ctd = collections.Map[Text, AstTypeId].new()
+    var ci = 0
+    while ci < len(combined.type_decls) {
+        let td = combined.type_decls[ci]
+        if td.is_top_level && !td.name.is_empty() {
+            ctd.set(td.name, td.type_id)
+        }
+        ci += 1
+    }
+    ci = 0
+    while ci < len(combined.type_decls) {
+        let td = combined.type_decls[ci]
+        if td.is_top_level && !td.name.is_empty() {
+            var cur = td.type_id
+            var hops = 0
+            while hops < 16 && cur.is_valid() && cur.idx() < len(combined.types) {
+                let tn = combined.types[cur.idx()]
+                if tn.kind.match(TypeNodeKind.Map | TypeNodeKind.Slice | TypeNodeKind.Array) {
+                    out.insert(td.name)
+                    break
+                } else if tn.kind.match(TypeNodeKind.Ident | TypeNodeKind.GenericInst) && !tn.name.is_empty() {
+                    match ctd.get(tn.name) {
+                        Some(nxt) => { cur = nxt }
+                        None => { break }
+                    }
+                } else {
+                    break
+                }
+                hops += 1
+            }
+        }
+        ci += 1
+    }
+    // 2. Current package's own files (recording both raw and `own_prefix + name`)
+    var ptd = collections.Map[Text, (Int, AstTypeId)].new()
+    var fi = 0
+    while fi < len(pkg_files) {
+        let f = pkg_files[fi]
+        var ti = 0
+        while ti < len(f.type_decls) {
+            let td = f.type_decls[ti]
+            if td.is_top_level && !td.name.is_empty() {
+                ptd.set(td.name, (fi, td.type_id))
+            }
+            ti += 1
+        }
+        fi += 1
+    }
+    fi = 0
+    while fi < len(pkg_files) {
+        let f = pkg_files[fi]
+        var ti = 0
+        while ti < len(f.type_decls) {
+            let td = f.type_decls[ti]
+            if td.is_top_level && !td.name.is_empty() {
+                var cur_fi = fi
+                var cur = td.type_id
+                var hops = 0
+                while hops < 16 && cur.is_valid() && cur.idx() < len(pkg_files[cur_fi].types) {
+                    let tn = pkg_files[cur_fi].types[cur.idx()]
+                    if tn.kind.match(TypeNodeKind.Map | TypeNodeKind.Slice | TypeNodeKind.Array) {
+                        out.insert(td.name)
+                        if !own_prefix.is_empty() {
+                            out.insert(f"{own_prefix}{td.name}")
+                        }
+                        break
+                    } else if tn.kind.match(TypeNodeKind.Ident | TypeNodeKind.GenericInst) && !tn.name.is_empty() {
+                        match ptd.get(tn.name) {
+                            Some((nfi, nxt)) => {
+                                cur_fi = nfi
+                                cur = nxt
+                            }
+                            None => { break }
+                        }
+                    } else {
+                        break
+                    }
+                    hops += 1
+                }
+            }
+            ti += 1
+        }
+        fi += 1
+    }
+    out
+}
+
+pure fn rewrite_file_symbols(
+    inout f GoFile,
+    own_prefix Text,
+    own_types collections.Set[Text],
+    own_vals_fns collections.Set[Text],
+    imported_pkg_prefixes collections.Map[Text, Text],
+    dot_type_map collections.Map[Text, Text],
+    dot_val_map collections.Map[Text, Text],
+    inout init_seq Int
+) {
+    let empty_ns = collections.Set[Text].new()
+    let empty_td = collections.Map[Text, AstTypeId].new()
+    rewrite_file_symbols_ex(
+        f,
+        own_prefix,
+        own_types,
+        own_vals_fns,
+        imported_pkg_prefixes,
+        dot_type_map,
+        dot_val_map,
+        empty_ns,
+        empty_td,
+        [],
+        init_seq
+    )
+}
+
+pure fn rewrite_file_symbols_ex(
+    inout f GoFile,
+    own_prefix Text,
+    own_types collections.Set[Text],
+    own_vals_fns collections.Set[Text],
+    imported_pkg_prefixes collections.Map[Text, Text],
+    dot_type_map collections.Map[Text, Text],
+    dot_val_map collections.Map[Text, Text],
+    non_struct_comp_types collections.Set[Text],
+    ext_td_map collections.Map[Text, AstTypeId],
+    ext_types List[TypeNode],
+    inout init_seq Int
+) {
+    // Always rename `func init()` deterministically (even in main package!) so multiple `init()`
+    // across files & packages never collide and run in strict topological order.
+    var has_init_fn = false
+    var hi = 0
+    while hi < len(f.func_decls) {
+        if f.func_decls[hi].recv.is_none() && f.func_decls[hi].name == "init" {
+            has_init_fn = true
+            break
+        }
+        hi += 1
+    }
+    if has_init_fn {
+        var new_fds List[FuncDeclItem] = []
+        var di = 0
+        while di < len(f.func_decls) {
+            var fd = f.func_decls[di]
+            if fd.recv.is_none() && fd.name == "init" {
+                let iname = f"__gantry_init_{init_seq}"
+                init_seq += 1
+                fd.name = iname
+                f.init_fns.push(iname)
+            }
+            new_fds.push(fd)
+            di += 1
+        }
+        f.func_decls = new_fds
+    }
+
+    if own_prefix.is_empty() && imported_pkg_prefixes.len() == 0
+        && dot_type_map.len() == 0 && dot_val_map.len() == 0 {
+        normalize_file_builtin_aliases(f)
+        return
+    }
+
+    let shadowed_eids = collect_fn_shadowed_eids(f)
+    let shadowed_tids = collect_tparam_shadowed_tids_filtered(f, own_prefix, own_types, dot_type_map)
+    let has_shadowed_tids = shadowed_tids.len() > 0
+
+    // 1. Rewrite TypeNodes (build fresh list — strictly O(N), zero COW cloning)
+    var new_types List[TypeNode] = []
+    var ti = 0
+    while ti < len(f.types) {
+        var tn = f.types[ti]
+        if (tn.kind == TypeNodeKind.Ident || tn.kind == TypeNodeKind.GenericInst) && !tn.pkg_name.is_empty() {
+            match imported_pkg_prefixes.get(tn.pkg_name) {
+                Some(pfx) => {
+                    tn.pkg_name = ""
+                    tn.name = f"{pfx}{tn.name}"
+                }
+                None => {}
+            }
+        } else if (tn.kind == TypeNodeKind.Ident || tn.kind == TypeNodeKind.GenericInst) && tn.pkg_name.is_empty() {
+            let is_tp_shadowed = has_shadowed_tids && tn.kind == TypeNodeKind.Ident
+                && shadowed_tids.contains(AstTypeId.from(ti))
+            if !is_tp_shadowed {
+                if !own_prefix.is_empty() && own_types.contains(tn.name) {
+                    tn.name = f"{own_prefix}{tn.name}"
+                } else {
+                    match dot_type_map.get(tn.name) {
+                        Some(full) => { tn.name = full }
+                        None => {}
+                    }
+                }
+            }
+        } else if tn.kind == TypeNodeKind.Struct && !own_prefix.is_empty() && len(tn.fields) > 0 {
+            var new_flds List[FieldDecl] = []
+            var sfi = 0
+            while sfi < len(tn.fields) {
+                var fd = tn.fields[sfi]
+                if fd.pkg_pfx.is_empty() {
+                    fd.pkg_pfx = own_prefix
+                }
+                new_flds.push(fd)
+                sfi += 1
+            }
+            tn.fields = new_flds
+        } else if tn.kind == TypeNodeKind.Interface && !own_prefix.is_empty() && len(tn.methods) > 0 {
+            var new_meths List[MethodSig] = []
+            var imi = 0
+            while imi < len(tn.methods) {
+                var ms = tn.methods[imi]
+                if ms.pkg_pfx.is_empty() {
+                    ms.pkg_pfx = own_prefix
+                }
+                new_meths.push(ms)
+                imi += 1
+            }
+            tn.methods = new_meths
+        }
+        new_types.push(tn)
+        ti += 1
+    }
+    f.types = new_types
+
+    // Collect composite-literal struct-field-key expr IDs so struct field names are never mangled,
+    // while keeping array/slice/map (AND generic/named/imported container & nested elided!) keys
+    // mangled with `own_prefix`! Uses `unwrap_dag_comp_type` across BOTH local & imported type tables!
+    var local_td_map = collections.Map[Text, AstTypeId].new()
+    var ltdi = 0
+    while ltdi < len(f.type_decls) {
+        let td = f.type_decls[ltdi]
+        if td.is_top_level && !td.name.is_empty() {
+            local_td_map.set(td.name, td.type_id)
+            if !own_prefix.is_empty() {
+                local_td_map.set(f"{own_prefix}{td.name}", td.type_id)
+            }
+        }
+        ltdi += 1
+    }
+    var elided_comp_ty = collections.Map[Int, (Bool, AstTypeId)].new()
+    var prop_stk List[(Int, Bool, AstTypeId)] = []
+    var ci = 0
+    while ci < len(f.exprs) {
+        let ce = f.exprs[ci]
+        if ce.kind == ExprKind.CompositeLit && ce.type_id.is_valid() {
+            prop_stk.push((ci, false, ce.type_id))
+        }
+        ci += 1
+    }
+    while len(prop_stk) > 0 {
+        let (ei_p, start_ext, raw_tid) = prop_stk[len(prop_stk) - 1]
+        discard prop_stk.pop()
+        if ei_p < 0 || ei_p >= len(f.exprs) || !raw_tid.is_valid() {
+            continue
+        }
+        let (cur_ext, cur_tid) = unwrap_dag_comp_type(f.types, local_td_map, ext_types, ext_td_map, start_ext, raw_tid)
+        let alen = if cur_ext { len(ext_types) } else { len(f.types) }
+        if !cur_tid.is_valid() || cur_tid.idx() >= alen {
+            continue
+        }
+        let ce = f.exprs[ei_p]
+        if ce.kind == ExprKind.Paren && ce.lhs.is_valid() {
+            elided_comp_ty.set(ce.lhs.idx(), (cur_ext, cur_tid))
+            prop_stk.push((ce.lhs.idx(), cur_ext, cur_tid))
+            continue
+        }
+        if ce.kind == ExprKind.Unary && ce.op == TokKind.Amp && ce.lhs.is_valid() {
+            elided_comp_ty.set(ce.lhs.idx(), (cur_ext, cur_tid))
+            prop_stk.push((ce.lhs.idx(), cur_ext, cur_tid))
+            continue
+        }
+        if ce.kind == ExprKind.CompositeLit {
+            let tn = if cur_ext { ext_types[cur_tid.idx()] } else { f.types[cur_tid.idx()] }
+            if tn.kind.match(TypeNodeKind.Array | TypeNodeKind.Slice | TypeNodeKind.Map) {
+                if tn.elem_ty.is_valid() {
+                    var ai2 = 0
+                    while ai2 < len(ce.args) {
+                        if ce.args[ai2].is_valid() {
+                            elided_comp_ty.set(ce.args[ai2].idx(), (cur_ext, tn.elem_ty))
+                            prop_stk.push((ce.args[ai2].idx(), cur_ext, tn.elem_ty))
+                        }
+                        ai2 += 1
+                    }
+                }
+                if tn.kind == TypeNodeKind.Map && tn.key_ty.is_valid() {
+                    var ki2 = 0
+                    while ki2 < len(ce.kv_keys) {
+                        if ce.kv_keys[ki2].is_valid() {
+                            elided_comp_ty.set(ce.kv_keys[ki2].idx(), (cur_ext, tn.key_ty))
+                            prop_stk.push((ce.kv_keys[ki2].idx(), cur_ext, tn.key_ty))
+                        }
+                        ki2 += 1
+                    }
+                }
+            }
+        }
+    }
+    var comp_key_eids = collections.Set[ExprId].new()
+    ci = 0
+    while ci < len(f.exprs) {
+        let ce = f.exprs[ci]
+        if ce.kind == ExprKind.CompositeLit {
+            var is_index_or_map = false
+            let (has_eff, eff_ext, eff_tid) = if ce.type_id.is_valid() {
+                (true, false, ce.type_id)
+            } else {
+                match elided_comp_ty.get(ci) {
+                    Some((ex, et)) => (true, ex, et)
+                    None => (false, false, AstTypeId.none())
+                }
+            }
+            if has_eff {
+                let (u_ext, u_tid) = unwrap_dag_comp_type(
+                    f.types, local_td_map, ext_types, ext_td_map, eff_ext, eff_tid
+                )
+                let alen = if u_ext { len(ext_types) } else { len(f.types) }
+                if u_tid.is_valid() && u_tid.idx() < alen {
+                    let tn = if u_ext { ext_types[u_tid.idx()] } else { f.types[u_tid.idx()] }
+                    if tn.kind.match(TypeNodeKind.Array | TypeNodeKind.Slice | TypeNodeKind.Map) {
+                        is_index_or_map = true
+                    } else if tn.kind.match(TypeNodeKind.Ident | TypeNodeKind.GenericInst)
+                        && non_struct_comp_types.contains(tn.name)
+                    {
+                        is_index_or_map = true
+                    }
+                }
+            }
+            if !is_index_or_map {
+                var ki = 0
+                while ki < len(ce.kv_keys) {
+                    if ce.kv_keys[ki].is_valid() {
+                        comp_key_eids.insert(ce.kv_keys[ki])
+                    }
+                    ki += 1
+                }
+            }
+        }
+        ci += 1
+    }
+
+    // 2. Rewrite ExprNodes (build fresh list — strictly O(N), zero COW cloning)
+    var new_exprs List[ExprNode] = []
+    var ei = 0
+    while ei < len(f.exprs) {
+        var e = f.exprs[ei]
+        if e.kind == ExprKind.Selector && e.lhs.is_valid() && e.lhs.idx() < len(f.exprs) {
+            let lhs_e = f.exprs[e.lhs.idx()]
+            if lhs_e.kind == ExprKind.Ident && !shadowed_eids.contains(e.lhs) {
+                match imported_pkg_prefixes.get(lhs_e.text) {
+                    Some(pfx) => {
+                        e.kind = ExprKind.Ident
+                        e.text = f"{pfx}{e.text}"
+                        e.lhs = ExprId.none()
+                    }
+                    None => {}
+                }
+            }
+        }
+        if e.kind == ExprKind.Ident && !comp_key_eids.contains(ExprId.from(ei))
+            && !shadowed_eids.contains(ExprId.from(ei)) {
+            if !own_prefix.is_empty() && (own_vals_fns.contains(e.text) || own_types.contains(e.text)) {
+                e.text = f"{own_prefix}{e.text}"
+            } else {
+                match dot_val_map.get(e.text) {
+                    Some(full) => { e.text = full }
+                    None => {
+                        match dot_type_map.get(e.text) {
+                            Some(full) => { e.text = full }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        new_exprs.push(e)
+        ei += 1
+    }
+    f.exprs = new_exprs
+
+    // 3. Rewrite top-level declarations & linkname local names when merging an imported subpackage
+    if !own_prefix.is_empty() {
+        var new_tdecls List[TypeDeclItem] = []
+        var di = 0
+        while di < len(f.type_decls) {
+            var td = f.type_decls[di]
+            if td.is_top_level && td.name != "_" {
+                td.name = f"{own_prefix}{td.name}"
+            }
+            new_tdecls.push(td)
+            di += 1
+        }
+        f.type_decls = new_tdecls
+
+        var new_vdecls List[ValueSpecItem] = []
+        di = 0
+        while di < len(f.val_decls) {
+            var vd = f.val_decls[di]
+            if vd.is_top_level {
+                var new_names List[Text] = []
+                var ni = 0
+                while ni < len(vd.names) {
+                    let nm = vd.names[ni]
+                    if nm == "_" {
+                        new_names.push(nm)
+                    } else {
+                        new_names.push(f"{own_prefix}{nm}")
+                    }
+                    ni += 1
+                }
+                vd.names = new_names
+            }
+            new_vdecls.push(vd)
+            di += 1
+        }
+        f.val_decls = new_vdecls
+
+        var new_fdecls List[FuncDeclItem] = []
+        di = 0
+        while di < len(f.func_decls) {
+            var fd = f.func_decls[di]
+            if fd.recv.is_none() && !fd.name.starts_with("__gantry_init_") {
+                fd.name = f"{own_prefix}{fd.name}"
+            }
+            new_fdecls.push(fd)
+            di += 1
+        }
+        f.func_decls = new_fdecls
+
+        var new_dirs List[Directive] = []
+        di = 0
+        while di < len(f.directives) {
+            var d = f.directives[di]
+            if (d.kind == DirectiveKind.Linkname || d.kind == DirectiveKind.CgoExport) && !d.arg1.is_empty() {
+                d.arg1 = f"{own_prefix}{d.arg1}"
+            }
+            new_dirs.push(d)
+            di += 1
+        }
+        f.directives = new_dirs
+
+        if len(f.cgo_blocking_fns) > 0 {
+            var new_blks List[Text] = []
+            for _, bf in f.cgo_blocking_fns {
+                new_blks.push(f"{own_prefix}{bf}")
+            }
+            f.cgo_blocking_fns = new_blks
+        }
+    }
+    normalize_file_builtin_aliases(f)
+}
+
+/// Merges `src` into `dst`, rebasing all flat-arena TypeNode / ExprNode / StmtNode / Decl indices.
+impl GoFile {
+    pub pure fn merge_from(inout self, src GoFile) {
+        let type_off = len(self.types)
+        let expr_off = len(self.exprs)
+        let stmt_off = len(self.stmts)
+        let tdecl_off = len(self.type_decls)
+        let vdecl_off = len(self.val_decls)
+
+        if !src.pkg_name.is_empty() {
+            self.pkg_name = src.pkg_name
+        }
+
+        // Imports (deduplicate by path+alias)
+        var i = 0
+        while i < len(src.imports) {
+            let imp = src.imports[i]
+            var exists = false
+            var j = 0
+            while j < len(self.imports) {
+                if self.imports[j].path == imp.path && self.imports[j].alias == imp.alias {
+                    exists = true
+                    break
+                }
+                j += 1
+            }
+            if !exists {
+                self.imports.push(imp)
+            }
+            i += 1
+        }
+
+        // Directives (drop per-file `//go:build` already evaluated; preserve `//go:linkname` etc.)
+        i = 0
+        while i < len(src.directives) {
+            let d = src.directives[i]
+            if d.kind != DirectiveKind.Build {
+                self.directives.push(d)
+            }
+            i += 1
+        }
+
+        // Types
+        i = 0
+        while i < len(src.types) {
+            var tn = src.types[i]
+            tn.elem_ty = tn.elem_ty.shift(type_off)
+            tn.key_ty = tn.key_ty.shift(type_off)
+            tn.len_expr = tn.len_expr.shift(expr_off)
+            tn.fields = rebase_field_list(tn.fields, type_off)
+            tn.methods = rebase_method_list(tn.methods, type_off)
+            tn.params = rebase_field_list(tn.params, type_off)
+            tn.results = rebase_field_list(tn.results, type_off)
+            tn.type_args = rebase_type_list(tn.type_args, type_off)
+            self.types.push(tn)
+            i += 1
+        }
+
+        // Source file table rebase (for `//line` directives & accurate `runtime.Caller` file names)
+        if len(self.source_files) == 0 {
+            self.source_files.push(self.filename)
+        }
+        let file_off = len(self.source_files)
+        if len(src.source_files) == 0 {
+            self.source_files.push(src.filename)
+        } else {
+            var sfi = 0
+            while sfi < len(src.source_files) {
+                self.source_files.push(src.source_files[sfi])
+                sfi += 1
+            }
+        }
+
+        // Exprs
+        i = 0
+        while i < len(src.exprs) {
+            var e = src.exprs[i]
+            e.lhs = e.lhs.shift(expr_off)
+            e.rhs = e.rhs.shift(expr_off)
+            e.extra = e.extra.shift(expr_off)
+            e.max_expr = e.max_expr.shift(expr_off)
+            e.type_id = e.type_id.shift(type_off)
+            e.args = rebase_expr_list(e.args, expr_off)
+            e.kv_keys = rebase_expr_list(e.kv_keys, expr_off)
+            e.type_args = rebase_type_list(e.type_args, type_off)
+            e.params = rebase_field_list(e.params, type_off)
+            e.results = rebase_field_list(e.results, type_off)
+            e.body_stmt = e.body_stmt.shift(stmt_off)
+            e.file_idx = e.file_idx + file_off
+            self.exprs.push(e)
+            i += 1
+        }
+
+        // Stmts
+        i = 0
+        while i < len(src.stmts) {
+            var s = src.stmts[i]
+            s.expr = s.expr.shift(expr_off)
+            s.init_stmt = s.init_stmt.shift(stmt_off)
+            s.cond_expr = s.cond_expr.shift(expr_off)
+            s.post_stmt = s.post_stmt.shift(stmt_off)
+            s.body_stmt = s.body_stmt.shift(stmt_off)
+            s.else_stmt = s.else_stmt.shift(stmt_off)
+            s.lhs_list = rebase_expr_list(s.lhs_list, expr_off)
+            s.rhs_list = rebase_expr_list(s.rhs_list, expr_off)
+            s.stmts = rebase_stmt_list(s.stmts, stmt_off)
+            if len(s.cases) > 0 {
+                var new_cases List[CaseClause] = []
+                var ci = 0
+                while ci < len(s.cases) {
+                    var cc = s.cases[ci]
+                    cc.exprs = rebase_expr_list(cc.exprs, expr_off)
+                    cc.type_ids = rebase_type_list(cc.type_ids, type_off)
+                    cc.comm_stmt = cc.comm_stmt.shift(stmt_off)
+                    cc.stmts = rebase_stmt_list(cc.stmts, stmt_off)
+                    new_cases.push(cc)
+                    ci += 1
+                }
+                s.cases = new_cases
+            }
+            match s.decl_idx {
+                Some(di) if s.kind == StmtKind.TypeDecl => {
+                    s.decl_idx = Some(di.shift(tdecl_off))
+                }
+                Some(di) if s.kind == StmtKind.VarDecl || s.kind == StmtKind.ConstDecl => {
+                    s.decl_idx = Some(di.shift(vdecl_off))
+                }
+                _ => {}
+            }
+            self.stmts.push(s)
+            i += 1
+        }
+
+        // Top-level decls
+        i = 0
+        while i < len(src.type_decls) {
+            var td = src.type_decls[i]
+            td.type_params = rebase_tparam_list(td.type_params, type_off)
+            td.type_id = td.type_id.shift(type_off)
+            self.type_decls.push(td)
+            i += 1
+        }
+        let val_off = len(self.val_decls)
+        i = 0
+        while i < len(src.val_decls) {
+            var vd = src.val_decls[i]
+            vd.type_id = vd.type_id.shift(type_off)
+            vd.values = rebase_expr_list(vd.values, expr_off)
+            self.val_decls.push(vd)
+            i += 1
+        }
+        i = 0
+        while i < len(src.func_decls) {
+            var fd = src.func_decls[i]
+            match fd.recv {
+                Some(rv) => {
+                    var r2 = rv
+                    r2.type_id = r2.type_id.shift(type_off)
+                    fd.recv = Some(r2)
+                }
+                None => {}
+            }
+            fd.type_params = rebase_tparam_list(fd.type_params, type_off)
+            fd.params = rebase_field_list(fd.params, type_off)
+            fd.results = rebase_field_list(fd.results, type_off)
+            fd.body_stmt = fd.body_stmt.shift(stmt_off)
+            fd.file_idx = fd.file_idx + file_off
+            self.func_decls.push(fd)
+            i += 1
+        }
+        let has_marks = len(src.init_fn_val_marks) == len(src.init_fns)
+        i = 0
+        while i < len(src.init_fns) {
+            self.init_fns.push(src.init_fns[i])
+            if has_marks {
+                self.init_fn_val_marks.push(val_off + src.init_fn_val_marks[i])
+            }
+            i += 1
+        }
+        i = 0
+        while i < len(src.asm_files) {
+            self.asm_files.push(src.asm_files[i])
+            i += 1
+        }
+        for _, co in src.cgo_objs {
+            push_unique_text(self.cgo_objs, co)
+        }
+        for _, lf in src.cgo_ldflags {
+            self.cgo_ldflags.push(lf)
+        }
+        for _, bf in src.cgo_blocking_fns {
+            push_unique_text(self.cgo_blocking_fns, bf)
+        }
+        for _, dd in src.dep_dirs {
+            push_unique_text(self.dep_dirs, dd)
+        }
+        for _, ed in src.dep_embed_dirs {
+            push_unique_text(self.dep_embed_dirs, ed)
+        }
+        for _, df in src.dep_files {
+            push_unique_text(self.dep_files, df)
+        }
+    }
+}

@@ -1,0 +1,816 @@
+// front/cgo_probe.taut — Cgo C-reference scanning & Clang AST JSON type/declaration parsing.
+
+import layout
+import std.collections
+import std.encoding.json as sjson
+import std.text
+
+/// Returns the first child in `node.inner` whose Clang AST `kind` ends with `"Type"`
+/// (needed for `TypeOfExprType`, whose first child is the expression `DeclRefExpr`/`ParenExpr`
+/// and whose resolved type child follows!). Falls back to `json_first_inner(node)`.
+pure fn json_first_type_inner(node sjson.JsonValue) Option[sjson.JsonValue] {
+    match node.get("inner") {
+        Some(arr) => {
+            var i = 0
+            while i < arr.len() {
+                match arr.at(i) {
+                    Some(ch) => {
+                        if json_get_str(ch, "kind").ends_with("Type") {
+                            return Some(ch)
+                        }
+                    }
+                    None => {}
+                }
+                i += 1
+            }
+            if arr.len() > 0 { arr.at(0) } else { None }
+        }
+        None => None
+    }
+}
+
+/// Extracts a portable C type spelling for bridge codegen, unwrapping compiler-internal `__*`
+/// typedefs while strictly preserving pointer-to-array (`T (*)[N]`) & `QualType` declarators!
+pub pure fn clang_c_type_spelling(node sjson.JsonValue) Text {
+    let kind = json_get_str(node, "kind")
+    let qt = json_get_qual_type(node)
+    if !(qt.starts_with("__") || qt.contains(" __")) {
+        return qt
+    }
+    let dt = json_get_desugared_type(node)
+    if !dt.is_empty() && !dt.contains("unnamed") && !dt.starts_with("__") && !dt.contains(" __") {
+        return dt
+    }
+    match kind {
+        "PointerType" => {
+            match json_first_type_inner(node) {
+                Some(in0) => {
+                    let inner_s = clang_c_type_spelling(in0)
+                    if !inner_s.is_empty() && !inner_s.contains("unnamed") {
+                        if inner_s.contains("(") {
+                            return "void *"
+                        }
+                        match inner_s.find("[") {
+                            Some(lb) => {
+                                let base_p = inner_s[..lb].trim()
+                                let dims_p = inner_s[lb..]
+                                return f"{base_p} (*){dims_p}"
+                            }
+                            None => { return f"{inner_s} *" }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        "QualType" => {
+            match json_first_type_inner(node) {
+                Some(in0) => {
+                    let inner_s = clang_c_type_spelling(in0)
+                    if !inner_s.is_empty() && !inner_s.contains("unnamed") {
+                        let q = json_get_str(node, "qualifiers")
+                        return if !q.is_empty() { f"{q} {inner_s}" } else { inner_s }
+                    }
+                }
+                None => {}
+            }
+        }
+        "TypedefType" | "ElaboratedType" | "ParenType" | "AttributedType" | "TypeOfExprType" | "TypeOfType" => {
+            match json_first_type_inner(node) {
+                Some(in0) => {
+                    let it = clang_c_type_spelling(in0)
+                    if !it.is_empty() && !it.starts_with("__") && !it.contains(" __") && !it.contains("unnamed") {
+                        return it
+                    }
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    if qt == "__size_t" { return "size_t" }
+    if qt == "__ssize_t" { return "ssize_t" }
+    qt
+}
+
+pure fn push_unique_text(inout xs List[Text], s Text) {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == s { return }
+        i += 1
+    }
+    xs.push(s)
+}
+
+pure fn scan_cgo_refs_in_files(files List[GoFile], target layout.TargetSpec) CgoRefScan {
+    var called List[Text] = []
+    var values List[Text] = []
+    var sizeofs List[Text] = []
+    var structs List[Text] = []
+    var typedefs List[Text] = []
+    var uses_helpers = false
+
+    var fi = 0
+    while fi < len(files) {
+        let gf = files[fi]
+        var file_imports_c = false
+        for _, imp in gf.imports {
+            if imp.path == "C" {
+                file_imports_c = true
+                break
+            }
+        }
+        if !file_imports_c {
+            fi += 1
+            continue
+        }
+        let shadowed = collect_fn_shadowed_eids(gf)
+
+        // 1. Scan all TypeNodes with `pkg_name == "C"`
+        var ti = 0
+        while ti < len(gf.types) {
+            let tn = gf.types[ti]
+            if tn.pkg_name == "C" && !tn.name.is_empty() {
+                if tn.name.starts_with("struct_") && tn.name.len() > 7 {
+                    push_unique_text(structs, tn.name[7..])
+                } else if cgo_std_scalar_go_type(tn.name, target).is_none() {
+                    push_unique_text(typedefs, tn.name)
+                }
+            }
+            ti += 1
+        }
+
+        // 2. Find which ExprIds are direct call targets (`C.foo(...)`)
+        var call_lhs_eids = collections.Set[ExprId].new()
+        var ei = 0
+        while ei < len(gf.exprs) {
+            let e = gf.exprs[ei]
+            if e.kind == ExprKind.Call && e.lhs.is_valid() {
+                call_lhs_eids.insert(e.lhs)
+            }
+            ei += 1
+        }
+
+        // 3. Scan all `Selector(Ident("C"), name)` expressions
+        ei = 0
+        while ei < len(gf.exprs) {
+            let e = gf.exprs[ei]
+            if e.kind == ExprKind.Selector && e.lhs.is_valid() && e.lhs.idx() < len(gf.exprs) {
+                let le = gf.exprs[e.lhs.idx()]
+                if le.kind == ExprKind.Ident && le.text == "C" && !shadowed.contains(e.lhs) {
+                    let nm = e.text
+                    if cgo_is_builtin_helper(nm) {
+                        uses_helpers = true
+                    } else if nm.starts_with("sizeof_") && nm.len() > 7 {
+                        push_unique_text(sizeofs, nm[7..])
+                    } else if nm.starts_with("struct_") && nm.len() > 7 {
+                        push_unique_text(structs, nm[7..])
+                    } else if cgo_std_scalar_go_type(nm, target).is_some() {
+                        // Standard scalar type conversion e.g. `C.int(x)`
+                    } else if call_lhs_eids.contains(ExprId.from(ei)) {
+                        push_unique_text(called, nm)
+                    } else {
+                        push_unique_text(values, nm)
+                    }
+                }
+            }
+            ei += 1
+        }
+        fi += 1
+    }
+
+    CgoRefScan {
+        called_names = called,
+        value_names = values,
+        sizeof_names = sizeofs,
+        struct_tags = structs,
+        typedef_names = typedefs,
+        uses_helpers,
+    }
+}
+
+pure fn c_builtin_to_go_type(bt Text, target layout.TargetSpec) Text {
+    let is_lp64 = !target.is_windows && target.pointer_size == 8
+    match bt {
+        "void" => ""
+        "_Bool" | "bool" => "bool"
+        "char" => "_Ctype_char"
+        "signed char" => "int8"
+        "unsigned char" => "uint8"
+        "short" | "signed short" | "short int" => "int16"
+        "unsigned short" | "unsigned short int" => "uint16"
+        "int" | "signed int" | "signed" => "int32"
+        "unsigned int" | "unsigned" => "uint32"
+        "long" | "signed long" | "long int" => if is_lp64 { "int64" } else { "int32" }
+        "unsigned long" | "unsigned long int" => if is_lp64 { "uint64" } else { "uint32" }
+        "long long" | "signed long long" | "long long int" => "int64"
+        "unsigned long long" | "unsigned long long int" => "uint64"
+        "float" => "float32"
+        "double" => "float64"
+        _ => "int64"
+    }
+}
+
+pure fn json_get_str(v sjson.JsonValue, key Text) Text {
+    match v.get(key) {
+        Some(fv) => fv.as_str().unwrap_or("")
+        None => ""
+    }
+}
+
+pure fn json_get_qual_type(v sjson.JsonValue) Text {
+    match v.get("type") {
+        Some(tv) => json_get_str(tv, "qualType")
+        None => ""
+    }
+}
+
+pure fn json_get_desugared_type(v sjson.JsonValue) Text {
+    match v.get("type") {
+        Some(tv) => {
+            let dq = json_get_str(tv, "desugaredQualType")
+            if !dq.is_empty() { dq } else { json_get_str(tv, "qualType") }
+        }
+        None => ""
+    }
+}
+
+pure fn json_first_inner(v sjson.JsonValue) Option[sjson.JsonValue] {
+    match v.get("inner") {
+        Some(arr) if arr.len() > 0 => arr.at(0)
+        _ => None
+    }
+}
+
+pure fn strip_c_qualifiers(s Text) Text {
+    var t = s.trim()
+    var changed = true
+    while changed {
+        changed = false
+        if t.starts_with("const ") {
+            t = t[6..].trim()
+            changed = true
+        }
+        else if t.starts_with("volatile ") {
+            t = t[9..].trim()
+            changed = true
+        }
+        else if t.starts_with("restrict ") {
+            t = t[9..].trim()
+            changed = true
+        }
+        else if t.starts_with("__restrict ") {
+            t = t[11..].trim()
+            changed = true
+        }
+    }
+    t
+}
+
+pure fn c_qual_str_to_go_type_ex(
+    raw_qt Text,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text],
+    in_ptr Bool,
+    strict Bool
+) Text {
+    let qt = strip_c_qualifiers(raw_qt)
+    if qt.is_empty() || qt == "void" {
+        return ""
+    }
+    if qt == "_GoString_" {
+        return "string"
+    }
+    // Parse C fixed-size array spellings (`int[6]`, `unsigned char[2][3]`, `struct Foo[4]`) -> `[N]GoT`!
+    if qt.ends_with("]") {
+        match qt.find("[") {
+            Some(lb) if lb > 0 => {
+                let base_part = qt[..lb].trim()
+                let dims_part = qt[lb..]
+                var dims_go = ""
+                var ok = true
+                var p = 0
+                while p < dims_part.len() {
+                    if (dims_part.byte_at(p).as(Int)) != 91 {
+                        ok = false
+                        break
+                    }
+                    var rb = p + 1
+                    while rb < dims_part.len() && (dims_part.byte_at(rb).as(Int)) != 93 {
+                        rb += 1
+                    }
+                    if rb >= dims_part.len() {
+                        ok = false
+                        break
+                    }
+                    let dim_s = dims_part[p + 1..rb].trim()
+                    match parse_int_decimal(dim_s) {
+                        Some(n) if n >= 0 => { dims_go = f"{dims_go}[{n}]" }
+                        _ => {
+                            ok = false
+                            break
+                        }
+                    }
+                    p = rb + 1
+                }
+                if ok && !dims_go.is_empty() {
+                    let elem = c_qual_str_to_go_type_ex(base_part, target, struct_tags, in_ptr, strict)
+                    if !elem.is_empty() {
+                        return f"{dims_go}{elem}"
+                    }
+                }
+                if strict { return "" }
+            }
+            _ => {}
+        }
+    }
+    if qt.ends_with("*") {
+        let base = strip_c_qualifiers(qt[..qt.len() - 1])
+        if base == "void" || base.is_empty() {
+            return "unsafe.Pointer"
+        }
+        if base == "char" {
+            return "*_Ctype_char"
+        }
+        if base.starts_with("struct ") && base.len() > 7 {
+            let stag = base[7..].trim()
+            if struct_tags.contains(stag) {
+                return f"*_Ctype_struct_{stag}"
+            }
+            return "unsafe.Pointer"
+        }
+        let elem = c_qual_str_to_go_type_ex(base, target, struct_tags, true, false)
+        if elem.is_empty() {
+            return "unsafe.Pointer"
+        }
+        return f"*{elem}"
+    }
+    if qt.starts_with("struct ") && qt.len() > 7 {
+        let stag = qt[7..].trim()
+        if struct_tags.contains(stag)
+            || (!in_ptr && !stag.is_empty() && !stag.contains(" ") && !stag.contains("("))
+        {
+            return f"_Ctype_struct_{stag}"
+        }
+        return if strict { "" } else { "unsafe.Pointer" }
+    }
+    if qt.starts_with("union ") {
+        return if !in_ptr || strict { "" } else { "unsafe.Pointer" }
+    }
+    if qt.starts_with("enum ") {
+        return "int32"
+    }
+    if strict && (qt.contains("(") || qt.contains("[")) {
+        return ""
+    }
+    c_builtin_to_go_type(qt, target)
+}
+
+pure fn c_qual_str_to_go_type(
+    raw_qt Text,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text]
+) Text {
+    c_qual_str_to_go_type_ex(raw_qt, target, struct_tags, false, false)
+}
+
+/// Resolves a Clang AST JSON type node into its canonical Go type string.
+/// `in_ptr` distinguishes pointers to opaque structs (`unsafe.Pointer`) from by-value structs
+/// (including typedef-wrapped `typedef struct R R;` at `depth > 0`!), preserving full sret ABI.
+pure fn clang_type_node_to_go(
+    node sjson.JsonValue,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text],
+    depth Int,
+    in_ptr Bool
+) Text {
+    if depth > 24 {
+        return "int64"
+    }
+    let kind = json_get_str(node, "kind")
+    match kind {
+        "BuiltinType" => c_builtin_to_go_type(json_get_qual_type(node), target)
+        "EnumType" => "int32"
+        "RecordType" => {
+            let qt = strip_c_qualifiers(json_get_qual_type(node))
+            if qt.starts_with("struct ") && qt.len() > 7 {
+                let stag = qt[7..].trim()
+                if struct_tags.contains(stag)
+                    || (!in_ptr && !stag.is_empty() && !stag.contains(" ") && !stag.contains("(")) {
+                    return f"_Ctype_struct_{stag}"
+                }
+            }
+            if qt.starts_with("union ") && !in_ptr {
+                return ""
+            }
+            "unsafe.Pointer"
+        }
+        "PointerType" => {
+            match json_first_inner(node) {
+                Some(inner0) => {
+                    let ik = json_get_str(inner0, "kind")
+                    let pgo = clang_type_node_to_go(inner0, target, struct_tags, depth + 1, true)
+                    if pgo.is_empty() || pgo == "unsafe.Pointer"
+                        || ik.match("FunctionProtoType" | "FunctionNoProtoType" | "ParenType")
+                    {
+                        "unsafe.Pointer"
+                    } else {
+                        f"*{pgo}"
+                    }
+                }
+                None => "unsafe.Pointer"
+            }
+        }
+        "TypedefType" | "QualType" | "ElaboratedType" | "ParenType" | "DecayedType" | "AttributedType"
+            | "TypeOfExprType" | "TypeOfType" => {
+            if strip_c_qualifiers(json_get_qual_type(node)) == "_GoString_" {
+                return "string"
+            }
+            match json_first_type_inner(node) {
+                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1, in_ptr)
+                None => c_qual_str_to_go_type_ex(json_get_desugared_type(node), target, struct_tags, in_ptr, false)
+            }
+        }
+        "ConstantArrayType" => {
+            let sz_opt = match node.get("size") {
+                Some(sv) => sv.as_int()
+                None => None
+            }
+            let elem_go = match json_first_inner(node) {
+                Some(inner0) => clang_type_node_to_go(inner0, target, struct_tags, depth + 1, in_ptr)
+                None => "byte"
+            }
+            match sz_opt {
+                Some(n) if n >= 0 => f"[{n}]{elem_go}"
+                _ => "unsafe.Pointer"
+            }
+        }
+        _ => c_qual_str_to_go_type_ex(json_get_desugared_type(node), target, struct_tags, in_ptr, false)
+    }
+}
+
+/// Splits concatenated top-level JSON objects produced by `clang -ast-dump=json -ast-dump-filter=...`.
+pure fn split_concat_json_objects(raw Text) List[Text] {
+    var out List[Text] = []
+    let n = raw.len()
+    var i = 0
+    while i < n {
+        while i < n && (raw.byte_at(i).as(Int)) != 123 {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        var depth = 0
+        var in_str = false
+        while i < n {
+            let b = raw.byte_at(i).as(Int)
+            if in_str {
+                if b == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if b == 34 {
+                    in_str = false
+                }
+            } else {
+                if b == 34 {
+                    in_str = true
+                } else if b == 123 {
+                    depth += 1
+                } else if b == 125 {
+                    depth -= 1
+                    if depth == 0 {
+                        i += 1
+                        out.push(raw[start..i])
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pure fn find_descendant_by_kind(node sjson.JsonValue, target_kind Text, depth Int) Option[sjson.JsonValue] {
+    if depth > 24 { return None }
+    if json_get_str(node, "kind") == target_kind {
+        return Some(node)
+    }
+    match node.get("inner") {
+        Some(arr) => {
+            var i = 0
+            while i < arr.len() {
+                match arr.at(i) {
+                    Some(ch) => {
+                        match find_descendant_by_kind(ch, target_kind, depth + 1) {
+                            Some(found) => { return Some(found) }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                i += 1
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+pure fn parse_int_decimal(s Text) Option[Int] {
+    let t = s.trim()
+    if t.is_empty() { return None }
+    var neg = false
+    var i = 0
+    if t.starts_with("-") {
+        neg = true
+        i = 1
+    } else if t.starts_with("+") {
+        i = 1
+    }
+    if i >= t.len() { return None }
+    var acc = 0
+    while i < t.len() {
+        let b = t.byte_at(i).as(Int)
+        if b < 48 || b > 57 { return None }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i += 1
+    }
+    Some(if neg { wrapping { -acc } } else { acc })
+}
+
+pub pure fn parse_clang_probe_json(
+    raw_json Text,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text]
+) CgoProbeInfo {
+    var info = CgoProbeInfo.empty()
+    var non_int_consts = collections.Map[Text, (Int, Text)].new()
+    var int_consts = collections.Map[Text, Text].new()
+    var var_types = collections.Map[Text, Text].new()
+    var is_c_var = collections.Set[Text].new()
+    let objs = split_concat_json_objects(raw_json)
+    var oi = 0
+    while oi < len(objs) {
+        match sjson.JsonValue.parse(objs[oi]) {
+            Ok(obj) => {
+                let kind = json_get_str(obj, "kind")
+                let nm = json_get_str(obj, "name")
+                if kind == "TypedefDecl" && nm.starts_with("__gantry_cgo_p_ft_") {
+                    let sym = nm[18..]
+                    match find_descendant_by_kind(obj, "FunctionProtoType", 0) {
+                        Some(fpt) => {
+                            let is_var = match fpt.get("variadic") {
+                                Some(vv) => vv.as_bool().unwrap_or(false)
+                                None => false
+                            }
+                            var c_ret = "void"
+                            var go_ret = ""
+                            var c_params List[Text] = []
+                            var go_params List[Text] = []
+                            match fpt.get("inner") {
+                                Some(arr) if arr.len() > 0 => {
+                                    match arr.at(0) {
+                                        Some(rn) => {
+                                            c_ret = clang_c_type_spelling(rn)
+                                            if c_ret.is_empty() { c_ret = "void" }
+                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0, false)
+                                            if go_ret.is_empty() && strip_c_qualifiers(c_ret) != "void" {
+                                                info.errors.push(f"cgo: unsupported C return type `{c_ret}` on `{sym}`")
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                    var pi = 1
+                                    while pi < arr.len() {
+                                        match arr.at(pi) {
+                                            Some(pn) => {
+                                                let cpt = clang_c_type_spelling(pn)
+                                                let gpt = clang_type_node_to_go(pn, target, struct_tags, 0, false)
+                                                if gpt.is_empty() {
+                                                    info.errors.push(
+                                                        f"cgo: unsupported C parameter type `{cpt}` on `{sym}`"
+                                                    )
+                                                }
+                                                c_params.push(if cpt.is_empty() { "long long" } else { cpt })
+                                                go_params.push(if gpt.is_empty() { "unsafe.Pointer" } else { gpt })
+                                            }
+                                            None => {}
+                                        }
+                                        pi += 1
+                                    }
+                                }
+                                _ => {}
+                            }
+                            info.fns.push(CgoFnSig {
+                                    name = sym,
+                                    c_ret,
+                                    go_ret,
+                                    c_params,
+                                    go_params,
+                                    is_variadic = is_var,
+                            })
+                        }
+                        None => {
+                            // Could be a zero-arg K&R `FunctionNoProtoType` OR a custom C typedef (`C.MyInt(x)`)!
+                            match find_descendant_by_kind(obj, "FunctionNoProtoType", 0) {
+                                Some(fnpt) => {
+                                    var c_ret = "int"
+                                    var go_ret = "int32"
+                                    match json_first_inner(fnpt) {
+                                        Some(rn) => {
+                                            c_ret = clang_c_type_spelling(rn)
+                                            go_ret = clang_type_node_to_go(rn, target, struct_tags, 0, false)
+                                        }
+                                        None => {}
+                                    }
+                                    info.fns.push(CgoFnSig {
+                                            name = sym,
+                                            c_ret,
+                                            go_ret,
+                                            c_params = [],
+                                            go_params = [],
+                                            is_variadic = false,
+                                    })
+                                }
+                                None => {
+                                    let go_t = c_qual_str_to_go_type(json_get_desugared_type(obj), target, struct_tags)
+                                    if !go_t.is_empty() {
+                                        info.typedefs.push((sym, go_t))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if kind == "TypedefDecl" && nm.starts_with("__gantry_cgo_p_td_") {
+                    let sym = nm[18..]
+                    let go_t = match json_first_inner(obj) {
+                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0, false)
+                        None => c_qual_str_to_go_type(json_get_desugared_type(obj), target, struct_tags)
+                    }
+                    if !go_t.is_empty() {
+                        info.typedefs.push((sym, go_t))
+                    }
+                } else if kind == "EnumConstantDecl" && nm.starts_with("__gantry_cgo_p_sz_") {
+                    let suf = nm[18..]
+                    match find_descendant_by_kind(obj, "ConstantExpr", 0) {
+                        Some(ce) => {
+                            let vs = json_get_str(ce, "value")
+                            match parse_int_decimal(vs) {
+                                Some(sz) => { info.sizeofs.push((suf, sz)) }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                } else if kind == "EnumConstantDecl" && nm.starts_with("__gantry_cgo_p_iv_") {
+                    let sym = nm[18..]
+                    match find_descendant_by_kind(obj, "ConstantExpr", 0) {
+                        Some(ce) => {
+                            let vs = json_get_str(ce, "value")
+                            if !vs.is_empty() {
+                                int_consts.set(sym, vs)
+                            }
+                        }
+                        None => {}
+                    }
+                } else if kind == "TypedefDecl" && nm.starts_with("__gantry_cgo_p_vt_") {
+                    let sym = nm[18..]
+                    let go_t = match json_first_type_inner(obj) {
+                        Some(in0) => clang_type_node_to_go(in0, target, struct_tags, 0, false)
+                        None => c_qual_str_to_go_type_ex(json_get_desugared_type(obj), target, struct_tags, false, false)
+                    }
+                    if go_t.is_empty() {
+                        info.errors.push(
+                            f"cgo: unsupported by-value C type `{json_get_desugared_type(obj)}` for global `{sym}`"
+                        )
+                    } else {
+                        var_types.set(sym, go_t)
+                    }
+                } else if kind == "FunctionDecl" && nm.starts_with("__gantry_cgo_p_vu_") {
+                    let sym = nm[18..]
+                    match find_descendant_by_kind(obj, "DeclRefExpr", 0) {
+                        Some(dr) => {
+                            let rk = match dr.get("referencedDecl") {
+                                Some(rd) => json_get_str(rd, "kind")
+                                None => ""
+                            }
+                            if rk == "VarDecl" {
+                                is_c_var.insert(sym)
+                            }
+                        }
+                        None => {}
+                    }
+                    if !is_c_var.contains(sym) {
+                        match find_descendant_by_kind(obj, "StringLiteral", 0) {
+                            Some(sl) => {
+                                let vs = json_get_str(sl, "value")
+                                if !vs.is_empty() {
+                                    non_int_consts.set(sym, (2, vs))
+                                }
+                            }
+                            None => {
+                                match find_descendant_by_kind(obj, "FloatingLiteral", 0) {
+                                    Some(fl) => {
+                                        let vs = json_get_str(fl, "value")
+                                        if !vs.is_empty() {
+                                            non_int_consts.set(sym, (1, vs))
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        oi += 1
+    }
+
+    // Reconcile probed C global variables vs constants
+    let ikeys = int_consts.keys()
+    var ki = 0
+    while ki < len(ikeys) {
+        let sym = ikeys[ki]
+        if is_c_var.contains(sym) {
+            let vty = var_types.get(sym).unwrap_or("int32")
+            info.vars.push((sym, vty))
+        } else {
+            match non_int_consts.get(sym) {
+                Some((ck, cv)) => {
+                    info.consts.push(CgoConst { name = sym, kind = ck, val_text = cv })
+                }
+                None => {
+                    let iv = int_consts.get(sym).unwrap_or("0")
+                    info.consts.push(CgoConst { name = sym, kind = 0, val_text = iv })
+                }
+            }
+        }
+        ki += 1
+    }
+    info
+}
+
+pub pure fn parse_clang_struct_json(
+    raw_json Text,
+    tag Text,
+    target layout.TargetSpec,
+    struct_tags collections.Set[Text]
+) Result[Option[CgoStructDef], Text] {
+    let objs = split_concat_json_objects(raw_json)
+    var oi = 0
+    while oi < len(objs) {
+        match sjson.JsonValue.parse(objs[oi]) {
+            Ok(obj) => {
+                let kind = json_get_str(obj, "kind")
+                let nm = json_get_str(obj, "name")
+                let complete = match obj.get("completeDefinition") {
+                    Some(cv) => cv.as_bool().unwrap_or(false)
+                    None => false
+                }
+                if kind == "RecordDecl" && nm == tag && complete {
+                    var fields List[CgoStructField] = []
+                    match obj.get("inner") {
+                        Some(arr) => {
+                            var fi = 0
+                            while fi < arr.len() {
+                                match arr.at(fi) {
+                                    Some(ch) if json_get_str(ch, "kind").match("PackedAttr" | "MaxFieldAlignmentAttr") => {
+                                        return Err(f"cgo: unsupported packed/pragma-pack layout in `struct {tag}`")
+                                    }
+                                    Some(fd) if json_get_str(fd, "kind") == "FieldDecl" => {
+                                        let is_bf = match fd.get("isBitfield") {
+                                            Some(bv) => bv.as_bool().unwrap_or(false)
+                                            None => false
+                                        }
+                                        let fnm = json_get_str(fd, "name")
+                                        let fqt = json_get_desugared_type(fd)
+                                        if is_bf {
+                                            return Err(f"cgo: unsupported bitfield `{fnm}` in `struct {tag}`")
+                                        }
+                                        let fgo = c_qual_str_to_go_type_ex(fqt, target, struct_tags, false, true)
+                                        if fgo.is_empty() {
+                                            return Err(f"cgo: unsupported field `{fnm}` of C type `{fqt}` in `struct {tag}`")
+                                        }
+                                        let eff_nm = if fnm.is_empty() { f"_pad_{fi}" } else { fnm }
+                                        fields.push(CgoStructField { name = eff_nm, go_type = fgo })
+                                    }
+                                    _ => {}
+                                }
+                                fi += 1
+                            }
+                        }
+                        None => {}
+                    }
+                    return Ok(Some(CgoStructDef { tag, fields }))
+                }
+            }
+            Err(_) => {}
+        }
+        oi += 1
+    }
+    Ok(None)
+}

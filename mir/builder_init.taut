@@ -1,0 +1,831 @@
+// mir/builder_init.taut — Itab Registration, Global Init Ordering, Entry & Func Decl Lowering
+// Sibling file of `mir/builder.taut` (D-26 package `mir`).
+
+import std.collections
+import layout
+import front
+import front.{ExprKind, StmtKind}
+
+impl MirBuilder {
+    pure fn register_all_itabs(inout self) {
+        // Seed `used_iface_mhashes` for all non-empty interface types present in `sem_types`
+        // (maps, reflect, type assertions) so exact signature-hashed `rt_itab_lookup` checks
+        // in `rtti_implements_iface` are complete without ever falling back to name-only matching.
+        var mti = 0
+        while mti < len(self.prog.sem_types) {
+            let ist = self.prog.sem_types[mti]
+            if ist.kind == layout.GoKind.Interface && len(ist.iface_meths) > 0 {
+                let itid = front.GoTypeId.from(mti)
+                var imi = 0
+                while imi < len(ist.iface_meths) {
+                    let mh = self.iface_method_hash_for_iface(itid, ist.iface_meths[imi])
+                    self.used_iface_mhashes.insert(mh)
+                    imi += 1
+                }
+            }
+            mti += 1
+        }
+        var used_by_recv = collections.Map[Text, List[(Int, layout.MethodHash)]].new()
+        var mi = 0
+        while mi < len(self.prog.methods) {
+            let m = self.prog.methods[mi]
+            let mfd = self.prog.file.func_decls[m.fn_idx.idx()]
+            if mfd.is_nointerface {
+                mi += 1
+                continue
+            }
+            let (m_ptys, m_rtys, m_var) = self.resolve_func_decl_sig(mfd)
+            let mkey = qual_method_name(m.name, extract_pkg_prefix(m.recv_name))
+            let mh = iface_method_sig_hash(self.prog, mkey, m_ptys, m_rtys, m_var)
+            // Interface-method reachability (matching Go's `cmd/link` deadcode pass):
+            // only register itabs for method names actually dispatched dynamically via an interface!
+            if !self.used_iface_mhashes.contains(mh) {
+                mi += 1
+                continue
+            }
+            var rlist = used_by_recv.get(m.recv_name).unwrap_or([])
+            rlist.push((mi, mh))
+            used_by_recv.set(m.recv_name, rlist)
+            match self.prog.named_types.get(m.recv_name) {
+                Some(tid) if tid.is_valid() && tid.idx() < len(self.prog.sem_types) => {
+                    let st = self.prog.sem_types[tid.idx()]
+                    let key = f"{st.type_id_tag.raw()}:{mkey}"
+                    if !self.itab_seen.contains(key) {
+                        self.itab_seen.insert(key)
+                        let wsym = self.emit_itab_wrapper(m)
+                        let p_wsym = if !m.ptr_recv && !is_agg_type(self.prog, tid) {
+                            self.emit_ptr_deref_itab_wrapper(m, tid)
+                        } else {
+                            wsym
+                        }
+                        if !m.ptr_recv {
+                            self.itab_regs.push(ItabRegItem {
+                                    type_tag = st.type_id_tag,
+                                    method_hash = mh,
+                                    wrapper_sym = wsym,
+                            })
+                        }
+                        self.itab_regs.push(ItabRegItem {
+                                type_tag = layout.TypeTag.from(100000 + st.type_id_tag.raw()),
+                                method_hash = mh,
+                                wrapper_sym = p_wsym,
+                        })
+                    }
+                }
+                _ => {}
+            }
+            mi += 1
+        }
+        // Also register methods on concrete instantiations of generic types (e.g. `IteratorFunc[int]`, `Stream[int]`)!
+        self.register_generic_type_itabs()
+        // Also register promoted embedded struct methods (`struct Outer { Base; *Meta }`) for reachable interface dispatches!
+        // Uses O(Structs * Embedded_Ancestors) BFS in ascending embedding depth (never 32 * len(methods)!).
+        var sti = 0
+        while sti < len(self.prog.sem_types) {
+            let st = self.prog.sem_types[sti]
+            if st.kind == layout.GoKind.Struct {
+                if !st.name.is_empty() {
+                    match self.prog.named_types.get(st.name) {
+                        Some(canon_tid) if canon_tid.idx() != sti => {
+                            sti += 1
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+                let oname = if st.name.is_empty() { f"anon_{sti}" } else { st.name }
+                let st_tid = front.GoTypeId.from(sti)
+                var bfs_q List[(Int, Int)] = []
+                var bfs_seen = collections.Set[Int].new()
+                bfs_seen.insert(sti)
+                var fi = 0
+                while fi < len(st.fields) {
+                    let f = st.fields[fi]
+                    if f.embedded && f.type_id.is_valid() && f.type_id.idx() < len(self.prog.sem_types) {
+                        bfs_q.push((f.type_id.idx(), 1))
+                    }
+                    fi += 1
+                }
+                var qi = 0
+                while qi < len(bfs_q) {
+                    let (raw_idx, target_depth) = bfs_q[qi]
+                    qi += 1
+                    if target_depth > 32 || raw_idx < 0 || raw_idx >= len(self.prog.sem_types) { continue }
+                    var anc_idx = raw_idx
+                    var anc_st = self.prog.sem_types[anc_idx]
+                    if anc_st.kind == layout.GoKind.Pointer && anc_st.elem_ty.is_valid()
+                        && anc_st.elem_ty.idx() < len(self.prog.sem_types) {
+                        anc_idx = anc_st.elem_ty.idx()
+                        anc_st = self.prog.sem_types[anc_idx]
+                    }
+                    if bfs_seen.contains(anc_idx) { continue }
+                    bfs_seen.insert(anc_idx)
+                    if !anc_st.name.is_empty() && anc_st.name != st.name {
+                        match used_by_recv.get(anc_st.name) {
+                            Some(mlist) => {
+                                var li = 0
+                                while li < len(mlist) {
+                                    let (m_idx, mh) = mlist[li]
+                                    let m = self.prog.methods[m_idx]
+                                    let m_pkg = extract_pkg_prefix(m.recv_name)
+                                    let mkey = qual_method_name(m.name, m_pkg)
+                                    let key = f"{st.type_id_tag.raw()}:{mkey}"
+                                    if !self.itab_seen.contains(key) {
+                                        let iface_d = self.prog.find_embedded_iface_method_depth(st_tid, m.name, 0)
+                                        let shallower_m = match self.prog.find_method_on_tid_depth(st_tid, m.name, 0) {
+                                            Some((md, sm)) => md < target_depth
+                                                && (is_go_exported_name(m.name)
+                                                || extract_pkg_prefix(sm.recv_name) == m_pkg)
+                                            None => false
+                                        }
+                                        if !shallower_m && !(iface_d >= 0 && iface_d < target_depth) {
+                                            self.itab_seen.insert(key)
+                                            let wsym = self.emit_promoted_itab_wrapper(st_tid, oname, m)
+                                            if !m.ptr_recv
+                                                || self.struct_contains_embedded_via_ptr(st_tid, m.recv_name, 0) {
+                                                self.itab_regs.push(ItabRegItem {
+                                                        type_tag = st.type_id_tag,
+                                                        method_hash = mh,
+                                                        wrapper_sym = wsym,
+                                                })
+                                            }
+                                            self.itab_regs.push(ItabRegItem {
+                                                    type_tag = layout.TypeTag.from(100000 + st.type_id_tag.raw()),
+                                                    method_hash = mh,
+                                                    wrapper_sym = wsym,
+                                            })
+                                        }
+                                    }
+                                    li += 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if anc_st.kind == layout.GoKind.Struct && target_depth < 32 {
+                        var afi = 0
+                        while afi < len(anc_st.fields) {
+                            let af = anc_st.fields[afi]
+                            if af.embedded && af.type_id.is_valid()
+                                && af.type_id.idx() < len(self.prog.sem_types) {
+                                bfs_q.push((af.type_id.idx(), target_depth + 1))
+                            }
+                            afi += 1
+                        }
+                    }
+                }
+            }
+            sti += 1
+        }
+        self.register_embedded_iface_itabs()
+    }
+
+    pure fn emit_promoted_itab_wrapper(inout self, outer_tid front.GoTypeId, outer_name Text, m front.SemMethod) Text {
+        let fd = self.prog.file.func_decls[m.fn_idx.idx()]
+        let wsym = f"__gantry_itab_{outer_name}_{m.recv_name}_{m.name}"
+        let pcnt = 1 + len(fd.params)
+        let rw = if len(fd.results) > 0 { 8 } else { 0 }
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_gcf = self.gc_frame_slot
+        self.gc_frame_slot = VNONE
+        var wf = MirFunc.new(wsym, layout.CallConv.Go, pcnt, rw)
+        let bb = wf.add_block("entry")
+        self.cur_fn = wf
+        self.cur_bb = bb
+        let raw_recv = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let ep = self.resolve_embedded_recv_ptr(raw_recv, outer_tid, m.recv_name, 0)
+        let rtid = self.prog.named_types.get(m.recv_name).unwrap_or(front.GoTypeId.none())
+        let adj_recv = if !m.ptr_recv && rtid.is_valid() && !is_agg_type(self.prog, rtid) {
+            self.emit_load_w(ep, scalar_mem_width(self.prog, rtid), scalar_is_signed(self.prog, rtid))
+        } else {
+            ep
+        }
+        var args List[MirVReg] = [adj_recv]
+        var arg_w List[Int] = [8]
+        var i = 1
+        while i < pcnt {
+            args.push(self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, i, "")))
+            arg_w.push(8)
+            i += 1
+        }
+        var cins = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, go_method_symbol(m.recv_name, m.name))
+        cins.args = args
+        cins.arg_w = arg_w
+        let r = self.emit(cins)
+        discard self.emit(MirInst.new(MirOp.Ret, if rw > 0 { r } else { VNONE }, VNONE, rw, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.gc_frame_slot = saved_gcf
+        wsym
+    }
+
+    pure fn emit_itab_wrapper(inout self, m front.SemMethod) Text {
+        let fd = self.prog.file.func_decls[m.fn_idx.idx()]
+        let wsym = f"__gantry_itab_{m.recv_name}_{m.name}"
+        let pcnt = 1 + len(fd.params)
+        let rw = if len(fd.results) > 0 { 8 } else { 0 }
+        var wf = MirFunc.new(wsym, layout.CallConv.Go, pcnt, rw)
+        let bb = wf.add_block("entry")
+        var args List[MirVReg] = []
+        var arg_w List[Int] = []
+        var i = 0
+        while i < pcnt {
+            args.push(wf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, 8, i, "")))
+            arg_w.push(8)
+            i += 1
+        }
+        var cins = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, go_method_symbol(m.recv_name, m.name))
+        cins.args = args
+        cins.arg_w = arg_w
+        let r = wf.emit(bb, cins)
+        discard wf.emit(bb, MirInst.new(MirOp.Ret, if rw > 0 { r } else { VNONE }, VNONE, rw, 0, ""))
+        self.pending_funcs.push(wf)
+        wsym
+    }
+
+    pure fn emit_init_globals_segment(
+        inout self,
+        start_vi Int,
+        end_vi Int,
+        sym_prefix Text,
+        inout cnum Int,
+        inout call_syms List[Text]
+    ) Result[Bool, Text] {
+        var items List[(List[Text], front.ExprId)] = []
+        var vi = start_vi
+        while vi < end_vi && vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            if !vd.is_const && vd.is_top_level && len(vd.values) > 0 {
+                if len(vd.names) >= 2 && len(vd.values) == 1 {
+                    items.push((vd.names, vd.values[0]))
+                } else {
+                    var ni = 0
+                    while ni < len(vd.names) && ni < len(vd.values) {
+                        let gname = vd.names[ni]
+                        let ve = self.prog.file.exprs[vd.values[ni].idx()]
+                        let is_zero_lit = gname != "_" && ((ve.kind == ExprKind.IntLit && ve.int_val == 0)
+                            || (ve.kind == ExprKind.Ident && (ve.text == "false" || ve.text == "nil"))
+                            || (ve.kind == ExprKind.StringLit && ve.text.is_empty()))
+                        if !self.static_inited_globals.contains(gname) && !is_zero_lit {
+                            items.push(([gname], vd.values[ni]))
+                        }
+                        ni += 1
+                    }
+                }
+            }
+            vi += 1
+        }
+        items = self.order_global_inits_topo(items)
+        let chunk_size = 16
+        var idx = 0
+        self.in_global_init = true
+        while idx < len(items) {
+            let csym = f"{sym_prefix}{cnum}"
+            call_syms.push(csym)
+            var cfn = MirFunc.new(csym, layout.CallConv.Go, 0, 0)
+            let cbb = cfn.add_block("entry")
+            self.cur_fn = cfn
+            self.cur_bb = cbb
+            self.locals = collections.Map[Text, LocalVar].new()
+            self.has_defers = false
+            let (first_names, first_veid) = items[idx]
+            let first_gname = if len(first_names) > 0 { first_names[0] } else { "" }
+            let (chunk_pkg, _) = split_pkg_prefix_symbol(first_gname, self.prog.file.pkg_prefix_paths)
+            let first_ve = if first_veid.is_valid() && first_veid.idx() < len(self.prog.file.exprs) {
+                self.prog.file.exprs[first_veid.idx()]
+            } else {
+                front.ExprNode.empty(ExprKind.IntLit, 1)
+            }
+            self.prof.cur_file_idx = first_ve.file_idx
+            self.enter_go_func_prof(csym, f"{chunk_pkg}.init", if first_ve.line > 0 { first_ve.line } else { 1 })
+            var cnt = 0
+            while idx < len(items) && cnt < chunk_size && (cnt == 0 || len(self.cur_fn.insts) < 180) {
+                let (mnames, veid) = items[idx]
+                if self.prof.uses_call_stack && cnt > 0 && len(mnames) > 0 {
+                    let (item_pkg, _) = split_pkg_prefix_symbol(mnames[0], self.prog.file.pkg_prefix_paths)
+                    if item_pkg != chunk_pkg {
+                        break
+                    }
+                }
+                if self.prof.uses_call_stack && veid.is_valid() && veid.idx() < len(self.prog.file.exprs) {
+                    let ive = self.prog.file.exprs[veid.idx()]
+                    self.prof.cur_file_idx = ive.file_idx
+                    self.emit_prof_call_site_if_needed(ive.file_idx, ive.line)
+                }
+                if len(mnames) == 1 {
+                    let gname = mnames[0]
+                    self.cur_global_is_mut = self.mutated_globals.contains(gname)
+                    let gty = self.globals_map.get(gname).unwrap_or(front.TY_INT)
+                    let (val, vty) = self.lower_expr_with_hint(veid, gty)?
+                    if gname != "_" {
+                        let gptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, self.global_sym_name(gname)))
+                        self.store_value_coerced(gptr, gty, val, vty)
+                    }
+                } else {
+                    self.cur_global_is_mut = true
+                    let (rvals, rtys) = self.lower_multi_rhs(veid, len(mnames))?
+                    var mni = 0
+                    while mni < len(mnames) && mni < len(rvals) {
+                        let gname = mnames[mni]
+                        if gname != "_" {
+                            let gty = self.globals_map.get(gname).unwrap_or(rtys[mni])
+                            let gptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, self.global_sym_name(gname)))
+                            self.store_value_coerced(gptr, gty, rvals[mni], rtys[mni])
+                        }
+                        mni += 1
+                    }
+                }
+                idx += 1
+                cnt += 1
+            }
+            self.leave_go_func_prof()
+            discard self.emit(MirInst.new(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+            self.mod.funcs.push(self.cur_fn)
+            cnum += 1
+        }
+        self.in_global_init = false
+        self.cur_global_is_mut = false
+        Ok(true)
+    }
+
+    pure fn emit_init_range_into_fn(
+        inout self,
+        wrapper_sym Text,
+        chunk_prefix Text,
+        val_lo Int,
+        val_hi Int,
+        init_lo Int,
+        init_hi Int,
+        leading_call Text
+    ) Result[Bool, Text] {
+        let n_inits = len(self.prog.file.init_fns)
+        let interleaved = n_inits > 0 && len(self.prog.file.init_fn_val_marks) == n_inits
+        var call_syms List[Text] = []
+        if !leading_call.is_empty() {
+            call_syms.push(leading_call)
+        }
+        var cnum = 0
+        if interleaved && init_lo < init_hi {
+            var cur_vi = val_lo
+            var fi = init_lo
+            while fi < init_hi && fi < n_inits {
+                let raw_mark = self.prog.file.init_fn_val_marks[fi]
+                let mark = if raw_mark < cur_vi {
+                    cur_vi
+                } else if raw_mark > val_hi {
+                    val_hi
+                } else {
+                    raw_mark
+                }
+                if mark > cur_vi {
+                    discard self.emit_init_globals_segment(cur_vi, mark, chunk_prefix, cnum, call_syms)?
+                    cur_vi = mark
+                }
+                while fi < init_hi && fi < n_inits && self.prog.file.init_fn_val_marks[fi] <= cur_vi {
+                    let iname = self.prog.file.init_fns[fi]
+                    if self.prog.fn_sigs.has(iname) {
+                        call_syms.push(go_fn_symbol(iname))
+                    }
+                    fi += 1
+                }
+            }
+            if cur_vi < val_hi {
+                discard self.emit_init_globals_segment(cur_vi, val_hi, chunk_prefix, cnum, call_syms)?
+            }
+        } else if val_lo < val_hi {
+            discard self.emit_init_globals_segment(val_lo, val_hi, chunk_prefix, cnum, call_syms)?
+        }
+
+        var init_fn = MirFunc.new(wrapper_sym, layout.CallConv.Go, 0, 0)
+        let bb = init_fn.add_block("entry")
+        self.cur_fn = init_fn
+        self.cur_bb = bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.has_defers = false
+        var ci = 0
+        while ci < len(call_syms) {
+            discard self.emit(MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, call_syms[ci]))
+            ci += 1
+        }
+        discard self.emit(MirInst.new(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+        self.mod.funcs.push(self.cur_fn)
+        Ok(true)
+    }
+
+    pure fn emit_init_globals_fn(inout self) Result[Bool, Text] {
+        let n_vals = len(self.prog.file.val_decls)
+        let n_inits = len(self.prog.file.init_fns)
+        if self.dep_split_mode {
+            let dep_v = self.prog.file.dep_val_count
+            let dep_i = self.prog.file.dep_init_count
+            self.dep_init_sym = "go_p___dep_init__run"
+            self.cur_lowering_is_dep = true
+            discard self.emit_init_range_into_fn(
+                "go_p___dep_init__run",
+                "go_p___dep_init__c",
+                0,
+                dep_v,
+                0,
+                dep_i,
+                "",
+            )?
+            self.cur_lowering_is_dep = false
+            self.dep_init_sgr_end = len(self.static_gc_roots)
+            self.dep_init_ksm_end = len(self.ksm0_entries)
+            self.dep_init_mf_end = len(self.mod.funcs)
+            self.dep_init_pf_end = len(self.pending_funcs)
+            self.dep_init_ro_end = len(self.mod.rodata)
+            self.dep_init_gl_end = len(self.mod.globals)
+            discard self.emit_init_range_into_fn(
+                "__gantry_init_globals",
+                "__gantry_init_main_",
+                dep_v,
+                n_vals,
+                dep_i,
+                n_inits,
+                "go_p___dep_init__run",
+            )?
+            return Ok(true)
+        }
+        if self.inc_main_only {
+            let dis = self.dep_init_sym
+            discard self.emit_init_range_into_fn(
+                "__gantry_init_globals",
+                "__gantry_init_main_",
+                0,
+                n_vals,
+                0,
+                n_inits,
+                dis,
+            )?
+            return Ok(true)
+        }
+        discard self.emit_init_range_into_fn(
+            "__gantry_init_globals",
+            "__gantry_init_globals_",
+            0,
+            n_vals,
+            0,
+            n_inits,
+            "",
+        )?
+        Ok(true)
+    }
+
+    pure fn emit_program_entry(inout self) Result[Bool, Text] {
+        var entry = MirFunc.new("main", layout.CallConv.C, 2, 8)
+        entry.param_w = [4, 9]
+        let bb = entry.add_block("entry")
+        self.cur_fn = entry
+        self.cur_bb = bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.has_defers = false
+
+        // 1. Initialize concurrency runtime, Tricolor GC, KSM0 stackmap table, global roots & itabs!
+        let argc_v = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 4, 0, ""))
+        let argv_v = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 9, 1, ""))
+        let st_ptr = self.emit_rt_state_ptr()
+        if self.uses_go_spawn {
+            discard self.emit_rt_call("gantry_rt_conc_init", [st_ptr], 0)
+        }
+        discard self.emit_rt_call("gantry_rt_gc_init", [st_ptr], 8)
+        discard self.emit_rt_call("gantry_rt_set_os_args", [st_ptr, argc_v, argv_v], 0)
+        // Record main-thread native stack top (`RT_OFF_STACK_TOP = 203984`) for sound auto-GC temp root scanning
+        let sp_top = self.emit_alloca(8, 8)
+        self.emit_store_off_w(st_ptr, 203984, sp_top, 8)
+        // Register detached coro syscall-handoff worker thunk whenever blocking C/cgo calls exist
+        if self.uses_blocking_c_call {
+            self.mod.ensure_extern(MirExternFn {
+                    name = "gantry_rt_coro_syscall_worker",
+                    cc = layout.CallConv.C,
+                    param_w = [8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            var wf = MirFunc.new("__gantry_coro_syscall_worker", layout.CallConv.C, 1, 8)
+            wf.param_w = [8]
+            let wbb = wf.add_block("entry")
+            let wst = wf.emit(wbb, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+            var wcall = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_coro_syscall_worker")
+            wcall.args = [wst]
+            wcall.arg_w = [8]
+            let wrv = wf.emit(wbb, wcall)
+            discard wf.emit(wbb, MirInst.new(MirOp.Ret, wrv, VNONE, 8, 0, ""))
+            self.mod.funcs.push(wf)
+            let wsym = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "__gantry_coro_syscall_worker"))
+            self.emit_store_off_w(st_ptr, 220480, wsym, 8)
+        }
+        // Register persistent detached MT coro driver thunk whenever `go` statements exist
+        // (`coro_lost_driver_safe`: wakes/drains `coro_ring` in mixed OS-thread + coro mode).
+        if self.uses_go_spawn {
+            self.mod.ensure_extern(MirExternFn {
+                    name = "gantry_rt_coro_mt_worker",
+                    cc = layout.CallConv.C,
+                    param_w = [8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            var mwf = MirFunc.new("__gantry_coro_mt_worker", layout.CallConv.C, 1, 8)
+            mwf.param_w = [8]
+            let mwbb = mwf.add_block("entry")
+            let mwst = mwf.emit(mwbb, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+            var mwcall = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_coro_mt_worker")
+            mwcall.args = [mwst]
+            mwcall.arg_w = [8]
+            let mwrv = mwf.emit(mwbb, mwcall)
+            discard mwf.emit(mwbb, MirInst.new(MirOp.Ret, mwrv, VNONE, 8, 0, ""))
+            self.mod.funcs.push(mwf)
+            let mwsym = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "__gantry_coro_mt_worker"))
+            self.emit_store_off_w(st_ptr, 221032, mwsym, 8)
+        }
+        let ksm0_len = self.emit_ksm0_rodata_blob()
+        let ksm0_ptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "__gantry_ksm0_table"))
+        let c_ksm0_len = self.emit_const(ksm0_len)
+        discard self.emit_rt_call("gantry_rt_ksm0_register", [st_ptr, ksm0_ptr, c_ksm0_len], 0)
+        self.emit_rtti_method_regs(st_ptr)
+        let rtti_cnt = self.emit_rtti_rodata_blobs()
+        let rtti_ptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "__gantry_rtti_table"))
+        let c_rtti_cnt = self.emit_const(rtti_cnt)
+        discard self.emit_rt_call("gantry_rt_rtti_register", [st_ptr, rtti_ptr, c_rtti_cnt], 0)
+        let rterr_tid = self.prog.named_types.get("runtime.errorString").unwrap_or(front.TY_STRING)
+        let rterr_tag = self.prog.sem_types[rterr_tid.idx()].type_id_tag
+        let c_rterr_tag = self.emit_const(rterr_tag.raw())
+        discard self.emit_rt_call("gantry_rt_set_rterr_tag", [st_ptr, c_rterr_tag], 0)
+        self.emit_func_table_startup_reg(st_ptr)
+        self.emit_gc_global_root_regs(st_ptr)
+        var ii = 0
+        while ii < len(self.itab_regs) {
+            let row = self.itab_regs[ii]
+            let c_tag = self.emit_const(row.type_tag.raw())
+            let c_mh = self.emit_const(row.method_hash.raw())
+            let wptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, row.wrapper_sym))
+            discard self.emit_rt_call("gantry_rt_itab_register", [st_ptr, c_tag, c_mh, wptr], 0)
+            ii += 1
+        }
+
+        // 2. Initialize package-level `var` initializers, Go `init()`s, and `main()`
+        discard self.emit(MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "__gantry_init_globals"))
+        let n_inits = len(self.prog.file.init_fns)
+        if !(n_inits > 0 && len(self.prog.file.init_fn_val_marks) == n_inits) {
+            var ifi = 0
+            while ifi < n_inits {
+                let iname = self.prog.file.init_fns[ifi]
+                if self.prog.fn_sigs.has(iname) {
+                    discard self.emit(MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, go_fn_symbol(iname)))
+                }
+                ifi += 1
+            }
+        }
+        if len(self.prog.file.init_fns) == 0 && self.prog.fn_sigs.has("init") {
+            discard self.emit(MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, go_fn_symbol("init")))
+        }
+        if self.prog.fn_sigs.has("main") {
+            discard self.emit(MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, go_fn_symbol("main")))
+        }
+        self.emit_ret_const(0)
+        self.mod.funcs.push(self.cur_fn)
+        Ok(true)
+    }
+
+    // =========================================================================
+    // Function Lowering (incl. Named Returns, OpenDefer Bitmask & Panic/Recover)
+    // =========================================================================
+    pure fn lower_func_decl(
+        inout self,
+        fd front.FuncDeclItem,
+        override_name Text,
+        override_recv_ty Text,
+        tmap collections.Map[Text, front.GoTypeId]
+    ) Result[MirFunc, Text] {
+        let saved_tmap = self.tparam_env
+        let saved_lgen = self.local_gen_types
+        self.tparam_env = tmap
+        self.local_gen_types = collections.Map[Text, front.DeclId].new()
+
+        var fn_sym = if !override_name.is_empty() { override_name } else { go_fn_symbol(fd.name) }
+        var recv_name = ""
+        var recv_ty = front.GoTypeId.none()
+        match fd.recv {
+            Some(rv) => {
+                let rn = if !override_recv_ty.is_empty() {
+                    override_recv_ty
+                } else {
+                    self.extract_type_name(rv.type_id)
+                }
+                if override_name.is_empty() {
+                    fn_sym = go_method_symbol(rn, fd.name)
+                }
+                recv_name = rv.name
+                recv_ty = self.resolve_ast_type(rv.type_id)
+                if !override_recv_ty.is_empty() {
+                    match self.prog.named_types.get(override_recv_ty) {
+                        Some(rtid) => {
+                            let is_ptr = self.prog.file.types[rv.type_id.idx()].kind == front.TypeNodeKind.Pointer
+                            if is_ptr {
+                                recv_ty = self.make_ptr_sem_ty(rtid)
+                            } else {
+                                recv_ty = rtid
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+
+        // Bridge `internal/reflectlite.TypeOf(i any) Type` from Gantry's `{tag, data}` interface
+        // header to a real `abi.PtrType` / `abi.Type` RTTI descriptor so untouched GOROOT
+        // `errors/wrap.go` (`var errorType = reflectlite.TypeOf((*error)(nil)).Elem()`) runs natively!
+        if fd.name == "p_internal_reflectlite__TypeOf" && override_name.is_empty() && fd.recv.is_none() {
+            return Ok(self.build_reflectlite_typeof_bridge(fn_sym))
+        }
+        // Hardware bit-manipulation intrinsics for Go stdlib `math/bits` (exact parity with
+        // `cmd/compile` & LLVM; lowers to single AArch64/x86-64 `rorv`/`rol`/`clz`/`rbit`/`popcnt`/`rev`!).
+        if override_name.is_empty() && fd.recv.is_none() && fd.name.starts_with("p_math_bits__") {
+            let (intrin_id, bw, arity) = match fd.name {
+                "p_math_bits__RotateLeft32" => (15, 32, 2)
+                "p_math_bits__RotateLeft64" => (15, 64, 2)
+                "p_math_bits__LeadingZeros32" => (10, 32, 1)
+                "p_math_bits__LeadingZeros64" => (10, 64, 1)
+                "p_math_bits__TrailingZeros32" => (11, 32, 1)
+                "p_math_bits__TrailingZeros64" => (11, 64, 1)
+                "p_math_bits__OnesCount32" => (12, 32, 1)
+                "p_math_bits__OnesCount64" => (12, 64, 1)
+                "p_math_bits__ReverseBytes32" => (14, 32, 1)
+                "p_math_bits__ReverseBytes64" => (14, 64, 1)
+                _ => (0, 0, 0)
+            }
+            if intrin_id > 0 && len(fd.params) == arity && len(fd.results) == 1 {
+                var bf = MirFunc.new(fn_sym, layout.CallConv.Go, arity, 8)
+                let bb0 = bf.add_block("entry")
+                let p0 = bf.emit(bb0, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+                let p1 = if arity == 2 {
+                    bf.emit(bb0, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+                } else {
+                    VNONE
+                }
+                let rv = bf.emit(bb0, MirInst.new(MirOp.BitIntrin, p0, p1, intrin_id, bw, ""))
+                discard bf.emit(bb0, MirInst.new(MirOp.Ret, rv, VNONE, 8, 0, ""))
+                self.tparam_env = saved_tmap
+                self.local_gen_types = saved_lgen
+                return Ok(bf)
+            }
+        }
+
+        let has_recv = recv_ty.is_valid()
+        let total_params = (if has_recv { 1 } else { 0 }) + len(fd.params)
+        let n_res = len(fd.results)
+        let ret_w = if n_res > 0 { 8 } else { 0 }
+
+        var mf = MirFunc.new(fn_sym, layout.CallConv.Go, total_params, ret_w)
+        mf.noinline = fd.noinline
+        let entry_bb = mf.add_block("entry")
+        self.cur_fn = mf
+        self.cur_bb = entry_bb
+        self.locals = collections.Map[Text, LocalVar].new()
+        self.local_untyped_consts = collections.Set[Text].new()
+        self.local_const_bigs = collections.Map[Text, front.BigNum].new()
+        self.local_const_types = collections.Map[Text, front.GoTypeId].new()
+        var fn_init_names = collections.Set[Text].new()
+        if has_recv && !recv_name.is_empty() && recv_name != "_" {
+            fn_init_names.insert(recv_name)
+        }
+        var pni = 0
+        while pni < len(fd.params) {
+            let pnm = fd.params[pni].name
+            if !pnm.is_empty() && pnm != "_" { fn_init_names.insert(pnm) }
+            pni += 1
+        }
+        var rni = 0
+        while rni < len(fd.results) {
+            let rnm = fd.results[rni].name
+            if !rnm.is_empty() && rnm != "_" { fn_init_names.insert(rnm) }
+            rni += 1
+        }
+        let (esc_dir, esc_ind, esc_caps) = self.collect_escaping_locals(fd.body_stmt, fn_init_names)
+        self.fn_escaping_locals = esc_dir
+        self.fn_indirect_esc_locals = esc_ind
+        self.fn_closure_caps = esc_caps
+        self.cur_scope_depth = ScopeId.zero()
+        self.loop_stack = []
+        self.loop_depth = 0
+        self.ret_slots = []
+        self.ret_tys = []
+        self.open_defers = []
+        self.has_loop_defer = false
+
+        // Detect whether body contains any `defer` statement
+        let body_has_defer = self.stmt_has_defer(fd.body_stmt)
+        self.has_defers = body_has_defer
+        self.epilogue_bb = BNONE
+        self.defer_mask_slot = VNONE
+        self.defer_mark_val = VNONE
+        self.jmp_buf_slot = VNONE
+        self.is_unwind_slot = VNONE
+        self.pending_label = ""
+        self.goto_bbs = collections.Map[Text, MirBlockId].new()
+        self.yield_ret_flag_ptr = VNONE
+        self.gc_frame_slot = VNONE
+        self.gc_frame_next_idx = 0
+        self.gc_scope_slots = []
+        if self.func_needs_gc_frame(fd, recv_ty) {
+            self.setup_gc_frame_prologue()
+        }
+
+        // Bind receiver & parameters into local slots
+        var p_idx = 0
+        var recv_param_val = VNONE
+        if has_recv {
+            let pval = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, p_idx, ""))
+            recv_param_val = pval
+            if !recv_name.is_empty() {
+                self.bind_param_var(recv_name, recv_ty, pval)
+            }
+            p_idx += 1
+        }
+        var param_vals List[MirVReg] = []
+        var pi = 0
+        while pi < len(fd.params) {
+            let p = fd.params[pi]
+            let pt = self.resolve_ast_type(p.type_id)
+            let pval = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, p_idx, ""))
+            param_vals.push(pval)
+            if !p.name.is_empty() && p.name != "_" {
+                self.bind_param_var(p.name, pt, pval)
+            }
+            p_idx += 1
+            pi += 1
+        }
+
+        // Allocate return slots (supports named return values modified inside `defer`!)
+        var ri = 0
+        while ri < n_res {
+            let r = fd.results[ri]
+            let rt = self.resolve_ast_type(r.type_id)
+            let rsz = type_byte_size(self.prog, rt)
+            let r_is_box = !r.name.is_empty() && self.should_box_local(r.name, rt)
+            let rslot = if r_is_box {
+                self.emit_heap_alloc(rsz)
+            } else {
+                let s = self.emit_alloca(rsz, 8)
+                if !r.name.is_empty() || body_has_defer || is_agg_type(self.prog, rt) {
+                    self.emit_zero_slot(s, rsz)
+                }
+                s
+            }
+            self.ret_slots.push(rslot)
+            self.ret_tys.push(rt)
+            self.register_gc_root_slot(rslot, rt, r_is_box, ScopeId.from(1))
+            if !r.name.is_empty() && r.name != "_" {
+                self.locals.set(r.name, LocalVar {
+                        name = r.name,
+                        slot_val = rslot,
+                        sem_ty = rt,
+                        is_boxed = r_is_box,
+                        scope_depth = ScopeId.from(1),
+                })
+            }
+            ri += 1
+        }
+
+        self.emit_call_enter_if_needed()
+        self.prof.cur_file_idx = fd.file_idx
+        self.enter_go_func_prof(fn_sym, self.format_go_fn_name_for_decl(fd.name, recv_ty), fd.line)
+        if body_has_defer {
+            self.setup_defer_prologue(fd.body_stmt)
+        }
+
+        // Lower function body (or runtime-backed `sync`/`syscall`/`runtime/debug` override)
+        let overridden = self.try_emit_sys_fn_override(fd, param_vals)
+            || self.try_emit_fast_method_override(fd, recv_ty, param_vals)
+            || self.try_emit_sync_method_override(fd, recv_ty, recv_param_val, param_vals)?
+        if !overridden {
+            self.lower_stmt(fd.body_stmt)?
+        }
+
+        // Fallthrough exit
+        if !self.cur_fn.block_has_terminator(self.cur_bb) {
+            if self.has_defers {
+                discard self.emit(MirInst.jump(self.epilogue_bb))
+            } else {
+                self.emit_raw_return()
+            }
+        }
+
+        // Emit defer + recover epilogue block (and certify OpenDefer LIFO order!)
+        if self.has_defers {
+            self.emit_defer_epilogue()?
+        }
+        self.record_ksm0_func_safepoint()
+
+        self.tparam_env = saved_tmap
+        self.local_gen_types = saved_lgen
+        Ok(self.cur_fn)
+    }
+
+}

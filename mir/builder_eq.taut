@@ -1,0 +1,505 @@
+// mir/builder_eq.taut — Escape Boxing & Go Equality / Comparison Lowering
+// Sibling file of `mir/builder_float.taut` (D-26 package `mir`).
+
+import std.collections
+import layout
+import front
+
+impl MirBuilder {
+    /// Returns true if local variable `name` of type `sem_ty` must be heap-boxed in the current function.
+    pure fn should_box_local(self, name Text, sem_ty front.GoTypeId) Bool {
+        if self.fn_escaping_locals.contains(name) {
+            return true
+        }
+        if !self.fn_indirect_esc_locals.contains(name) {
+            return false
+        }
+        if sem_ty.is_none() || sem_ty.idx() >= len(self.prog.sem_types) {
+            return true
+        }
+        let k = self.prog.sem_types[sem_ty.idx()].kind
+        k.match(layout.GoKind.Struct | layout.GoKind.Array | layout.GoKind.Invalid)
+    }
+
+    /// Collects local variable names within `body_stmt` split into:
+    ///   - `esc_direct`: `&x` or closure-captured vars (always heap-boxed regardless of type)
+    ///   - `esc_indirect`: `&x.f`, `&x[i]`, `x[a:b]` (only boxed if `x` is a value `Struct`/`Array`,
+    ///     NOT if `x` is a `Pointer`, `Slice`, or `String` whose storage is already external!)
+    ///   - `closure_caps`: vars referenced inside a `FuncLit` in THIS function (for Go 1.22 loop vars).
+    pure fn collect_escaping_locals(
+        self,
+        body_stmt front.StmtId,
+        init_local_names collections.Set[Text]
+    ) (collections.Set[Text], collections.Set[Text], collections.Set[Text]) {
+        var esc_direct = collections.Set[Text].new()
+        var esc_indirect = collections.Set[Text].new()
+        var closure_caps = collections.Set[Text].new()
+        var sstack List[(front.StmtId, Bool)] = [(body_stmt, false)]
+        var estack List[front.ExprId] = []
+        let stmts = self.prog.file.stmts
+        let exprs = self.prog.file.exprs
+        var open_defer_cnt = 0
+        var go_or_defer_calls = collections.Set[Int].new()
+        var fn_local_names = init_local_names
+        while len(sstack) > 0 {
+            let (sid, in_loop) = sstack[len(sstack) - 1]
+            discard sstack.pop()
+            if sid.is_none() || sid.idx() >= len(stmts) { continue }
+            let s = stmts[sid.idx()]
+            if (s.kind == front.StmtKind.GoStmt || s.kind == front.StmtKind.Defer) && s.expr.is_valid() {
+                go_or_defer_calls.insert(s.expr.raw())
+            }
+            if s.kind == front.StmtKind.TypeSwitch && !s.text.is_empty() && s.text != "_" {
+                fn_local_names.insert(s.text)
+            }
+            if (s.kind == front.StmtKind.Assign || s.kind == front.StmtKind.ForRange)
+                && (s.op == front.TokKind.Define || s.is_define) {
+                var li = 0
+                while li < len(s.lhs_list) {
+                    let lid = unwrap_paren_expr(self.prog, s.lhs_list[li])
+                    if lid.is_valid() && exprs[lid.idx()].kind == front.ExprKind.Ident {
+                        fn_local_names.insert(exprs[lid.idx()].text)
+                    }
+                    li += 1
+                }
+            }
+            // Non-loop open-coded `defer func(...) { ... }(...)` whose body never spawns/takes `&`/nests
+            // closures runs strictly BEFORE the enclosing frame returns, so its captured outer locals
+            // stay zero-alloc on the enclosing stack frame!
+            if s.kind == front.StmtKind.Defer && !in_loop && open_defer_cnt < MAX_OPEN_DEFER_SLOTS
+                && s.expr.is_valid() && s.expr.idx() < len(exprs) {
+                open_defer_cnt += 1
+                let ce = exprs[s.expr.idx()]
+                if ce.kind == front.ExprKind.Call && ce.lhs.is_valid() && ce.lhs.idx() < len(exprs)
+                    && exprs[ce.lhs.idx()].kind == front.ExprKind.FuncLit {
+                    let fl = exprs[ce.lhs.idx()]
+                    if self.funclit_body_is_stack_safe(fl.body_stmt) {
+                        var ai = 0
+                        while ai < len(ce.args) {
+                            if ce.args[ai].is_valid() { estack.push(ce.args[ai]) }
+                            ai += 1
+                        }
+                        continue
+                    }
+                }
+            }
+            let child_loop = in_loop || s.kind == front.StmtKind.For || s.kind == front.StmtKind.ForRange
+            if s.expr.is_valid() { estack.push(s.expr) }
+            if s.cond_expr.is_valid() { estack.push(s.cond_expr) }
+            if s.kind == front.StmtKind.VarDecl || s.kind == front.StmtKind.ConstDecl {
+                match s.decl_idx {
+                    Some(di) if di.idx() < len(self.prog.file.val_decls) => {
+                        let vd = self.prog.file.val_decls[di.idx()]
+                        var ni = 0
+                        while ni < len(vd.names) {
+                            fn_local_names.insert(vd.names[ni])
+                            ni += 1
+                        }
+                        var vi = 0
+                        while vi < len(vd.values) {
+                            if vd.values[vi].is_valid() { estack.push(vd.values[vi]) }
+                            vi += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            var i = 0
+            while i < len(s.lhs_list) {
+                if s.lhs_list[i].is_valid() { estack.push(s.lhs_list[i]) }
+                i += 1
+            }
+            i = 0
+            while i < len(s.rhs_list) {
+                if s.rhs_list[i].is_valid() { estack.push(s.rhs_list[i]) }
+                i += 1
+            }
+            if s.init_stmt.is_valid() { sstack.push((s.init_stmt, child_loop)) }
+            if s.post_stmt.is_valid() { sstack.push((s.post_stmt, child_loop)) }
+            if s.body_stmt.is_valid() { sstack.push((s.body_stmt, child_loop)) }
+            if s.else_stmt.is_valid() { sstack.push((s.else_stmt, child_loop)) }
+            i = 0
+            while i < len(s.stmts) {
+                if s.stmts[i].is_valid() { sstack.push((s.stmts[i], child_loop)) }
+                i += 1
+            }
+            i = 0
+            while i < len(s.cases) {
+                let cc = s.cases[i]
+                if cc.comm_stmt.is_valid() { sstack.push((cc.comm_stmt, child_loop)) }
+                var j = 0
+                while j < len(cc.exprs) {
+                    if cc.exprs[j].is_valid() { estack.push(cc.exprs[j]) }
+                    j += 1
+                }
+                j = 0
+                while j < len(cc.stmts) {
+                    if cc.stmts[j].is_valid() { sstack.push((cc.stmts[j], child_loop)) }
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        while len(estack) > 0 {
+            let eid = estack[len(estack) - 1]
+            discard estack.pop()
+            if eid.is_none() || eid.idx() >= len(exprs) { continue }
+            let e = exprs[eid.idx()]
+            if e.kind == front.ExprKind.FuncLit && e.body_stmt.is_valid() {
+                // Any outer local referenced inside a nested closure (including inside generic functions
+                // whose bodies bypass non-generic `check_func_body`) must be heap-boxed!
+                var fs List[front.StmtId] = [e.body_stmt]
+                var fe List[front.ExprId] = []
+                while len(fs) > 0 || len(fe) > 0 {
+                    while len(fs) > 0 {
+                        let fsid = fs[len(fs) - 1]
+                        discard fs.pop()
+                        if fsid.is_none() || fsid.idx() >= len(stmts) { continue }
+                        let st = stmts[fsid.idx()]
+                        if st.expr.is_valid() { fe.push(st.expr) }
+                        if st.cond_expr.is_valid() { fe.push(st.cond_expr) }
+                        if st.kind == front.StmtKind.VarDecl || st.kind == front.StmtKind.ConstDecl {
+                            match st.decl_idx {
+                                Some(di) if di.idx() < len(self.prog.file.val_decls) => {
+                                    let vd = self.prog.file.val_decls[di.idx()]
+                                    var vi2 = 0
+                                    while vi2 < len(vd.values) {
+                                        if vd.values[vi2].is_valid() { fe.push(vd.values[vi2]) }
+                                        vi2 += 1
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if st.init_stmt.is_valid() { fs.push(st.init_stmt) }
+                        if st.post_stmt.is_valid() { fs.push(st.post_stmt) }
+                        if st.body_stmt.is_valid() { fs.push(st.body_stmt) }
+                        if st.else_stmt.is_valid() { fs.push(st.else_stmt) }
+                        var si = 0
+                        while si < len(st.lhs_list) {
+                            if st.lhs_list[si].is_valid() { fe.push(st.lhs_list[si]) }
+                            si += 1
+                        }
+                        si = 0
+                        while si < len(st.rhs_list) {
+                            if st.rhs_list[si].is_valid() { fe.push(st.rhs_list[si]) }
+                            si += 1
+                        }
+                        si = 0
+                        while si < len(st.stmts) {
+                            if st.stmts[si].is_valid() { fs.push(st.stmts[si]) }
+                            si += 1
+                        }
+                        si = 0
+                        while si < len(st.cases) {
+                            let cc = st.cases[si]
+                            if cc.comm_stmt.is_valid() { fs.push(cc.comm_stmt) }
+                            var ci = 0
+                            while ci < len(cc.exprs) {
+                                if cc.exprs[ci].is_valid() { fe.push(cc.exprs[ci]) }
+                                ci += 1
+                            }
+                            ci = 0
+                            while ci < len(cc.stmts) {
+                                if cc.stmts[ci].is_valid() { fs.push(cc.stmts[ci]) }
+                                ci += 1
+                            }
+                            si += 1
+                        }
+                    }
+                    while len(fe) > 0 {
+                        let feid = fe[len(fe) - 1]
+                        discard fe.pop()
+                        if feid.is_none() || feid.idx() >= len(exprs) { continue }
+                        let sub = exprs[feid.idx()]
+                        if sub.kind == front.ExprKind.Ident {
+                            esc_direct.insert(sub.text)
+                            closure_caps.insert(sub.text)
+                        }
+                        if sub.kind == front.ExprKind.FuncLit && sub.body_stmt.is_valid() {
+                            fs.push(sub.body_stmt)
+                        }
+                        if sub.lhs.is_valid() { fe.push(sub.lhs) }
+                        if sub.rhs.is_valid() { fe.push(sub.rhs) }
+                        if sub.extra.is_valid() { fe.push(sub.extra) }
+                        var fi2 = 0
+                        while fi2 < len(sub.args) {
+                            if sub.args[fi2].is_valid() { fe.push(sub.args[fi2]) }
+                            fi2 += 1
+                        }
+                        fi2 = 0
+                        while fi2 < len(sub.kv_keys) {
+                            if sub.kv_keys[fi2].is_valid() { fe.push(sub.kv_keys[fi2]) }
+                            fi2 += 1
+                        }
+                    }
+                }
+            }
+            if (e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp)
+                || e.kind == front.ExprKind.Slice {
+                var cur = e.lhs
+                var steps = 0
+                var is_indirect = e.kind == front.ExprKind.Slice
+                while cur.is_valid() && cur.idx() < len(exprs) && steps < 12 {
+                    let ce = exprs[cur.idx()]
+                    if ce.kind == front.ExprKind.Ident {
+                        if is_indirect {
+                            esc_indirect.insert(ce.text)
+                        } else {
+                            esc_direct.insert(ce.text)
+                        }
+                        break
+                    } else if ce.kind == front.ExprKind.Selector || ce.kind == front.ExprKind.Index {
+                        is_indirect = true
+                        cur = ce.lhs
+                    } else if ce.kind == front.ExprKind.Paren {
+                        cur = ce.lhs
+                    } else {
+                        break
+                    }
+                    steps += 1
+                }
+            }
+            if e.lhs.is_valid() { estack.push(e.lhs) }
+            if e.rhs.is_valid() { estack.push(e.rhs) }
+            if e.extra.is_valid() { estack.push(e.extra) }
+            var ai = 0
+            while ai < len(e.args) {
+                let arg_id = e.args[ai]
+                if arg_id.is_valid() {
+                    let a_node = exprs[arg_id.idx()]
+                    if e.kind == front.ExprKind.Call
+                        && !go_or_defer_calls.contains(eid.raw())
+                        && a_node.kind == front.ExprKind.Slice
+                        && a_node.lhs.is_valid()
+                        && exprs[a_node.lhs.idx()].kind == front.ExprKind.Ident
+                        && self.is_nonesc_slice_call_arg(e, ai, fn_local_names) {
+                        if a_node.rhs.is_valid() { estack.push(a_node.rhs) }
+                        if a_node.extra.is_valid() { estack.push(a_node.extra) }
+                        if a_node.max_expr.is_valid() { estack.push(a_node.max_expr) }
+                    } else {
+                        estack.push(arg_id)
+                    }
+                }
+                ai += 1
+            }
+            ai = 0
+            while ai < len(e.kv_keys) {
+                if e.kv_keys[ai].is_valid() { estack.push(e.kv_keys[ai]) }
+                ai += 1
+            }
+        }
+        (esc_direct, esc_indirect, closure_caps)
+    }
+
+    pure fn emit_val_eq(inout self, lv MirVReg, rv MirVReg, tid front.GoTypeId, depth Int) MirVReg {
+        if tid.is_none() || tid.idx() >= len(self.prog.sem_types) || depth > 8 {
+            return self.emit(MirInst.new(MirOp.CmpEq, lv, rv, 0, 0, ""))
+        }
+        let st = self.prog.sem_types[tid.idx()]
+        if st.kind == layout.GoKind.String {
+            let p1 = self.emit_load_w(lv, 8, 0)
+            let l1 = self.emit_load_off_w(lv, 8, 8, 0)
+            let p2 = self.emit_load_w(rv, 8, 0)
+            let l2 = self.emit_load_off_w(rv, 8, 8, 0)
+            let eq = self.emit_rt_call("gantry_rt_str_eq", [p1, l1, p2, l2], 8)
+            return self.emit_bin_imm(MirOp.CmpNe, eq, 0)
+        }
+        if st.kind == layout.GoKind.Float32 || st.kind == layout.GoKind.Float64 {
+            let fw = float_width_for(self.prog, tid)
+            return self.emit(MirInst.new(MirOp.FCmpEq, lv, rv, fw, 0, ""))
+        }
+        if st.kind == layout.GoKind.Complex64 || st.kind == layout.GoKind.Complex128 {
+            let (r1, i1, ety) = self.load_complex_parts(lv, tid)
+            let (r2, i2, _) = self.load_complex_parts(rv, tid)
+            let fw = float_width_for(self.prog, ety)
+            let req = self.emit(MirInst.new(MirOp.FCmpEq, r1, r2, fw, 0, ""))
+            let ieq = self.emit(MirInst.new(MirOp.FCmpEq, i1, i2, fw, 0, ""))
+            return self.emit(MirInst.new(MirOp.BitAnd, req, ieq, 0, 0, ""))
+        }
+        if st.kind == layout.GoKind.Interface {
+            let st_ptr = self.emit_rt_state_ptr()
+            let eq = self.emit_rt_call("gantry_rt_any_eq", [st_ptr, lv, rv], 8)
+            return self.emit_bin_imm(MirOp.CmpNe, eq, 0)
+        }
+        if st.kind == layout.GoKind.Struct {
+            if len(st.fields) == 0 {
+                return self.emit_const(1)
+            }
+            // Short-circuiting 2-pass struct equality (Go issue8606b / fast-fail):
+            // Pass 1 checks scalar fields and string lengths before touching string backing bytes.
+            let res_slot = self.emit_alloca(8, 8)
+            self.emit_store_const_w(res_slot, 0, 8)
+            let done_bb = self.cur_fn.add_block("seq_done")
+            var pass = 0
+            while pass < 2 {
+                var fi = 0
+                while fi < len(st.fields) {
+                    let fld = st.fields[fi]
+                    if fld.name != "_" {
+                        let fk = if fld.type_id.is_valid() && fld.type_id.idx() < len(self.prog.sem_types) {
+                            self.prog.sem_types[fld.type_id.idx()].kind
+                        } else {
+                            layout.GoKind.Int
+                        }
+                        let f_agg = is_agg_type(self.prog, fld.type_id)
+                        if pass == 0 && (fk == layout.GoKind.String || !f_agg) {
+                            let fa = self.emit_ptr_add_imm(lv, fld.offset.raw())
+                            let fb = self.emit_ptr_add_imm(rv, fld.offset.raw())
+                            let feq = if fk == layout.GoKind.String {
+                                let l1 = self.emit_load_off_w(fa, 8, 8, 0)
+                                let l2 = self.emit_load_off_w(fb, 8, 8, 0)
+                                self.emit(MirInst.new(MirOp.CmpEq, l1, l2, 0, 0, ""))
+                            } else {
+                                let w = scalar_mem_width(self.prog, fld.type_id)
+                                let s = scalar_is_signed(self.prog, fld.type_id)
+                                let va = self.emit_load_w(fa, w, s)
+                                let vb = self.emit_load_w(fb, w, s)
+                                self.emit_val_eq(va, vb, fld.type_id, depth + 1)
+                            }
+                            let next_bb = self.cur_fn.add_block("seq_n")
+                            discard self.emit(MirInst.branch(feq, next_bb, done_bb))
+                            self.cur_bb = next_bb
+                        } else if pass == 1 && f_agg {
+                            let fa = self.emit_ptr_add_imm(lv, fld.offset.raw())
+                            let fb = self.emit_ptr_add_imm(rv, fld.offset.raw())
+                            let feq = self.emit_val_eq(fa, fb, fld.type_id, depth + 1)
+                            let next_bb = self.cur_fn.add_block("seq_n")
+                            discard self.emit(MirInst.branch(feq, next_bb, done_bb))
+                            self.cur_bb = next_bb
+                        }
+                    }
+                    fi += 1
+                }
+                pass += 1
+            }
+            self.emit_store_const_w(res_slot, 1, 8)
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = done_bb
+            return self.emit_load_w(res_slot, 8, 0)
+        }
+        if st.kind == layout.GoKind.Array {
+            let sz = type_byte_size(self.prog, tid)
+            if sz <= 0 {
+                return self.emit_const(1)
+            }
+            let c_sz = self.emit_const(sz)
+            let eq = self.emit_rt_call("gantry_rt_str_eq", [lv, c_sz, rv, c_sz], 8)
+            return self.emit_bin_imm(MirOp.CmpNe, eq, 0)
+        }
+        self.emit(MirInst.new(MirOp.CmpEq, lv, rv, 0, 0, ""))
+    }
+
+    pure fn lower_eq_pair(
+        inout self,
+        is_eq Bool,
+        lv MirVReg,
+        lty front.GoTypeId,
+        rv MirVReg,
+        rty front.GoTypeId,
+        lhs_is_nil Bool,
+        rhs_is_nil Bool,
+    ) Option[(MirVReg, front.GoTypeId)] {
+        let lst = self.prog.sem_types[lty.idx()]
+        let rst_b = self.prog.sem_types[rty.idx()]
+        if lst.kind == layout.GoKind.Interface && rst_b.kind == layout.GoKind.Interface {
+            let t1 = self.emit_load_w(lv, 8, 0)
+            if rhs_is_nil {
+                let cmp = self.emit_bin_imm(if is_eq { MirOp.CmpEq } else { MirOp.CmpNe }, t1, 0)
+                return Some((cmp, front.TY_BOOL))
+            }
+            if lhs_is_nil {
+                let t2 = self.emit_load_w(rv, 8, 0)
+                let cmp = self.emit_bin_imm(if is_eq { MirOp.CmpEq } else { MirOp.CmpNe }, t2, 0)
+                return Some((cmp, front.TY_BOOL))
+            }
+            let both_eq = self.emit_val_eq(lv, rv, lty, 0)
+            if is_eq { return Some((both_eq, front.TY_BOOL)) }
+            return Some((self.emit(MirInst.new(MirOp.LogicNot, both_eq, VNONE, 0, 0, "")), front.TY_BOOL))
+        }
+        if lst.kind == layout.GoKind.Interface || rst_b.kind == layout.GoKind.Interface {
+            let iface_is_lhs = lst.kind == layout.GoKind.Interface
+            let iv = if iface_is_lhs { lv } else { rv }
+            let cv = if iface_is_lhs { rv } else { lv }
+            let cty = if iface_is_lhs { rty } else { lty }
+            let c_is_nil = (if iface_is_lhs { rhs_is_nil } else { lhs_is_nil }) || cty == front.TY_VOID
+            let itag = self.emit_load_w(iv, 8, 0)
+            if c_is_nil {
+                let cmp = self.emit_bin_imm(if is_eq { MirOp.CmpEq } else { MirOp.CmpNe }, itag, 0)
+                return Some((cmp, front.TY_BOOL))
+            }
+            let idata = self.emit_load_off_w(iv, 8, 8, 0)
+            let cst = self.prog.sem_types[cty.idx()]
+            let want_tag = self.emit_const(cst.type_id_tag.raw())
+            let teq = self.emit(MirInst.new(MirOp.CmpEq, itag, want_tag, 0, 0, ""))
+            var both_eq = VNONE
+            if is_agg_type(self.prog, cty) {
+                let res_slot = self.emit_alloca(8, 8)
+                self.emit_store_const_w(res_slot, 0, 8)
+                let match_bb = self.cur_fn.add_block("ieq_tag")
+                let end_bb = self.cur_fn.add_block("ieq_end")
+                discard self.emit(MirInst.branch(teq, match_bb, end_bb))
+                self.cur_bb = match_bb
+                let veq = self.emit_val_eq(idata, cv, cty, 0)
+                self.emit_store_w(res_slot, veq, 8)
+                discard self.emit(MirInst.jump(end_bb))
+                self.cur_bb = end_bb
+                both_eq = self.emit_load_w(res_slot, 8, 0)
+            } else {
+                let deq = if is_float_type(self.prog, cty) {
+                    self.emit_val_eq(idata, cv, cty, 0)
+                } else {
+                    self.emit(MirInst.new(MirOp.CmpEq, idata, cv, 0, 0, ""))
+                }
+                both_eq = self.emit(MirInst.new(MirOp.BitAnd, teq, deq, 0, 0, ""))
+            }
+            if is_eq { return Some((both_eq, front.TY_BOOL)) }
+            return Some((self.emit(MirInst.new(MirOp.LogicNot, both_eq, VNONE, 0, 0, "")), front.TY_BOOL))
+        }
+        if lst.kind == layout.GoKind.Slice
+            || (lst.kind == layout.GoKind.Func && lst.cc == layout.CallConv.Go)
+            || (lst.name == "reflect.Type" && rhs_is_nil)
+        {
+            let w0 = self.emit_load_w(lv, 8, 0)
+            let cmp = self.emit_bin_imm(if is_eq { MirOp.CmpEq } else { MirOp.CmpNe }, w0, 0)
+            return Some((cmp, front.TY_BOOL))
+        }
+        if rst_b.kind == layout.GoKind.Slice
+            || (rst_b.kind == layout.GoKind.Func && rst_b.cc == layout.CallConv.Go)
+            || (rst_b.name == "reflect.Type" && lhs_is_nil)
+        {
+            let w0 = self.emit_load_w(rv, 8, 0)
+            let cmp = self.emit_bin_imm(if is_eq { MirOp.CmpEq } else { MirOp.CmpNe }, w0, 0)
+            return Some((cmp, front.TY_BOOL))
+        }
+        if (lst.kind == layout.GoKind.Struct && rst_b.kind == layout.GoKind.Struct)
+            || (lst.kind == layout.GoKind.Array && rst_b.kind == layout.GoKind.Array)
+            || (lst.kind == layout.GoKind.String && rst_b.kind == layout.GoKind.String)
+            || (is_float_type(self.prog, lty) || is_float_type(self.prog, rty))
+        {
+            let eq = self.emit_val_eq(lv, rv, lty, 0)
+            if is_eq { return Some((eq, front.TY_BOOL)) }
+            return Some((self.emit(MirInst.new(MirOp.LogicNot, eq, VNONE, 0, 0, "")), front.TY_BOOL))
+        }
+        None
+    }
+
+    pure fn lower_iface_and_agg_eq_cmp(
+        inout self,
+        e front.ExprNode,
+        lv MirVReg,
+        lty front.GoTypeId,
+        rv MirVReg,
+        rty front.GoTypeId,
+    ) Option[(MirVReg, front.GoTypeId)] {
+        if e.op != front.TokKind.Eq && e.op != front.TokKind.Ne {
+            return None
+        }
+        let lhs_is_nil = self.prog.file.exprs[e.lhs.idx()].kind == front.ExprKind.Ident
+            && self.prog.file.exprs[e.lhs.idx()].text == "nil"
+        let rhs_is_nil = self.prog.file.exprs[e.rhs.idx()].kind == front.ExprKind.Ident
+            && self.prog.file.exprs[e.rhs.idx()].text == "nil"
+        self.lower_eq_pair(e.op == front.TokKind.Eq, lv, lty, rv, rty, lhs_is_nil, rhs_is_nil)
+    }
+
+}

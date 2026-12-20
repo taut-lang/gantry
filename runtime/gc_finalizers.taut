@@ -1,0 +1,299 @@
+// runtime/gc_finalizers.taut — Finalizer Queue, Heap/Stack Membership & KSM0 StackMap Registration
+// Sibling file of `runtime/gc_collect.taut` (D-26 package `runtime`).
+
+import kernels.rt as rt_kernels
+
+// Bit 42 of `GCO_OFF_HDR_BITS` marks freshly allocated, immutable, GC-scanned serialized map-key
+// buffers owned exclusively by `rtti_key_serialize` / `iface_key_serialize` (bits 0..31 = packed
+// GC header, bit 32 = finalizer flag, bits 33..41 = MemProfile bucket).
+pub const GC_HDR_IMMUTABLE_KEY_BIT Int = 1 << 42
+
+fn gc_push_ready_finalizer(gc GcStateHandle, obj GcObjPtr, fcode Int, fenv Int) {
+    var rptr = gc.read_i64(GCS_OFF_RDY_PTR)
+    let rlen = gc.read_i64(GCS_OFF_RDY_LEN)
+    var rcap = gc.read_i64(GCS_OFF_RDY_CAP)
+    if rlen >= rcap {
+        let ncap = if rcap <= 0 { 16 } else { rcap.wrapping_mul(2) }
+        let nptr = rt_alloc_zero(ncap.wrapping_mul(24))
+        if rptr != 0 && rlen > 0 {
+            discard rt_copy_bytes(nptr, rptr, rlen.wrapping_mul(24))
+            rt_free_raw(rptr)
+        }
+        rptr = nptr
+        rcap = ncap
+        gc.write_i64(GCS_OFF_RDY_PTR, rptr)
+        gc.write_i64(GCS_OFF_RDY_CAP, rcap)
+    }
+    let dst = rptr.wrapping_add(rlen.wrapping_mul(24))
+    rt_write_i64(dst, 0, obj.raw())
+    rt_write_i64(dst, 8, fcode)
+    rt_write_i64(dst, 16, fenv)
+    unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), rlen.wrapping_add(1)) }
+}
+
+impl RtStateHandle {
+    pub fn gc_set_finalizer(self, obj_iface Int, fn_iface Int) {
+        if self.is_null() || obj_iface == 0 { return }
+        let obj_tag = rt_read_i64(obj_iface, 0)
+        let obj = GcObjPtr.from(rt_read_i64(obj_iface, 8))
+        if obj_tag == 0 || obj.is_null() { return }
+        let fn_tag = if fn_iface != 0 { rt_read_i64(fn_iface, 0) } else { 0 }
+        let fn_clos = if fn_iface != 0 { rt_read_i64(fn_iface, 8) } else { 0 }
+        let gc = self.gc_init()
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        mtx.lock()
+        var fptr = gc.read_i64(GCS_OFF_FIN_PTR)
+        let flen = gc.read_i64(GCS_OFF_FIN_LEN)
+        var fcap = gc.read_i64(GCS_OFF_FIN_CAP)
+        // Remove existing finalizer if `fn == nil`
+        if fn_tag == 0 || fn_clos == 0 {
+            var i = 0
+            while i < flen {
+                let ep = fptr.wrapping_add(i.wrapping_mul(24))
+                if rt_read_i64(ep, 0) == obj.raw() {
+                    let last = flen.wrapping_sub(1)
+                    if i != last {
+                        let lp = fptr.wrapping_add(last.wrapping_mul(24))
+                        rt_write_i64(ep, 0, rt_read_i64(lp, 0))
+                        rt_write_i64(ep, 8, rt_read_i64(lp, 8))
+                        rt_write_i64(ep, 16, rt_read_i64(lp, 16))
+                    }
+                    gc.write_i64(GCS_OFF_FIN_LEN, last)
+                    break
+                }
+                i = i.wrapping_add(1)
+            }
+            mtx.unlock()
+            return
+        }
+        let fcode = rt_read_i64(fn_clos, 0)
+        let fenv = rt_read_i64(fn_clos, 8)
+        // O(1) fast path: bit 32 of `GCO_OFF_HDR_BITS` marks whether `obj` already has a finalizer!
+        let ohdr = obj.header()
+        let ohb = ohdr.read_i64(GCO_OFF_HDR_BITS)
+        let fin_bit = 1 << 32
+        if (ohb & fin_bit) != 0 {
+            var i = 0
+            while i < flen {
+                let ep = fptr.wrapping_add(i.wrapping_mul(24))
+                if rt_read_i64(ep, 0) == obj.raw() {
+                    rt_write_i64(ep, 8, fcode)
+                    rt_write_i64(ep, 16, fenv)
+                    mtx.unlock()
+                    return
+                }
+                i = i.wrapping_add(1)
+            }
+        } else {
+            ohdr.write_i64(GCO_OFF_HDR_BITS, ohb | fin_bit)
+        }
+        if flen >= fcap {
+            let ncap = if fcap <= 0 { 16 } else { fcap.wrapping_mul(2) }
+            let nptr = rt_alloc_zero(ncap.wrapping_mul(24))
+            if fptr != 0 && flen > 0 {
+                discard rt_copy_bytes(nptr, fptr, flen.wrapping_mul(24))
+                rt_free_raw(fptr)
+            }
+            fptr = nptr
+            fcap = ncap
+            gc.write_i64(GCS_OFF_FIN_PTR, fptr)
+            gc.write_i64(GCS_OFF_FIN_CAP, fcap)
+        }
+        let dst = fptr.wrapping_add(flen.wrapping_mul(24))
+        rt_write_i64(dst, 0, obj.raw())
+        rt_write_i64(dst, 8, fcode)
+        rt_write_i64(dst, 16, fenv)
+        gc.write_i64(GCS_OFF_FIN_LEN, flen.wrapping_add(1))
+        mtx.unlock()
+    }
+}
+
+impl RtStateHandle {
+    pub fn gc_pop_finalizer(self, out_triple Int) Int {
+        if self.is_null() || out_triple == 0 { return 0 }
+        let gc = self.gc_init()
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        mtx.lock()
+        let rptr = gc.read_i64(GCS_OFF_RDY_PTR)
+        let rlen = gc.read_i64(GCS_OFF_RDY_LEN)
+        if rptr == 0 || rlen <= 0 {
+            mtx.unlock()
+            return 0
+        }
+        let nlen = rlen.wrapping_sub(1)
+        let ep = rptr.wrapping_add(nlen.wrapping_mul(24))
+        rt_write_i64(out_triple, 0, rt_read_i64(ep, 0))
+        rt_write_i64(out_triple, 8, rt_read_i64(ep, 8))
+        rt_write_i64(out_triple, 16, rt_read_i64(ep, 16))
+        unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), nlen) }
+        mtx.unlock()
+        1
+    }
+
+    pub fn gc_has_ready_finalizer(self) Int {
+        if self.is_null() { return 0 }
+        let gc_raw = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STATE_PTR)) }
+        if gc_raw == 0 { return 0 }
+        if unsafe { gantry_hw_atomic_load_i64(gc_raw.wrapping_add(GCS_OFF_RDY_LEN)) } > 0 { 1 } else { 0 }
+    }
+
+    pub fn gc_clear_finalizer_ptr(self, obj_raw Int) {
+        if self.is_null() || obj_raw == 0 { return }
+        let gc = self.gc_init()
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        mtx.lock()
+        let fptr = gc.read_i64(GCS_OFF_FIN_PTR)
+        let flen = gc.read_i64(GCS_OFF_FIN_LEN)
+        var i = 0
+        while i < flen {
+            let ep = fptr.wrapping_add(i.wrapping_mul(24))
+            if rt_read_i64(ep, 0) == obj_raw {
+                let last = flen.wrapping_sub(1)
+                if i != last {
+                    let lp = fptr.wrapping_add(last.wrapping_mul(24))
+                    rt_write_i64(ep, 0, rt_read_i64(lp, 0))
+                    rt_write_i64(ep, 8, rt_read_i64(lp, 8))
+                    rt_write_i64(ep, 16, rt_read_i64(lp, 16))
+                }
+                gc.write_i64(GCS_OFF_FIN_LEN, last)
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+        mtx.unlock()
+    }
+
+    /// Returns true iff `p` lies inside any live GC heap allocation (small slab or large object)
+    /// or inside the calling thread's OS stack (false for static `.bss`/`.data` package globals!).
+    pub fn gc_is_heap_or_stack_ptr(self, p Int) Bool {
+        if p == 0 { return false }
+        let pu = p.wrapping_as(UInt64)
+        match gc_os_stack_bounds() {
+            Some(sb) => {
+                let lo = sb.lo.raw().as(UInt64)
+                let hi = sb.hi.raw().as(UInt64)
+                if pu >= lo && pu < hi { return true }
+            }
+            None => {}
+        }
+        if self.is_null() { return false }
+        let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
+        if gc.is_null() { return false }
+        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        if mt { mtx.lock() }
+        var cur = gc.read_i64(GCS_OFF_ALL_HEAD)
+        var found = false
+        while cur != 0 {
+            let sz = rt_read_i64(cur, GCO_OFF_SIZE)
+            let base = cur.wrapping_add(GC_HDR_SIZE).wrapping_as(UInt64)
+            if sz > 0 {
+                let lim = base.wrapping_add(sz.wrapping_as(UInt64))
+                if pu >= base && pu < lim {
+                    found = true
+                    break
+                }
+            }
+            cur = rt_read_i64(cur, GCO_OFF_NEXT)
+        }
+        if !found {
+            var sl = gc.read_i64(GCS_OFF_SLAB_HEAD)
+            while sl != 0 {
+                let sbase = sl.wrapping_as(UInt64)
+                let slim = sbase.wrapping_add(rt_kernels.TLAB_SLAB_BYTES.wrapping_as(UInt64))
+                if pu >= sbase && pu < slim {
+                    found = true
+                    break
+                }
+                sl = rt_read_i64(sl, 0)
+            }
+        }
+        if mt { mtx.unlock() }
+        found
+    }
+
+    /// Returns `true` iff `p` is the EXACT payload start of a live, GC-scanned (`noscan == 0`),
+    /// runtime-immutable serialized map-key buffer (`GC_HDR_IMMUTABLE_KEY_BIT`).
+    /// Rejects stack addresses, interior pointers, noscan buffers, and arbitrary mutable heap objects!
+    pub fn gc_is_immutable_key_buf(self, p Int) Bool {
+        if p == 0 || self.is_null() { return false }
+        let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
+        if gc.is_null() { return false }
+        let pu = p.wrapping_as(UInt64)
+        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        if mt { mtx.lock() }
+        var ok = false
+        var sl = gc.read_i64(GCS_OFF_SLAB_HEAD)
+        while sl != 0 {
+            let scur = rt_read_i64(sl, SLAB_OFF_CUR)
+            let sbase = sl.wrapping_add(32).wrapping_as(UInt64)
+            let slim = sl.wrapping_add(if scur > 32 { scur } else { rt_kernels.TLAB_SLAB_BYTES }).wrapping_as(UInt64)
+            if pu >= sbase && pu < slim {
+                let stride = rt_read_i64(sl, SLAB_OFF_STRIDE)
+                if stride > GC_HDR_SIZE {
+                    let delta = pu.wrapping_sub(sbase).wrapping_as(Int)
+                    if delta >= GC_HDR_SIZE && (delta % stride) == GC_HDR_SIZE {
+                        let hb = GcObjPtr.from(p).header().read_i64(GCO_OFF_HDR_BITS)
+                        if (hb & 3) != GC_FREE && ((hb >> 2) & 1) == 0 && (hb & GC_HDR_IMMUTABLE_KEY_BIT) != 0 {
+                            ok = true
+                        }
+                    }
+                }
+                break
+            }
+            sl = rt_read_i64(sl, SLAB_OFF_NEXT)
+        }
+        if !ok {
+            var cur = gc.read_i64(GCS_OFF_ALL_HEAD)
+            while cur != 0 {
+                if cur.wrapping_add(GC_HDR_SIZE).wrapping_as(UInt64) == pu {
+                    let hb = rt_read_i64(cur, GCO_OFF_HDR_BITS)
+                    if (hb & 3) != GC_FREE && ((hb >> 2) & 1) == 0 && (hb & GC_HDR_IMMUTABLE_KEY_BIT) != 0 {
+                        ok = true
+                    }
+                    break
+                }
+                cur = rt_read_i64(cur, GCO_OFF_NEXT)
+            }
+        }
+        if mt { mtx.unlock() }
+        ok
+    }
+}
+
+// =========================================================================
+// 5. Kova `KSM0` StackMap Metadata Registration & Validation
+// =========================================================================
+impl RtStateHandle {
+    pub fn ksm0_register(self, blob_ptr Int, blob_len Int) {
+        if self.is_null() { return }
+        self.write_i64(RT_OFF_KSM0_PTR, blob_ptr)
+        self.write_i64(RT_OFF_KSM0_LEN, blob_len)
+    }
+}
+
+/// Validates the embedded `KSM0` v1 stackmap header (`magic == 0x004D534B`, `ver == 1`)
+/// and returns the number of registered safepoint entries (or `-1` if invalid).
+impl RtStateHandle {
+    pub fn ksm0_safepoint_count(self) Int {
+        if self.is_null() { return -1 }
+        let ptr = self.read_i64(RT_OFF_KSM0_PTR)
+        let blen = self.read_i64(RT_OFF_KSM0_LEN)
+        if ptr == 0 || blen < 12 { return -1 }
+        let m0 = rt_read_u8(ptr, 0)
+        let m1 = rt_read_u8(ptr, 1)
+        let m2 = rt_read_u8(ptr, 2)
+        let m3 = rt_read_u8(ptr, 3)
+        if m0 != 75 || m1 != 83 || m2 != 77 || m3 != 0 { // "KSM\0"
+            return -1
+        }
+        let v0 = rt_read_u8(ptr, 4)
+        if v0 != 1 { return -1 }
+        let c0 = rt_read_u8(ptr, 8)
+        let c1 = rt_read_u8(ptr, 9)
+        let c2 = rt_read_u8(ptr, 10)
+        let c3 = rt_read_u8(ptr, 11)
+        c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
+    }
+}

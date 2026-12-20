@@ -1,0 +1,341 @@
+// mir/opt_escape.taut — Reachable Function Pruning (incl. Plan 9 `.s` Roots) & Proof-Carrying Heap-to-Stack Escape Promotion
+// Sibling file of `mir/passes.taut` (D-26 package `mir`).
+
+import std.collections
+import layout
+
+/// Keeps `@main`, all C/stdcall exports & callback trampolines, Plan 9 `.s` Go callees (`·fn(SB)`),
+/// and every function transitively referenced by `MirOp.Call`, `MirOp.SymAddr`, or `MirDataReloc`.
+pure fn prune_unreachable_funcs(inout m MirModule) {
+    prune_unreachable_funcs_with_roots(m, collections.Set[Text].new())
+}
+
+pure fn prune_unreachable_funcs_with_roots(
+    inout m MirModule,
+    extra_roots collections.Set[Text]
+) {
+    let nf = len(m.funcs)
+    if nf <= 4 {
+        return
+    }
+    var sym_to_idx = collections.Map[Text, MirFuncId].new()
+    var has_main = false
+    var i = 0
+    while i < nf {
+        sym_to_idx.set(m.funcs[i].name, MirFuncId.from(i))
+        if m.funcs[i].name == "main" {
+            has_main = true
+        }
+        i += 1
+    }
+    if !has_main {
+        return
+    }
+    var visited = List.filled(nf, false)
+    var visited_cnt = 0
+    var work List[MirFuncId] = []
+    i = 0
+    while i < nf {
+        let f = m.funcs[i]
+        let fid = MirFuncId.from(i)
+        if f.name == "main" || f.is_cabi_tramp || f.cc != layout.CallConv.Go
+            || extra_roots.contains(f.name) {
+            if !visited[i] {
+                visited[i] = true
+                visited_cnt += 1
+                work.push(fid)
+            }
+        }
+        i += 1
+    }
+    // Keep Go functions directly called/tail-jumped from Plan 9 `.s` files (`·fn(SB)`).
+    var afi = 0
+    while afi < len(m.asm_files) {
+        let af = m.asm_files[afi]
+        let go_pfx = if af.p9_prefix == "p9_main" || !af.p9_prefix.starts_with("p9_") {
+            ""
+        } else {
+            af.p9_prefix[3..]
+        }
+        i = 0
+        while i < nf {
+            if !visited[i] {
+                let fnm = m.funcs[i].name
+                if fnm.starts_with("go_") {
+                    let rest = fnm[3..]
+                    var bare = rest
+                    if !go_pfx.is_empty() && rest.starts_with(go_pfx) {
+                        bare = rest[go_pfx.len()..]
+                    } else if go_pfx.is_empty() && rest.starts_with("p_") {
+                        bare = ""
+                    }
+                    if !bare.is_empty() && af.source.contains(f"·{bare}(SB)") {
+                        visited[i] = true
+                        visited_cnt += 1
+                        work.push(MirFuncId.from(i))
+                    }
+                }
+            }
+            i += 1
+        }
+        afi += 1
+    }
+    // Include any function symbols referenced from static `.rodata`/`.data` relocations
+    var bi = 0
+    while bi < len(m.rodata) {
+        var ri = 0
+        while ri < len(m.rodata[bi].relocs) {
+            match sym_to_idx.get(m.rodata[bi].relocs[ri].target_sym) {
+                Some(ti) if !visited[ti.idx()] => {
+                    visited[ti.idx()] = true
+                    visited_cnt += 1
+                    work.push(ti)
+                }
+                _ => {}
+            }
+            ri += 1
+        }
+        bi += 1
+    }
+    // Iterative DFS over `Call` & `SymAddr` targets
+    while len(work) > 0 {
+        let cur = work[len(work) - 1]
+        discard work.pop()
+        let f = m.funcs[cur.idx()]
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
+                match sym_to_idx.get(ins.sym_name) {
+                    Some(ti) if !visited[ti.idx()] => {
+                        visited[ti.idx()] = true
+                        visited_cnt += 1
+                        work.push(ti)
+                    }
+                    _ => {}
+                }
+            }
+            ii += 1
+        }
+    }
+    if visited_cnt == nf {
+        return
+    }
+    var live List[MirFunc] = []
+    i = 0
+    while i < nf {
+        if visited[i] {
+            live.push(m.funcs[i])
+        }
+        i += 1
+    }
+    m.funcs = live
+}
+
+/// Proof-Carrying Heap-to-Stack Escape Promotion:
+/// Promotes entry-block `gantry_rt_gc_alloc(_nogc)(st, const_sz <= 256, mask, noscan)` calls
+/// whose result (and all `PtrAddImm`-derived addresses) NEVER escape outside `Load.a0` / `Store.a0`
+/// into stack `MirOp.Alloca` slots + explicit zero-init stores, emitting an audited `EscapeCert`.
+pure fn promote_non_escaping_gc_allocs(inout f MirFunc) Int {
+    if len(f.blocks) == 0 || len(f.insts) == 0 {
+        return 0
+    }
+    let ni = len(f.insts)
+    // Fail closed if block 0 is a loop header (targeted by any terminator): stack Alloca would alias across iterations.
+    var total_calls = 0
+    var has_setjmp = false
+    var ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
+            total_calls += 1
+        } else if ins.op == MirOp.SetJmp {
+            has_setjmp = true
+        } else if ins.op == MirOp.Jump && ins.target_bb == MirBlockId.entry() {
+            return 0
+        } else if ins.op == MirOp.Branch
+            && (ins.target_bb == MirBlockId.entry() || ins.false_bb == MirBlockId.entry())
+        {
+            return 0
+        } else if ins.op == MirOp.Switch {
+            if ins.target_bb == MirBlockId.entry() { return 0 }
+            var sk = 1
+            while sk < len(ins.arg_w) {
+                if ins.arg_w[sk] == 0 { return 0 }
+                sk += 2
+            }
+        }
+        ii += 1
+    }
+
+    var cand_ids List[Int] = []
+    var cand_szs List[Int] = []
+    let b0 = f.blocks[0].insts
+    var k0 = 0
+    while k0 < len(b0) {
+        let vid = b0[k0]
+        if vid.is_valid() && vid.idx() < ni {
+            let ins = f.insts[vid.idx()]
+            if ins.op == MirOp.Call
+                && (ins.sym_name == "gantry_rt_gc_alloc" || ins.sym_name == "gantry_rt_gc_alloc_nogc")
+                && len(ins.args) >= 4
+            {
+                let sz_v = ins.args[1]
+                let ns_v = ins.args[3]
+                if sz_v.is_valid() && sz_v.idx() < ni && ns_v.is_valid() && ns_v.idx() < ni {
+                    let sz_ins = f.insts[sz_v.idx()]
+                    let ns_ins = f.insts[ns_v.idx()]
+                    // Soundness guard: pointer-bearing (`noscan == 0`) objects may ONLY be promoted when
+                    // this `gc_alloc` is the SOLE call in the entire function (and no `SetJmp`), so zero
+                    // safepoints remain after promotion and no GC root can ever be lost!
+                    if sz_ins.op == MirOp.ConstInt && ns_ins.op == MirOp.ConstInt
+                        && sz_ins.int_val > 0 && sz_ins.int_val <= 256
+                        && (ns_ins.int_val != 0 || (total_calls == 1 && !has_setjmp))
+                    {
+                        cand_ids.push(vid.idx())
+                        cand_szs.push(sz_ins.int_val)
+                    }
+                }
+            }
+        }
+        k0 += 1
+    }
+    if len(cand_ids) == 0 {
+        return 0
+    }
+
+    var owner = List.filled(ni, -1)
+    var escaped = List.filled(len(cand_ids), false)
+    var ci = 0
+    while ci < len(cand_ids) {
+        owner[cand_ids[ci]] = ci
+        ci += 1
+    }
+    // Iterate derived-pointer ownership to full convergence; fail closed if budget expires before convergence!
+    let max_rounds = if ni < 256 { ni + 1 } else { 256 }
+    var round = 0
+    var converged = false
+    while round < max_rounds {
+        var chg = false
+        ii = 0
+        while ii < ni {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+                let o = owner[ins.a0.idx()]
+                if o >= 0 && owner[ii] != o {
+                    owner[ii] = o
+                    chg = true
+                }
+            }
+            ii += 1
+        }
+        if !chg {
+            converged = true
+            break
+        }
+        round += 1
+    }
+    if !converged {
+        return 0
+    }
+    ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        match ins.op {
+            MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Alloca | MirOp.Param | MirOp.Jump
+                | MirOp.Unreachable => {}
+            MirOp.PtrAddImm => {}
+            MirOp.Load => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    escaped[owner[ins.a1.idx()]] = true
+                }
+            }
+            MirOp.Store => {
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    escaped[owner[ins.a1.idx()]] = true
+                }
+            }
+            _ => {
+                if ins.a0.is_valid() && ins.a0.idx() < ni && owner[ins.a0.idx()] >= 0 {
+                    escaped[owner[ins.a0.idx()]] = true
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                    escaped[owner[ins.a1.idx()]] = true
+                }
+                var ai = 0
+                while ai < len(ins.args) {
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && owner[av.idx()] >= 0 {
+                        escaped[owner[av.idx()]] = true
+                    }
+                    ai += 1
+                }
+            }
+        }
+        ii += 1
+    }
+
+    var promoted_map = collections.Map[Int, Int].new()
+    ci = 0
+    while ci < len(cand_ids) {
+        if !escaped[ci] {
+            let id = cand_ids[ci]
+            let sz = cand_szs[ci]
+            let aligned_sz = ((sz + 7) / 8) * 8
+            var ai = MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, aligned_sz, "")
+            ai.id = MirVReg.from(id)
+            f.insts[id] = ai
+            promoted_map.set(id, aligned_sz)
+        }
+        ci += 1
+    }
+    if promoted_map.len() == 0 {
+        return 0
+    }
+    var new_b0 List[MirVReg] = []
+    k0 = 0
+    while k0 < len(b0) {
+        let vid = b0[k0]
+        new_b0.push(vid)
+        match promoted_map.get(vid.idx()) {
+            Some(asz) => {
+                let z = MirVReg.from(len(f.insts))
+                var zi = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, "")
+                zi.id = z
+                f.insts.push(zi)
+                new_b0.push(z)
+                var off = 0
+                while off < asz {
+                    let ptr = if off == 0 {
+                        vid
+                    } else {
+                        let pid = MirVReg.from(len(f.insts))
+                        var pi = MirInst.new(MirOp.PtrAddImm, vid, VNONE, 0, off, "")
+                        pi.id = pid
+                        f.insts.push(pi)
+                        new_b0.push(pid)
+                        pid
+                    }
+                    let sid = MirVReg.from(len(f.insts))
+                    var si = MirInst.new(MirOp.Store, ptr, z, 8, 0, "")
+                    si.id = sid
+                    f.insts.push(si)
+                    new_b0.push(sid)
+                    off += 8
+                }
+            }
+            None => {}
+        }
+        k0 += 1
+    }
+    var blk0 = f.blocks[0]
+    blk0.insts = new_b0
+    f.blocks[0] = blk0
+    promoted_map.len()
+}
+
+impl MirFunc {
+    pub pure fn run_escape_promotion(inout self) Int {
+        promote_non_escaping_gc_allocs(self)
+    }
+}

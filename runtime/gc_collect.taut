@@ -437,7 +437,10 @@ impl RtStateHandle {
         let gc = self.gc_init()
         let mt = self.read_i64(RT_OFF_MT_EVER) != 0
         let mtx = gc.mutex_at(GCS_OFF_MTX)
-        if mt { mtx.lock() }
+        if mt {
+            self.gc_stw_safepoint()
+            mtx.lock()
+        }
         let old_head = GcFramePtr.from(gc.read_i64(GCS_OFF_FRAME_HEAD))
         frame_ptr.write_i64(GCF_OFF_PREV, 0)
         frame_ptr.write_i64(GCF_OFF_NEXT, old_head.raw())
@@ -457,7 +460,10 @@ impl RtStateHandle {
         if gc.is_null() { return }
         let mt = self.read_i64(RT_OFF_MT_EVER) != 0
         let mtx = gc.mutex_at(GCS_OFF_MTX)
-        if mt { mtx.lock() }
+        if mt {
+            self.gc_stw_safepoint()
+            mtx.lock()
+        }
         let prev = GcFramePtr.from(frame_ptr.read_i64(GCF_OFF_PREV))
         let nxt = GcFramePtr.from(frame_ptr.read_i64(GCF_OFF_NEXT))
         if !prev.is_null() {
@@ -526,448 +532,6 @@ impl RtStateHandle {
             steps = wrapping { steps + 1 }
         }
         if mt { mtx.unlock() }
-    }
-}
-
-// =========================================================================
-// 3. Managed GC Allocation (Homogeneous Per-Class 64 KiB TLAB Slabs + Free-List Recycling)
-// =========================================================================
-
-/// Zeroes `n` bytes rounded up to 8-byte words inside a 16-byte-aligned TLAB payload slot.
-fn rt_zero_words_aligned(dst Int, n Int) {
-    if dst == 0 || n <= 0 { return }
-    let lim = n.wrapping_add(7) & ~7
-    var i = 0
-    while i < lim {
-        rt_write_i64(dst, i, 0)
-        i = i.wrapping_add(8)
-    }
-}
-
-/// Allocates a small TLAB slot for size class `sc` (`0..=4`):
-///   1. Fast bump inside `tlab_cls_base[sc]` using verified `rt_kernels.tlab_*` bounds.
-///   2. O(1) pop from `fl_heads[sc]` (drains partially-live slabs before requesting a new slab).
-///   3. Reuses a cached empty 64 KiB slab from `free_slab_head` or allocates a fresh zeroed slab.
-/// Sets `out_needs_zero = 1` iff the returned slot came from a recycled slab or freelist.
-fn gc_tlab_alloc_cls(gc GcStateHandle, sc Int, alloc_payload Int, inout out_needs_zero Int) GcHeaderPtr {
-    let eff_p = if alloc_payload < 16 {
-        16
-    } else if alloc_payload > 256 {
-        256
-    } else {
-        alloc_payload
-    }
-    let stride = rt_kernels.tlab_slot_stride(eff_p)
-    let soff = sc << 3
-    let base_off = GCS_OFF_TLAB_CLS_BASE.wrapping_add(soff)
-    let cur_off = GCS_OFF_TLAB_CLS_CUR.wrapping_add(soff)
-    let lim_off = GCS_OFF_TLAB_CLS_LIM.wrapping_add(soff)
-    let base = gc.read_i64(base_off)
-    let cur = gc.read_i64(cur_off)
-    let lim = gc.read_i64(lim_off)
-
-    // 1. Bump inside active homogeneous slab for class `sc`
-    if base != 0 && rt_kernels.tlab_can_bump(cur, stride, lim) {
-        let hdr = GcHeaderPtr.from(base.wrapping_add(cur))
-        let next_cur = if cur >= 32 && cur <= rt_kernels.TLAB_SLAB_BYTES && lim >= 32
-            && lim <= rt_kernels.TLAB_SLAB_BYTES
-            && cur <= lim && stride <= lim - cur
-        {
-            rt_kernels.tlab_next_cursor(cur, stride, lim)
-        } else {
-            cur.wrapping_add(stride)
-        }
-        gc.write_i64(cur_off, next_cur)
-        out_needs_zero = (gc.read_i64(GCS_OFF_TLAB_DIRTY) >> sc) & 1
-        return hdr
-    }
-
-    // Flush final cursor of full active slab into its header before switching
-    if base != 0 {
-        rt_write_i64(base, SLAB_OFF_CUR, cur)
-    }
-
-    // 2. Pop from class `sc` freelist (recycles slots from partially-live slabs before growing!)
-    let fl_off = GCS_OFF_FL_HEADS.wrapping_add(soff)
-    let fl_head = GcHeaderPtr.from(gc.read_i64(fl_off))
-    if !fl_head.is_null() {
-        let fl_next = fl_head.read_i64(GCO_OFF_NEXT)
-        gc.write_i64(fl_off, fl_next)
-        let cnt_off = GCS_OFF_FL_CNTS.wrapping_add(soff)
-        let fc = gc.read_i64(cnt_off)
-        if fc > 0 {
-            gc.write_i64(cnt_off, fc.wrapping_sub(1))
-        }
-        out_needs_zero = 1
-        return fl_head
-    }
-
-    // 3. Refill class `sc` with a cached empty 64 KiB slab or fresh `calloc` slab
-    let free_sb = gc.read_i64(GCS_OFF_FREE_SLAB_HEAD)
-    var slab = 0
-    var is_dirty = 0
-    if free_sb != 0 {
-        slab = free_sb
-        gc.write_i64(GCS_OFF_FREE_SLAB_HEAD, rt_read_i64(slab, SLAB_OFF_NEXT))
-        let fsc = gc.read_i64(GCS_OFF_FREE_SLAB_CNT)
-        if fsc > 0 {
-            gc.write_i64(GCS_OFF_FREE_SLAB_CNT, fsc.wrapping_sub(1))
-        }
-        is_dirty = 1
-    } else {
-        slab = rt_alloc_zero(rt_kernels.TLAB_SLAB_BYTES)
-        is_dirty = 0
-    }
-    let prev_slab = gc.read_i64(GCS_OFF_SLAB_HEAD)
-    rt_write_i64(slab, SLAB_OFF_NEXT, prev_slab)
-    rt_write_i64(slab, SLAB_OFF_STRIDE, stride)
-    rt_write_i64(slab, SLAB_OFF_CUR, 32)
-    rt_write_i64(slab, SLAB_OFF_META, sc & 7)
-    gc.write_i64(GCS_OFF_SLAB_HEAD, slab)
-    gc.write_i64(GCS_OFF_SLAB_CNT, gc.read_i64(GCS_OFF_SLAB_CNT).wrapping_add(1))
-    gc.write_i64(base_off, slab)
-    gc.write_i64(lim_off, rt_kernels.TLAB_SLAB_BYTES)
-    let next_cur0 = rt_kernels.tlab_next_cursor(32, stride, rt_kernels.TLAB_SLAB_BYTES)
-    gc.write_i64(cur_off, next_cur0)
-    let dmask = gc.read_i64(GCS_OFF_TLAB_DIRTY)
-    let bit = 1 << sc
-    gc.write_i64(GCS_OFF_TLAB_DIRTY, if is_dirty != 0 { dmask | bit } else { dmask & ~bit })
-    out_needs_zero = is_dirty
-    GcHeaderPtr.from(slab.wrapping_add(32))
-}
-
-/// Inhibits automatic GC during multi-object runtime allocations (e.g. `map_rehash`, `json`).
-/// Must be paired 1:1 with `rt_gc_inhibit_pop` so `GCS_OFF_NO_GC` always returns to 0.
-impl RtStateHandle {
-    pub fn gc_inhibit_push(self) {
-        if self.is_null() { return }
-        let gc = self.gc_init()
-        let cur = gc.read_i64(GCS_OFF_NO_GC)
-        gc.write_i64(GCS_OFF_NO_GC, cur.wrapping_add(1))
-    }
-}
-
-/// Decrements the runtime GC-inhibit depth counter (saturating at 0).
-impl RtStateHandle {
-    pub fn gc_inhibit_pop(self) {
-        if self.is_null() { return }
-        let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
-        if gc.is_null() { return }
-        let cur = gc.read_i64(GCS_OFF_NO_GC)
-        if cur > 0 {
-            gc.write_i64(GCS_OFF_NO_GC, cur.wrapping_sub(1))
-        }
-    }
-}
-
-/// Triggers an automatic GC collection ONLY at clean safepoints when:
-///   - no runtime multi-alloc inhibit section is active (`GCS_OFF_NO_GC == 0`),
-///   - no sibling OS-thread goroutines (`rt_go_active_count == 0`) or parked stackless
-///     coroutines (`RT_OFF_CORO_ACTIVE == 0`) are active, AND
-///   - cumulative bytes since last GC exceed the effective threshold (`2 MiB` initial, `2x live` thereafter).
-impl RtStateHandle {
-    pub fn gc_maybe_collect(self, eff_sz Int) {
-        discard eff_sz
-        if self.is_null() { return }
-        let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
-        if gc_raw == 0 { return }
-        let gc = GcStateHandle.from(gc_raw)
-        let since = gc.read_i64(GCS_OFF_SINCE_GC)
-        let target = gc.read_i64(GCS_OFF_NEXT_GC)
-        let eff_trig = if target <= GC_MIN_THRESHOLD { GC_AUTO_MIN_TRIG } else { target }
-        if since < eff_trig { return }
-        if gc.read_i64(GCS_OFF_NO_GC) > 0 { return }
-        if self.go_active_count() == 0 && self.read_i64(RT_OFF_CORO_ACTIVE) == 0 {
-            gc_collect_core(self, 1)
-        }
-    }
-}
-
-impl RtStateHandle {
-    fn gc_alloc_nogc_slow(self, size Int, ptr_mask Int, noscan Int) Int {
-        if size < 0 || size > RT_MAX_SINGLE_ALLOC {
-            unsafe { exit(134i32) }
-        }
-        if self.is_null() {
-            return rt_alloc_zero(size)
-        }
-        let gc = self.gc_init()
-        let eff_sz = if size <= 0 { 8 } else { size }
-        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
-        let sc = gc_size_class(eff_sz)
-        let is_pooled = sc >= 0 && sc < GC_NUM_CLASSES
-        let alloc_payload = if is_pooled { gc_class_bytes(GcSizeClass.from(sc).raw()) } else { eff_sz }
-        let noscan_bit = if noscan != 0 { 1 } else { 0 }
-        let skip_zero = noscan == 2
-        let clamped_sz = if eff_sz <= 4194303 { eff_sz } else { 4194303 }
-        let hdr_bits = pack_gc_header(GC_WHITE, noscan_bit, sc, clamped_sz).as(Int)
-
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        if mt { mtx.lock() }
-
-        var hdr = GcHeaderPtr.null()
-        if sc <= GC_TLAB_MAX_CLASS {
-            var needs_zero = 0
-            hdr = gc_tlab_alloc_cls(gc, sc, alloc_payload, needs_zero)
-            hdr.write_i64(GCO_OFF_SIZE, eff_sz)
-            hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-            hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-            if !skip_zero && needs_zero != 0 {
-                rt_zero_words_aligned(hdr.payload().raw(), eff_sz)
-            }
-        } else {
-            // Medium (512..4096B) & Large (> 4096B) objects: freelist or malloc + tracked on `all_head`
-            if is_pooled {
-                let cls = GcSizeClass.from(sc)
-                let soff = cls.slot_off()
-                let fl_off = GCS_OFF_FL_HEADS + soff
-                let fl_head = GcHeaderPtr.from(gc.read_i64(fl_off))
-                if !fl_head.is_null() {
-                    hdr = fl_head
-                    let fl_next = hdr.read_i64(GCO_OFF_NEXT)
-                    gc.write_i64(fl_off, fl_next)
-                    let cnt_off = GCS_OFF_FL_CNTS + soff
-                    let fc = gc.read_i64(cnt_off)
-                    if fc > 0 {
-                        gc.write_i64(cnt_off, fc.wrapping_sub(1))
-                    }
-                    if !skip_zero {
-                        rt_zero_bytes(hdr.payload().raw(), eff_sz)
-                    }
-                }
-            }
-            if hdr.is_null() {
-                let total_sz = GC_HDR_SIZE.wrapping_add(alloc_payload)
-                hdr = GcHeaderPtr.from(if skip_zero { rt_alloc_uninit(total_sz) } else { rt_alloc_zero(total_sz) })
-            }
-            let old_large = gc.read_i64(GCS_OFF_ALL_HEAD)
-            hdr.write_i64(GCO_OFF_NEXT, old_large)
-            hdr.write_i64(GCO_OFF_SIZE, eff_sz)
-            hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-            hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-            gc.write_i64(GCS_OFF_ALL_HEAD, hdr.raw())
-            gc.write_i64(GCS_OFF_LARGE_CNT, gc.read_i64(GCS_OFF_LARGE_CNT).wrapping_add(1))
-        }
-
-        let payload = hdr.payload()
-        let phys_bytes = GC_HDR_SIZE.wrapping_add(alloc_payload)
-        gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(eff_sz))
-        gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
-        gc.write_i64(GCS_OFF_SINCE_GC, gc.read_i64(GCS_OFF_SINCE_GC).wrapping_add(phys_bytes))
-        let mpr = self.read_i64(RT_OFF_MEM_PROF_RATE)
-        if mpr > 0 {
-            self.prof_record_alloc(hdr, alloc_payload, mpr)
-        }
-        if mt { mtx.unlock() }
-        payload.raw()
-    }
-}
-
-impl RtStateHandle {
-    fn gc_alloc_slow(self, size Int, ptr_mask Int, noscan Int) Int {
-        if size < 0 || size > RT_MAX_SINGLE_ALLOC {
-            unsafe { exit(134i32) }
-        }
-        if self.is_null() {
-            return rt_alloc_zero(size)
-        }
-        let eff_sz = if size <= 0 { 8 } else { size }
-        let gc = self.gc_init()
-        let since = gc.read_i64(GCS_OFF_SINCE_GC)
-        let target = gc.read_i64(GCS_OFF_NEXT_GC)
-        let eff_trig = if target <= GC_MIN_THRESHOLD { GC_AUTO_MIN_TRIG } else { target }
-        if since >= eff_trig && gc.read_i64(GCS_OFF_NO_GC) <= 0
-            && self.go_active_count() == 0 && self.read_i64(RT_OFF_CORO_ACTIVE) == 0 {
-            gc_collect_core(self, 1)
-        }
-        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
-        let sc = gc_size_class(eff_sz)
-        let is_pooled = sc >= 0 && sc < GC_NUM_CLASSES
-        let alloc_payload = if is_pooled { gc_class_bytes(GcSizeClass.from(sc).raw()) } else { eff_sz }
-        let noscan_bit = if noscan != 0 { 1 } else { 0 }
-        let skip_zero = noscan == 2
-        let clamped_sz = if eff_sz <= 4194303 { eff_sz } else { 4194303 }
-        let hdr_bits = pack_gc_header(GC_WHITE, noscan_bit, sc, clamped_sz).as(Int)
-
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        if mt { mtx.lock() }
-
-        var hdr = GcHeaderPtr.null()
-        if sc <= GC_TLAB_MAX_CLASS {
-            var needs_zero = 0
-            hdr = gc_tlab_alloc_cls(gc, sc, alloc_payload, needs_zero)
-            hdr.write_i64(GCO_OFF_SIZE, eff_sz)
-            hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-            hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-            if !skip_zero && needs_zero != 0 {
-                rt_zero_words_aligned(hdr.payload().raw(), eff_sz)
-            }
-        } else {
-            if is_pooled {
-                let soff = GcSizeClass.from(sc).slot_off()
-                let fl_off = GCS_OFF_FL_HEADS + soff
-                let fhead = GcHeaderPtr.from(gc.read_i64(fl_off))
-                if !fhead.is_null() {
-                    hdr = fhead
-                    gc.write_i64(fl_off, fhead.read_i64(GCO_OFF_NEXT))
-                    let cnt_off = GCS_OFF_FL_CNTS + soff
-                    let fc = gc.read_i64(cnt_off)
-                    if fc > 0 { gc.write_i64(cnt_off, fc.wrapping_sub(1)) }
-                    if !skip_zero {
-                        rt_zero_words_aligned(hdr.payload().raw(), eff_sz)
-                    }
-                }
-            }
-            if hdr.is_null() {
-                let raw_sz = GC_HDR_SIZE.wrapping_add(alloc_payload)
-                hdr = GcHeaderPtr.from(if skip_zero { rt_alloc_uninit(raw_sz) } else { rt_alloc_zero(raw_sz) })
-            }
-            hdr.write_i64(GCO_OFF_SIZE, eff_sz)
-            hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-            hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-            hdr.write_i64(GCO_OFF_NEXT, gc.read_i64(GCS_OFF_ALL_HEAD))
-            gc.write_i64(GCS_OFF_ALL_HEAD, hdr.raw())
-            gc.write_i64(GCS_OFF_LARGE_CNT, gc.read_i64(GCS_OFF_LARGE_CNT).wrapping_add(1))
-        }
-
-        let payload = hdr.payload()
-        let phys_bytes = GC_HDR_SIZE.wrapping_add(alloc_payload)
-        gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(eff_sz))
-        gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
-        gc.write_i64(GCS_OFF_SINCE_GC, gc.read_i64(GCS_OFF_SINCE_GC).wrapping_add(phys_bytes))
-        let mpr = self.read_i64(RT_OFF_MEM_PROF_RATE)
-        if mpr > 0 {
-            self.prof_record_alloc(hdr, alloc_payload, mpr)
-        }
-        if mt { mtx.unlock() }
-        payload.raw()
-    }
-}
-
-/// GC-managed heap allocation WITHOUT automatic GC triggering — leaf fast-path for single-threaded
-/// small TLAB objects (`size <= 256`), tail-calling `gc_alloc_nogc_slow` on slab refill / MT / large.
-impl RtStateHandle {
-    pub fn gc_alloc_nogc(self, size Int, ptr_mask Int, noscan Int) Int {
-        if size > 0 && size <= 256 && !self.is_null() {
-            let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
-            if gc_raw != 0 && self.read_i64(RT_OFF_MT_EVER) == 0 && self.read_i64(RT_OFF_MEM_PROF_RATE) == 0 {
-                let gc = GcStateHandle.from(gc_raw)
-                let sc = if size <= 16 {
-                    0
-                } else if size <= 32 {
-                    1
-                } else if size <= 64 {
-                    2
-                } else if size <= 128 {
-                    3
-                } else {
-                    4
-                }
-                let stride = (16 << sc).wrapping_add(32)
-                let soff = sc << 3
-                let base = gc.read_i64(GCS_OFF_TLAB_CLS_BASE.wrapping_add(soff))
-                let cur = gc.read_i64(GCS_OFF_TLAB_CLS_CUR.wrapping_add(soff))
-                let lim = gc.read_i64(GCS_OFF_TLAB_CLS_LIM.wrapping_add(soff))
-                let nxt = cur.wrapping_add(stride)
-                if base != 0 && nxt <= lim {
-                    gc.write_i64(GCS_OFF_TLAB_CLS_CUR.wrapping_add(soff), nxt)
-                    let hdr = GcHeaderPtr.from(base.wrapping_add(cur))
-                    let payload = hdr.payload().raw()
-                    let noscan_bit = if noscan != 0 { 1 } else { 0 }
-                    let hdr_bits = (noscan_bit << 2) | (sc << 3) | (size << 10)
-                    hdr.write_i64(GCO_OFF_SIZE, size)
-                    hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-                    hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-                    if noscan != 2 && ((gc.read_i64(GCS_OFF_TLAB_DIRTY) >> sc) & 1) != 0 {
-                        let zlim = size.wrapping_add(7) & ~7
-                        var zi = 0
-                        while zi < zlim {
-                            rt_write_i64(payload, zi, 0)
-                            zi = zi.wrapping_add(8)
-                        }
-                    }
-                    gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(size))
-                    gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
-                    gc.write_i64(GCS_OFF_SINCE_GC, gc.read_i64(GCS_OFF_SINCE_GC).wrapping_add(stride))
-                    return payload
-                }
-            }
-        }
-        self.gc_alloc_nogc_slow(size, ptr_mask, noscan)
-    }
-}
-
-/// Primary GC-managed allocation entry point — pure-leaf fast-path for single-threaded small TLAB
-/// allocations (`size <= 256`, zero stack frame, zero register spills), tail-calling `gc_alloc_slow`.
-impl RtStateHandle {
-    pub fn gc_alloc(self, size Int, ptr_mask Int, noscan Int) Int {
-        if size > 0 && size <= 256 && !self.is_null() {
-            let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
-            if gc_raw != 0 && self.read_i64(RT_OFF_MT_EVER) == 0 && self.read_i64(RT_OFF_MEM_PROF_RATE) == 0 {
-                let gc = GcStateHandle.from(gc_raw)
-                let since = gc.read_i64(GCS_OFF_SINCE_GC)
-                let target = gc.read_i64(GCS_OFF_NEXT_GC)
-                let eff_trig = if target <= GC_MIN_THRESHOLD { GC_AUTO_MIN_TRIG } else { target }
-                if since < eff_trig {
-                    let sc = if size <= 16 {
-                        0
-                    } else if size <= 32 {
-                        1
-                    } else if size <= 64 {
-                        2
-                    } else if size <= 128 {
-                        3
-                    } else {
-                        4
-                    }
-                    let stride = (16 << sc).wrapping_add(32)
-                    let soff = sc << 3
-                    let base = gc.read_i64(GCS_OFF_TLAB_CLS_BASE.wrapping_add(soff))
-                    let cur = gc.read_i64(GCS_OFF_TLAB_CLS_CUR.wrapping_add(soff))
-                    let lim = gc.read_i64(GCS_OFF_TLAB_CLS_LIM.wrapping_add(soff))
-                    let nxt = cur.wrapping_add(stride)
-                    if base != 0 && nxt <= lim {
-                        gc.write_i64(GCS_OFF_TLAB_CLS_CUR.wrapping_add(soff), nxt)
-                        let hdr = GcHeaderPtr.from(base.wrapping_add(cur))
-                        let payload = hdr.payload().raw()
-                        let noscan_bit = if noscan != 0 { 1 } else { 0 }
-                        let hdr_bits = (noscan_bit << 2) | (sc << 3) | (size << 10)
-                        hdr.write_i64(GCO_OFF_SIZE, size)
-                        hdr.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
-                        hdr.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-                        if noscan != 2 && ((gc.read_i64(GCS_OFF_TLAB_DIRTY) >> sc) & 1) != 0 {
-                            let zlim = size.wrapping_add(7) & ~7
-                            var zi = 0
-                            while zi < zlim {
-                                rt_write_i64(payload, zi, 0)
-                                zi = zi.wrapping_add(8)
-                            }
-                        }
-                        gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(size))
-                        gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
-                        gc.write_i64(GCS_OFF_SINCE_GC, since.wrapping_add(stride))
-                        return payload
-                    }
-                }
-            }
-        }
-        self.gc_alloc_slow(size, ptr_mask, noscan)
-    }
-}
-
-/// Zero-allocation 32-slot rotating return ring for single-threaded aggregate & multi-return
-/// Go functions (callers materialize into stack `Alloca` before any aliasing, and the 32-slot
-/// ring prevents overlap across nested call arguments). Falls back to `rt_gc_alloc_nogc` under
-/// multi-threading (`RT_OFF_MT_EVER != 0`) or `size > 512`.
-impl RtStateHandle {
-    pub fn ret_buf(self, size Int) Int {
-        if !self.is_null() && self.read_i64(RT_OFF_MT_EVER) == 0 && size > 0 && size <= 512 {
-            let slot = RetRingSlot.from(self.read_i64(RT_OFF_RET_RING_IDX) & 31)
-            self.write_i64(RT_OFF_RET_RING_IDX, slot.next().raw())
-            let soff = slot.scratch_off()
-            return self.raw().wrapping_add(RT_OFF_RET_SCRATCH + soff)
-        }
-        self.gc_alloc_nogc(size, -1, 0)
     }
 }
 
@@ -1157,14 +721,23 @@ fn gc_scan_range(gc GcStateHandle, base Int, byte_len Int, ptr_mask Int, ctx Int
 
 impl RtStateHandle {
     pub fn gc_collect(self) {
-        gc_collect_core(self, 0)
+        if self.is_null() { return }
+        if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
+            let stw_ok = self.gc_stw_begin()
+            if stw_ok {
+                gc_collect_core(self, 0, true)
+            }
+            self.gc_stw_end()
+        } else {
+            gc_collect_core(self, 0, true)
+        }
     }
 }
 
 /// Core tricolor mark-sweep collector with full interior-pointer support (`P0.1`),
 /// active defer/panic payload tracing (`P0.4`), and fail-closed OS stack-bound verification.
-fn gc_collect_core(state RtStateHandle, is_auto Int) {
-    if state.is_null() { return }
+fn gc_collect_core(state RtStateHandle, is_auto Int, stw_quiesced Bool) {
+    if state.is_null() || !stw_quiesced { return }
     var sp_probe Int = 0
     let sp_now = (MutPtr.of(sp_probe).as(Int)) & ~7
     let gc = state.gc_init()
@@ -1457,13 +1030,23 @@ fn gc_collect_core(state RtStateHandle, is_auto Int) {
     // Phase 3: Drain Gray Worklist (`GRAY -> BLACK`, preserving Strong Tricolor Invariant!)
     gc_drain_gray_worklist(gc, ctx)
 
-    // Phase 3b: Finalizer Resurrection — two-pass Go reachability ordering:
+    // Phase 3b: Weak-Pointer Clearing & Finalizer Resurrection — strict Go reachability ordering:
+    // Defer memory freeing (`defer_sweep`) whenever concurrent goroutines/coros are active.
+    // On explicit MT `runtime.GC()`, require a consistent STW-quiesced snapshot (`stw_quiesced`
+    // and zero active stackless coros) before clearing weak pointers or queueing finalizers,
+    // and ALWAYS clear weak pointers BEFORE finalizer resurrection!
     let defer_sweep = !auto_stack_ok
         || !range_ok
         || state.go_active_count() > 0
         || state.read_i64(RT_OFF_CORO_ACTIVE) > 0
         || gc.read_i64(GCS_OFF_NO_GC) > 0
-    if !defer_sweep {
+    let run_finalizers = !defer_sweep
+        || (stw_quiesced
+        && is_auto == 0
+        && range_ok
+        && gc.read_i64(GCS_OFF_NO_GC) == 0
+        && state.read_i64(RT_OFF_CORO_ACTIVE) == 0)
+    if run_finalizers {
         state.weak_clear_dead(gc)
         let f_ptr = gc.read_i64(GCS_OFF_FIN_PTR)
         let f_len = gc.read_i64(GCS_OFF_FIN_LEN)
@@ -1788,246 +1371,5 @@ fn gc_drain_gray_worklist(gc GcStateHandle, ctx Int) {
             let pmask = hdr.read_i64(GCO_OFF_PTR_MASK)
             gc_scan_range(gc, hdr.payload().raw(), sz, pmask, ctx)
         }
-    }
-}
-
-fn gc_push_ready_finalizer(gc GcStateHandle, obj GcObjPtr, fcode Int, fenv Int) {
-    var rptr = gc.read_i64(GCS_OFF_RDY_PTR)
-    let rlen = gc.read_i64(GCS_OFF_RDY_LEN)
-    var rcap = gc.read_i64(GCS_OFF_RDY_CAP)
-    if rlen >= rcap {
-        let ncap = if rcap <= 0 { 16 } else { rcap.wrapping_mul(2) }
-        let nptr = rt_alloc_zero(ncap.wrapping_mul(24))
-        if rptr != 0 && rlen > 0 {
-            discard rt_copy_bytes(nptr, rptr, rlen.wrapping_mul(24))
-            rt_free_raw(rptr)
-        }
-        rptr = nptr
-        rcap = ncap
-        gc.write_i64(GCS_OFF_RDY_PTR, rptr)
-        gc.write_i64(GCS_OFF_RDY_CAP, rcap)
-    }
-    let dst = rptr.wrapping_add(rlen.wrapping_mul(24))
-    rt_write_i64(dst, 0, obj.raw())
-    rt_write_i64(dst, 8, fcode)
-    rt_write_i64(dst, 16, fenv)
-    unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), rlen.wrapping_add(1)) }
-}
-
-impl RtStateHandle {
-    pub fn gc_set_finalizer(self, obj_iface Int, fn_iface Int) {
-        if self.is_null() || obj_iface == 0 { return }
-        let obj_tag = rt_read_i64(obj_iface, 0)
-        let obj = GcObjPtr.from(rt_read_i64(obj_iface, 8))
-        if obj_tag == 0 || obj.is_null() { return }
-        let fn_tag = if fn_iface != 0 { rt_read_i64(fn_iface, 0) } else { 0 }
-        let fn_clos = if fn_iface != 0 { rt_read_i64(fn_iface, 8) } else { 0 }
-        let gc = self.gc_init()
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        mtx.lock()
-        var fptr = gc.read_i64(GCS_OFF_FIN_PTR)
-        let flen = gc.read_i64(GCS_OFF_FIN_LEN)
-        var fcap = gc.read_i64(GCS_OFF_FIN_CAP)
-        // Remove existing finalizer if `fn == nil`
-        if fn_tag == 0 || fn_clos == 0 {
-            var i = 0
-            while i < flen {
-                let ep = fptr.wrapping_add(i.wrapping_mul(24))
-                if rt_read_i64(ep, 0) == obj.raw() {
-                    let last = flen.wrapping_sub(1)
-                    if i != last {
-                        let lp = fptr.wrapping_add(last.wrapping_mul(24))
-                        rt_write_i64(ep, 0, rt_read_i64(lp, 0))
-                        rt_write_i64(ep, 8, rt_read_i64(lp, 8))
-                        rt_write_i64(ep, 16, rt_read_i64(lp, 16))
-                    }
-                    gc.write_i64(GCS_OFF_FIN_LEN, last)
-                    break
-                }
-                i = i.wrapping_add(1)
-            }
-            mtx.unlock()
-            return
-        }
-        let fcode = rt_read_i64(fn_clos, 0)
-        let fenv = rt_read_i64(fn_clos, 8)
-        // O(1) fast path: bit 32 of `GCO_OFF_HDR_BITS` marks whether `obj` already has a finalizer!
-        let ohdr = obj.header()
-        let ohb = ohdr.read_i64(GCO_OFF_HDR_BITS)
-        let fin_bit = 1 << 32
-        if (ohb & fin_bit) != 0 {
-            var i = 0
-            while i < flen {
-                let ep = fptr.wrapping_add(i.wrapping_mul(24))
-                if rt_read_i64(ep, 0) == obj.raw() {
-                    rt_write_i64(ep, 8, fcode)
-                    rt_write_i64(ep, 16, fenv)
-                    mtx.unlock()
-                    return
-                }
-                i = i.wrapping_add(1)
-            }
-        } else {
-            ohdr.write_i64(GCO_OFF_HDR_BITS, ohb | fin_bit)
-        }
-        if flen >= fcap {
-            let ncap = if fcap <= 0 { 16 } else { fcap.wrapping_mul(2) }
-            let nptr = rt_alloc_zero(ncap.wrapping_mul(24))
-            if fptr != 0 && flen > 0 {
-                discard rt_copy_bytes(nptr, fptr, flen.wrapping_mul(24))
-                rt_free_raw(fptr)
-            }
-            fptr = nptr
-            fcap = ncap
-            gc.write_i64(GCS_OFF_FIN_PTR, fptr)
-            gc.write_i64(GCS_OFF_FIN_CAP, fcap)
-        }
-        let dst = fptr.wrapping_add(flen.wrapping_mul(24))
-        rt_write_i64(dst, 0, obj.raw())
-        rt_write_i64(dst, 8, fcode)
-        rt_write_i64(dst, 16, fenv)
-        gc.write_i64(GCS_OFF_FIN_LEN, flen.wrapping_add(1))
-        mtx.unlock()
-    }
-}
-
-impl RtStateHandle {
-    pub fn gc_pop_finalizer(self, out_triple Int) Int {
-        if self.is_null() || out_triple == 0 { return 0 }
-        let gc = self.gc_init()
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        mtx.lock()
-        let rptr = gc.read_i64(GCS_OFF_RDY_PTR)
-        let rlen = gc.read_i64(GCS_OFF_RDY_LEN)
-        if rptr == 0 || rlen <= 0 {
-            mtx.unlock()
-            return 0
-        }
-        let nlen = rlen.wrapping_sub(1)
-        let ep = rptr.wrapping_add(nlen.wrapping_mul(24))
-        rt_write_i64(out_triple, 0, rt_read_i64(ep, 0))
-        rt_write_i64(out_triple, 8, rt_read_i64(ep, 8))
-        rt_write_i64(out_triple, 16, rt_read_i64(ep, 16))
-        unsafe { gantry_hw_atomic_store_i64(gc.raw().wrapping_add(GCS_OFF_RDY_LEN), nlen) }
-        mtx.unlock()
-        1
-    }
-
-    pub fn gc_has_ready_finalizer(self) Int {
-        if self.is_null() { return 0 }
-        let gc_raw = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STATE_PTR)) }
-        if gc_raw == 0 { return 0 }
-        if unsafe { gantry_hw_atomic_load_i64(gc_raw.wrapping_add(GCS_OFF_RDY_LEN)) } > 0 { 1 } else { 0 }
-    }
-
-    pub fn gc_clear_finalizer_ptr(self, obj_raw Int) {
-        if self.is_null() || obj_raw == 0 { return }
-        let gc = self.gc_init()
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        mtx.lock()
-        let fptr = gc.read_i64(GCS_OFF_FIN_PTR)
-        let flen = gc.read_i64(GCS_OFF_FIN_LEN)
-        var i = 0
-        while i < flen {
-            let ep = fptr.wrapping_add(i.wrapping_mul(24))
-            if rt_read_i64(ep, 0) == obj_raw {
-                let last = flen.wrapping_sub(1)
-                if i != last {
-                    let lp = fptr.wrapping_add(last.wrapping_mul(24))
-                    rt_write_i64(ep, 0, rt_read_i64(lp, 0))
-                    rt_write_i64(ep, 8, rt_read_i64(lp, 8))
-                    rt_write_i64(ep, 16, rt_read_i64(lp, 16))
-                }
-                gc.write_i64(GCS_OFF_FIN_LEN, last)
-                break
-            }
-            i = i.wrapping_add(1)
-        }
-        mtx.unlock()
-    }
-
-    /// Returns true iff `p` lies inside any live GC heap allocation (small slab or large object)
-    /// or inside the calling thread's OS stack (false for static `.bss`/`.data` package globals!).
-    pub fn gc_is_heap_or_stack_ptr(self, p Int) Bool {
-        if p == 0 { return false }
-        let pu = p.wrapping_as(UInt64)
-        match gc_os_stack_bounds() {
-            Some(sb) => {
-                let lo = sb.lo.raw().as(UInt64)
-                let hi = sb.hi.raw().as(UInt64)
-                if pu >= lo && pu < hi { return true }
-            }
-            None => {}
-        }
-        if self.is_null() { return false }
-        let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
-        if gc.is_null() { return false }
-        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
-        let mtx = gc.mutex_at(GCS_OFF_MTX)
-        if mt { mtx.lock() }
-        var cur = gc.read_i64(GCS_OFF_ALL_HEAD)
-        var found = false
-        while cur != 0 {
-            let sz = rt_read_i64(cur, GCO_OFF_SIZE)
-            let base = cur.wrapping_add(GC_HDR_SIZE).wrapping_as(UInt64)
-            if sz > 0 {
-                let lim = base.wrapping_add(sz.wrapping_as(UInt64))
-                if pu >= base && pu < lim {
-                    found = true
-                    break
-                }
-            }
-            cur = rt_read_i64(cur, GCO_OFF_NEXT)
-        }
-        if !found {
-            var sl = gc.read_i64(GCS_OFF_SLAB_HEAD)
-            while sl != 0 {
-                let sbase = sl.wrapping_as(UInt64)
-                let slim = sbase.wrapping_add(rt_kernels.TLAB_SLAB_BYTES.wrapping_as(UInt64))
-                if pu >= sbase && pu < slim {
-                    found = true
-                    break
-                }
-                sl = rt_read_i64(sl, 0)
-            }
-        }
-        if mt { mtx.unlock() }
-        found
-    }
-}
-
-// =========================================================================
-// 5. Kova `KSM0` StackMap Metadata Registration & Validation
-// =========================================================================
-impl RtStateHandle {
-    pub fn ksm0_register(self, blob_ptr Int, blob_len Int) {
-        if self.is_null() { return }
-        self.write_i64(RT_OFF_KSM0_PTR, blob_ptr)
-        self.write_i64(RT_OFF_KSM0_LEN, blob_len)
-    }
-}
-
-/// Validates the embedded `KSM0` v1 stackmap header (`magic == 0x004D534B`, `ver == 1`)
-/// and returns the number of registered safepoint entries (or `-1` if invalid).
-impl RtStateHandle {
-    pub fn ksm0_safepoint_count(self) Int {
-        if self.is_null() { return -1 }
-        let ptr = self.read_i64(RT_OFF_KSM0_PTR)
-        let blen = self.read_i64(RT_OFF_KSM0_LEN)
-        if ptr == 0 || blen < 12 { return -1 }
-        let m0 = rt_read_u8(ptr, 0)
-        let m1 = rt_read_u8(ptr, 1)
-        let m2 = rt_read_u8(ptr, 2)
-        let m3 = rt_read_u8(ptr, 3)
-        if m0 != 75 || m1 != 83 || m2 != 77 || m3 != 0 { // "KSM\0"
-            return -1
-        }
-        let v0 = rt_read_u8(ptr, 4)
-        if v0 != 1 { return -1 }
-        let c0 = rt_read_u8(ptr, 8)
-        let c1 = rt_read_u8(ptr, 9)
-        let c2 = rt_read_u8(ptr, 10)
-        let c3 = rt_read_u8(ptr, 11)
-        c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
     }
 }

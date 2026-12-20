@@ -1,0 +1,289 @@
+// mir/builder_complit.taut — Composite Literal & String-of-Bytes Lowering
+// Sibling file of `mir/builder_expr.taut` (D-26 package `mir`).
+
+import std.collections
+import layout
+import front
+
+impl MirBuilder {
+    // =========================================================================
+    // Composite Literals (Struct / Slice / Array / Map)
+    // =========================================================================
+    pure fn lower_composite_lit(
+        inout self,
+        e front.ExprNode,
+        hint_ty front.GoTypeId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let ty = self.resolve_composite_lit_type(e, hint_ty)
+        let st = self.prog.sem_types[ty.idx()]
+        match st.kind {
+            layout.GoKind.Pointer => {
+                // Go Spec §Composite literals: elided `&T{...}` inside `[]*T{{...}}`, `[...]*T{{...}}`, `map[K]*T{k: {...}}`
+                let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
+                let (v, _) = self.lower_composite_lit(e, ety)?
+                let sz = type_byte_size(self.prog, ety)
+                let h = if self.in_global_init {
+                    let eff_sz = if sz < 8 { 8 } else { sz }
+                    let ssym = f"__gantry_static_{self.fresh_id()}"
+                    self.mod.add_global(ssym, eff_sz, 8)
+                    self.record_static_gc_root(ssym, ety, eff_sz)
+                    self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, ssym))
+                } else {
+                    self.emit_heap_alloc_for_ty(sz, ety)
+                }
+                if is_agg_type(self.prog, ety) {
+                    self.emit_copy_agg(h, v, sz)
+                } else {
+                    self.emit_store_w(h, v, scalar_mem_width(self.prog, ety))
+                }
+                Ok((h, ty))
+            }
+            layout.GoKind.Struct => {
+                let sz = type_byte_size(self.prog, ty)
+                let slot = self.emit_alloca(sz, 8)
+                self.emit_zero_slot(slot, sz)
+                var i = 0
+                while i < len(e.args) {
+                    var f_off = 0
+                    var f_ty = front.TY_INT
+                    var is_blank = false
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        let ke = self.prog.file.exprs[e.kv_keys[i].idx()]
+                        if ke.text == "_" {
+                            is_blank = true
+                        } else {
+                            match self.prog.find_field_path(ty, ke.text) {
+                                Some((off, ft)) => {
+                                    f_off = off.raw()
+                                    f_ty = ft
+                                }
+                                None => {}
+                            }
+                        }
+                    } else if i < len(st.fields) {
+                        if st.fields[i].name == "_" {
+                            is_blank = true
+                        }
+                        f_off = st.fields[i].offset.raw()
+                        f_ty = st.fields[i].type_id
+                    }
+                    let (fv, vty) = self.lower_expr_with_hint(e.args[i], f_ty)?
+                    if !is_blank {
+                        self.store_value_coerced_off(slot, f_off, f_ty, fv, vty)
+                    }
+                    i += 1
+                }
+                Ok((slot, ty))
+            }
+            layout.GoKind.Slice => {
+                // Fast `.rodata`/`.data` static table path for constant POD slices (`[]Range16`, `[]Range32`, `[]uint16`, ...)!
+                match try_pack_const_slice(self.prog, e, ty) {
+                    Some((blob_bytes, elem_n, elem_al)) => {
+                        let rsym = f"__gantry_ro_{self.fresh_id()}"
+                        let is_m = self.in_global_init && self.cur_global_is_mut
+                        discard self.mod.add_rodata_blob(rsym, blob_bytes, elem_al, is_m, [])
+                        let ro_ptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, rsym))
+                        let sl = self.emit_alloca(24, 8)
+                        let cn = self.emit_const(elem_n)
+                        if self.in_global_init {
+                            // Zero heap allocs & 3 MIR insts for giant constant global slice tables!
+                            self.emit_store_w(sl, ro_ptr, 8)
+                        } else {
+                            // Fresh mutable heap buffer via 1 `memmove` from `.rodata` template!
+                            let total_b = blob_bytes.len()
+                            let ctot = self.emit_const(if total_b > 0 { total_b } else { 8 })
+                            let buf = self.emit_rt_call("gantry_rt_alloc_uninit", [ctot], 8)
+                            discard self.emit_rt_call("gantry_rt_copy_bytes", [buf, ro_ptr, ctot], 8)
+                            self.emit_store_w(sl, buf, 8)
+                        }
+                        self.emit_store_off_w(sl, 8, cn, 8)
+                        self.emit_store_off_w(sl, 16, cn, 8)
+                        return Ok((sl, ty))
+                    }
+                    None => {}
+                }
+                let ety = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
+                let esz = type_byte_size(self.prog, ety)
+                var max_len = 0
+                var cur_i = 0
+                var ki = 0
+                while ki < len(e.args) {
+                    if ki < len(e.kv_keys) && e.kv_keys[ki].is_valid() {
+                        match eval_const_int_expr(self.prog, e.kv_keys[ki]) {
+                            Some(kval) => { cur_i = kval }
+                            None => {}
+                        }
+                    }
+                    if cur_i + 1 > max_len { max_len = cur_i + 1 }
+                    cur_i += 1
+                    ki += 1
+                }
+                let n = max_len
+                let buf_bytes = if n > 0 { n * esz } else { esz }
+                let elem_noscan = !sem_type_has_gc_ptrs(self.prog, ety)
+                let buf = if elem_noscan {
+                    self.emit_gc_alloc_noscan(buf_bytes)
+                } else {
+                    self.emit_heap_alloc(buf_bytes)
+                }
+                cur_i = 0
+                var i = 0
+                while i < len(e.args) {
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        match eval_const_int_expr(self.prog, e.kv_keys[i]) {
+                            Some(kval) => { cur_i = kval }
+                            None => {}
+                        }
+                    }
+                    let (ev, vty) = self.lower_expr_with_hint(e.args[i], ety)?
+                    self.store_value_coerced_off(buf, cur_i * esz, ety, ev, vty)
+                    cur_i += 1
+                    i += 1
+                }
+                let sl = self.emit_alloca(24, 8)
+                let cn = self.emit_const(n)
+                self.emit_store_w(sl, buf, 8)
+                self.emit_store_off_w(sl, 8, cn, 8)
+                self.emit_store_off_w(sl, 16, cn, 8)
+                Ok((sl, ty))
+            }
+            layout.GoKind.Array => {
+                var arr_ty = ty
+                var arr_st = st
+                if hint_ty.is_valid() && hint_ty.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[hint_ty.idx()].kind == layout.GoKind.Array
+                    && self.prog.sem_types[hint_ty.idx()].array_len > arr_st.array_len {
+                    arr_ty = hint_ty
+                    arr_st = self.prog.sem_types[hint_ty.idx()]
+                }
+                let ety = if arr_st.elem_ty.is_valid() { arr_st.elem_ty } else { front.TY_INT }
+                let esz = type_byte_size(self.prog, ety)
+                let total = type_byte_size(self.prog, arr_ty)
+                let slot = if total > 4096 { self.emit_heap_alloc(total) } else { self.emit_alloca(total, 8) }
+                if total > 0 && rodata_table_size_safe(arr_st.array_len, esz) && len(e.args) >= 4
+                    && is_const_pod_type(self.prog, arr_ty) {
+                    var buf = Bytes.new(total)
+                    var zi = 0
+                    while zi < total {
+                        buf.push(0u8)
+                        zi += 1
+                    }
+                    var ok_pack = true
+                    var ci = 0
+                    var pi = 0
+                    while pi < len(e.args) && ok_pack {
+                        if pi < len(e.kv_keys) && e.kv_keys[pi].is_valid() {
+                            match eval_const_int_expr(self.prog, e.kv_keys[pi]) {
+                                Some(kval) => { ci = kval }
+                                None => { ok_pack = false }
+                            }
+                        }
+                        if ok_pack && ci >= 0 && ci < arr_st.array_len {
+                            ok_pack = pack_const_pod_expr_into(self.prog, e.args[pi], ety, buf, ci * esz)
+                        } else {
+                            ok_pack = false
+                        }
+                        ci += 1
+                        pi += 1
+                    }
+                    if ok_pack {
+                        let rsym = f"__gantry_ro_{self.fresh_id()}"
+                        let al = arr_st.type_layout.align
+                        discard self.mod.add_rodata_blob(rsym, buf, al, false, [])
+                        let raddr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, rsym))
+                        self.emit_copy_agg(slot, raddr, total)
+                        return Ok((slot, arr_ty))
+                    }
+                }
+                if total <= 4096 { self.emit_zero_slot(slot, total) }
+                var cur_i = 0
+                var i = 0
+                while i < len(e.args) {
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        match eval_const_int_expr(self.prog, e.kv_keys[i]) {
+                            Some(kval) => { cur_i = kval }
+                            None => {}
+                        }
+                    }
+                    let (ev, vty) = self.lower_expr_with_hint(e.args[i], ety)?
+                    if cur_i >= 0 && cur_i < arr_st.array_len {
+                        self.store_value_coerced_off(slot, cur_i * esz, ety, ev, vty)
+                    }
+                    cur_i += 1
+                    i += 1
+                }
+                Ok((slot, arr_ty))
+            }
+            layout.GoKind.Map => {
+                let kty = if st.key_ty.is_valid() { st.key_ty } else { front.TY_INT }
+                let vty = if st.elem_ty.is_valid() { st.elem_ty } else { front.TY_INT }
+                let c_vsz = self.emit_const(type_byte_size(self.prog, vty))
+                let k_is_str = kty == front.TY_STRING
+                    || (kty.is_valid() && kty.idx() < len(self.prog.sem_types)
+                    && self.prog.sem_types[kty.idx()].kind == layout.GoKind.String)
+                let base_km = if k_is_str { 1 } else if is_agg_type(self.prog, kty) { 2 } else { 0 }
+                let k_ptrs_bit = if base_km == 0 && sem_type_has_gc_ptrs(self.prog, kty) { 4 } else { 0 }
+                let v_noscan_bit = if !sem_type_has_gc_ptrs(self.prog, vty) { 8 } else { 0 }
+                let kmode = base_km | k_ptrs_bit | v_noscan_bit
+                let c_is_str = self.emit_const(kmode)
+                let st_ptr = self.emit_rt_state_ptr()
+                let mhdr = self.emit_rt_call("gantry_rt_map_new_gc", [st_ptr, c_vsz, c_is_str], 8)
+                // Split giant global map literals (e.g. `unicode.Scripts` with 160+ entries)
+                // into 20-entry helper chunks so every KIR basic block stays tiny (< 400 lines)
+                // and Kova compiles `unicode/tables.go` in < 250 ms & < 120 MiB RSS!
+                if self.in_global_init && len(e.args) > 24 {
+                    self.lower_chunked_map_lit_entries(mhdr, ty, vty, e)?
+                    return Ok((mhdr, ty))
+                }
+                // Go Spec §Order of evaluation + GC safety: evaluate map key BEFORE value
+                // and root both `mhdr` and pointer-bearing keys across value evaluation (e.g. `abi/map.go`)!
+                if len(e.args) > 0 {
+                    self.register_gc_root_slot(mhdr, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
+                }
+                var i = 0
+                while i < len(e.args) {
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        let (ka, kb) = self.lower_map_key_pair(e.kv_keys[i], kty)?
+                        if sem_type_has_gc_ptrs(self.prog, kty) || is_agg_type(self.prog, kty) {
+                            self.register_gc_root_slot(ka, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
+                        }
+                        let (vv, v_actual) = self.lower_expr_with_hint(e.args[i], vty)?
+                        self.lower_map_set_with_key_pair(mhdr, ty, ka, kb, vv, v_actual)
+                    }
+                    i += 1
+                }
+                Ok((mhdr, ty))
+            }
+            _ => Ok((self.emit_const(0), ty))
+        }
+    }
+
+    pure fn match_string_of_bytes_conv(inout self, eid front.ExprId) front.ExprId {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return front.ExprId.none() }
+        let e = self.prog.file.exprs[eid.idx()]
+        if e.kind == front.ExprKind.Call && len(e.args) == 1 && e.lhs.is_valid()
+            && e.lhs.idx() < len(self.prog.file.exprs)
+        {
+            let cal = self.prog.file.exprs[e.lhs.idx()]
+            if cal.kind == front.ExprKind.Ident && cal.text == "string" && !self.locals.has("string") {
+                let ity = self.infer_expr_sem_type_no_emit(e.args[0])
+                if ity.is_valid() && ity.idx() < len(self.prog.sem_types) {
+                    let ist = self.prog.sem_types[ity.idx()]
+                    if ist.kind == layout.GoKind.Slice && ist.elem_ty.is_valid()
+                        && ist.elem_ty.idx() < len(self.prog.sem_types)
+                        && self.prog.sem_types[ist.elem_ty.idx()].kind == layout.GoKind.Uint8
+                    {
+                        return e.args[0]
+                    }
+                }
+            }
+        }
+        front.ExprId.none()
+    }
+
+    pure fn is_string_expr_no_emit(inout self, eid front.ExprId) Bool {
+        let ty = self.infer_expr_sem_type_no_emit(eid)
+        ty.is_valid() && ty.idx() < len(self.prog.sem_types)
+            && self.prog.sem_types[ty.idx()].kind == layout.GoKind.String
+    }
+}
