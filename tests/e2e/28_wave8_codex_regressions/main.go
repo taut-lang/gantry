@@ -317,6 +317,23 @@ func main() {
 		_, wrErr := roReg.Write([]byte("nope"))
 		roReg.Close()
 		must(wrErr != nil, "r3-b8 write to read-only regular file must return error")
+
+		// R4-B7a: Large pipe write exceeding kernel pipe buffer MUST honor live concurrent SetWriteDeadline
+		// and return partial bytes written + os.ErrDeadlineExceeded without hanging!
+		pr2, pw2, perr2 := os.Pipe()
+		must(perr2 == nil, "r4-b7a os.Pipe")
+		big := make([]byte, 512*1024)
+		for i := range big {
+			big[i] = byte(i)
+		}
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			_ = pw2.SetWriteDeadline(time.Now())
+		}()
+		wnBig, wBigErr := pw2.Write(big)
+		pr2.Close()
+		pw2.Close()
+		must(wnBig > 0 && wnBig < len(big) && os.IsTimeout(wBigErr), "r4-b7a large pipe write concurrent deadline + partial n")
 	}
 
 	// 11. Item 3 & 6: Concurrent unbuffered channel handoff + concurrent `runtime.Callers`
