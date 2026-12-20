@@ -335,6 +335,58 @@ func main() {
 		rwAll, rwaErr := os.ReadFile(rwPath)
 		must(rwaErr == nil && string(rwAll) == "0123ABCD89", "r5-b8 rw final contents")
 
+		// R6-B8: TWO concurrent writers on the SAME regular-file *os.File MUST NOT overwrite each other
+		// (verifies per-stream `flockfile`/`_lock_file` serialization: total length == 2 * chunkSize!).
+		concPath := filepath.Join(tmpDir, "conc_reg.bin")
+		concF, coErr := os.Create(concPath)
+		must(coErr == nil, "r6-b8 create conc_reg")
+		const nChunks = 64
+		const chunkLen = 1024
+		const totalPerWriter = nChunks * chunkLen
+		chunkA := make([]byte, chunkLen)
+		chunkB := make([]byte, chunkLen)
+		for i := range chunkA {
+			chunkA[i] = 'A'
+			chunkB[i] = 'B'
+		}
+		var cwg sync.WaitGroup
+		var cErr1, cErr2 error
+		cwg.Add(2)
+		go func() {
+			defer cwg.Done()
+			for i := 0; i < nChunks; i++ {
+				n, err := concF.Write(chunkA)
+				if err != nil || n != chunkLen {
+					cErr1 = fmt.Errorf("w1 iter %d n=%d err=%v", i, n, err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer cwg.Done()
+			for i := 0; i < nChunks; i++ {
+				n, err := concF.Write(chunkB)
+				if err != nil || n != chunkLen {
+					cErr2 = fmt.Errorf("w2 iter %d n=%d err=%v", i, n, err)
+					return
+				}
+			}
+		}()
+		cwg.Wait()
+		must(cErr1 == nil && cErr2 == nil, "r6-b8 concurrent regular-file writes must succeed")
+		must(concF.Close() == nil, "r6-b8 close conc_reg")
+		concAll, caErr := os.ReadFile(concPath)
+		must(caErr == nil && len(concAll) == 2*totalPerWriter, "r6-b8 concurrent regular-file len == 2*chunkSize (zero lost writes)")
+		countA, countB := 0, 0
+		for _, b := range concAll {
+			if b == 'A' {
+				countA++
+			} else if b == 'B' {
+				countB++
+			}
+		}
+		must(countA == totalPerWriter && countB == totalPerWriter, "r6-b8 exact A/B byte preservation")
+
 		// R4-B7a: Large pipe write exceeding kernel pipe buffer MUST honor live concurrent SetWriteDeadline
 		// and return partial bytes written + os.ErrDeadlineExceeded without hanging!
 		pr2, pw2, perr2 := os.Pipe()
