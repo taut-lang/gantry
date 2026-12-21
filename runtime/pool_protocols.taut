@@ -1,0 +1,837 @@
+// runtime/pool_protocols.taut — Tier-2 Formal Protocol Proofs for Bounded ThreadPool + STW GC
+//
+// Exhaustively verifies bounded OS-thread worker pool liveness (`deadlock_free = true`), hard
+// OS-thread ceiling (`live <= cap`), STW `GO_ACTIVE == (live - idle) + queued` conservation
+// across inline work-helping (`thread_pool_help_one`), and STW-end wakeup handoff.
+//
+// Four negative controls formally refute the exact failure modes observed in real concurrency stress:
+//   1. `pool_cap_fault_sleep_at_cap`: last running thread (`main` or worker) blocks in `wg.Wait()`/`<-ch`
+//      while `live == cap && idle == 0 && q > 0` without inline helping (exact `gcgort.go` cap deadlock!).
+//   2. `pool_cap_fault_stw_end_lost_wake`: `gc_stw_end()` clears `stw_req` without waking/spawning
+//      a worker for tasks deferred during STW.
+//   3. `pool_cap_fault_help_double_active`: inline helping decrements `queued` without atomically
+//      decrementing `go_active` (breaking STW quiescence conservation `other_q + tpq == go_active`).
+//   4. `pool_cap_fault_simul_block_at_cap`: two running workers at `live == cap && idle == 0 && q > 0`
+//      simultaneously check `running > 1` before parking and BOTH go to sleep (TOCTOU deadlock!).
+//
+// In addition, `StwCaptureState` (`stw_capture_safe`, `deadlock_free = true`) proves STW GC
+// live-frame root visibility across blocking calls, with negative control
+// `stw_capture_fault_dead_frame_return` refuting the exact dead-frame register-clobber bug where
+// a parking helper returns before `pthread_mutex_unlock` / `_pthread_cond_wait` overwrites its frame!
+
+import std.verify
+
+pub enum PoolCapEvent {
+    SubmitParent
+    MainBlockSafe
+    MainBlockAndHelpLeaf
+    SpawnOrWakeWorker
+    WorkerSpawnLeaf
+    WorkerBlockWithSpawn
+    WorkerBlockAndHelpLeaf
+    WorkerFinishAndUnblock
+    StwBegin
+    StwEndSafe
+    ResetCycle
+    FaultSleepAtCapNoHelp
+    FaultStwEndSkipWake
+    FaultHelpDoubleActive
+    FaultSimulBlockAtCap
+}
+
+pub enum PoolProtoReject {
+    Disabled
+}
+
+pub record PoolCapState {
+    cap           Int
+    live          Int
+    idle          Int
+    blocked       Int
+    main_blocked  Bool
+    q_parent      Int
+    q_leaf        Int
+    go_active     Int
+    stw_req       Bool
+    stw_deferred  Bool
+    submitted_max Int
+    completed     Int
+    where self.cap == 2
+    where 0 <= self.live && self.live <= 3
+    where 0 <= self.idle && self.idle <= 2
+    where 0 <= self.blocked && self.blocked <= 2
+    where 0 <= self.q_parent && self.q_parent <= 3
+    where 0 <= self.q_leaf && self.q_leaf <= 3
+    where 0 <= self.go_active && self.go_active <= 10
+    where 0 <= self.submitted_max && self.submitted_max <= 3
+    where 0 <= self.completed && self.completed <= 6
+}
+
+pub pure fn init_pool_cap_safe() PoolCapState {
+    PoolCapState {
+        cap = 2,
+        live = 0,
+        idle = 0,
+        blocked = 0,
+        main_blocked = false,
+        q_parent = 0,
+        q_leaf = 0,
+        go_active = 0,
+        stw_req = false,
+        stw_deferred = false,
+        submitted_max = 0,
+        completed = 0,
+    }
+}
+
+pure fn pool_cap_safe_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+    ]
+}
+
+pure fn pool_cap_fault_sleep_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultSleepAtCapNoHelp,
+    ]
+}
+
+pure fn pool_cap_fault_stw_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultStwEndSkipWake,
+    ]
+}
+
+pure fn pool_cap_fault_active_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultHelpDoubleActive,
+    ]
+}
+
+pure fn pool_cap_fault_simul_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultSimulBlockAtCap,
+    ]
+}
+
+pure fn inv_pool_hard_cap(s PoolCapState) Bool {
+    0 <= s.live && s.live <= s.cap
+}
+
+pure fn inv_pool_no_cap_deadlock(s PoolCapState) Bool {
+    let q = s.q_parent + s.q_leaf
+    let running_w = s.live - s.idle - s.blocked
+    let total_runners = running_w + (if s.main_blocked { 0 } else { 1 })
+    // Outside STW, whenever work is queued we MUST have either a running thread (main or worker)
+    // or an idle worker ready to wake — NEVER all threads blocked with `q > 0`!
+    !(q > 0 && !s.stw_req && total_runners <= 0 && s.idle == 0)
+        && !(q > 0 && !s.stw_req && s.stw_deferred && running_w <= 0 && s.idle == 0)
+}
+
+pure fn inv_pool_stw_active_exact(s PoolCapState) Bool {
+    // Exact STW conservation: `go_active == (live - idle) + q_parent + q_leaf`
+    let busy_threads = s.live - s.idle
+    s.go_active == busy_threads + s.q_parent + s.q_leaf
+}
+
+@verify.model_check(
+    name = "pool_cap_safe",
+    init = init_pool_cap_safe,
+    events = pool_cap_safe_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    deadlock_free = true,
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_sleep_at_cap",
+    baseline = pool_cap_safe,
+    fault_action = FaultSleepAtCapNoHelp,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_sleep_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_stw_end_lost_wake",
+    baseline = pool_cap_safe,
+    fault_action = FaultStwEndSkipWake,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_stw_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_help_double_active",
+    baseline = pool_cap_safe,
+    fault_action = FaultHelpDoubleActive,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_active_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_stw_active_exact",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_simul_block_at_cap",
+    baseline = pool_cap_safe,
+    fault_action = FaultSimulBlockAtCap,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_simul_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
+    max_states = 4096
+)
+impl StateMachine for PoolCapState {
+    type Event = PoolCapEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev PoolCapEvent) Result[PoolCapState, PoolProtoReject] {
+        let q = self.q_parent + self.q_leaf
+        let running_w = self.live - self.idle - self.blocked
+        match ev {
+            SubmitParent => {
+                // Main submits up to 3 parent tasks (`> cap = 2`!) while not blocked and STW inactive
+                if !self.stw_req && !self.main_blocked && self.submitted_max < 3 && self.q_parent < 3
+                    && self.go_active < 10 {
+                    let can_spawn = self.idle == 0 && self.live < self.cap
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if can_spawn { self.live + 1 } else { self.live },
+                            idle = if can_spawn { self.idle + 1 } else { self.idle },
+                            q_parent = self.q_parent + 1,
+                            go_active = self.go_active + 1,
+                            submitted_max = self.submitted_max + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            MainBlockSafe => {
+                // Main enters `wg.Wait()`/`<-ch` ONLY if `q == 0 || idle > 0 || running_w > 0 || live < cap`!
+                if !self.stw_req && !self.main_blocked && self.submitted_max > 0 {
+                    if q == 0 || self.idle > 0 || running_w > 0 {
+                        Ok(PoolCapState { ..self, main_blocked = true })
+                    } else if self.live < self.cap {
+                        Ok(PoolCapState {
+                                ..self,
+                                live = self.live + 1,
+                                idle = self.idle + 1,
+                                main_blocked = true,
+                        })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            MainBlockAndHelpLeaf => {
+                // Main enters `wg.Wait()`/`<-ch` while `live == cap && idle == 0 && running_w == 0 && q > 0`:
+                // main DOES NOT sleep — helps 1 LIFO task inline (`q--`, `go_active--` atomically!), unblocking a worker!
+                if !self.stw_req && !self.main_blocked && self.live == self.cap && self.idle == 0 && running_w == 0
+                    && q > 0 && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_leaf = self.q_leaf - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    } else {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_parent = self.q_parent - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            SpawnOrWakeWorker => {
+                // Idle worker claims a queued leaf (LIFO priority!) or parent task (`idle -> running`)
+                if !self.stw_req && self.idle > 0 && q > 0 {
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState { ..self, idle = self.idle - 1, q_leaf = self.q_leaf - 1 })
+                    } else {
+                        Ok(PoolCapState { ..self, idle = self.idle - 1, q_parent = self.q_parent - 1 })
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerSpawnLeaf => {
+                // Running parent worker spawns a leaf child task onto the LIFO ring
+                if !self.stw_req && running_w > 0 && self.q_leaf < 3 && self.completed < 6 && self.go_active < 10 {
+                    let can_spawn = self.idle == 0 && self.live < self.cap
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if can_spawn { self.live + 1 } else { self.live },
+                            idle = if can_spawn { self.idle + 1 } else { self.idle },
+                            q_leaf = self.q_leaf + 1,
+                            go_active = self.go_active + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerBlockWithSpawn => {
+                // Running worker blocks in `wg2.Wait()`/`<-ch`:
+                //   - During STW (`stw_req`): parks without spawning (`stw_deferred = true` if last runner with `q > 0`).
+                //   - Outside STW: sleeps ONLY if `q == 0 || idle > 0 || running_w >= 2 || !main_blocked || live < cap`.
+                if running_w > 0 && self.blocked < self.cap {
+                    if self.stw_req {
+                        let def_w = q > 0 && running_w == 1 && self.idle == 0
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = self.blocked + 1,
+                                stw_deferred = self.stw_deferred || def_w,
+                        })
+                    } else if q == 0 || self.idle > 0 || running_w >= 2 || !self.main_blocked {
+                        Ok(PoolCapState { ..self, blocked = self.blocked + 1 })
+                    } else if self.live < self.cap {
+                        Ok(PoolCapState {
+                                ..self,
+                                live = self.live + 1,
+                                idle = self.idle + 1,
+                                blocked = self.blocked + 1,
+                        })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerBlockAndHelpLeaf => {
+                // Cap saturated (`live == cap`, `idle == 0`, `q > 0`): worker DOES NOT sleep —
+                // executes 1 LIFO task inline (`q--`, `go_active--` atomically!) and unblocks a waiter!
+                if !self.stw_req && running_w > 0 && self.live == self.cap && self.idle == 0 && q > 0
+                    && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_leaf = self.q_leaf - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    } else {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_parent = self.q_parent - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerFinishAndUnblock => {
+                // Running worker completes its task (`go_active--`, wakes blocked worker/main, becomes idle)
+                if !self.stw_req && running_w > 0 && self.idle < 2 && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let wake_main = self.main_blocked && q == 0 && next_blocked == 0 && running_w == 1
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    Ok(PoolCapState {
+                            ..self,
+                            idle = self.idle + 1,
+                            blocked = next_blocked,
+                            main_blocked = if wake_main { false } else { self.main_blocked },
+                            go_active = self.go_active - 1,
+                            completed = next_comp,
+                    })
+                } else { Err(Disabled) }
+            }
+            StwBegin => {
+                if !self.stw_req && self.live > 0 {
+                    Ok(PoolCapState { ..self, stw_req = true })
+                } else { Err(Disabled) }
+            }
+            StwEndSafe => {
+                // `gc_stw_end()` clears `stw_req` AND wakes/spawns a worker (or releases a waiter to help)
+                // whenever `q > 0 && running_w == 0 && idle == 0`!
+                if self.stw_req {
+                    let need_spawn = q > 0 && running_w == 0 && self.idle == 0 && self.live < self.cap
+                    let need_help = q > 0 && running_w == 0 && self.idle == 0 && self.live == self.cap
+                        && self.blocked > 0
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if need_spawn { self.live + 1 } else { self.live },
+                            idle = if need_spawn { self.idle + 1 } else { self.idle },
+                            blocked = if need_help { self.blocked - 1 } else { self.blocked },
+                            stw_req = false,
+                            stw_deferred = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            ResetCycle => {
+                if !self.stw_req && q == 0 && running_w == 0 && self.blocked == 0 && self.submitted_max > 0
+                    && self.live <= 2 {
+                    Ok(PoolCapState {
+                            cap = 2,
+                            live = self.live,
+                            idle = self.live,
+                            blocked = 0,
+                            main_blocked = false,
+                            q_parent = 0,
+                            q_leaf = 0,
+                            go_active = 0,
+                            stw_req = false,
+                            stw_deferred = false,
+                            submitted_max = 0,
+                            completed = 0,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultSleepAtCapNoHelp => {
+                // Negative control 1: last running thread sleeps at `live == cap && idle == 0 && q > 0` without helping!
+                if !self.stw_req && self.live == self.cap && self.idle == 0 && q > 0 {
+                    if self.main_blocked && running_w == 1 && self.blocked < self.cap {
+                        Ok(PoolCapState { ..self, blocked = self.blocked + 1 })
+                    } else if !self.main_blocked && running_w == 0 {
+                        Ok(PoolCapState { ..self, main_blocked = true })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            FaultStwEndSkipWake => {
+                // Negative control 2: `gc_stw_end()` clears `stw_req` without calling `thread_pool_wake_on_block()`!
+                if self.stw_req && self.stw_deferred && q > 0 && running_w == 0 && self.idle == 0 {
+                    Ok(PoolCapState { ..self, stw_req = false })
+                } else { Err(Disabled) }
+            }
+            FaultHelpDoubleActive => {
+                // Negative control 3: inline help pops `q_leaf` WITHOUT decrementing `go_active`!
+                if !self.stw_req && running_w > 0 && self.live == self.cap && self.idle == 0 && self.q_leaf > 0 {
+                    Ok(PoolCapState { ..self, q_leaf = self.q_leaf - 1 })
+                } else { Err(Disabled) }
+            }
+            FaultSimulBlockAtCap => {
+                // Negative control 4: two running workers at `live == cap && idle == 0 && q > 0`
+                // simultaneously observe `running > 1` BEFORE parking, so BOTH skip helping and sleep!
+                if !self.stw_req && self.main_blocked && self.live == self.cap && self.idle == 0
+                    && running_w == 2 && self.blocked == 0 && q > 0 {
+                    Ok(PoolCapState { ..self, blocked = 2 })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Live-Frame STW GC Root Capture Protocol (`StwCaptureState`)
+// =========================================================================
+pub enum StwCaptureEvent {
+    BeginLiveFramePark
+    BeginLiveFrameHandoff
+    RunBlockingCall
+    StwStart
+    StwScanAndSweep
+    StwFinish
+    UnparkAndUseRoot
+    FaultDeadFrameHelperReturn
+}
+
+pub record StwCaptureState {
+    root_live          Bool
+    root_in_live_frame Bool
+    root_in_dead_frame Bool
+    root_in_jb         Bool
+    root_pinned        Bool
+    parked             Bool
+    blocker_ran        Bool
+    stw_active         Bool
+    swept_live         Bool
+}
+
+pub pure fn init_stw_capture_safe() StwCaptureState {
+    StwCaptureState {
+        root_live = true,
+        root_in_live_frame = false,
+        root_in_dead_frame = false,
+        root_in_jb = false,
+        root_pinned = false,
+        parked = false,
+        blocker_ran = false,
+        stw_active = false,
+        swept_live = false,
+    }
+}
+
+pure fn stw_capture_safe_events(s StwCaptureState) List[StwCaptureEvent] {
+    [
+        BeginLiveFramePark,
+        BeginLiveFrameHandoff,
+        RunBlockingCall,
+        StwStart,
+        StwScanAndSweep,
+        StwFinish,
+        UnparkAndUseRoot,
+    ]
+}
+
+pure fn stw_capture_fault_events(s StwCaptureState) List[StwCaptureEvent] {
+    [
+        BeginLiveFramePark,
+        BeginLiveFrameHandoff,
+        RunBlockingCall,
+        StwStart,
+        StwScanAndSweep,
+        StwFinish,
+        UnparkAndUseRoot,
+        FaultDeadFrameHelperReturn,
+    ]
+}
+
+pure fn inv_stw_no_live_root_swept(s StwCaptureState) Bool {
+    !s.swept_live
+}
+
+pure fn inv_stw_parked_root_visible(s StwCaptureState) Bool {
+    // Either safely captured (live frame / `slot.jb` / `slot.pinned_root`) OR still transiently
+    // intact in a dead helper frame before any blocking callee overwrites that stack region.
+    !(s.parked && s.root_live && !s.root_in_live_frame && !s.root_in_dead_frame
+        && !s.root_in_jb && !s.root_pinned)
+}
+
+@verify.model_check(
+    name = "stw_capture_safe",
+    init = init_stw_capture_safe,
+    events = stw_capture_safe_events,
+    invariants = [inv_stw_no_live_root_swept, inv_stw_parked_root_visible],
+    deadlock_free = true,
+    max_states = 1024
+)
+@verify.model_check(
+    name = "stw_capture_fault_dead_frame_return",
+    baseline = stw_capture_safe,
+    fault_action = FaultDeadFrameHelperReturn,
+    init = init_stw_capture_safe,
+    events = stw_capture_fault_events,
+    invariants = [inv_stw_no_live_root_swept, inv_stw_parked_root_visible],
+    expect_violation = "inv_stw_parked_root_visible",
+    max_states = 1024
+)
+impl StateMachine for StwCaptureState {
+    type Event = StwCaptureEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev StwCaptureEvent) Result[StwCaptureState, PoolProtoReject] {
+        match ev {
+            BeginLiveFramePark => {
+                // Scoped live-frame wrapper (`gc_stw_cond_wait_inner` / `gc_stw_safepoint` /
+                // `gc_stw_parked_sleep_ns` / `gc_stw_parked_poll_fd`): calls `_setjmp(slot.jb)`
+                // directly in its own live frame (capturing untouched caller regs in `jb` while
+                // keeping spilled caller regs in its live stack frame) and NEVER returns while parked!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = true,
+                            root_in_jb = true,
+                            parked = true,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            BeginLiveFrameHandoff => {
+                // `gc_stw_handoff_and_unlock`: live-frame `_setjmp` + explicit `slot.pinned_root = env_ptr`!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = true,
+                            root_in_jb = true,
+                            root_pinned = true,
+                            parked = true,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            RunBlockingCall => {
+                // Blocking callee (`pthread_mutex_unlock`, `_pthread_cond_wait`, `nanosleep`, `poll`)
+                // overwrites ANY dead returned helper frame (`root_in_dead_frame -> false`) while
+                // leaving live frames (`[sp_F .. sp_hi)`), `slot.jb`, and `slot.pinned_root` intact!
+                if self.parked && !self.blocker_ran {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_dead_frame = false,
+                            blocker_ran = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            StwStart => {
+                if self.parked && !self.stw_active {
+                    Ok(StwCaptureState { ..self, stw_active = true })
+                } else { Err(Disabled) }
+            }
+            StwScanAndSweep => {
+                // STW GC scans live stack frames + `slot.jb` + `slot.pinned_root`; any live root
+                // absent from all three is prematurely swept (exact `gcgort` `"world"` UAF crash!).
+                if self.stw_active && self.parked {
+                    let visible = self.root_in_live_frame || self.root_in_jb || self.root_pinned
+                    Ok(StwCaptureState {
+                            ..self,
+                            swept_live = self.swept_live || (self.root_live && !visible),
+                    })
+                } else { Err(Disabled) }
+            }
+            StwFinish => {
+                if self.stw_active {
+                    Ok(StwCaptureState { ..self, stw_active = false })
+                } else { Err(Disabled) }
+            }
+            UnparkAndUseRoot => {
+                if self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = false,
+                            root_in_dead_frame = false,
+                            root_in_jb = false,
+                            root_pinned = false,
+                            parked = false,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultDeadFrameHelperReturn => {
+                // Negative control: unscoped helper spills caller reg onto helper's stack,
+                // clobbers register with `&STW_MTX` before `_setjmp` (`root_in_jb = false`),
+                // sets `parked = true`, and RETURNS (`root_in_live_frame = false, root_in_dead_frame = true`)!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = false,
+                            root_in_dead_frame = true,
+                            root_in_jb = false,
+                            root_pinned = false,
+                            parked = true,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Coroutine Driver + STW Safepoint & Cap-Reservation Protocol (`CoroStwState`)
+// =========================================================================
+pub enum CoroStwEvent {
+    PoolFillToWorkerCap
+    SpawnCoroAndDriver
+    RequestStw
+    WaiterDriveSafepoint
+    FinishStwAndWakeDriver
+    DriverDrainCoro
+    FaultDriveSpinNoSafepoint
+    FaultPoolStarvesDriver
+}
+
+pub record CoroStwState {
+    cap          Int
+    tp_threads   Int
+    driver_alive Bool
+    coro_q       Int
+    stw_req      Bool
+    waiter_park  Bool
+    spin_livelock Bool
+    where self.cap == 3
+    where 0 <= self.tp_threads && self.tp_threads <= 3
+    where 0 <= self.coro_q && self.coro_q <= 2
+}
+
+pub pure fn init_coro_stw_safe() CoroStwState {
+    CoroStwState {
+        cap = 3,
+        tp_threads = 0,
+        driver_alive = false,
+        coro_q = 0,
+        stw_req = false,
+        waiter_park = false,
+        spin_livelock = false,
+    }
+}
+
+pure fn coro_stw_safe_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+    ]
+}
+
+pure fn coro_stw_fault_spin_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+        FaultDriveSpinNoSafepoint,
+    ]
+}
+
+pure fn coro_stw_fault_cap_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+        FaultPoolStarvesDriver,
+    ]
+}
+
+pure fn inv_coro_stw_total_cap(s CoroStwState) Bool {
+    let driver_n = if s.driver_alive { 1 } else { 0 }
+    s.tp_threads + driver_n <= s.cap
+}
+
+pure fn inv_coro_stw_no_spin_livelock(s CoroStwState) Bool {
+    !s.spin_livelock
+}
+
+pure fn inv_coro_driver_not_starved(s CoroStwState) Bool {
+    !(s.coro_q > 0 && !s.driver_alive)
+}
+
+@verify.model_check(
+    name = "coro_stw_safe",
+    init = init_coro_stw_safe,
+    events = coro_stw_safe_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    deadlock_free = true,
+    max_states = 1024
+)
+@verify.model_check(
+    name = "coro_stw_fault_spin_no_safepoint",
+    baseline = coro_stw_safe,
+    fault_action = FaultDriveSpinNoSafepoint,
+    init = init_coro_stw_safe,
+    events = coro_stw_fault_spin_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    expect_violation = "inv_coro_stw_no_spin_livelock",
+    max_states = 1024
+)
+@verify.model_check(
+    name = "coro_stw_fault_cap_starves_driver",
+    baseline = coro_stw_safe,
+    fault_action = FaultPoolStarvesDriver,
+    init = init_coro_stw_safe,
+    events = coro_stw_fault_cap_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    expect_violation = "inv_coro_driver_not_starved",
+    max_states = 1024
+)
+impl StateMachine for CoroStwState {
+    type Event = CoroStwEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev CoroStwEvent) Result[CoroStwState, PoolProtoReject] {
+        // `tp_worker_cap = cap - 1` reserves 1 guaranteed slot for the singleton `coro_mt_worker`!
+        let tp_cap = self.cap - 1
+        match ev {
+            PoolFillToWorkerCap => {
+                if !self.stw_req && self.tp_threads < tp_cap {
+                    Ok(CoroStwState { ..self, tp_threads = self.tp_threads + 1 })
+                } else { Err(Disabled) }
+            }
+            SpawnCoroAndDriver => {
+                if !self.stw_req && self.coro_q < 2 {
+                    Ok(CoroStwState { ..self, coro_q = self.coro_q + 1, driver_alive = true })
+                } else { Err(Disabled) }
+            }
+            RequestStw => {
+                if !self.stw_req && self.tp_threads > 0 {
+                    Ok(CoroStwState { ..self, stw_req = true, waiter_park = false })
+                } else { Err(Disabled) }
+            }
+            WaiterDriveSafepoint => {
+                // `coro_drive_one()` sees `RT_OFF_GC_STW_REQ != 0` and parks via `gc_stw_safepoint()`!
+                if self.stw_req && !self.waiter_park {
+                    Ok(CoroStwState { ..self, waiter_park = true })
+                } else { Err(Disabled) }
+            }
+            FinishStwAndWakeDriver => {
+                if self.stw_req && self.waiter_park {
+                    Ok(CoroStwState { ..self, stw_req = false, waiter_park = false })
+                } else { Err(Disabled) }
+            }
+            DriverDrainCoro => {
+                if !self.stw_req && self.driver_alive && self.coro_q > 0 {
+                    Ok(CoroStwState { ..self, coro_q = self.coro_q - 1 })
+                } else { Err(Disabled) }
+            }
+            FaultDriveSpinNoSafepoint => {
+                // Negative control: `coro_drive_one()` returns 0 during STW without `gc_stw_safepoint()`,
+                // causing `sync_wg_wait`/`ChanPtr.recv` to busy-spin while `coro_q > 0`!
+                if self.stw_req && self.coro_q > 0 && !self.waiter_park {
+                    Ok(CoroStwState { ..self, spin_livelock = true })
+                } else { Err(Disabled) }
+            }
+            FaultPoolStarvesDriver => {
+                // Negative control: `ThreadPool` consumes all `cap` slots before `coro_spawn`,
+                // so `coro_mt_worker` fails `os_thread_spawn_capped()` and leaves `coro_q > 0` stranded!
+                if !self.stw_req && !self.driver_alive && self.tp_threads == tp_cap && self.coro_q == 0 {
+                    Ok(CoroStwState { ..self, tp_threads = self.cap, coro_q = 1, driver_alive = false })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

@@ -1,0 +1,364 @@
+// runtime/gc_mt_test.taut — MT STW Quiescence, Parked-Coro Root Scanning & Channel GC Tests
+//
+// Verifies Pillar 1 (IR-0E) soundness invariants under `taut test` (`live=0`):
+//   1. Parked stackless coroutine frames (`CS_OFF_LIVE_HEAD`) retain `env_ptr` + payload slots
+//      while reclaiming dead garbage, and release all objects once completed/unlinked.
+//   2. Buffered Go channels (`chan_make` under GC) trace in-flight pointers stored in `CH_OFF_BUF_PTR`.
+//   3. Nested `stw_park_slot_locked` (`depth: 0->1->2->1->0`) maintains exact 1:1 unique-thread
+//      accounting (`RT_OFF_GO_PARKED == 1`, zero double-counting), scans sibling thread stacks
+//      to preserve live roots & reclaim MT garbage, and fails closed when any slot lacks valid bounds.
+
+import kernels.coro as coro_abi
+import std.ffi
+
+fn gc_mt_spawn_coro_with_roots(st RtStateHandle) Int {
+    let env_obj = st.gc_alloc(32, 0, 1)
+    let slot_obj = st.gc_alloc(32, 0, 1)
+    let dead_obj = st.gc_alloc(32, 0, 1)
+    assert env_obj != 0 && slot_obj != 0 && dead_obj != 0
+    rt_write_i64(env_obj, 0, 0x11223344)
+    rt_write_i64(slot_obj, 0, 0x55667788)
+    rt_write_i64(dead_obj, 0, 0xDEAD0001)
+    st.coro_spawn(0x1000, env_obj, 64)
+    let cs = CoroSchedHandle.from(st.read_i64(RT_OFF_CORO_SCHED_PTR))
+    let frm = CoroFramePtr.from(cs.read_i64(CS_OFF_LIVE_HEAD))
+    assert !frm.is_null()
+    rt_write_i64(frm.raw(), coro_abi.CF_HDR_BYTES, slot_obj)
+    frm.raw()
+}
+
+fn gc_mt_alloc_chan_with_msg(st RtStateHandle) Int {
+    let ch = st.chan_make(8, 2)
+    let msg = st.gc_alloc(32, 0, 1)
+    let dead = st.gc_alloc(32, 0, 1)
+    assert !ch.is_null() && msg != 0 && dead != 0
+    rt_write_i64(msg, 0, 0x2468ACE0)
+    rt_write_i64(dead, 0, 0xDEAD0002)
+    let buf = ch.read_i64(CH_OFF_BUF_PTR)
+    rt_write_i64(buf, 0, msg)
+    ch.write_i64(CH_OFF_COUNT, 1)
+    ch.raw()
+}
+
+fn gc_mt_seed_sibling_stack(st RtStateHandle, fake_stk Int) {
+    let live_obj = st.gc_alloc(32, 0, 1)
+    let dead_obj = st.gc_alloc(32, 0, 1)
+    assert live_obj != 0 && dead_obj != 0
+    rt_write_i64(live_obj, 0, 0x778899AA)
+    rt_write_i64(dead_obj, 0, 0xDEAD0003)
+    rt_write_i64(fake_stk, 64, live_obj)
+}
+
+fn gc_mt_alloc_garbage(st RtStateHandle) {
+    let g = st.gc_alloc(32, 0, 1)
+    assert g != 0
+    rt_write_i64(g, 0, 0xDEAD0004)
+}
+
+@test
+fn test_gc_parked_coro_root_retention_and_reclamation() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    discard st.gc_init()
+    let ms = rt_alloc_zero(64)
+
+    let frm_raw = gc_mt_spawn_coro_with_roots(st)
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 3
+
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    // `env_obj` + `slot_obj` rooted in parked coro frame SURVIVED; `dead_obj` SWEPT!
+    assert rt_read_i64(ms, 48) == 2
+    let env_p = rt_read_i64(frm_raw, coro_abi.CF_OFF_ENV_PTR)
+    let slot_p = rt_read_i64(frm_raw, coro_abi.CF_HDR_BYTES)
+    assert rt_read_i64(env_p, 0) == 0x11223344
+    assert rt_read_i64(slot_p, 0) == 0x55667788
+
+    // Unlink & free coro frame -> next GC reclaims BOTH objects (`live_objs == 0`).
+    let cs = CoroSchedHandle.from(st.read_i64(RT_OFF_CORO_SCHED_PTR))
+    discard coro_ring_pop(cs)
+    coro_live_unlink_locked(cs, CoroFramePtr.from(frm_raw))
+    rt_free_raw(frm_raw.wrapping_sub(CF_LIVE_PREFIX))
+    rt_free_raw(cs.read_i64(CS_OFF_RING_PTR))
+    rt_free_raw(cs.raw())
+    st.write_i64(RT_OFF_CORO_SCHED_PTR, 0)
+
+    // Clear `env_p`/`slot_p` locals by calling GC after helper has exited
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 0
+
+    rt_free_raw(ms)
+    rt_free_raw(st.raw())
+}
+
+@test
+fn test_gc_buffered_channel_root_retention_and_reclamation() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    discard st.gc_init()
+    let ms = rt_alloc_zero(64)
+    let frame = GcFramePtr.from(rt_alloc_zero(GC_FRAME_BYTES))
+    let rslot = rt_alloc_zero(16)
+    st.gc_push_frame(frame)
+
+    let ch_raw = gc_mt_alloc_chan_with_msg(st)
+    rt_write_i64(rslot, 0, ch_raw)
+    frame.write_i64(24, rslot)
+    frame.write_i64(32, 8)
+    frame.write_i64(16, 1)
+
+    st.gc_read_memstats(ms)
+    // 4 GC objects: `ch` (448B), `buf` (16B), `msg` (32B), `dead` (32B)
+    assert rt_read_i64(ms, 48) == 4
+
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    // `ch`, `buf`, and in-flight `msg` SURVIVED; `dead` SWEPT!
+    assert rt_read_i64(ms, 48) == 3
+    let msg_p = rt_read_i64(rt_read_i64(ch_raw, CH_OFF_BUF_PTR), 0)
+    assert rt_read_i64(msg_p, 0) == 0x2468ACE0
+
+    // Dropping the last reference to `ch` reclaims `ch`, `buf`, and `msg` completely!
+    st.gc_pop_frame(frame)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 0
+
+    rt_free_raw(rslot)
+    rt_free_raw(frame.raw())
+    rt_free_raw(ms)
+    rt_free_raw(st.raw())
+}
+
+@test
+fn test_stw_unique_thread_quiescence_nesting_and_fail_closed() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    st.conc_init()
+    discard st.gc_init()
+    st.write_i64(RT_OFF_MT_EVER, 1)
+    let ms = rt_alloc_zero(64)
+    let fake_stk = rt_alloc_zero(256)
+    let cur_tid = rt_cur_thread_id()
+    let sib_tid = cur_tid ^ 0x55AA55
+    let sib_tid2 = cur_tid ^ 0xAA55AA
+
+    gc_mt_seed_sibling_stack(st, fake_stk)
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 2
+
+    // Nested park (`0 -> 1 -> 2`) on the same sibling thread MUST count as exactly 1 parked thread!
+    let sm = st.mutex_at(RT_OFF_GC_STW_MTX)
+    sm.lock()
+    st.stw_park_slot_locked(sib_tid, fake_stk, fake_stk.wrapping_add(256), true)
+    st.stw_park_slot_locked(sib_tid, fake_stk, fake_stk.wrapping_add(256), true)
+    assert st.read_i64(RT_OFF_GO_PARKED) == 1
+    let uniq_cnt = st.stw_valid_parked_threads_locked(cur_tid)
+    assert uniq_cnt == 1
+    sm.unlock()
+
+    // With `RT_OFF_GO_ACTIVE == 1` and 1 valid parked sibling thread, MT GC MUST quiesce & sweep!
+    st.write_i64(RT_OFF_GO_ACTIVE, 1)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 1
+    let kept_p = rt_read_i64(fake_stk, 64)
+    assert rt_read_i64(kept_p, 0) == 0x778899AA
+
+    // Negative fail-closed control: sibling slot with invalid stack bounds (`bounds_ok = false`)
+    // MUST cause `stw_valid_parked_threads_locked` to return `all_ok == false` and suppress sweep!
+    gc_mt_alloc_garbage(st)
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 2
+    sm.lock()
+    st.stw_park_slot_locked(sib_tid2, 0, 0, false)
+    assert st.stw_valid_parked_threads_locked(cur_tid) == -1
+    sm.unlock()
+    st.write_i64(RT_OFF_GO_ACTIVE, 2)
+    assert !st.gc_stw_begin()
+    st.gc_stw_end()
+    // Garbage NOT swept when STW failed closed
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 2
+
+    // Unpark nested depths cleanly -> `RT_OFF_GO_PARKED` returns to 0!
+    sm.lock()
+    st.stw_unpark_slot_locked(sib_tid2)
+    st.stw_unpark_slot_locked(sib_tid)
+    assert st.read_i64(RT_OFF_GO_PARKED) == 1
+    st.stw_unpark_slot_locked(sib_tid)
+    assert st.read_i64(RT_OFF_GO_PARKED) == 0
+    sm.unlock()
+
+    let slots_head = st.read_i64(RT_OFF_STW_SLOTS_PTR)
+    // Verify 16-byte `_setjmp` (`movaps` XMM) ABI alignment on both layout constants and runtime chunk!
+    assert stw_slot_abi_aligned_proof()
+    assert slots_head != 0 && ((slots_head.wrapping_add(STW_TBL_HDR).wrapping_add(STW_SLOT_JB)) & 15) == 0
+    if slots_head != 0 { rt_free_raw(slots_head) }
+    rt_free_raw(fake_stk)
+    rt_free_raw(ms)
+    rt_free_raw(st.raw())
+}
+
+fn gc_mt_seed_active_timer(st RtStateHandle, t_ptr Int, arg_box Int) {
+    let env = st.gc_alloc_nogc(16, 0, 1)
+    let ch = st.chan_make(8, 1)
+    rt_write_i64(env, 0, 0xCAFEBABE)
+    rt_write_i64(arg_box, 0, 16)
+    rt_write_i64(arg_box, 8, ch.raw())
+    rt_write_i64(t_ptr, TMR_OFF_FENV, env)
+    rt_write_i64(t_ptr, TMR_OFF_ARG, arg_box)
+    st.timer_reg_active(t_ptr)
+}
+
+@test
+fn test_gc_active_timer_root_retention_and_reclamation() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    st.conc_init()
+    let ms = rt_alloc_zero(128)
+    let t_ptr = rt_alloc_zero(96)
+    let arg_box = rt_alloc_zero(16)
+
+    // Register an active timer whose C-malloc'd `arg_box` holds a GC-tracked `chan` and `f_env`.
+    // Zero stack/GcFrame roots exist -> ONLY `RT_OFF_TIMER_HEAD` keeps them alive!
+    gc_mt_seed_active_timer(st, t_ptr, arg_box)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 3
+    let kept_env = rt_read_i64(t_ptr, TMR_OFF_FENV)
+    assert rt_read_i64(kept_env, 0) == 0xCAFEBABE
+    let kept_ch = rt_read_i64(arg_box, 8)
+    assert rt_read_i64(kept_ch, CH_OFF_CAP) == 1
+
+    // Once `__gantry_time_worker` finishes (`rt_synctest_timer_worker_done`), GC MUST reclaim all 3!
+    rt_synctest_timer_worker_done(st.raw(), t_ptr)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 0
+
+    rt_free_raw(arg_box)
+    rt_free_raw(t_ptr)
+    rt_free_raw(ms)
+    rt_free_raw(st.raw())
+}
+
+@test
+fn test_os_thread_hard_cap_and_stw_safepoint_no_thread_bomb() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    st.conc_init()
+
+    // 1. Default hard cap is bounded & safe (`>= 16 && <= 1024`, 256 on macOS)
+    let def_cap = st.os_thread_cap()
+    assert def_cap >= 16 && def_cap <= 1024
+
+    // 2. Hard cap strictly blocks OS thread acquisition beyond `cap` and reserves 1 slot for `coro_mt_worker`!
+    st.set_os_thread_cap(4)
+    assert st.os_thread_cap() == 4
+    assert st.tp_worker_cap() == 3
+    assert st.os_thread_try_acquire()
+    assert st.os_thread_try_acquire()
+    assert st.os_thread_try_acquire()
+    assert st.os_thread_try_acquire()
+    assert st.os_thread_count() == 4
+    // 5th acquire & capped spawn MUST fail closed (`-1`, zero `pthread_create`!)
+    assert !st.os_thread_try_acquire()
+    assert st.os_thread_spawn_capped(1, 0) == -1
+    assert st.os_thread_count() == 4
+
+    // 3. `thread_pool_wake_on_block` MUST be a no-op during active STW GC (`RT_OFF_GC_STW_REQ != 0`)
+    //    OR when `os_thread_count() >= cap`, preventing STW safepoint thread bombs!
+    st.write_i64(RT_OFF_GC_STW_REQ, 1)
+    st.thread_pool_wake_on_block()
+    assert st.os_thread_count() == 4
+    st.write_i64(RT_OFF_GC_STW_REQ, 0)
+
+    // Release all 4 slots cleanly back to 0
+    st.os_thread_release()
+    st.os_thread_release()
+    st.os_thread_release()
+    st.os_thread_release()
+    assert st.os_thread_count() == 0
+
+    // 4. `tp_should_spawn` MUST spawn when burst submissions (`q`) exceed sleeping `idle` workers,
+    //    and MUST still respect `target_par` and hard OS thread `cap`!
+    assert !tp_should_spawn(2, 1, 2, 1, 8, 192)
+    assert !tp_should_spawn(2, 2, 2, 1, 8, 192)
+    assert tp_should_spawn(2, 3, 2, 1, 8, 192)
+    assert !tp_should_spawn(0, 1, 192, 1, 8, 192)
+    assert !tp_should_spawn(0, 1, 8, 8, 8, 192)
+    assert tp_should_spawn(0, 1, 0, 1, 8, 192)
+
+    // 5. `gc_stw_begin_auto` MUST skip redundant STW (`return 0`) when `since < eff_trig`,
+    //    and `stw_resolve_stack_bounds` MUST resolve current OS thread stack bounds cleanly!
+    let gc = st.gc_init()
+    st.write_i64(RT_OFF_MT_EVER, 1)
+    gc.write_i64(GCS_OFF_SINCE_GC, 0)
+    assert st.gc_stw_begin_auto(gc.raw(), 65536) == 0
+    var probe Int = 0
+    let sp_now = (MutPtr.of(probe).as(Int)) & ~7
+    var clo = 0
+    var chi = 0
+    assert st.stw_resolve_stack_bounds(rt_cur_thread_id(), sp_now, clo, chi)
+    assert clo != 0 && chi > sp_now
+
+    // 6. Inline work-helping depth tracking saturates cleanly at 0 and preserves STW slot state
+    let tid = rt_cur_thread_id()
+    assert st.stw_help_depth_get(tid) == 0
+    st.stw_help_depth_delta(tid, 1)
+    assert st.stw_help_depth_get(tid) == 1
+    st.stw_help_depth_delta(tid, -1)
+    assert st.stw_help_depth_get(tid) == 0
+
+    rt_free_raw(st.raw())
+}
+
+fn gc_mt_seed_pinned_handoff(st RtStateHandle, sib_tid Int, fake_stk Int) Int {
+    let env_obj = st.gc_alloc(32, 0, 1)
+    let dead_obj = st.gc_alloc(32, 0, 1)
+    assert env_obj != 0 && dead_obj != 0
+    rt_write_i64(env_obj, 0, 0x51525354)
+    rt_write_i64(dead_obj, 0, 0xDEAD0009)
+    let sm = st.mutex_at(RT_OFF_GC_STW_MTX)
+    sm.lock()
+    st.stw_park_slot_locked(sib_tid, fake_stk, fake_stk.wrapping_add(256), true)
+    st.stw_set_pinned_root_locked(sib_tid, env_obj)
+    sm.unlock()
+    env_obj
+}
+
+@test
+fn test_stw_pinned_root_survives_mt_gc_and_reclaims_on_unpark() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    st.conc_init()
+    discard st.gc_init()
+    st.write_i64(RT_OFF_MT_EVER, 1)
+    let ms = rt_alloc_zero(64)
+    let fake_stk = rt_alloc_zero(256)
+    let sib_tid = rt_cur_thread_id() ^ 0x33CC33
+
+    // `env_obj` is referenced ONLY by `StwSlotLayout.pinned_root` (zero stack/shadow-frame refs!).
+    let env_raw = gc_mt_seed_pinned_handoff(st, sib_tid, fake_stk)
+    st.write_i64(RT_OFF_GO_ACTIVE, 1)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 1
+    assert rt_read_i64(env_raw, 0) == 0x51525354
+
+    // Unparking clears `pinned_root` -> next MT GC reclaims `env_obj` (`live_objs == 0`).
+    let sm = st.mutex_at(RT_OFF_GC_STW_MTX)
+    sm.lock()
+    st.stw_unpark_slot_locked(sib_tid)
+    sm.unlock()
+    st.write_i64(RT_OFF_GO_ACTIVE, 0)
+    st.gc_collect()
+    st.gc_read_memstats(ms)
+    assert rt_read_i64(ms, 48) == 0
+
+    let slots_head = st.read_i64(RT_OFF_STW_SLOTS_PTR)
+    // Verify 16-byte `_setjmp` (`movaps` XMM) ABI alignment on both layout constants and runtime chunk!
+    assert stw_slot_abi_aligned_proof()
+    assert slots_head != 0 && ((slots_head.wrapping_add(STW_TBL_HDR).wrapping_add(STW_SLOT_JB)) & 15) == 0
+    if slots_head != 0 { rt_free_raw(slots_head) }
+    rt_free_raw(fake_stk)
+    rt_free_raw(ms)
+    rt_free_raw(st.raw())
+}

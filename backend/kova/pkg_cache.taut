@@ -9,6 +9,7 @@
 //     via lock-free `libkova.compile_kbc_mem_reentrant` (or parallel `kova compile` subprocess fallback).
 //   - Opt-out via `--no-cache` or `GANTRY_NO_CACHE=1`; custom root via `GANTRY_CACHE_DIR`.
 
+import std.collections
 import std.crypto
 import std.ffi
 import std.os.env
@@ -129,7 +130,7 @@ pub fn fast_sha256_bytes(msg Bytes) Bytes {
     crypto.crypto_sha256_bytes(msg)
 }
 
-pub const GANTRY_OBJ_CACHE_ABI Text = "gantry-obj-v1"
+pub const GANTRY_OBJ_CACHE_ABI Text = "gantry-obj-v2"
 
 /// Content-addressed object cache configuration.
 pub record ObjCache {
@@ -215,6 +216,7 @@ impl ObjCache {
     pub fn compute_key(self, kbc Bytes, target_triple Text, opt_flag Text) Text {
         var pre = Bytes.with_capacity(kbc.len() + 128)
         push_len_prefixed_text(pre, GANTRY_OBJ_CACHE_ABI)
+        push_len_prefixed_text(pre, GANTRY_P9IR_CACHE_ABI)
         push_len_prefixed_text(pre, target_triple)
         push_len_prefixed_text(pre, opt_flag)
         push_len_prefixed_text(pre, self.fingerprint)
@@ -325,10 +327,22 @@ fn rename_obj_atomic(tmp_obj Text, obj_path Text) Bool {
     fs.rename(tmp_obj, obj_path)
 }
 
+fn obj_matches_digest(obj_path Text, sig_hex Text) Bool {
+    if !fs.is_file(obj_path) {
+        return false
+    }
+    match fs.read_bytes(obj_path) {
+        Ok(ob) if ob.len() > 0 => crypto.crypto_bytes_to_hex(fast_sha256_bytes(ob)) == sig_hex
+        _ => false
+    }
+}
+
 /// Atomically publishes a compiled object + its `.sha256` sidecar fail-closed:
-/// 1. If `verify_existing` and `obj_path` ALREADY matches the exact `sig_hex` + verified sidecar,
-///    reuse it cleanly without touching live files on disk.
-/// 2. Otherwise publish `.o` FIRST (atomic rename with bounded Windows sharing-violation retries)
+/// 1. If `verify_existing` and `obj_path` ALREADY has exact SHA-256 `sig_hex` on disk (even if
+///    another concurrent process has not yet finished writing `sig_path`!), reuse `obj_path`
+///    WITHOUT unlinking or renaming over it (prevents Windows `ERROR_SHARING_VIOLATION` under
+///    concurrent `gantry.exe` / linker / Defender readers!).
+/// 2. Otherwise publish `.o` FIRST (progressive backoff up to ~800ms for Windows sharing locks)
 ///    and publish `.sha256` sidecar SECOND — readers never delete sidecars on transient mismatch,
 ///    so a cache hit ALWAYS witnesses a fully published `.o` matching its `.sha256`!
 fn publish_verified_obj(
@@ -339,47 +353,38 @@ fn publish_verified_obj(
     stamp_tag Text,
     verify_existing Bool
 ) Result[Bool, Text] {
-    let existing_same = verify_existing
-        && !sig_path.is_empty()
-        && fs.is_file(sig_path)
-        && fs.read(sig_path).unwrap_or("").trim() == sig_hex
-        && verify_obj_sig_sidecar(obj_path, sig_path)
-    if existing_same {
-        discard fs.remove_file(tmp_obj)
-        return Ok(true)
-    }
     var obj_ok = false
-    var attempt = 0
-    while attempt < 8 {
-        if fs.rename(tmp_obj, obj_path) {
-            obj_ok = true
-            break
-        }
-        if verify_existing && !sig_path.is_empty()
-            && fs.is_file(sig_path)
-            && fs.read(sig_path).unwrap_or("").trim() == sig_hex
-            && verify_obj_sig_sidecar(obj_path, sig_path)
-        {
-            discard fs.remove_file(tmp_obj)
-            return Ok(true)
-        }
-        if rename_obj_atomic(tmp_obj, obj_path) {
-            obj_ok = true
-            break
-        }
-        sync.sleep_ms(5)
-        attempt += 1
-    }
-    if !obj_ok {
+    if verify_existing && obj_matches_digest(obj_path, sig_hex) {
         discard fs.remove_file(tmp_obj)
-        if verify_existing && !sig_path.is_empty()
-            && fs.is_file(sig_path)
-            && fs.read(sig_path).unwrap_or("").trim() == sig_hex
-            && verify_obj_sig_sidecar(obj_path, sig_path)
-        {
-            return Ok(true)
+        obj_ok = true
+    } else {
+        var attempt = 0
+        while attempt < 32 {
+            if fs.rename(tmp_obj, obj_path) {
+                obj_ok = true
+                break
+            }
+            if verify_existing && obj_matches_digest(obj_path, sig_hex) {
+                discard fs.remove_file(tmp_obj)
+                obj_ok = true
+                break
+            }
+            if rename_obj_atomic(tmp_obj, obj_path) {
+                obj_ok = true
+                break
+            }
+            let wait_ms = if attempt < 8 { 5 } else if attempt < 16 { 15 } else { 40 }
+            sync.sleep_ms(wait_ms)
+            attempt += 1
         }
-        return Err(f"atomic rename failed for `{obj_path}`")
+        if !obj_ok {
+            discard fs.remove_file(tmp_obj)
+            if verify_existing && obj_matches_digest(obj_path, sig_hex) {
+                obj_ok = true
+            } else {
+                return Err(f"atomic rename failed for `{obj_path}`")
+            }
+        }
     }
     if !sig_path.is_empty() {
         var sig_ok = fs.is_file(sig_path) && fs.read(sig_path).unwrap_or("").trim() == sig_hex
@@ -388,22 +393,27 @@ fn publish_verified_obj(
             match fs.write(sig_tmp, f"{sig_hex}\n") {
                 Ok(_) => {
                     var tries = 0
-                    while tries < 8 {
-                        if fs_replace_atomic(sig_tmp, sig_path) {
-                            sig_ok = true
-                            break
-                        }
+                    while tries < 32 {
                         if fs.is_file(sig_path) && fs.read(sig_path).unwrap_or("").trim() == sig_hex {
                             discard fs.remove_file(sig_tmp)
                             sig_ok = true
                             break
                         }
-                        sync.sleep_ms(5)
+                        if fs_replace_atomic(sig_tmp, sig_path) {
+                            sig_ok = true
+                            break
+                        }
+                        let wait_ms = if tries < 8 { 5 } else if tries < 16 { 15 } else { 40 }
+                        sync.sleep_ms(wait_ms)
                         tries += 1
                     }
                     if !sig_ok {
                         discard fs.remove_file(sig_tmp)
-                        return Err(f"failed to publish sidecar `{sig_path}`")
+                        if fs.is_file(sig_path) && fs.read(sig_path).unwrap_or("").trim() == sig_hex {
+                            sig_ok = true
+                        } else {
+                            return Err(f"failed to publish sidecar `{sig_path}`")
+                        }
                     }
                 }
                 Err(e) => {
@@ -517,22 +527,25 @@ fn compile_units_cached_impl(
     let fp = drv.toolchain_fingerprint()
     let cache = ObjCache.discover(opts.no_cache, fp)
     let target_triple = opts.target.kova_target
+    let target_abi = target_abi_fingerprint(opts.target)
 
     var obj_paths List[Text] = []
     var temp_paths List[Text] = []
     var misses List[UnitWorkItem] = []
+    var seen_miss = collections.Map[Text, Bool].new()
     var hits = 0
 
     var i = 0
     while i < n_units {
         let u = units[i]
         if cache.enabled {
-            let key = cache.compute_key(u.kbc, target_triple, opts.opt_flag)
+            let key = cache.compute_key(u.kbc, target_abi, opts.opt_flag)
             let opath = cache.obj_path_for(key, obj_ext)
             obj_paths.push(opath)
             if cache.verify_cached_obj(opath) {
                 hits += 1
-            } else {
+            } else if !seen_miss.has(opath) {
+                seen_miss.set(opath, true)
                 misses.push(UnitWorkItem { unit_idx = i, kbc = u.kbc, obj_path = opath })
             }
         } else {
@@ -579,6 +592,7 @@ fn compile_units_cached_impl(
         let frozen_work = sync.Frozen.new(misses)
         let next_idx = AtomicInt.new(0)
         let err_slot = AtomicInt.new(-1)
+        let err_ch = chan_bounded[Text](eff_jobs)
         var threads List[sync.Thread] = []
         var w = 0
         while w < eff_jobs {
@@ -601,7 +615,8 @@ fn compile_units_cached_impl(
                         let item = work[slot]
                         match compile_kbc_unit_to_path(drv_c, item.kbc, item.obj_path, tgt_c, opt_c, wid, cache_c) {
                             Ok(_) => {}
-                            Err(_) => {
+                            Err(e) => {
+                                discard err_ch.try_send(f"unit #{item.unit_idx} (`{item.obj_path}`): {e}")
                                 discard err_slot.cas(-1, slot, sync.ORDER_SEQ_CST)
                                 return 1
                             }
@@ -620,7 +635,8 @@ fn compile_units_cached_impl(
         let bad = err_slot.load(sync.ORDER_SEQ_CST)
         if bad >= 0 && bad < n_miss {
             let item = misses[bad]
-            discard compile_kbc_unit_to_path(
+            let worker_err = err_ch.try_recv().unwrap_or("unknown worker error")
+            match compile_kbc_unit_to_path(
                 drv,
                 item.kbc,
                 item.obj_path,
@@ -628,8 +644,14 @@ fn compile_units_cached_impl(
                 opts.opt_flag,
                 0,
                 cache
-            )?
-            return Err(f"parallel unit compilation failed on unit #{item.unit_idx}")
+            ) {
+                Ok(_) => {
+                    return Err(f"parallel unit compilation failed on unit #{item.unit_idx}: {worker_err}")
+                }
+                Err(e2) => {
+                    return Err(f"parallel unit compilation failed on unit #{item.unit_idx} ({worker_err}; retry: {e2})")
+                }
+            }
         }
     }
 
@@ -665,8 +687,9 @@ impl KovaDriver {
         let fp = self.toolchain_fingerprint()
         let cache = ObjCache.discover(opts.no_cache, fp)
         let target_triple = opts.target.kova_target
+        let target_abi = target_abi_fingerprint(opts.target)
         let obj_path = if cache.enabled {
-            let key = cache.compute_key(kir_text.to_bytes(), target_triple, opts.opt_flag)
+            let key = cache.compute_key(kir_text.to_bytes(), target_abi, opts.opt_flag)
             let p = cache.obj_path_for(key, obj_ext)
             if cache.verify_cached_obj(p) {
                 return Ok((p, false))

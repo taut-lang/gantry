@@ -728,6 +728,8 @@ impl RtStateHandle {
                 gc_collect_core(self, 0, true)
             }
             self.gc_stw_end()
+            // Prevent tight `for { runtime.GC() }` loops from starving mutators waking on `GC_STW_COND`
+            rt_time_sleep_ns(50000)
         } else {
             gc_collect_core(self, 0, true)
         }
@@ -991,61 +993,72 @@ fn gc_collect_core(state RtStateHandle, is_auto Int, stw_quiesced Bool) {
         }
         ptbl = unsafe { gantry_hw_atomic_load_i64(ptbl.wrapping_add(PANIC_TBL_NEXT_OFF)) }
     }
+    // Queued goroutine thunks in the reusable thread pool (`RT_OFF_POOL_PTR`)
+    state.gc_mark_thread_pool_roots(gc, ctx)
+    // Active detached `time.Timer`/`Ticker`/`AfterFunc` structs (`RT_OFF_TIMER_HEAD`)
+    state.gc_mark_active_timers(gc, ctx)
 
-    // Phase 2d: Automatic mid-expression GC safety — flush callee-saved registers via `_setjmp`,
-    // validate exact OS thread stack limits against real current `sp_now`, scan `[sp_now, scan_hi)`,
-    // and scan the 16 KiB return ring. FAIL CLOSED: if stack bounds cannot be verified, suppress sweep!
-    var auto_stack_ok = is_auto == 0
-    if is_auto != 0 && state.go_active_count() == 0 && state.read_i64(RT_OFF_CORO_ACTIVE) == 0 {
+    // Phase 2d: Conservative OS stack + register root scan:
+    //   - On automatic mid-expression GC (`is_auto != 0`), conservatively scan the collecting
+    //     thread's `_setjmp` registers + `[sp_now, scan_hi)` stack (fail-closed if bounds unknown).
+    //   - On explicit `runtime.GC()` (`is_auto == 0`), the collecting thread is at a clean
+    //     statement boundary whose live locals are precisely rooted in Phase 2b `GcFrame`s
+    //     (avoiding false conservative pinning of dead locals during finalizer / `weak` tests!).
+    //   - In MT mode (`RT_OFF_MT_EVER != 0`), ALWAYS scan every parked/syscall sibling OS thread's
+    //     `StwStackSlot` registers & stack (`RT_OFF_STW_SLOTS_PTR`), failing closed on missing bounds!
+    var cur_stack_ok = is_auto == 0
+    if is_auto != 0 {
         let jb = rt_alloc_zero(512)
-        discard rt_os_setjmp(JmpBufPtr.from_int(jb))
-        gc_scan_range(gc, jb, 512, -1, ctx)
-        let sp_addr = VirtAddr.from_int(sp_now)
-        match gc_os_stack_bounds() {
-            Some(bounds) => {
-                if bounds.contains(sp_addr) {
-                    let main_top = VirtAddr.from_int(state.read_i64(RT_OFF_STACK_TOP))
-                    let scan_hi = if !main_top.is_null() && main_top.raw() > sp_addr.raw()
-                        && main_top.raw() <= bounds.hi.raw()
-                    {
-                        main_top
-                    } else {
-                        bounds.hi
-                    }
-                    let slen = scan_hi.raw().wrapping_sub(sp_addr.raw()).wrapping_as(Int)
-                    if slen > 0 {
-                        gc_scan_range(gc, sp_addr.as_int(), slen, -1, ctx)
-                        auto_stack_ok = true
-                    }
+        if jb != 0 {
+            discard rt_os_setjmp(JmpBufPtr.from_int(jb))
+            gc_scan_range(gc, jb, 512, -1, ctx)
+            let sp_addr = VirtAddr.from_int(sp_now)
+            var c_lo = 0
+            var c_hi = 0
+            if state.stw_resolve_stack_bounds(rt_cur_thread_id(), sp_now, c_lo, c_hi) {
+                let bounds_hi = VirtAddr.from_int(c_hi)
+                let main_top = VirtAddr.from_int(state.read_i64(RT_OFF_STACK_TOP))
+                let scan_hi = if !main_top.is_null() && main_top.raw() > sp_addr.raw()
+                    && main_top.raw() <= bounds_hi.raw()
+                {
+                    main_top
+                } else {
+                    bounds_hi
+                }
+                let slen = scan_hi.raw().wrapping_sub(sp_addr.raw()).wrapping_as(Int)
+                if slen > 0 {
+                    gc_scan_range(gc, sp_addr.as_int(), slen, -1, ctx)
+                    cur_stack_ok = true
                 }
             }
-            None => {}
+            if cur_stack_ok && state.read_i64(RT_OFF_MT_EVER) == 0 {
+                gc_scan_range(gc, state.raw().wrapping_add(RT_OFF_RET_SCRATCH), 16384, -1, ctx)
+            }
+            rt_free_raw(jb)
         }
-        if auto_stack_ok && state.read_i64(RT_OFF_MT_EVER) == 0 {
-            gc_scan_range(gc, state.raw().wrapping_add(RT_OFF_RET_SCRATCH), 16384, -1, ctx)
-        }
-        rt_free_raw(jb)
     }
+    let mt_stacks_ok = if state.read_i64(RT_OFF_MT_EVER) != 0 && state.read_i64(RT_OFF_CONC_INIT) != 0 {
+        state.gc_scan_stw_thread_stacks(gc, ctx)
+    } else {
+        true
+    }
+
+    // Phase 2e: Mark from ALL live / parked stackless coroutine frames (`env_ptr` + `[32..fsz)`).
+    let coros_ok = state.gc_scan_coro_frames(gc, ctx)
 
     // Phase 3: Drain Gray Worklist (`GRAY -> BLACK`, preserving Strong Tricolor Invariant!)
     gc_drain_gray_worklist(gc, ctx)
 
     // Phase 3b: Weak-Pointer Clearing & Finalizer Resurrection — strict Go reachability ordering:
-    // Defer memory freeing (`defer_sweep`) whenever concurrent goroutines/coros are active.
-    // On explicit MT `runtime.GC()`, require a consistent STW-quiesced snapshot (`stw_quiesced`
-    // and zero active stackless coros) before clearing weak pointers or queueing finalizers,
-    // and ALWAYS clear weak pointers BEFORE finalizer resurrection!
-    let defer_sweep = !auto_stack_ok
+    // Reclaim memory whenever STW quiescence, current+sibling thread stack bounds, live coroutine
+    // frame tracing, and range table all verified cleanly (fail closed to `defer_sweep` otherwise!).
+    let defer_sweep = !cur_stack_ok
+        || !mt_stacks_ok
+        || !coros_ok
         || !range_ok
-        || state.go_active_count() > 0
-        || state.read_i64(RT_OFF_CORO_ACTIVE) > 0
+        || !stw_quiesced
         || gc.read_i64(GCS_OFF_NO_GC) > 0
     let run_finalizers = !defer_sweep
-        || (stw_quiesced
-        && is_auto == 0
-        && range_ok
-        && gc.read_i64(GCS_OFF_NO_GC) == 0
-        && state.read_i64(RT_OFF_CORO_ACTIVE) == 0)
     if run_finalizers {
         state.weak_clear_dead(gc)
         let f_ptr = gc.read_i64(GCS_OFF_FIN_PTR)
