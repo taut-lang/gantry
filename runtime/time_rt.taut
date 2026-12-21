@@ -12,6 +12,7 @@ pub const RT_OFF_GOMAXPROCS Int = 220432 // 8B current `runtime.GOMAXPROCS` sett
 pub const RT_OFF_SYNTH_HEAD Int = 220440 // 8B intrusive list head of synthesized `reflect` TypeDescs
 pub const RT_OFF_ARGC       Int = 220448 // 8B C `main(argc, argv)` argc
 pub const RT_OFF_ARGV       Int = 220456 // 8B C `main(argc, argv)` argv ptr
+pub const RT_OFF_TIMER_HEAD Int = 222848 // 8B linked list head of active timer root nodes `{ next, timer_ptr }`
 
 // Timer struct layout (72B, matching GOROOT `time.Timer` prefix `{ C <-chan Time; initTimer bool }`):
 //   0:  C (chan ptr)
@@ -616,6 +617,79 @@ pub fn rt_time_wall_now(out_tup Int) {
 // 3. Interruptible Detached Timers (`time.newTimer` / `stopTimer` / `resetTimer`)
 // =========================================================================
 impl RtStateHandle {
+    /// Registers an active C-malloc'd `timer_ptr` in `RT_OFF_TIMER_HEAD` under `RT_OFF_GC_STW_MTX`
+    /// so Phase 2c GC always keeps `C` (`TMR_OFF_C`), `f_env` (`TMR_OFF_FENV`), and `arg_any`
+    /// (`TMR_OFF_ARG -> {tag, data}`, e.g. `chan time.Time`) alive while `__gantry_time_worker` runs.
+    pub fn timer_reg_active(self, timer_ptr Int) {
+        if self.is_null() || timer_ptr == 0 { return }
+        let node = rt_alloc_zero(16)
+        if node == 0 { return }
+        rt_write_i64(node, 8, timer_ptr)
+        let use_lock = self.read_i64(RT_OFF_CONC_INIT) != 0
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        if use_lock { sm.lock() }
+        rt_write_i64(node, 0, self.read_i64(RT_OFF_TIMER_HEAD))
+        self.write_i64(RT_OFF_TIMER_HEAD, node)
+        if use_lock { sm.unlock() }
+    }
+
+    /// Unregisters one active-timer root entry matching `timer_ptr` when `__gantry_time_worker` exits.
+    pub fn timer_unreg_active(self, timer_ptr Int) {
+        if self.is_null() || timer_ptr == 0 { return }
+        let use_lock = self.read_i64(RT_OFF_CONC_INIT) != 0
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        if use_lock { sm.lock() }
+        var prev = 0
+        var cur = self.read_i64(RT_OFF_TIMER_HEAD)
+        var removed = 0
+        while cur != 0 {
+            let nxt = rt_read_i64(cur, 0)
+            if rt_read_i64(cur, 8) == timer_ptr {
+                if prev == 0 {
+                    self.write_i64(RT_OFF_TIMER_HEAD, nxt)
+                } else {
+                    rt_write_i64(prev, 0, nxt)
+                }
+                removed = cur
+                break
+            }
+            prev = cur
+            cur = nxt
+        }
+        if use_lock { sm.unlock() }
+        if removed != 0 {
+            rt_free_raw(removed)
+        }
+    }
+
+    /// Marks all GC pointers held inside active C-malloc'd timer structs during GC Phase 2c.
+    /// Lock order: `GCS_OFF_MTX -> RT_OFF_GC_STW_MTX` (strictly acyclic).
+    pub fn gc_mark_active_timers(self, gc GcStateHandle, ctx Int) {
+        if self.is_null() { return }
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_TIMER_HEAD)) } == 0 {
+            return
+        }
+        let use_lock = self.read_i64(RT_OFF_CONC_INIT) != 0
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        if use_lock { sm.lock() }
+        var cur = self.read_i64(RT_OFF_TIMER_HEAD)
+        while cur != 0 {
+            let t = rt_read_i64(cur, 8)
+            if t != 0 {
+                gc_mark_candidate(gc, GcObjPtr.from(t), ctx)
+                gc_mark_candidate(gc, GcObjPtr.from(rt_read_i64(t, TMR_OFF_C)), ctx)
+                gc_mark_candidate(gc, GcObjPtr.from(rt_read_i64(t, TMR_OFF_FENV)), ctx)
+                let arg_p = rt_read_i64(t, TMR_OFF_ARG)
+                if arg_p != 0 {
+                    gc_mark_candidate(gc, GcObjPtr.from(arg_p), ctx)
+                    gc_mark_candidate(gc, GcObjPtr.from(rt_read_i64(arg_p, 8)), ctx)
+                }
+            }
+            cur = rt_read_i64(cur, 0)
+        }
+        if use_lock { sm.unlock() }
+    }
+
     pub fn timer_spawn_detached(self, worker_fn Int, timer_ptr Int) {
         self.timer_spawn_detached_inner(worker_fn, timer_ptr, false)
     }
@@ -647,15 +721,28 @@ impl RtStateHandle {
             self.write_i64(RT_OFF_MT_EVER, 1)
             sm.unlock()
             self.gc_stw_on_spawn_inc()
+            self.timer_reg_active(timer_ptr)
             if was_mt == 0 && self.read_i64(RT_OFF_CORO_ACTIVE) > 0 {
                 self.coro_ensure_mt_driver()
             }
+            if self.read_i64(RT_OFF_POOL_WORKERFN) != 0 {
+                if self.thread_pool_submit(worker_fn, timer_ptr) {
+                    return
+                }
+                if bub_used != 0 {
+                    rt_synctest_timer_spawn_failed(bub_used, timer_ptr)
+                }
+                self.timer_unreg_active(timer_ptr)
+                self.gc_stw_on_spawn_dec()
+                return
+            }
         }
-        let rc = rt_os_spawn_detached(worker_fn, timer_ptr)
+        let rc = self.os_thread_spawn_capped(worker_fn, timer_ptr)
         if rc != 0 && !self.is_null() {
             if bub_used != 0 {
                 rt_synctest_timer_spawn_failed(bub_used, timer_ptr)
             }
+            self.timer_unreg_active(timer_ptr)
             self.gc_stw_on_spawn_dec()
         }
     }

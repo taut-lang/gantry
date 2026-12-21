@@ -1,0 +1,438 @@
+// tests/soundness_regressions/cache_and_callgraph.taut — Cache Identity, Call-Graph & Cert Regression Tests
+//
+// Negative & positive controls covering:
+//   1. Package & GraphCache content-SHA256 identity (same-size source edit, same-size `libkova` /
+//      `kova` CLI / `gantry` / `gantry_rt` swaps, p9ir ABI tag, and cross-ABI `windows/amd64` vs
+//      `windows/386` isolation).
+//   2. `opt_callgraph` 5 explicit negative controls:
+//      (a) static `defer` + panicking callee keeps `may_gc_normal`
+//      (b) dynamic loop `defer` keeps `may_recover` & `call_enter`/`call_leave`
+//      (c) `recover()` + `runtime.Stack` preserves callee profiling frames while eliding unrelated leaves
+//      (d) indirect call to stack-observer / recover propagates via closed-world arity/itab
+//      (e) static `defer` whose epilogue observes stack preserves callee frames, while plain non-observing
+//          static `defer` (`defer noop()`) narrows cleanly without poisoning unrelated callees
+//   3. Fail-closed tampered-certificate rejection across all 6 certificate families (`CallDepthCert`,
+//      `DevirtCert`, `MultiRetCert`, `LoadCseCert`, `DeadLoadCert`, `EscapeCert`).
+//   4. `compute_nocapture_params` soundness (disqualifies global store, return, and capturing call).
+
+import std.os.env
+import std.os.fs
+import std.time
+import layout
+import front
+import mir
+import backend.kova
+
+fn cg_temp_base() Text {
+    let t = env.Env.get("TMPDIR").unwrap_or(env.Env.get("TEMP").unwrap_or("/tmp"))
+    if t.ends_with("/") || t.ends_with("\\") {
+        t[0..(t.len() - 1)]
+    } else {
+        t
+    }
+}
+
+fn cg_compile_mir_raw(src Text) mir.MirModule {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let p = match front.parse_go_source("test_case.go", src) {
+        Ok(gf) => gf
+        Err(_) => {
+            assert false
+            return mir.MirModule.new("err", mac)
+        }
+    }
+    let chk = match p.check(mac) {
+        Ok(c) => c
+        Err(_) => {
+            assert false
+            return mir.MirModule.new("err", mac)
+        }
+    }
+    var b = mir.MirBuilder.new(chk)
+    match b.build_module() {
+        Ok(m) => m
+        Err(_) => {
+            assert false
+            mir.MirModule.new("err", mac)
+        }
+    }
+}
+
+fn cg_compile_mir_opt(src Text) mir.MirModule {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let p = match front.parse_go_source("test_case.go", src) {
+        Ok(gf) => gf
+        Err(_) => {
+            assert false
+            return mir.MirModule.new("err", mac)
+        }
+    }
+    let chk = match p.check(mac) {
+        Ok(c) => c
+        Err(_) => {
+            assert false
+            return mir.MirModule.new("err", mac)
+        }
+    }
+    match mir.build_mir(chk, true) {
+        Ok((m, _)) => m
+        Err(_) => {
+            assert false
+            mir.MirModule.new("err", mac)
+        }
+    }
+}
+
+fn cg_func_calls_sym(m mir.MirModule, fn_name Text, sym Text) Bool {
+    var fi = 0
+    while fi < len(m.funcs) {
+        if m.funcs[fi].name == fn_name {
+            let f = m.funcs[fi]
+            var i = 0
+            while i < len(f.insts) {
+                let ins = f.insts[i]
+                if ins.op == mir.MirOp.Call && ins.sym_name == sym {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        fi += 1
+    }
+    false
+}
+
+fn cg_find_func_idx(m mir.MirModule, fn_name Text) Int {
+    var fi = 0
+    while fi < len(m.funcs) {
+        if m.funcs[fi].name == fn_name {
+            return fi
+        }
+        fi += 1
+    }
+    -1
+}
+
+fn cg_find_live_call_or_inst(f mir.MirFunc) mir.MirVReg {
+    var fallback = mir.VNONE
+    var bi = 0
+    while bi < len(f.blocks) {
+        let blk = f.blocks[bi]
+        var k = 0
+        while k < len(blk.insts) {
+            let id = blk.insts[k]
+            if id.is_valid() && id.idx() < len(f.insts) {
+                let op = f.insts[id.idx()].op
+                if op == mir.MirOp.Call {
+                    return id
+                }
+                if fallback.is_none() && op != mir.MirOp.Nop {
+                    fallback = id
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    fallback
+}
+
+pub fn run_cache_identity_tests() {
+    let stamp = time.monotonic_ns()
+    let root = f"{cg_temp_base()}/gantry_cache_id_test_{stamp}"
+    let cache_dir = f"{root}/cache"
+    let pkg_dir = f"{root}/pkg"
+    let tools_dir = f"{root}/tools"
+    discard fs.mkdir_all(cache_dir)
+    discard fs.mkdir_all(pkg_dir)
+    discard fs.mkdir_all(tools_dir)
+
+    let src_file = f"{pkg_dir}/main.go"
+    let obj_file = f"{root}/u0.o"
+    let fake_lib_a = f"{tools_dir}/libkova_a.dylib"
+    let fake_lib_b = f"{tools_dir}/libkova_b.dylib"
+    let fake_cli_a = f"{tools_dir}/kova_a"
+    let fake_cli_b = f"{tools_dir}/kova_b"
+    let fake_exe = f"{tools_dir}/gantry_bin"
+    let fake_rt = f"{tools_dir}/gantry_rt.kbc"
+
+    discard fs.write(src_file, "package main\nfunc main() { println(1001) }\n")
+    discard fs.write(obj_file, "FAKE_OBJ_CONTENT_0001")
+    // Exact same 32-byte size, differing in 1 byte!
+    discard fs.write(fake_lib_a, "LIBKOVA_BINARY_CONTENT_VERSION_A")
+    discard fs.write(fake_lib_b, "LIBKOVA_BINARY_CONTENT_VERSION_B")
+    discard fs.write(fake_cli_a, "KOVA_CLI_BINARY_CONTENT_VERSIO_A")
+    discard fs.write(fake_cli_b, "KOVA_CLI_BINARY_CONTENT_VERSIO_B")
+    discard fs.write(fake_exe, "GANTRY_SELF_EXE_CONTENT_VERSIO_A")
+    discard fs.write(fake_rt, "GANTRY_RT_KBC_CONTENT_VERSION__A")
+
+    // 1. Same-size `libkova` swap MUST invalidate toolchain fingerprint AND ObjCache key!
+    let fp_lib_a = backend.kova.compute_toolchain_content_fingerprint(fake_lib_a, 700, fake_cli_a)
+    let fp_lib_b = backend.kova.compute_toolchain_content_fingerprint(fake_lib_b, 700, fake_cli_a)
+    assert fp_lib_a != fp_lib_b
+    let oc_a = backend.kova.ObjCache.new(true, cache_dir, fp_lib_a)
+    let oc_b = backend.kova.ObjCache.new(true, cache_dir, fp_lib_b)
+    let sample_kbc = "SAMPLE_KBC_UNIT_BYTES".to_bytes()
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let mac_abi = backend.kova.target_abi_fingerprint(mac)
+    assert oc_a.compute_key(sample_kbc, mac_abi, "-O2") != oc_b.compute_key(sample_kbc, mac_abi, "-O2")
+
+    // 2. Same-size `kova` CLI swap MUST invalidate toolchain fingerprint!
+    let fp_cli_b = backend.kova.compute_toolchain_content_fingerprint(fake_lib_a, 700, fake_cli_b)
+    assert fp_lib_a != fp_cli_b
+
+    // 3. Same-size `self_exe` (`gantry`) and `rt_lto` (`gantry_rt.kbc`) swaps MUST change GraphCache key!
+    let opts_mac = backend.kova.BuildOptions {
+        target = mac,
+        opt_flag = "-O2",
+        emit_mir = "",
+        emit_kir = "",
+        verify_certs = true,
+        stdlib_dir = "",
+        jobs = 1,
+        no_cache = false,
+    }
+    let gc_1 = backend.kova.GraphCache.discover(false, fake_exe, fp_lib_a, fake_rt)
+    let key_1 = gc_1.compute_key(pkg_dir, opts_mac)
+    discard fs.write(fake_exe, "GANTRY_SELF_EXE_CONTENT_VERSIO_B")
+    let gc_2 = backend.kova.GraphCache.discover(false, fake_exe, fp_lib_a, fake_rt)
+    let key_2 = gc_2.compute_key(pkg_dir, opts_mac)
+    assert gc_1.compiler_fp != gc_2.compiler_fp
+    assert key_1 != key_2
+
+    discard fs.write(fake_rt, "GANTRY_RT_KBC_CONTENT_VERSION__B")
+    let gc_3 = backend.kova.GraphCache.discover(false, fake_exe, fp_lib_a, fake_rt)
+    let key_3 = gc_3.compute_key(pkg_dir, opts_mac)
+    assert gc_2.compiler_fp != gc_3.compiler_fp
+    assert key_2 != key_3
+
+    // 4. Same-size Go source edit MUST invalidate GraphCache `try_hit`!
+    let gc_local = backend.kova.GraphCache.new(true, cache_dir, gc_1.compiler_fp)
+    let k_src = gc_local.compute_key(pkg_dir, opts_mac)
+    assert gc_local.store(
+        k_src,
+        backend.kova.GraphStoreSpec {
+            display_path = src_file,
+            mir_fns = 4,
+            certs_total = 12,
+            dep_dirs = [pkg_dir],
+            dep_embed_dirs = [],
+            dep_files = [src_file],
+            obj_paths = [obj_file],
+            cgo_objs = [],
+            cgo_ldflags = [],
+        }
+    )
+    assert gc_local.try_hit(k_src).is_some()
+    discard fs.write(src_file, "package main\nfunc main() { println(1002) }\n")
+    assert gc_local.try_hit(k_src).is_none()
+
+    // 5. Cross-ABI collision guard: `windows/amd64` vs `windows/386` share `x86_64-windows` triple,
+    //    yet MUST produce distinct ABI tags, GraphCache keys, and ObjCache keys!
+    let win64 = layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64)
+    let win32 = layout.TargetSpec.for_target(layout.TargetId.Windows386)
+    assert win64.kova_target == win32.kova_target
+    let abi64 = backend.kova.target_abi_fingerprint(win64)
+    let abi32 = backend.kova.target_abi_fingerprint(win32)
+    assert abi64 != abi32
+    assert oc_a.compute_key(sample_kbc, abi64, "-O2") != oc_a.compute_key(sample_kbc, abi32, "-O2")
+    let opts_w64 = backend.kova.BuildOptions {
+        target = win64,
+        opt_flag = "-O2",
+        emit_mir = "",
+        emit_kir = "",
+        verify_certs = true,
+        stdlib_dir = "",
+        jobs = 1,
+        no_cache = false,
+    }
+    let opts_w32 = backend.kova.BuildOptions {
+        target = win32,
+        opt_flag = "-O2",
+        emit_mir = "",
+        emit_kir = "",
+        verify_certs = true,
+        stdlib_dir = "",
+        jobs = 1,
+        no_cache = false,
+    }
+    assert gc_local.compute_key(pkg_dir, opts_w64) != gc_local.compute_key(pkg_dir, opts_w32)
+
+    discard fs.remove_dir_all(root)
+}
+
+pub fn run_opt_callgraph_negative_controls() {
+    // Negative Control 1: Static `defer` + panicking callee (`UnwindOnly`) MUST remain in `may_gc_normal`!
+    let src_static_defer = "package main\nfunc cleanup(p *int) { if p != nil { *p = 9 } }\nfunc boom(s []int, i int) int { return s[i] }\nfunc outer(s []int) int {\n\tx := new(int)\n\tdefer cleanup(x)\n\treturn boom(s, 5) + *x\n}\nfunc main() { println(outer([]int{1, 2})) }\n"
+    let m1 = cg_compile_mir_raw(src_static_defer)
+    let gc1 = m1.compute_may_gc_analysis()
+    assert gc1.unwind.contains("go_boom")
+    assert gc1.normal.contains("go_outer")
+
+    // Negative Control 2: Dynamic loop `defer` MUST remain in `may_recover` & preserve `call_enter`/`call_leave`!
+    let src_loop_defer = "package main\nvar sink int\nfunc bump(x int) { sink += x }\nfunc maybeRec() { _ = recover() }\nfunc loopDefer(n int) {\n\tfor i := 0; i < n; i++ {\n\t\tdefer bump(i)\n\t}\n}\nfunc main() { if sink < 0 { maybeRec() }; loopDefer(3); println(sink) }\n"
+    var m2 = cg_compile_mir_raw(src_loop_defer)
+    let rec2 = m2.compute_may_recover_analysis()
+    assert rec2.may_recover.contains("go_loopDefer")
+    assert !rec2.may_recover.contains("go_bump")
+    assert cg_func_calls_sym(m2, "go_loopDefer", "gantry_rt_call_enter")
+    assert cg_func_calls_sym(m2, "go_bump", "gantry_rt_call_enter")
+    discard m2.elide_call_depth_with_certs()
+    assert cg_func_calls_sym(m2, "go_loopDefer", "gantry_rt_call_enter")
+    assert !cg_func_calls_sym(m2, "go_bump", "gantry_rt_call_enter")
+
+    // Negative Control 3: `recover()` + `runtime.Stack` MUST keep profiling frames in handler AND panicking callee,
+    // while unrelated pure leaf functions cleanly elide `gantry_rt_frame_push`!
+    let src_rec_stack = "package main\nimport \"runtime\"\nfunc pureLeaf(x int) int { return x*3 + 1 }\nfunc innerPanic(x int) int {\n\tif x < 0 { panic(\"neg\") }\n\treturn x + 2\n}\nfunc guard(x int) (res int) {\n\tdefer func() {\n\t\tif recover() != nil {\n\t\t\tvar buf [128]byte\n\t\t\tres = runtime.Stack(buf[:], false)\n\t\t}\n\t}()\n\treturn innerPanic(x)\n}\nfunc main() {\n\tprintln(guard(-1), pureLeaf(7))\n}\n"
+    var m3 = cg_compile_mir_raw(src_rec_stack)
+    assert cg_func_calls_sym(m3, "go_guard", "gantry_rt_frame_push")
+    assert cg_func_calls_sym(m3, "go_innerPanic", "gantry_rt_frame_push")
+    assert cg_func_calls_sym(m3, "go_pureLeaf", "gantry_rt_frame_push")
+    discard m3.elide_dead_prof_frames()
+    assert cg_func_calls_sym(m3, "go_guard", "gantry_rt_frame_push")
+    assert cg_func_calls_sym(m3, "go_innerPanic", "gantry_rt_frame_push")
+    assert !cg_func_calls_sym(m3, "go_pureLeaf", "gantry_rt_frame_push")
+
+    // Negative Control 4: Indirect call to a recover / stack-observer MUST propagate conservatively!
+    let src_indirect = "package main\nimport \"runtime\"\nfunc obsFn() int {\n\tvar buf [64]byte\n\treturn runtime.Stack(buf[:], false)\n}\nfunc recFn() int {\n\tif recover() != nil { return 1 }\n\treturn 0\n}\nfunc dispatch(fn func() int) int { return fn() }\nfunc main() {\n\tprintln(dispatch(obsFn), dispatch(recFn))\n}\n"
+    var m4 = cg_compile_mir_raw(src_indirect)
+    let rec4 = m4.compute_may_recover_analysis()
+    assert rec4.may_recover.contains("go_dispatch")
+    discard m4.elide_dead_prof_frames()
+    assert cg_func_calls_sym(m4, "go_dispatch", "gantry_rt_frame_push")
+
+    // Negative Control 5: Static `defer logStack()` (epilogue observes stack) MUST preserve callee frames,
+    // whereas plain non-observing static `defer noop()` narrows cleanly!
+    let src_defer_obs = "package main\nimport \"runtime\"\nvar g int\nfunc logStack() {\n\tvar buf [64]byte\n\tg = runtime.Stack(buf[:], false)\n}\nfunc noop() { g++ }\nfunc workObs(x int) int {\n\tif x == 0 { panic(\"z\") }\n\treturn x + 1\n}\nfunc callerWithObsDefer(x int) int {\n\tdefer logStack()\n\treturn workObs(x)\n}\nfunc hotWork(x int) int { return x * 5 }\nfunc callerWithPlainDefer(x int) int {\n\tdefer noop()\n\tif x < 0 { logStack() }\n\treturn hotWork(x)\n}\nfunc main() {\n\tprintln(callerWithObsDefer(1), callerWithPlainDefer(2), g)\n}\n"
+    var m5 = cg_compile_mir_raw(src_defer_obs)
+    discard m5.elide_dead_prof_frames()
+    assert cg_func_calls_sym(m5, "go_callerWithObsDefer", "gantry_rt_frame_push")
+    assert cg_func_calls_sym(m5, "go_workObs", "gantry_rt_frame_push")
+    assert !cg_func_calls_sym(m5, "go_hotWork", "gantry_rt_frame_push")
+
+    // Negative Control 6: Inlined callee `frame_push` MUST keep enclosing caller's `frame_set_site`
+    // (regression lock for `$GOROOT/test/inline_caller.go`!).
+    let src_inl_caller = "package main\nimport \"runtime\"\nvar sinkLine int\nfunc f() { g() }\nfunc g() { h() }\n//go:noinline\nfunc h() { _, _, l, _ := runtime.Caller(2); sinkLine = l }\nfunc main() { f(); println(sinkLine) }\n"
+    let m6 = cg_compile_mir_opt(src_inl_caller)
+    assert m6.verify_certs().is_ok()
+    assert cg_func_calls_sym(m6, "go_f", "gantry_rt_frame_set_site")
+        || cg_func_calls_sym(m6, "__gantry_go_main", "gantry_rt_frame_set_site")
+
+    // Negative Control 7: Direct-function coroutine `go f()` (`__coro_resume_d`) MUST preserve
+    // `closed_world` and pass `verify_certs()` cleanly (`fixedbugs/issue31419.go` regression lock!).
+    let src_dir_coro = "package main\nvar ch = make(chan int)\nfunc worker() { defer func() { _ = recover() }(); ch <- 1 }\nfunc main() { go worker(); println(<-ch) }\n"
+    let m7 = cg_compile_mir_opt(src_dir_coro)
+    assert m7.verify_certs().is_ok()
+}
+
+pub fn run_tampered_cert_rejection_tests() {
+    // 1. Tampered `CallDepthCert` (forged on live recovering fn `__gantry_go_main`) MUST be rejected!
+    let src_rec = "package main\nfunc catcher() int {\n\tdefer func() { _ = recover() }()\n\treturn 42\n}\nfunc main() { println(catcher()) }\n"
+    var m_cd = cg_compile_mir_opt(src_rec)
+    assert m_cd.verify_certs().is_ok()
+    m_cd.call_depth_certs.push(mir.CallDepthCert {
+            func_name = "__gantry_go_main",
+            enter_inst_id = mir.MirVReg.from(0),
+            leave_count = 1,
+            closed_world = true,
+    })
+    match m_cd.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_CALL_DEPTH") }
+    }
+
+    // 2. Tampered `DevirtCert` attached to a LIVE `Call` in `__gantry_go_main` MUST be rejected!
+    let src_plain = "package main\n//go:noinline\nfunc add(a, b int) int { return a + b }\nfunc main() { println(add(1, 2)) }\n"
+    var m_dv = cg_compile_mir_opt(src_plain)
+    assert m_dv.verify_certs().is_ok()
+    let main_idx = cg_find_func_idx(m_dv, "__gantry_go_main")
+    assert main_idx >= 0
+    let live_call = cg_find_live_call_or_inst(m_dv.funcs[main_idx])
+    assert live_call.is_valid()
+    var f_dv = m_dv.funcs[main_idx]
+    f_dv.devirt_certs.push(mir.DevirtCert {
+            call_inst_id = live_call,
+            tag_vreg = live_call,
+            concrete_tag = 9999,
+            method_hash = 1234,
+            target_sym = "go_forged_nonexistent",
+            kind = mir.DevirtKind.ItabSlotConst,
+    })
+    m_dv.funcs[main_idx] = f_dv
+    match m_dv.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEVIRT") }
+    }
+
+    // 3. Tampered `MultiRetCert` (exceeds max ABI return registers on live fn `__gantry_go_main`) MUST be rejected!
+    var m_mr = cg_compile_mir_opt(src_plain)
+    m_mr.multiret_certs.push(mir.MultiRetCert {
+            fn_name = "__gantry_go_main",
+            ret_words = 8,
+            max_abi_regs = 4,
+    })
+    match m_mr.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_MULTIRET") }
+    }
+
+    // 4. Tampered `LoadCseCert` (forged live load vregs) MUST be rejected!
+    var m_lc = cg_compile_mir_opt(src_plain)
+    var f_lc = m_lc.funcs[main_idx]
+    f_lc.load_cse_certs.push(mir.LoadCseCert {
+            killed_load_id = live_call,
+            dom_load_id = live_call,
+            base_vreg = live_call,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 1,
+    })
+    m_lc.funcs[main_idx] = f_lc
+    match m_lc.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // 5. Tampered `DeadLoadCert` (forged on live non-Nop inst) MUST be rejected!
+    var m_dl = cg_compile_mir_opt(src_plain)
+    var f_dl = m_dl.funcs[main_idx]
+    f_dl.dead_load_certs.push(mir.DeadLoadCert {
+            killed_load_id = live_call,
+            base_vreg = live_call,
+            byte_off = 0,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.NonEscapingAlloca,
+            witness_lo_id = mir.VNONE,
+            witness_hi_id = mir.VNONE,
+    })
+    m_dl.funcs[main_idx] = f_dl
+    match m_dl.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEAD_LOAD") }
+    }
+
+    // 6. Tampered `EscapeCert` (oversized stack allocation) MUST be rejected!
+    var m_es = cg_compile_mir_opt(src_plain)
+    var f_es = m_es.funcs[main_idx]
+    f_es.esc_certs.push(mir.EscapeCert {
+            alloca_inst_id = live_call,
+            byte_size = 1048576,
+            stack_safe = true,
+    })
+    m_es.funcs[main_idx] = f_es
+    match m_es.verify_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_ESCAPE") }
+    }
+}
+
+pub fn run_nocapture_param_tests() {
+    let src = "package main\nvar sinkPtr *int\nfunc sumOnly(p *int) int { return *p + 1 }\nfunc storeGlobal(p *int) { sinkPtr = p }\nfunc retParam(p *int) *int { return p }\nfunc passCall(p *int) { storeGlobal(p) }\nfunc main() {\n\tx := 5\n\tprintln(sumOnly(&x))\n\tstoreGlobal(&x)\n\tprintln(retParam(&x) != nil)\n\tpassCall(&x)\n}\n"
+    let m = cg_compile_mir_raw(src)
+    let nc = m.compute_nocapture_params()
+    assert (nc.get("go_sumOnly").unwrap_or(0) & 1) == 1
+    assert (nc.get("go_storeGlobal").unwrap_or(0) & 1) == 0
+    assert (nc.get("go_retParam").unwrap_or(0) & 1) == 0
+    assert (nc.get("go_passCall").unwrap_or(0) & 1) == 0
+}

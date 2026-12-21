@@ -1,0 +1,966 @@
+// runtime/thread_pool.taut — Reusable OS-Thread Worker Pool & STW Per-Thread Stack Capture
+//
+// Zero `.c` files, zero GC heap allocations (`rt_alloc_zero`/`rt_free_raw` only), strict lock
+// hierarchy (`GCS_OFF_MTX -> TP_OFF_MTX -> RT_OFF_GC_STW_MTX`), 0 `.ovf` ops.
+//
+// Invariants:
+//   - Reuses up to `TP_MAX_IDLE` (32) warm OS worker threads across short-lived goroutines
+//     with zero `pthread_create` / 8 MiB stack churn.
+//   - Deadlock-free under arbitrarily many blocking goroutines: whenever any goroutine enters
+//     `gc_stw_enter_parked()` or `gc_stw_enter_syscall()` while tasks remain queued, a fresh
+//     worker is woken or spawned.
+//   - Sound STW-GC root enumeration:
+//       1. Every queued task (`TP_OFF_QUEUED`) has its `env_ptr` scanned in Phase 2c.
+//       2. Every parked or in-syscall OS thread captures its callee-saved registers (`_setjmp`)
+//          and exact stack bounds `[sp_lo, sp_hi)` into a per-thread `StwStackSlot` under
+//          `RT_OFF_GC_STW_MTX`, scanned conservatively in Phase 2d.
+//       3. Worker task handoff (`TP_OFF_QUEUED -= 1` + `RT_OFF_GO_PARKED += 1` + `StwStackSlot`)
+//          executes atomically under `RT_OFF_GC_STW_MTX` so `pk + sy + tp_queued <= act` holds
+//          at every instant with zero race window.
+
+import std.ffi
+
+@ffi.repr(C)
+pub record RtPoolSlotsLayout {
+    pool_ptr      Int
+    pool_workerfn Int
+    stw_slots_ptr Int
+    timer_head    Int
+    os_threads    Int
+    os_thread_cap Int
+}
+
+const RT_POOL_SLOTS_BASE       Int = 222824
+pub const RT_OFF_POOL_PTR      Int = RT_POOL_SLOTS_BASE + RtPoolSlotsLayout.type.offset_of(pool_ptr)
+pub const RT_OFF_POOL_WORKERFN Int = RT_POOL_SLOTS_BASE + RtPoolSlotsLayout.type.offset_of(pool_workerfn)
+pub const RT_OFF_STW_SLOTS_PTR Int = RT_POOL_SLOTS_BASE + RtPoolSlotsLayout.type.offset_of(stw_slots_ptr)
+pub const RT_OFF_OS_THREADS    Int = RT_POOL_SLOTS_BASE + RtPoolSlotsLayout.type.offset_of(os_threads)
+pub const RT_OFF_OS_THREAD_CAP Int = RT_POOL_SLOTS_BASE + RtPoolSlotsLayout.type.offset_of(os_thread_cap)
+
+const TP_INIT_CAP Int = 256
+const TP_MAX_IDLE Int = 32
+
+@target(os = "macos")
+fn rt_default_max_os_threads() Int { 192 }
+
+@target(os = "linux")
+fn rt_default_max_os_threads() Int { 1024 }
+
+@target(os = "windows")
+fn rt_default_max_os_threads() Int { 1024 }
+
+fn rt_resolve_max_os_threads() Int {
+    let def_cap = rt_default_max_os_threads()
+    let raw = unsafe { getenv(c"GANTRY_MAX_OS_THREADS") }.as(Int)
+    if raw == 0 { return def_cap }
+    var acc = 0
+    var i = 0
+    var any = false
+    while i < 16 {
+        let ch = rt_read_u8(raw, i)
+        if ch == 0 { break }
+        if ch < 48 || ch > 57 { return def_cap }
+        acc = acc.wrapping_mul(10).wrapping_add(ch.wrapping_sub(48))
+        any = true
+        i = i.wrapping_add(1)
+    }
+    if !any {
+        def_cap
+    } else if acc < 16 {
+        16
+    } else if acc > 4096 {
+        4096
+    } else {
+        acc
+    }
+}
+
+impl RtStateHandle {
+    /// Returns the active hard ceiling on spawned OS threads (macOS default 256, Linux/Windows 1024,
+    /// overridable via `GANTRY_MAX_OS_THREADS` clamped to `[16, 4096]`).
+    pub fn os_thread_cap(self) Int {
+        if self.is_null() { return rt_default_max_os_threads() }
+        let addr = self.raw().wrapping_add(RT_OFF_OS_THREAD_CAP)
+        let cached = unsafe { gantry_hw_atomic_load_i64(addr) }
+        if cached > 0 { return cached }
+        let resolved = rt_resolve_max_os_threads()
+        let prev = unsafe { gantry_hw_atomic_cas_i64(addr, 0, resolved) }
+        if prev > 0 { prev } else { resolved }
+    }
+
+    pub fn set_os_thread_cap(self, cap Int) {
+        if self.is_null() { return }
+        let c = if cap < 1 { 1 } else if cap > 4096 { 4096 } else { cap }
+        unsafe { gantry_hw_atomic_store_i64(self.raw().wrapping_add(RT_OFF_OS_THREAD_CAP), c) }
+    }
+
+    pub fn os_thread_count(self) Int {
+        if self.is_null() { return 0 }
+        unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_OS_THREADS)) }
+    }
+
+    /// Lock-free atomic reservation of one OS thread slot under `os_thread_cap()`.
+    pub fn os_thread_try_acquire(self) Bool {
+        if self.is_null() { return false }
+        let cap = self.os_thread_cap()
+        let addr = self.raw().wrapping_add(RT_OFF_OS_THREADS)
+        while true {
+            let cur = unsafe { gantry_hw_atomic_load_i64(addr) }
+            if cur >= cap { return false }
+            if unsafe { gantry_hw_atomic_cas_i64(addr, cur, cur.wrapping_add(1)) } == cur {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn os_thread_release(self) {
+        if self.is_null() { return }
+        rt_atomic_sat_dec(self.raw().wrapping_add(RT_OFF_OS_THREADS))
+    }
+
+    /// Single-attempt hard-capped OS thread spawn (zero retry storms!).
+    /// Caller MUST call `os_thread_release()` when the spawned thread terminates.
+    pub fn os_thread_spawn_capped(self, fn_ptr Int, arg_ptr Int) Int {
+        if fn_ptr == 0 { return -1 }
+        if !self.is_null() && !self.os_thread_try_acquire() {
+            return -1
+        }
+        let rc = rt_os_spawn_detached(fn_ptr, arg_ptr)
+        if rc != 0 && !self.is_null() {
+            self.os_thread_release()
+        }
+        rc
+    }
+}
+
+// =========================================================================
+// 1. Per-Thread STW Stack & Register Snapshot Table (`RT_OFF_STW_SLOTS_PTR`)
+//    Each slot is 576B (16B-aligned):
+//      +0  : tid   (Int, 0 = unused)
+//      +8  : depth (Int, nested park/syscall count)
+//      +16 : valid (Int, 1 iff `sp_lo < sp_hi` and `jb` captured)
+//      +24 : sp_lo (Int, 8B-aligned low stack probe)
+//      +32 : sp_hi (Int, OS thread stack top)
+//      +64 : jb[512] (`_setjmp` register snapshot)
+// =========================================================================
+@ffi.repr(C)
+pub record StwSlotLayout {
+    tid   Int
+    depth Int
+    valid Int
+    sp_lo Int
+    sp_hi Int
+    pad0  Int
+    pad1  Int
+    pad2  Int
+    jb    [UInt8; 512]
+}
+
+const STW_SLOT_TID   Int = StwSlotLayout.type.offset_of(tid)
+const STW_SLOT_DEPTH Int = StwSlotLayout.type.offset_of(depth)
+const STW_SLOT_VALID Int = StwSlotLayout.type.offset_of(valid)
+const STW_SLOT_SP_LO Int = StwSlotLayout.type.offset_of(sp_lo)
+const STW_SLOT_SP_HI Int = StwSlotLayout.type.offset_of(sp_hi)
+const STW_SLOT_JB    Int = StwSlotLayout.type.offset_of(jb)
+const STW_SLOT_BYTES Int = StwSlotLayout.type.size
+const STW_TBL_SLOTS  Int = 64
+const STW_TBL_HDR    Int = 16 // +0: next chunk ptr, +8: pad
+const STW_TBL_BYTES  Int = 16 + 64 * StwSlotLayout.type.size
+
+/// Looks up or allocates the `StwStackSlot` for `tid`. Caller MUST hold `RT_OFF_GC_STW_MTX`.
+fn stw_find_or_alloc_slot_locked(st RtStateHandle, tid Int) Int {
+    if st.is_null() || tid == 0 { return 0 }
+    let head_addr = st.raw().wrapping_add(RT_OFF_STW_SLOTS_PTR)
+    var chunk = rt_read_i64(head_addr, 0)
+    var first_free = 0
+    while chunk != 0 {
+        var i = 0
+        while i < STW_TBL_SLOTS {
+            let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+            let stid = rt_read_i64(sp, STW_SLOT_TID)
+            if stid == tid {
+                return sp
+            }
+            if stid == 0 && first_free == 0 {
+                first_free = sp
+            } else if first_free == 0 && rt_read_i64(sp, STW_SLOT_DEPTH) == 0 {
+                // Reuse inactive slot only after full search if no zero slot found? No — only reuse `tid == 0`.
+            }
+            i = i.wrapping_add(1)
+        }
+        chunk = rt_read_i64(chunk, 0)
+    }
+    if first_free != 0 {
+        rt_write_i64(first_free, STW_SLOT_TID, tid)
+        rt_write_i64(first_free, STW_SLOT_DEPTH, 0)
+        rt_write_i64(first_free, STW_SLOT_VALID, 0)
+        return first_free
+    }
+    let fresh = rt_alloc_zero(STW_TBL_BYTES)
+    if fresh == 0 { return 0 }
+    rt_write_i64(fresh, 0, rt_read_i64(head_addr, 0))
+    rt_write_i64(head_addr, 0, fresh)
+    let sp0 = fresh.wrapping_add(STW_TBL_HDR)
+    rt_write_i64(sp0, STW_SLOT_TID, tid)
+    sp0
+}
+
+impl RtStateHandle {
+    /// Captures current thread's OS stack bounds & callee-saved registers into its `StwStackSlot`.
+    /// Increments `RT_OFF_GO_PARKED` ONLY on `depth: 0 -> 1` so nested park/syscall calls NEVER
+    /// double-count a thread! Caller MUST hold `RT_OFF_GC_STW_MTX`.
+    pub fn stw_park_slot_locked(self, tid Int, sp_lo Int, sp_hi Int, bounds_ok Bool) {
+        let slot = stw_find_or_alloc_slot_locked(self, tid)
+        if slot == 0 { return }
+        let prev_d = rt_read_i64(slot, STW_SLOT_DEPTH)
+        let ok = bounds_ok && sp_lo != 0 && sp_hi > sp_lo
+        if prev_d == 0 || (ok && sp_lo.wrapping_as(UInt64) < rt_read_i64(slot, STW_SLOT_SP_LO).wrapping_as(UInt64)) {
+            rt_write_i64(slot, STW_SLOT_SP_LO, sp_lo)
+            rt_write_i64(slot, STW_SLOT_SP_HI, sp_hi)
+        }
+        if ok {
+            discard rt_os_setjmp(JmpBufPtr.from_int(slot.wrapping_add(STW_SLOT_JB)))
+            if prev_d == 0 {
+                rt_write_i64(slot, STW_SLOT_VALID, 1)
+            }
+        } else {
+            rt_write_i64(slot, STW_SLOT_VALID, 0)
+        }
+        rt_write_i64(slot, STW_SLOT_DEPTH, prev_d.wrapping_add(1))
+        if prev_d == 0 {
+            discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED), 1) }
+        }
+    }
+
+    /// Releases one park/syscall level on `tid`'s `StwStackSlot`. Decrements `RT_OFF_GO_PARKED` ONLY
+    /// on `depth: 1 -> 0` to preserve exact 1:1 thread bijection. Caller MUST hold `RT_OFF_GC_STW_MTX`.
+    pub fn stw_unpark_slot_locked(self, tid Int) {
+        if self.is_null() || tid == 0 { return }
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                if rt_read_i64(sp, STW_SLOT_TID) == tid {
+                    let d = rt_read_i64(sp, STW_SLOT_DEPTH)
+                    if d <= 1 {
+                        if d == 1 {
+                            rt_atomic_sat_dec(self.raw().wrapping_add(RT_OFF_GO_PARKED))
+                        }
+                        rt_write_i64(sp, STW_SLOT_DEPTH, 0)
+                        rt_write_i64(sp, STW_SLOT_VALID, 0)
+                        rt_write_i64(sp, STW_SLOT_SP_LO, 0)
+                        rt_write_i64(sp, STW_SLOT_SP_HI, 0)
+                    } else {
+                        rt_write_i64(sp, STW_SLOT_DEPTH, d.wrapping_sub(1))
+                    }
+                    return
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+    }
+
+    /// Releases a terminating worker thread's `StwStackSlot` (`tid -> 0`) so slots never leak across
+    /// thread exits.
+    pub fn stw_release_thread_slot(self) {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return
+        }
+        let tid = rt_cur_thread_id()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                if rt_read_i64(sp, STW_SLOT_TID) == tid {
+                    if rt_read_i64(sp, STW_SLOT_DEPTH) == 0 {
+                        rt_write_i64(sp, STW_SLOT_TID, 0)
+                        rt_write_i64(sp, STW_SLOT_VALID, 0)
+                    }
+                    sm.unlock()
+                    return
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        sm.unlock()
+    }
+
+    /// Returns unique other parked/syscall thread count (`>= 0`) if ALL active slots have valid
+    /// stack bounds, or `-1` (fail-closed) if any active slot lacks valid bounds.
+    /// Caller MUST hold `RT_OFF_GC_STW_MTX`.
+    pub fn stw_valid_parked_threads_locked(self, cur_tid Int) Int {
+        var total = 0
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                let stid = rt_read_i64(sp, STW_SLOT_TID)
+                let d = rt_read_i64(sp, STW_SLOT_DEPTH)
+                if stid != 0 && stid != cur_tid && d > 0 {
+                    let v = rt_read_i64(sp, STW_SLOT_VALID)
+                    let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
+                    let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
+                    if v != 0 && lo != 0 && hi > lo {
+                        total = total.wrapping_add(1)
+                    } else {
+                        return -1
+                    }
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        total
+    }
+
+    /// Conservatively scans every parked/in-syscall sibling OS thread's `_setjmp` registers and
+    /// `[sp_lo, sp_hi)` stack during STW GC Phase 2d. Returns `false` (fail-closed!) if any
+    /// parked slot lacks valid stack bounds or fewer than `act - tpq` sibling threads were scanned.
+    pub fn gc_scan_stw_thread_stacks(self, gc GcStateHandle, ctx Int) Bool {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return true
+        }
+        let cur_tid = rt_cur_thread_id()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        var ok = true
+        var scanned_threads = 0
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                let stid = rt_read_i64(sp, STW_SLOT_TID)
+                let d = rt_read_i64(sp, STW_SLOT_DEPTH)
+                if stid != 0 && stid != cur_tid && d > 0 {
+                    let v = rt_read_i64(sp, STW_SLOT_VALID)
+                    let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
+                    let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
+                    if v == 0 || lo == 0 || hi <= lo {
+                        ok = false
+                    } else {
+                        gc_scan_range(gc, sp.wrapping_add(STW_SLOT_JB), 512, -1, ctx)
+                        let slen = hi.wrapping_sub(lo)
+                        if slen > 0 {
+                            gc_scan_range(gc, lo, slen, -1, ctx)
+                        }
+                        scanned_threads = scanned_threads.wrapping_add(1)
+                    }
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+        let tpq = self.thread_pool_queued_count()
+        sm.unlock()
+        ok && scanned_threads.wrapping_add(tpq) >= act
+    }
+}
+
+// =========================================================================
+// 2. Bounded Reusable OS-Thread Worker Pool (`RT_OFF_POOL_PTR`)
+// =========================================================================
+@ffi.repr(C)
+pub record ThreadPoolLayout {
+    mtx      [UInt8; 96]
+    cond     [UInt8; 96]
+    ring_ptr RawMemPtr
+    ring_cap Int
+    head     Int
+    tail     Int
+    idle     Int
+    live     Int
+    queued   Int
+}
+
+const TP_OFF_MTX      Int = ThreadPoolLayout.type.offset_of(mtx)
+const TP_OFF_COND     Int = ThreadPoolLayout.type.offset_of(cond)
+const TP_OFF_RING_PTR Int = ThreadPoolLayout.type.offset_of(ring_ptr)
+const TP_OFF_RING_CAP Int = ThreadPoolLayout.type.offset_of(ring_cap)
+const TP_OFF_HEAD     Int = ThreadPoolLayout.type.offset_of(head)
+const TP_OFF_TAIL     Int = ThreadPoolLayout.type.offset_of(tail)
+const TP_OFF_IDLE     Int = ThreadPoolLayout.type.offset_of(idle)
+const TP_OFF_LIVE     Int = ThreadPoolLayout.type.offset_of(live)
+const TP_OFF_QUEUED   Int = ThreadPoolLayout.type.offset_of(queued)
+const TP_HDR_BYTES    Int = ThreadPoolLayout.type.size
+
+impl RtStateHandle {
+    pub fn thread_pool_queued_count(self) Int {
+        if self.is_null() { return 0 }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 { return 0 }
+        let q = unsafe { gantry_hw_atomic_load_i64(pool.wrapping_add(TP_OFF_QUEUED)) }
+        if q < 0 { 0 } else { q }
+    }
+}
+
+fn tp_ensure_pool(st RtStateHandle) Int {
+    if st.is_null() { return 0 }
+    let slot_addr = st.raw().wrapping_add(RT_OFF_POOL_PTR)
+    let p0 = unsafe { gantry_hw_atomic_load_i64(slot_addr) }
+    if p0 != 0 { return p0 }
+    let sm = st.mutex_at(RT_OFF_SEL_MTX)
+    sm.lock()
+    let p1 = unsafe { gantry_hw_atomic_load_i64(slot_addr) }
+    if p1 != 0 {
+        sm.unlock()
+        return p1
+    }
+    let pool = rt_alloc_zero(TP_HDR_BYTES)
+    if pool == 0 {
+        sm.unlock()
+        return 0
+    }
+    let ring = rt_alloc_zero(TP_INIT_CAP.wrapping_mul(16))
+    if ring == 0 {
+        rt_free_raw(pool)
+        sm.unlock()
+        return 0
+    }
+    MutexPtr.from(pool.wrapping_add(TP_OFF_MTX)).init()
+    CondPtr.from(pool.wrapping_add(TP_OFF_COND)).init()
+    rt_write_i64(pool, TP_OFF_RING_PTR, ring)
+    rt_write_i64(pool, TP_OFF_RING_CAP, TP_INIT_CAP)
+    rt_write_i64(pool, TP_OFF_HEAD, 0)
+    rt_write_i64(pool, TP_OFF_TAIL, 0)
+    rt_write_i64(pool, TP_OFF_IDLE, 0)
+    rt_write_i64(pool, TP_OFF_LIVE, 0)
+    unsafe { gantry_hw_atomic_store_i64(pool.wrapping_add(TP_OFF_QUEUED), 0) }
+    unsafe { gantry_hw_atomic_store_i64(slot_addr, pool) }
+    sm.unlock()
+    pool
+}
+
+fn tp_ring_push_locked(pool Int, fn_ptr Int, env_ptr Int) Bool {
+    var head = rt_read_i64(pool, TP_OFF_HEAD)
+    var tail = rt_read_i64(pool, TP_OFF_TAIL)
+    var cap = rt_read_i64(pool, TP_OFF_RING_CAP)
+    var ring = rt_read_i64(pool, TP_OFF_RING_PTR)
+    let count = tail.wrapping_sub(head)
+    if count >= cap {
+        let new_cap = cap.wrapping_mul(2)
+        let new_ring = rt_alloc_zero(new_cap.wrapping_mul(16))
+        if new_ring == 0 { return false }
+        let old_mask = cap.wrapping_sub(1)
+        var i = 0
+        while i < count {
+            let oi = (head.wrapping_add(i) & old_mask).wrapping_mul(16)
+            let ni = i.wrapping_mul(16)
+            rt_write_i64(new_ring, ni, rt_read_i64(ring, oi))
+            rt_write_i64(new_ring, ni.wrapping_add(8), rt_read_i64(ring, oi.wrapping_add(8)))
+            i = i.wrapping_add(1)
+        }
+        rt_free_raw(ring)
+        rt_write_i64(pool, TP_OFF_RING_PTR, new_ring)
+        rt_write_i64(pool, TP_OFF_RING_CAP, new_cap)
+        rt_write_i64(pool, TP_OFF_HEAD, 0)
+        rt_write_i64(pool, TP_OFF_TAIL, count)
+        ring = new_ring
+        cap = new_cap
+        head = 0
+        tail = count
+    }
+    let idx = (tail & cap.wrapping_sub(1)).wrapping_mul(16)
+    rt_write_i64(ring, idx, fn_ptr)
+    rt_write_i64(ring, idx.wrapping_add(8), env_ptr)
+    let ntail = tail.wrapping_add(1)
+    rt_write_i64(pool, TP_OFF_TAIL, ntail)
+    discard unsafe { gantry_hw_atomic_add_i64(pool.wrapping_add(TP_OFF_QUEUED), 1) }
+    true
+}
+
+/// Pure thread-pool worker spawn decision:
+/// When `idle >= q`, sleeping workers already cover every queued task (wake via condvar).
+/// When `idle < q`, burst submissions outpace sleeping workers so we MUST fall through and
+/// spawn (subject to `running < target_par` and hard OS thread ceiling `live < cap`).
+pub pure fn tp_should_spawn(idle Int, q Int, live Int, running Int, target_par Int, cap Int) Bool {
+    if idle >= q { return false }
+    live == 0 || (running < target_par && live < cap)
+}
+
+impl RtStateHandle {
+    fn gc_stw_enter_parked_inner(self, dec_queued_addr Int, wake_pool Bool) Bool {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            if dec_queued_addr != 0 {
+                rt_atomic_sat_dec(dec_queued_addr)
+            }
+            return false
+        }
+        var sp_probe Int = 0
+        let sp_lo = (MutPtr.of(sp_probe).as(Int)) & ~7
+        let tid = rt_cur_thread_id()
+        var sp_hi = 0
+        var b_ok = false
+        match gc_os_stack_bounds() {
+            Some(b) if b.contains(VirtAddr.from_int(sp_lo)) => {
+                sp_hi = b.hi.as_int()
+                b_ok = true
+            }
+            _ => {}
+        }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        self.stw_park_slot_locked(tid, sp_lo, sp_hi, b_ok)
+        if dec_queued_addr != 0 {
+            rt_atomic_sat_dec(dec_queued_addr)
+        }
+        sm.unlock()
+        if wake_pool && dec_queued_addr == 0
+            && unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } == 0
+        {
+            self.thread_pool_wake_on_block()
+        }
+        true
+    }
+
+    /// Internal STW park helper: captures caller's OS stack & registers under `RT_OFF_GC_STW_MTX`,
+    /// updates unique-thread `RT_OFF_GO_PARKED`, and atomically decrements `dec_queued_addr`.
+    pub fn gc_stw_enter_parked_handoff(self, dec_queued_addr Int) Bool {
+        self.gc_stw_enter_parked_inner(dec_queued_addr, false)
+    }
+
+    /// Marks the calling goroutine as parked/quiesced under leaf lock `RT_OFF_GC_STW_MTX`.
+    pub fn gc_stw_enter_parked(self) Bool {
+        self.gc_stw_enter_parked_inner(0, true)
+    }
+
+    /// Leaves parked/quiesced state atomically under `RT_OFF_GC_STW_MTX` (waits until `REQ == 0`).
+    pub fn gc_stw_leave_parked(self, did_park Bool) {
+        if !did_park || self.is_null() { return }
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let tid = rt_cur_thread_id()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        sm.lock()
+        while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+            sc.wait(sm)
+        }
+        self.stw_unpark_slot_locked(tid)
+        sm.unlock()
+    }
+
+    /// Fast 1-atomic-load GC safepoint check for MT allocation / shadow-frame boundaries.
+    /// NEVER spawns thread-pool workers while parking for STW GC!
+    pub fn gc_stw_safepoint(self) {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return
+        }
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } == 0 {
+            return
+        }
+        let did = self.gc_stw_enter_parked_inner(0, false)
+        self.gc_stw_leave_parked(did)
+    }
+
+    /// Serializes syscall entry (`SYSCALL_ACTIVE++`) with STW snapshot reads & stack capture.
+    pub fn gc_stw_enter_syscall(self) {
+        if self.is_null() { return }
+        let sys_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
+            var sp_probe Int = 0
+            let sp_lo = (MutPtr.of(sp_probe).as(Int)) & ~7
+            let tid = rt_cur_thread_id()
+            var sp_hi = 0
+            var b_ok = false
+            match gc_os_stack_bounds() {
+                Some(b) if b.contains(VirtAddr.from_int(sp_lo)) => {
+                    sp_hi = b.hi.as_int()
+                    b_ok = true
+                }
+                _ => {}
+            }
+            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+            sm.lock()
+            self.stw_park_slot_locked(tid, sp_lo, sp_hi, b_ok)
+            discard unsafe { gantry_hw_atomic_add_i64(sys_addr, 1) }
+            sm.unlock()
+            if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } == 0 {
+                self.thread_pool_wake_on_block()
+            }
+        } else {
+            discard unsafe { gantry_hw_atomic_add_i64(sys_addr, 1) }
+        }
+    }
+
+    /// Serializes syscall exit (`SYSCALL_ACTIVE--`) behind any active STW barrier so a returning
+    /// syscall thread stays quiesced until `gc_stw_end()` before re-entering Go code.
+    pub fn gc_stw_exit_syscall(self) {
+        if self.is_null() { return }
+        let sys_addr = self.raw().wrapping_add(RT_OFF_SYSCALL_ACTIVE)
+        if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
+            let tid = rt_cur_thread_id()
+            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+            let sc = self.cond_at(RT_OFF_GC_STW_COND)
+            let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+            sm.lock()
+            while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+                sc.wait(sm)
+            }
+            rt_atomic_sat_dec(sys_addr)
+            self.stw_unpark_slot_locked(tid)
+            sm.unlock()
+        } else {
+            rt_atomic_sat_dec(sys_addr)
+        }
+    }
+
+    fn gc_stw_cond_wait_inner(self, cnd CondPtr, mtx MutexPtr, wake_pool Bool) {
+        let did = self.gc_stw_enter_parked_inner(0, wake_pool)
+        cnd.wait(mtx)
+        if !did || self.is_null() { return }
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let tid = rt_cur_thread_id()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        if unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
+            self.stw_unpark_slot_locked(tid)
+            sm.unlock()
+            return
+        }
+        sm.unlock()
+        mtx.unlock()
+        self.gc_stw_leave_parked(true)
+        mtx.lock()
+    }
+
+    /// Parks on `cnd.wait(mtx)` while participating in STW GC quiescence (leaf lock order: `mtx -> STW_MTX`).
+    pub fn gc_stw_cond_wait(self, cnd CondPtr, mtx MutexPtr) {
+        self.gc_stw_cond_wait_inner(cnd, mtx, true)
+    }
+
+    /// STW-quiescent condvar wait for `Mutex`/`RWMutex` lock contention: does NOT spawn extra
+    /// pool workers while holding the stripe lock (preventing lock convoys when 256 goroutines
+    /// contend on one mutex while still participating fully in STW GC quiescence!).
+    pub fn gc_stw_cond_wait_nowake(self, cnd CondPtr, mtx MutexPtr) {
+        self.gc_stw_cond_wait_inner(cnd, mtx, false)
+    }
+
+    /// Requests STW quiescence for MT GC (MUST be called WITHOUT holding `GCS_OFF_MTX`).
+    /// Requires every other active Go/coro OS thread to either hold a valid `StwStackSlot`
+    /// (`other_quiesced`) or wait queued in `ThreadPool` (`tp_queued`), so `other_quiesced + tpq >= act`.
+    pub fn gc_stw_begin(self) Bool {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return true
+        }
+        var sp_probe Int = 0
+        let sp_lo = (MutPtr.of(sp_probe).as(Int)) & ~7
+        let tid = rt_cur_thread_id()
+        var sp_hi = 0
+        var b_ok = false
+        match gc_os_stack_bounds() {
+            Some(b) if b.contains(VirtAddr.from_int(sp_lo)) => {
+                sp_hi = b.hi.as_int()
+                b_ok = true
+            }
+            _ => {}
+        }
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let active_addr = self.raw().wrapping_add(RT_OFF_GO_ACTIVE)
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        sm.lock()
+        while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+            self.stw_park_slot_locked(tid, sp_lo, sp_hi, b_ok)
+            sc.wait(sm)
+            self.stw_unpark_slot_locked(tid)
+        }
+        unsafe { gantry_hw_atomic_store_i64(req_addr, 1) }
+        var tries = 0
+        while tries < 400 {
+            let act = unsafe { gantry_hw_atomic_load_i64(active_addr) }
+            let tpq = self.thread_pool_queued_count()
+            let other_q = self.stw_valid_parked_threads_locked(tid)
+            if other_q >= 0 && other_q.wrapping_add(tpq) >= act {
+                sm.unlock()
+                return true
+            }
+            sm.unlock()
+            if tries < 32 { rt_time_sleep_ns(0) } else { rt_time_sleep_ns(50000) }
+            tries = tries.wrapping_add(1)
+            sm.lock()
+        }
+        let act_f = unsafe { gantry_hw_atomic_load_i64(active_addr) }
+        let tpq_f = self.thread_pool_queued_count()
+        let other_f = self.stw_valid_parked_threads_locked(tid)
+        let ok_f = other_f >= 0 && other_f.wrapping_add(tpq_f) >= act_f
+        sm.unlock()
+        ok_f
+    }
+
+    /// Releases the STW GC barrier and wakes all goroutines parked on `GC_STW_COND`.
+    pub fn gc_stw_end(self) {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return
+        }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        sm.lock()
+        unsafe { gantry_hw_atomic_store_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ), 0) }
+        sc.broadcast()
+        sm.unlock()
+        rt_time_sleep_ns(0)
+    }
+
+    /// Serializes goroutine spawn (`ACTIVE++`) strictly under `RT_OFF_GC_STW_MTX` (zero race with STW!).
+    pub fn gc_stw_on_spawn_inc(self) {
+        if self.is_null() { return }
+        if self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE), 1) }
+            return
+        }
+        var sp_probe Int = 0
+        let sp_lo = (MutPtr.of(sp_probe).as(Int)) & ~7
+        let tid = rt_cur_thread_id()
+        var sp_hi = 0
+        var b_ok = false
+        match gc_os_stack_bounds() {
+            Some(b) if b.contains(VirtAddr.from_int(sp_lo)) => {
+                sp_hi = b.hi.as_int()
+                b_ok = true
+            }
+            _ => {}
+        }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        sm.lock()
+        while unsafe { gantry_hw_atomic_load_i64(req_addr) } != 0 {
+            self.stw_park_slot_locked(tid, sp_lo, sp_hi, b_ok)
+            sc.wait(sm)
+            self.stw_unpark_slot_locked(tid)
+        }
+        discard unsafe { gantry_hw_atomic_add_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE), 1) }
+        sm.unlock()
+    }
+
+    /// Serializes goroutine exit / failed spawn (`ACTIVE--`) strictly under `RT_OFF_GC_STW_MTX`.
+    pub fn gc_stw_on_spawn_dec(self) {
+        if self.is_null() || self.read_i64(RT_OFF_CONC_INIT) == 0 { return }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        rt_atomic_sat_dec(self.raw().wrapping_add(RT_OFF_GO_ACTIVE))
+        sm.unlock()
+    }
+
+    /// Submits `(thunk_fn_ptr, env_ptr)` to the reusable worker pool.
+    /// Caller already executed `gc_stw_on_spawn_inc()`.
+    pub fn thread_pool_submit(self, thunk_fn_ptr Int, env_ptr Int) Bool {
+        if self.is_null() { return false }
+        let wfn = self.read_i64(RT_OFF_POOL_WORKERFN)
+        if wfn == 0 { return false }
+        let pool = tp_ensure_pool(self)
+        if pool == 0 { return false }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let cnd = CondPtr.from(pool.wrapping_add(TP_OFF_COND))
+        mtx.lock()
+        if !tp_ring_push_locked(pool, thunk_fn_ptr, env_ptr) {
+            mtx.unlock()
+            return false
+        }
+        let q = rt_read_i64(pool, TP_OFF_TAIL).wrapping_sub(rt_read_i64(pool, TP_OFF_HEAD))
+        let idle = rt_read_i64(pool, TP_OFF_IDLE)
+        if idle >= q {
+            if q > 1 {
+                cnd.broadcast()
+            } else {
+                cnd.signal()
+            }
+            mtx.unlock()
+            return true
+        }
+        if idle > 0 {
+            cnd.broadcast()
+        }
+        let live = rt_read_i64(pool, TP_OFF_LIVE)
+        let cap = self.os_thread_cap()
+        let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+        let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
+        let tpq = self.thread_pool_queued_count()
+        let running = act.wrapping_sub(pk).wrapping_sub(tpq)
+        let gmp = self.read_i64(RT_OFF_GOMAXPROCS)
+        let raw_par = if gmp > 8 { gmp } else { 8 }
+        let target_par = if raw_par > cap { cap } else { raw_par }
+        let need_spawn = tp_should_spawn(idle, q, live, running, target_par, cap)
+        if need_spawn {
+            rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_add(1))
+        }
+        mtx.unlock()
+        if need_spawn {
+            let rc = self.os_thread_spawn_capped(wfn, self.raw())
+            if rc != 0 {
+                mtx.lock()
+                let lv2 = rt_read_i64(pool, TP_OFF_LIVE)
+                let rem_live = if lv2 > 0 { lv2.wrapping_sub(1) } else { 0 }
+                rt_write_i64(pool, TP_OFF_LIVE, rem_live)
+                mtx.unlock()
+                if rem_live == 0 {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    /// Wakes or spawns a worker whenever a goroutine blocks on Go sync/I/O while tasks remain
+    /// queued. Strictly gated on `RT_OFF_GC_STW_REQ == 0`, `running < target_par`, and `os_thread_cap()`
+    /// so STW pauses and massive task queues NEVER trigger an OS pthread explosion!
+    pub fn thread_pool_wake_on_block(self) {
+        if self.is_null() { return }
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } != 0 {
+            return
+        }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 { return }
+        if unsafe { gantry_hw_atomic_load_i64(pool.wrapping_add(TP_OFF_QUEUED)) } <= 0 { return }
+        let wfn = self.read_i64(RT_OFF_POOL_WORKERFN)
+        if wfn == 0 { return }
+        let cap = self.os_thread_cap()
+        if self.os_thread_count() >= cap { return }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let cnd = CondPtr.from(pool.wrapping_add(TP_OFF_COND))
+        mtx.lock()
+        let q = rt_read_i64(pool, TP_OFF_TAIL).wrapping_sub(rt_read_i64(pool, TP_OFF_HEAD))
+        if q <= 0 {
+            mtx.unlock()
+            return
+        }
+        let idle = rt_read_i64(pool, TP_OFF_IDLE)
+        if idle >= q {
+            if q > 1 {
+                cnd.broadcast()
+            } else {
+                cnd.signal()
+            }
+            mtx.unlock()
+            return
+        }
+        if idle > 0 {
+            cnd.broadcast()
+        }
+        let live = rt_read_i64(pool, TP_OFF_LIVE)
+        let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+        let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
+        let tpq = self.thread_pool_queued_count()
+        let running = act.wrapping_sub(pk).wrapping_sub(tpq)
+        let gmp = self.read_i64(RT_OFF_GOMAXPROCS)
+        let raw_par = if gmp > 8 { gmp } else { 8 }
+        let target_par = if raw_par > cap { cap } else { raw_par }
+        if !tp_should_spawn(idle, q, live, running, target_par, cap) {
+            mtx.unlock()
+            return
+        }
+        rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_add(1))
+        mtx.unlock()
+        if self.os_thread_spawn_capped(wfn, self.raw()) != 0 {
+            mtx.lock()
+            let lv2 = rt_read_i64(pool, TP_OFF_LIVE)
+            if lv2 > 0 { rt_write_i64(pool, TP_OFF_LIVE, lv2.wrapping_sub(1)) }
+            mtx.unlock()
+        }
+    }
+
+    /// Reusable OS-thread worker loop: drains queued goroutine thunks with atomic
+    /// `TP_OFF_QUEUED -> RT_OFF_GO_PARKED` STW handoff so `env_ptr` is rooted at every instant!
+    pub fn thread_pool_worker(self) Int {
+        if self.is_null() { return 0 }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 {
+            self.os_thread_release()
+            return 0
+        }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let cnd = CondPtr.from(pool.wrapping_add(TP_OFF_COND))
+        let q_addr = pool.wrapping_add(TP_OFF_QUEUED)
+        var pops = 0
+        while true {
+            mtx.lock()
+            while rt_read_i64(pool, TP_OFF_HEAD) >= rt_read_i64(pool, TP_OFF_TAIL) {
+                let idle = rt_read_i64(pool, TP_OFF_IDLE)
+                if idle >= TP_MAX_IDLE {
+                    let lv = rt_read_i64(pool, TP_OFF_LIVE)
+                    if lv > 0 { rt_write_i64(pool, TP_OFF_LIVE, lv.wrapping_sub(1)) }
+                    mtx.unlock()
+                    self.stw_release_thread_slot()
+                    self.os_thread_release()
+                    return 0
+                }
+                rt_write_i64(pool, TP_OFF_IDLE, idle.wrapping_add(1))
+                cnd.wait(mtx)
+                let idle2 = rt_read_i64(pool, TP_OFF_IDLE)
+                if idle2 > 0 { rt_write_i64(pool, TP_OFF_IDLE, idle2.wrapping_sub(1)) }
+            }
+            let head = rt_read_i64(pool, TP_OFF_HEAD)
+            let tail = rt_read_i64(pool, TP_OFF_TAIL)
+            let cap = rt_read_i64(pool, TP_OFF_RING_CAP)
+            let ring = rt_read_i64(pool, TP_OFF_RING_PTR)
+            let mask = cap.wrapping_sub(1)
+            // Depth-first LIFO pop (63/64) drains child goroutines before parent WaitGroups pile up,
+            // paired with periodic FIFO pop (1/64) for starvation freedom (matching Go's 61:1 scheduler).
+            let slot = if (pops & 63) == 63 {
+                rt_write_i64(pool, TP_OFF_HEAD, head.wrapping_add(1))
+                head
+            } else {
+                let ntail = tail.wrapping_sub(1)
+                rt_write_i64(pool, TP_OFF_TAIL, ntail)
+                ntail
+            }
+            pops = pops.wrapping_add(1)
+            let idx = (slot & mask).wrapping_mul(16)
+            let fn_ptr = rt_read_i64(ring, idx)
+            let env_ptr = rt_read_i64(ring, idx.wrapping_add(8))
+            rt_write_i64(ring, idx, 0)
+            rt_write_i64(ring, idx.wrapping_add(8), 0)
+            // Atomic STW handoff while `TP_OFF_MTX` is held (`TP_OFF_MTX -> STW_MTX`):
+            // captures `env_ptr` on this worker's stack/regs and atomically transfers
+            // `TP_OFF_QUEUED (-1) -> RT_OFF_GO_PARKED (+1)` inside ONE `STW_MTX` lock!
+            let did_park = self.gc_stw_enter_parked_handoff(q_addr)
+            mtx.unlock()
+            self.gc_stw_leave_parked(did_park)
+            if fn_ptr != 0 {
+                discard unsafe { c_call_ptr(fn_ptr, env_ptr) }
+            }
+        }
+        0
+    }
+}
+
+impl RtStateHandle {
+    /// Marks every queued goroutine `env_ptr` in the worker pool during STW GC Phase 2c.
+    pub fn gc_mark_thread_pool_roots(self, gc GcStateHandle, ctx Int) {
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 { return }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        mtx.lock()
+        let head = rt_read_i64(pool, TP_OFF_HEAD)
+        let tail = rt_read_i64(pool, TP_OFF_TAIL)
+        let cap = rt_read_i64(pool, TP_OFF_RING_CAP)
+        let ring = rt_read_i64(pool, TP_OFF_RING_PTR)
+        if ring != 0 && cap > 0 {
+            let mask = cap.wrapping_sub(1)
+            var i = head
+            while i < tail {
+                let idx = (i & mask).wrapping_mul(16)
+                let env_p = rt_read_i64(ring, idx.wrapping_add(8))
+                if env_p != 0 {
+                    gc_mark_candidate(gc, GcObjPtr.from(env_p), ctx)
+                }
+                i = i.wrapping_add(1)
+            }
+        }
+        mtx.unlock()
+    }
+}
+
+@ffi.export("gantry_rt_thread_pool_worker")
+pub fn gantry_rt_thread_pool_worker(state Int) Int {
+    RtStateHandle.from(state).thread_pool_worker()
+}
