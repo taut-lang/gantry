@@ -663,3 +663,175 @@ impl StateMachine for StwCaptureState {
         }
     }
 }
+
+// =========================================================================
+// Coroutine Driver + STW Safepoint & Cap-Reservation Protocol (`CoroStwState`)
+// =========================================================================
+pub enum CoroStwEvent {
+    PoolFillToWorkerCap
+    SpawnCoroAndDriver
+    RequestStw
+    WaiterDriveSafepoint
+    FinishStwAndWakeDriver
+    DriverDrainCoro
+    FaultDriveSpinNoSafepoint
+    FaultPoolStarvesDriver
+}
+
+pub record CoroStwState {
+    cap          Int
+    tp_threads   Int
+    driver_alive Bool
+    coro_q       Int
+    stw_req      Bool
+    waiter_park  Bool
+    spin_livelock Bool
+    where self.cap == 3
+    where 0 <= self.tp_threads && self.tp_threads <= 3
+    where 0 <= self.coro_q && self.coro_q <= 2
+}
+
+pub pure fn init_coro_stw_safe() CoroStwState {
+    CoroStwState {
+        cap = 3,
+        tp_threads = 0,
+        driver_alive = false,
+        coro_q = 0,
+        stw_req = false,
+        waiter_park = false,
+        spin_livelock = false,
+    }
+}
+
+pure fn coro_stw_safe_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+    ]
+}
+
+pure fn coro_stw_fault_spin_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+        FaultDriveSpinNoSafepoint,
+    ]
+}
+
+pure fn coro_stw_fault_cap_events(s CoroStwState) List[CoroStwEvent] {
+    [
+        PoolFillToWorkerCap,
+        SpawnCoroAndDriver,
+        RequestStw,
+        WaiterDriveSafepoint,
+        FinishStwAndWakeDriver,
+        DriverDrainCoro,
+        FaultPoolStarvesDriver,
+    ]
+}
+
+pure fn inv_coro_stw_total_cap(s CoroStwState) Bool {
+    let driver_n = if s.driver_alive { 1 } else { 0 }
+    s.tp_threads + driver_n <= s.cap
+}
+
+pure fn inv_coro_stw_no_spin_livelock(s CoroStwState) Bool {
+    !s.spin_livelock
+}
+
+pure fn inv_coro_driver_not_starved(s CoroStwState) Bool {
+    !(s.coro_q > 0 && !s.driver_alive)
+}
+
+@verify.model_check(
+    name = "coro_stw_safe",
+    init = init_coro_stw_safe,
+    events = coro_stw_safe_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    deadlock_free = true,
+    max_states = 1024
+)
+@verify.model_check(
+    name = "coro_stw_fault_spin_no_safepoint",
+    baseline = coro_stw_safe,
+    fault_action = FaultDriveSpinNoSafepoint,
+    init = init_coro_stw_safe,
+    events = coro_stw_fault_spin_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    expect_violation = "inv_coro_stw_no_spin_livelock",
+    max_states = 1024
+)
+@verify.model_check(
+    name = "coro_stw_fault_cap_starves_driver",
+    baseline = coro_stw_safe,
+    fault_action = FaultPoolStarvesDriver,
+    init = init_coro_stw_safe,
+    events = coro_stw_fault_cap_events,
+    invariants = [inv_coro_stw_total_cap, inv_coro_stw_no_spin_livelock, inv_coro_driver_not_starved],
+    expect_violation = "inv_coro_driver_not_starved",
+    max_states = 1024
+)
+impl StateMachine for CoroStwState {
+    type Event = CoroStwEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev CoroStwEvent) Result[CoroStwState, PoolProtoReject] {
+        // `tp_worker_cap = cap - 1` reserves 1 guaranteed slot for the singleton `coro_mt_worker`!
+        let tp_cap = self.cap - 1
+        match ev {
+            PoolFillToWorkerCap => {
+                if !self.stw_req && self.tp_threads < tp_cap {
+                    Ok(CoroStwState { ..self, tp_threads = self.tp_threads + 1 })
+                } else { Err(Disabled) }
+            }
+            SpawnCoroAndDriver => {
+                if !self.stw_req && self.coro_q < 2 {
+                    Ok(CoroStwState { ..self, coro_q = self.coro_q + 1, driver_alive = true })
+                } else { Err(Disabled) }
+            }
+            RequestStw => {
+                if !self.stw_req && self.tp_threads > 0 {
+                    Ok(CoroStwState { ..self, stw_req = true, waiter_park = false })
+                } else { Err(Disabled) }
+            }
+            WaiterDriveSafepoint => {
+                // `coro_drive_one()` sees `RT_OFF_GC_STW_REQ != 0` and parks via `gc_stw_safepoint()`!
+                if self.stw_req && !self.waiter_park {
+                    Ok(CoroStwState { ..self, waiter_park = true })
+                } else { Err(Disabled) }
+            }
+            FinishStwAndWakeDriver => {
+                if self.stw_req && self.waiter_park {
+                    Ok(CoroStwState { ..self, stw_req = false, waiter_park = false })
+                } else { Err(Disabled) }
+            }
+            DriverDrainCoro => {
+                if !self.stw_req && self.driver_alive && self.coro_q > 0 {
+                    Ok(CoroStwState { ..self, coro_q = self.coro_q - 1 })
+                } else { Err(Disabled) }
+            }
+            FaultDriveSpinNoSafepoint => {
+                // Negative control: `coro_drive_one()` returns 0 during STW without `gc_stw_safepoint()`,
+                // causing `sync_wg_wait`/`ChanPtr.recv` to busy-spin while `coro_q > 0`!
+                if self.stw_req && self.coro_q > 0 && !self.waiter_park {
+                    Ok(CoroStwState { ..self, spin_livelock = true })
+                } else { Err(Disabled) }
+            }
+            FaultPoolStarvesDriver => {
+                // Negative control: `ThreadPool` consumes all `cap` slots before `coro_spawn`,
+                // so `coro_mt_worker` fails `os_thread_spawn_capped()` and leaves `coro_q > 0` stranded!
+                if !self.stw_req && !self.driver_alive && self.tp_threads == tp_cap && self.coro_q == 0 {
+                    Ok(CoroStwState { ..self, tp_threads = self.cap, coro_q = 1, driver_alive = false })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
