@@ -1,0 +1,428 @@
+// runtime/pool_protocols.taut — Tier-2 Formal Protocol Proofs for Bounded ThreadPool + STW GC
+//
+// Exhaustively verifies bounded OS-thread worker pool liveness (`deadlock_free = true`), hard
+// OS-thread ceiling (`live <= cap`), STW `GO_ACTIVE == (live - idle) + queued` conservation
+// across inline work-helping (`thread_pool_help_one`), and STW-end wakeup handoff.
+//
+// Three negative controls formally refute the exact failure modes observed in real concurrency stress:
+//   1. `pool_cap_fault_sleep_at_cap`: last running thread (`main` or worker) blocks in `wg.Wait()`/`<-ch`
+//      while `live == cap && idle == 0 && q > 0` without inline helping (exact `gcgort.go` deadlock!).
+//   2. `pool_cap_fault_stw_end_lost_wake`: `gc_stw_end()` clears `stw_req` without waking/spawning
+//      a worker for tasks deferred during STW.
+//   3. `pool_cap_fault_help_double_active`: inline helping decrements `queued` without atomically
+//      decrementing `go_active` (breaking STW quiescence conservation `other_q + tpq == go_active`).
+
+import std.verify
+
+pub enum PoolCapEvent {
+    SubmitParent
+    MainBlockSafe
+    MainBlockAndHelpLeaf
+    SpawnOrWakeWorker
+    WorkerSpawnLeaf
+    WorkerBlockWithSpawn
+    WorkerBlockAndHelpLeaf
+    WorkerFinishAndUnblock
+    StwBegin
+    StwEndSafe
+    ResetCycle
+    FaultSleepAtCapNoHelp
+    FaultStwEndSkipWake
+    FaultHelpDoubleActive
+}
+
+pub enum PoolProtoReject {
+    Disabled
+}
+
+pub record PoolCapState {
+    cap           Int
+    live          Int
+    idle          Int
+    blocked       Int
+    main_blocked  Bool
+    q_parent      Int
+    q_leaf        Int
+    go_active     Int
+    stw_req       Bool
+    stw_deferred  Bool
+    submitted_max Int
+    completed     Int
+    where self.cap == 2
+    where 0 <= self.live && self.live <= 3
+    where 0 <= self.idle && self.idle <= 2
+    where 0 <= self.blocked && self.blocked <= 2
+    where 0 <= self.q_parent && self.q_parent <= 3
+    where 0 <= self.q_leaf && self.q_leaf <= 3
+    where 0 <= self.go_active && self.go_active <= 10
+    where 0 <= self.submitted_max && self.submitted_max <= 3
+    where 0 <= self.completed && self.completed <= 6
+}
+
+pub pure fn init_pool_cap_safe() PoolCapState {
+    PoolCapState {
+        cap = 2,
+        live = 0,
+        idle = 0,
+        blocked = 0,
+        main_blocked = false,
+        q_parent = 0,
+        q_leaf = 0,
+        go_active = 0,
+        stw_req = false,
+        stw_deferred = false,
+        submitted_max = 0,
+        completed = 0,
+    }
+}
+
+pure fn pool_cap_safe_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+    ]
+}
+
+pure fn pool_cap_fault_sleep_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultSleepAtCapNoHelp,
+    ]
+}
+
+pure fn pool_cap_fault_stw_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultStwEndSkipWake,
+    ]
+}
+
+pure fn pool_cap_fault_active_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultHelpDoubleActive,
+    ]
+}
+
+pure fn inv_pool_hard_cap(s PoolCapState) Bool {
+    0 <= s.live && s.live <= s.cap
+}
+
+pure fn inv_pool_no_cap_deadlock(s PoolCapState) Bool {
+    let q = s.q_parent + s.q_leaf
+    let running_w = s.live - s.idle - s.blocked
+    let total_runners = running_w + (if s.main_blocked { 0 } else { 1 })
+    // Outside STW, whenever work is queued we MUST have either a running thread (main or worker)
+    // or an idle worker ready to wake — NEVER all threads blocked with `q > 0`!
+    !(q > 0 && !s.stw_req && total_runners <= 0 && s.idle == 0)
+        && !(q > 0 && !s.stw_req && s.stw_deferred && running_w <= 0 && s.idle == 0)
+}
+
+pure fn inv_pool_stw_active_exact(s PoolCapState) Bool {
+    // Exact STW conservation: `go_active == (live - idle) + q_parent + q_leaf`
+    let busy_threads = s.live - s.idle
+    s.go_active == busy_threads + s.q_parent + s.q_leaf
+}
+
+@verify.model_check(
+    name = "pool_cap_safe",
+    init = init_pool_cap_safe,
+    events = pool_cap_safe_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    deadlock_free = true,
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_sleep_at_cap",
+    baseline = pool_cap_safe,
+    fault_action = FaultSleepAtCapNoHelp,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_sleep_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_stw_end_lost_wake",
+    baseline = pool_cap_safe,
+    fault_action = FaultStwEndSkipWake,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_stw_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_help_double_active",
+    baseline = pool_cap_safe,
+    fault_action = FaultHelpDoubleActive,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_active_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_stw_active_exact",
+    max_states = 4096
+)
+impl StateMachine for PoolCapState {
+    type Event = PoolCapEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev PoolCapEvent) Result[PoolCapState, PoolProtoReject] {
+        let q = self.q_parent + self.q_leaf
+        let running_w = self.live - self.idle - self.blocked
+        match ev {
+            SubmitParent => {
+                // Main submits up to 3 parent tasks (`> cap = 2`!) while not blocked and STW inactive
+                if !self.stw_req && !self.main_blocked && self.submitted_max < 3 && self.q_parent < 3
+                    && self.go_active < 10 {
+                    let can_spawn = self.idle == 0 && self.live < self.cap
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if can_spawn { self.live + 1 } else { self.live },
+                            idle = if can_spawn { self.idle + 1 } else { self.idle },
+                            q_parent = self.q_parent + 1,
+                            go_active = self.go_active + 1,
+                            submitted_max = self.submitted_max + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            MainBlockSafe => {
+                // Main enters `wg.Wait()`/`<-ch` ONLY if `q == 0 || idle > 0 || running_w > 0 || live < cap`!
+                if !self.stw_req && !self.main_blocked && self.submitted_max > 0 {
+                    if q == 0 || self.idle > 0 || running_w > 0 {
+                        Ok(PoolCapState { ..self, main_blocked = true })
+                    } else if self.live < self.cap {
+                        Ok(PoolCapState {
+                                ..self,
+                                live = self.live + 1,
+                                idle = self.idle + 1,
+                                main_blocked = true,
+                        })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            MainBlockAndHelpLeaf => {
+                // Main enters `wg.Wait()`/`<-ch` while `live == cap && idle == 0 && running_w == 0 && q > 0`:
+                // main DOES NOT sleep — helps 1 LIFO task inline (`q--`, `go_active--` atomically!), unblocking a worker!
+                if !self.stw_req && !self.main_blocked && self.live == self.cap && self.idle == 0 && running_w == 0
+                    && q > 0 && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_leaf = self.q_leaf - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    } else {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_parent = self.q_parent - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            SpawnOrWakeWorker => {
+                // Idle worker claims a queued leaf (LIFO priority!) or parent task (`idle -> running`)
+                if !self.stw_req && self.idle > 0 && q > 0 {
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState { ..self, idle = self.idle - 1, q_leaf = self.q_leaf - 1 })
+                    } else {
+                        Ok(PoolCapState { ..self, idle = self.idle - 1, q_parent = self.q_parent - 1 })
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerSpawnLeaf => {
+                // Running parent worker spawns a leaf child task onto the LIFO ring
+                if !self.stw_req && running_w > 0 && self.q_leaf < 3 && self.completed < 6 && self.go_active < 10 {
+                    let can_spawn = self.idle == 0 && self.live < self.cap
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if can_spawn { self.live + 1 } else { self.live },
+                            idle = if can_spawn { self.idle + 1 } else { self.idle },
+                            q_leaf = self.q_leaf + 1,
+                            go_active = self.go_active + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerBlockWithSpawn => {
+                // Running worker blocks in `wg2.Wait()`/`<-ch`:
+                //   - During STW (`stw_req`): parks without spawning (`stw_deferred = true` if last runner with `q > 0`).
+                //   - Outside STW: sleeps ONLY if `q == 0 || idle > 0 || running_w >= 2 || !main_blocked || live < cap`.
+                if running_w > 0 && self.blocked < self.cap {
+                    if self.stw_req {
+                        let def_w = q > 0 && running_w == 1 && self.idle == 0
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = self.blocked + 1,
+                                stw_deferred = self.stw_deferred || def_w,
+                        })
+                    } else if q == 0 || self.idle > 0 || running_w >= 2 || !self.main_blocked {
+                        Ok(PoolCapState { ..self, blocked = self.blocked + 1 })
+                    } else if self.live < self.cap {
+                        Ok(PoolCapState {
+                                ..self,
+                                live = self.live + 1,
+                                idle = self.idle + 1,
+                                blocked = self.blocked + 1,
+                        })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerBlockAndHelpLeaf => {
+                // Cap saturated (`live == cap`, `idle == 0`, `q > 0`): worker DOES NOT sleep —
+                // executes 1 LIFO task inline (`q--`, `go_active--` atomically!) and unblocks a waiter!
+                if !self.stw_req && running_w > 0 && self.live == self.cap && self.idle == 0 && q > 0
+                    && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    if self.q_leaf > 0 {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_leaf = self.q_leaf - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    } else {
+                        Ok(PoolCapState {
+                                ..self,
+                                blocked = next_blocked,
+                                q_parent = self.q_parent - 1,
+                                go_active = self.go_active - 1,
+                                completed = next_comp,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            WorkerFinishAndUnblock => {
+                // Running worker completes its task (`go_active--`, wakes blocked worker/main, becomes idle)
+                if !self.stw_req && running_w > 0 && self.idle < 2 && self.go_active > 0 {
+                    let next_blocked = if self.blocked > 0 { self.blocked - 1 } else { 0 }
+                    let wake_main = self.main_blocked && q == 0 && next_blocked == 0 && running_w == 1
+                    let next_comp = if self.completed < 6 { self.completed + 1 } else { self.completed }
+                    Ok(PoolCapState {
+                            ..self,
+                            idle = self.idle + 1,
+                            blocked = next_blocked,
+                            main_blocked = if wake_main { false } else { self.main_blocked },
+                            go_active = self.go_active - 1,
+                            completed = next_comp,
+                    })
+                } else { Err(Disabled) }
+            }
+            StwBegin => {
+                if !self.stw_req && self.live > 0 {
+                    Ok(PoolCapState { ..self, stw_req = true })
+                } else { Err(Disabled) }
+            }
+            StwEndSafe => {
+                // `gc_stw_end()` clears `stw_req` AND wakes/spawns a worker (or releases a waiter to help)
+                // whenever `q > 0 && running_w == 0 && idle == 0`!
+                if self.stw_req {
+                    let need_spawn = q > 0 && running_w == 0 && self.idle == 0 && self.live < self.cap
+                    let need_help = q > 0 && running_w == 0 && self.idle == 0 && self.live == self.cap
+                        && self.blocked > 0
+                    Ok(PoolCapState {
+                            ..self,
+                            live = if need_spawn { self.live + 1 } else { self.live },
+                            idle = if need_spawn { self.idle + 1 } else { self.idle },
+                            blocked = if need_help { self.blocked - 1 } else { self.blocked },
+                            stw_req = false,
+                            stw_deferred = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            ResetCycle => {
+                if !self.stw_req && q == 0 && running_w == 0 && self.blocked == 0 && self.submitted_max > 0
+                    && self.live <= 2 {
+                    Ok(PoolCapState {
+                            cap = 2,
+                            live = self.live,
+                            idle = self.live,
+                            blocked = 0,
+                            main_blocked = false,
+                            q_parent = 0,
+                            q_leaf = 0,
+                            go_active = 0,
+                            stw_req = false,
+                            stw_deferred = false,
+                            submitted_max = 0,
+                            completed = 0,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultSleepAtCapNoHelp => {
+                // Negative control 1: last running thread sleeps at `live == cap && idle == 0 && q > 0` without helping!
+                if !self.stw_req && self.live == self.cap && self.idle == 0 && q > 0 {
+                    if self.main_blocked && running_w == 1 && self.blocked < self.cap {
+                        Ok(PoolCapState { ..self, blocked = self.blocked + 1 })
+                    } else if !self.main_blocked && running_w == 0 {
+                        Ok(PoolCapState { ..self, main_blocked = true })
+                    } else {
+                        Err(Disabled)
+                    }
+                } else { Err(Disabled) }
+            }
+            FaultStwEndSkipWake => {
+                // Negative control 2: `gc_stw_end()` clears `stw_req` without calling `thread_pool_wake_on_block()`!
+                if self.stw_req && self.stw_deferred && q > 0 && running_w == 0 && self.idle == 0 {
+                    Ok(PoolCapState { ..self, stw_req = false })
+                } else { Err(Disabled) }
+            }
+            FaultHelpDoubleActive => {
+                // Negative control 3: inline help pops `q_leaf` WITHOUT decrementing `go_active`!
+                if !self.stw_req && running_w > 0 && self.live == self.cap && self.idle == 0 && self.q_leaf > 0 {
+                    Ok(PoolCapState { ..self, q_leaf = self.q_leaf - 1 })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

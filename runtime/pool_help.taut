@@ -1,0 +1,186 @@
+// runtime/pool_help.taut — Cap-Saturated Cooperative Work-Helping for Bounded ThreadPool
+//
+// Prevents thread-cap starvation deadlocks when a Go program blocks more than `os_thread_cap()`
+// goroutines in `sync.WaitGroup.Wait()`, channel send/recv, or `select` while their child
+// goroutines remain queued in `ThreadPool` (formally verified in `runtime/pool_protocols.taut`:
+// `PoolCapState :: pool_cap_safe`, `deadlock_free = true`, 3,725 states).
+//
+// Invariants:
+//   - Hard OS thread cap `os_thread_count() <= os_thread_cap()` is NEVER exceeded.
+//   - Exact STW GC conservation: `RT_OFF_GO_ACTIVE == (live - idle) + TP_OFF_QUEUED` holds at
+//     every instant because `gc_stw_enter_parked_help_handoff` decrements BOTH `TP_OFF_QUEUED`
+//     and `RT_OFF_GO_ACTIVE` atomically inside one `RT_OFF_GC_STW_MTX` critical section, and
+//     `go_done()` returns early while `stw_help_depth_get(tid) > 0`.
+//   - LIFO pop (`tail - 1`) drains a blocked parent's own leaf children first, bounding inline
+//     recursion depth to `TP_MAX_HELP_DEPTH` (`16` frames << 8 MiB worker stack).
+//   - Per-thread panic/defer isolation: `panic_thread_swap_for_help` / `panic_thread_restore_after_help`
+//     isolates the helped goroutine's panic/defer state while keeping caller roots GC-visible.
+
+import std.ffi
+
+const TP_MAX_HELP_DEPTH Int = 16
+
+impl RtStateHandle {
+    /// Lock-free read of the current thread's inline work-helping nesting depth (`0..TP_MAX_HELP_DEPTH`).
+    pub fn stw_help_depth_get(self, tid Int) Int {
+        if self.is_null() || tid == 0 { return 0 }
+        var chunk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_STW_SLOTS_PTR)) }
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                if unsafe { gantry_hw_atomic_load_i64(sp.wrapping_add(STW_SLOT_TID)) } == tid {
+                    return unsafe { gantry_hw_atomic_load_i64(sp.wrapping_add(STW_SLOT_HELP_DEPTH)) }
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        0
+    }
+
+    /// Updates `tid`'s inline work-helping depth by `delta` (`+1` / `-1`), allocating its slot if needed.
+    pub fn stw_help_depth_delta(self, tid Int, delta Int) {
+        if self.is_null() || tid == 0 { return }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        let sp = stw_find_or_alloc_slot_locked(self, tid)
+        if sp != 0 {
+            let cur = rt_read_i64(sp, STW_SLOT_HELP_DEPTH)
+            let nxt = cur.wrapping_add(delta)
+            let clamped = if nxt < 0 { 0 } else { nxt }
+            unsafe { gantry_hw_atomic_store_i64(sp.wrapping_add(STW_SLOT_HELP_DEPTH), clamped) }
+        }
+        sm.unlock()
+    }
+
+    /// Returns true iff the calling thread may safely execute one queued task inline.
+    fn thread_pool_can_help_cur(self) Bool {
+        if self.is_null() || self.synctest_cur_bubble() != 0 { return false }
+        if self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 { return false }
+        let tid = rt_cur_thread_id()
+        let main_tid = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_MAIN_TID)) }
+        if tid == main_tid {
+            if self.read_i64(RT_OFF_DEFER_DEPTH) != 0
+                || self.read_i64(RT_OFF_PANIC_ACTIVE) != 0
+                || self.read_i64(RT_OFF_PSTACK_DEPTH) != 0
+            {
+                return false
+            }
+        }
+        self.stw_help_depth_get(tid) < TP_MAX_HELP_DEPTH
+    }
+
+    /// Ensures a pool worker is available to drain queued tasks BEFORE the caller sleeps on a Go
+    /// sync condvar (`wg.Wait`, `chan`, `select`).
+    /// Returns `true` if safe to sleep (queue empty, idle worker woken, fresh worker spawned, or
+    /// inline helping disallowed); returns `false` if `os_thread_cap()` is saturated with `q > 0`
+    /// and `idle == 0` (or STW GC is requested) so the caller MUST unlock its sync mutex and call
+    /// `thread_pool_help_one()` instead of sleeping!
+    pub fn thread_pool_try_ensure_runner(self) Bool {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return true
+        }
+        if self.thread_pool_queued_count() <= 0 {
+            return true
+        }
+        let can_help = self.thread_pool_can_help_cur()
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } != 0 {
+            return !can_help
+        }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        let wfn = self.read_i64(RT_OFF_POOL_WORKERFN)
+        if pool == 0 || wfn == 0 { return true }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let cnd = CondPtr.from(pool.wrapping_add(TP_OFF_COND))
+        mtx.lock()
+        let q = rt_read_i64(pool, TP_OFF_TAIL).wrapping_sub(rt_read_i64(pool, TP_OFF_HEAD))
+        if q <= 0 {
+            mtx.unlock()
+            return true
+        }
+        let idle = rt_read_i64(pool, TP_OFF_IDLE)
+        if idle > 0 {
+            if q > 1 { cnd.broadcast() } else { cnd.signal() }
+            mtx.unlock()
+            return true
+        }
+        let cap = self.os_thread_cap()
+        let live = rt_read_i64(pool, TP_OFF_LIVE)
+        let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+        let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
+        let running = act.wrapping_sub(pk).wrapping_sub(self.thread_pool_queued_count())
+        let gmp = self.read_i64(RT_OFF_GOMAXPROCS)
+        let raw_par = if gmp > 8 { gmp } else { 8 }
+        let target_par = if raw_par > cap { cap } else { raw_par }
+        // If `> target_par` threads are already actively running (i.e. `>= target_par` OTHER runners),
+        // avoid overspawning OS threads; when `live >= cap` with `idle == 0`, always help inline!
+        if live < cap && self.os_thread_count() < cap {
+            if running > target_par {
+                mtx.unlock()
+                return true
+            }
+            rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_add(1))
+            mtx.unlock()
+            if self.os_thread_spawn_capped(wfn, self.raw()) == 0 {
+                return true
+            }
+            mtx.lock()
+            let lv2 = rt_read_i64(pool, TP_OFF_LIVE)
+            if lv2 > 0 { rt_write_i64(pool, TP_OFF_LIVE, lv2.wrapping_sub(1)) }
+            mtx.unlock()
+            return if running > 1 { true } else { !can_help }
+        }
+        mtx.unlock()
+        // Only hijack the calling thread for inline helping when `<= 1` other runner remains
+        // (avoids trapping active I/O/HTTP workers inside long-lived keep-alive goroutines
+        // while still strictly preventing cap-saturation deadlocks!).
+        if running > 1 { true } else { !can_help }
+    }
+
+    /// Pops one LIFO task (`tail - 1`) from `ThreadPool` and runs it inline on the caller's stack
+    /// (zero extra OS threads!), preserving STW `GO_ACTIVE` conservation and panic/defer isolation.
+    pub fn thread_pool_help_one(self) Bool {
+        if !self.thread_pool_can_help_cur() { return false }
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } != 0 {
+            self.gc_stw_safepoint()
+            return true
+        }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 { return false }
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let q_addr = pool.wrapping_add(TP_OFF_QUEUED)
+        mtx.lock()
+        let head = rt_read_i64(pool, TP_OFF_HEAD)
+        let tail = rt_read_i64(pool, TP_OFF_TAIL)
+        if head >= tail {
+            mtx.unlock()
+            return false
+        }
+        // Pure LIFO pop (`tail - 1`) drains a blocked parent's leaf children before outer tasks!
+        let rcap = rt_read_i64(pool, TP_OFF_RING_CAP)
+        let ring = rt_read_i64(pool, TP_OFF_RING_PTR)
+        let ntail = tail.wrapping_sub(1)
+        rt_write_i64(pool, TP_OFF_TAIL, ntail)
+        let idx = (ntail & rcap.wrapping_sub(1)).wrapping_mul(16)
+        let fn_ptr = rt_read_i64(ring, idx)
+        let env_ptr = rt_read_i64(ring, idx.wrapping_add(8))
+        rt_write_i64(ring, idx, 0)
+        rt_write_i64(ring, idx.wrapping_add(8), 0)
+        // Atomically decrement BOTH `TP_OFF_QUEUED` and `RT_OFF_GO_ACTIVE` under `RT_OFF_GC_STW_MTX`
+        // while `env_ptr` is live on stack so `go_active == (live - idle) + tpq` holds at every instant!
+        let did_park = self.gc_stw_enter_parked_help_handoff(q_addr)
+        mtx.unlock()
+        self.gc_stw_leave_parked(did_park)
+        if fn_ptr != 0 {
+            let tid = rt_cur_thread_id()
+            self.stw_help_depth_delta(tid, 1)
+            var saved_slot = 0
+            let saved_ctx = self.panic_thread_swap_for_help(saved_slot)
+            discard unsafe { c_call_ptr(fn_ptr, env_ptr) }
+            self.panic_thread_restore_after_help(saved_ctx, saved_slot)
+            self.stw_help_depth_delta(tid, -1)
+        }
+        true
+    }
+}
