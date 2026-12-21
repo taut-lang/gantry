@@ -4,13 +4,20 @@
 // OS-thread ceiling (`live <= cap`), STW `GO_ACTIVE == (live - idle) + queued` conservation
 // across inline work-helping (`thread_pool_help_one`), and STW-end wakeup handoff.
 //
-// Three negative controls formally refute the exact failure modes observed in real concurrency stress:
+// Four negative controls formally refute the exact failure modes observed in real concurrency stress:
 //   1. `pool_cap_fault_sleep_at_cap`: last running thread (`main` or worker) blocks in `wg.Wait()`/`<-ch`
-//      while `live == cap && idle == 0 && q > 0` without inline helping (exact `gcgort.go` deadlock!).
+//      while `live == cap && idle == 0 && q > 0` without inline helping (exact `gcgort.go` cap deadlock!).
 //   2. `pool_cap_fault_stw_end_lost_wake`: `gc_stw_end()` clears `stw_req` without waking/spawning
 //      a worker for tasks deferred during STW.
 //   3. `pool_cap_fault_help_double_active`: inline helping decrements `queued` without atomically
 //      decrementing `go_active` (breaking STW quiescence conservation `other_q + tpq == go_active`).
+//   4. `pool_cap_fault_simul_block_at_cap`: two running workers at `live == cap && idle == 0 && q > 0`
+//      simultaneously check `running > 1` before parking and BOTH go to sleep (TOCTOU deadlock!).
+//
+// In addition, `StwCaptureState` (`stw_capture_safe`, `deadlock_free = true`) proves STW GC
+// live-frame root visibility across blocking calls, with negative control
+// `stw_capture_fault_dead_frame_return` refuting the exact dead-frame register-clobber bug where
+// a parking helper returns before `pthread_mutex_unlock` / `_pthread_cond_wait` overwrites its frame!
 
 import std.verify
 
@@ -29,6 +36,7 @@ pub enum PoolCapEvent {
     FaultSleepAtCapNoHelp
     FaultStwEndSkipWake
     FaultHelpDoubleActive
+    FaultSimulBlockAtCap
 }
 
 pub enum PoolProtoReject {
@@ -143,6 +151,23 @@ pure fn pool_cap_fault_active_events(s PoolCapState) List[PoolCapEvent] {
     ]
 }
 
+pure fn pool_cap_fault_simul_events(s PoolCapState) List[PoolCapEvent] {
+    [
+        SubmitParent,
+        MainBlockSafe,
+        MainBlockAndHelpLeaf,
+        SpawnOrWakeWorker,
+        WorkerSpawnLeaf,
+        WorkerBlockWithSpawn,
+        WorkerBlockAndHelpLeaf,
+        WorkerFinishAndUnblock,
+        StwBegin,
+        StwEndSafe,
+        ResetCycle,
+        FaultSimulBlockAtCap,
+    ]
+}
+
 pure fn inv_pool_hard_cap(s PoolCapState) Bool {
     0 <= s.live && s.live <= s.cap
 }
@@ -199,6 +224,16 @@ pure fn inv_pool_stw_active_exact(s PoolCapState) Bool {
     events = pool_cap_fault_active_events,
     invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
     expect_violation = "inv_pool_stw_active_exact",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_cap_fault_simul_block_at_cap",
+    baseline = pool_cap_safe,
+    fault_action = FaultSimulBlockAtCap,
+    init = init_pool_cap_safe,
+    events = pool_cap_fault_simul_events,
+    invariants = [inv_pool_hard_cap, inv_pool_no_cap_deadlock, inv_pool_stw_active_exact],
+    expect_violation = "inv_pool_no_cap_deadlock",
     max_states = 4096
 )
 impl StateMachine for PoolCapState {
@@ -421,6 +456,208 @@ impl StateMachine for PoolCapState {
                 // Negative control 3: inline help pops `q_leaf` WITHOUT decrementing `go_active`!
                 if !self.stw_req && running_w > 0 && self.live == self.cap && self.idle == 0 && self.q_leaf > 0 {
                     Ok(PoolCapState { ..self, q_leaf = self.q_leaf - 1 })
+                } else { Err(Disabled) }
+            }
+            FaultSimulBlockAtCap => {
+                // Negative control 4: two running workers at `live == cap && idle == 0 && q > 0`
+                // simultaneously observe `running > 1` BEFORE parking, so BOTH skip helping and sleep!
+                if !self.stw_req && self.main_blocked && self.live == self.cap && self.idle == 0
+                    && running_w == 2 && self.blocked == 0 && q > 0 {
+                    Ok(PoolCapState { ..self, blocked = 2 })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Live-Frame STW GC Root Capture Protocol (`StwCaptureState`)
+// =========================================================================
+pub enum StwCaptureEvent {
+    BeginLiveFramePark
+    BeginLiveFrameHandoff
+    RunBlockingCall
+    StwStart
+    StwScanAndSweep
+    StwFinish
+    UnparkAndUseRoot
+    FaultDeadFrameHelperReturn
+}
+
+pub record StwCaptureState {
+    root_live          Bool
+    root_in_live_frame Bool
+    root_in_dead_frame Bool
+    root_in_jb         Bool
+    root_pinned        Bool
+    parked             Bool
+    blocker_ran        Bool
+    stw_active         Bool
+    swept_live         Bool
+}
+
+pub pure fn init_stw_capture_safe() StwCaptureState {
+    StwCaptureState {
+        root_live = true,
+        root_in_live_frame = false,
+        root_in_dead_frame = false,
+        root_in_jb = false,
+        root_pinned = false,
+        parked = false,
+        blocker_ran = false,
+        stw_active = false,
+        swept_live = false,
+    }
+}
+
+pure fn stw_capture_safe_events(s StwCaptureState) List[StwCaptureEvent] {
+    [
+        BeginLiveFramePark,
+        BeginLiveFrameHandoff,
+        RunBlockingCall,
+        StwStart,
+        StwScanAndSweep,
+        StwFinish,
+        UnparkAndUseRoot,
+    ]
+}
+
+pure fn stw_capture_fault_events(s StwCaptureState) List[StwCaptureEvent] {
+    [
+        BeginLiveFramePark,
+        BeginLiveFrameHandoff,
+        RunBlockingCall,
+        StwStart,
+        StwScanAndSweep,
+        StwFinish,
+        UnparkAndUseRoot,
+        FaultDeadFrameHelperReturn,
+    ]
+}
+
+pure fn inv_stw_no_live_root_swept(s StwCaptureState) Bool {
+    !s.swept_live
+}
+
+pure fn inv_stw_parked_root_visible(s StwCaptureState) Bool {
+    // Either safely captured (live frame / `slot.jb` / `slot.pinned_root`) OR still transiently
+    // intact in a dead helper frame before any blocking callee overwrites that stack region.
+    !(s.parked && s.root_live && !s.root_in_live_frame && !s.root_in_dead_frame
+        && !s.root_in_jb && !s.root_pinned)
+}
+
+@verify.model_check(
+    name = "stw_capture_safe",
+    init = init_stw_capture_safe,
+    events = stw_capture_safe_events,
+    invariants = [inv_stw_no_live_root_swept, inv_stw_parked_root_visible],
+    deadlock_free = true,
+    max_states = 1024
+)
+@verify.model_check(
+    name = "stw_capture_fault_dead_frame_return",
+    baseline = stw_capture_safe,
+    fault_action = FaultDeadFrameHelperReturn,
+    init = init_stw_capture_safe,
+    events = stw_capture_fault_events,
+    invariants = [inv_stw_no_live_root_swept, inv_stw_parked_root_visible],
+    expect_violation = "inv_stw_parked_root_visible",
+    max_states = 1024
+)
+impl StateMachine for StwCaptureState {
+    type Event = StwCaptureEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev StwCaptureEvent) Result[StwCaptureState, PoolProtoReject] {
+        match ev {
+            BeginLiveFramePark => {
+                // Scoped live-frame wrapper (`gc_stw_cond_wait_inner` / `gc_stw_safepoint` /
+                // `gc_stw_parked_sleep_ns` / `gc_stw_parked_poll_fd`): calls `_setjmp(slot.jb)`
+                // directly in its own live frame (capturing untouched caller regs in `jb` while
+                // keeping spilled caller regs in its live stack frame) and NEVER returns while parked!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = true,
+                            root_in_jb = true,
+                            parked = true,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            BeginLiveFrameHandoff => {
+                // `gc_stw_handoff_and_unlock`: live-frame `_setjmp` + explicit `slot.pinned_root = env_ptr`!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = true,
+                            root_in_jb = true,
+                            root_pinned = true,
+                            parked = true,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            RunBlockingCall => {
+                // Blocking callee (`pthread_mutex_unlock`, `_pthread_cond_wait`, `nanosleep`, `poll`)
+                // overwrites ANY dead returned helper frame (`root_in_dead_frame -> false`) while
+                // leaving live frames (`[sp_F .. sp_hi)`), `slot.jb`, and `slot.pinned_root` intact!
+                if self.parked && !self.blocker_ran {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_dead_frame = false,
+                            blocker_ran = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            StwStart => {
+                if self.parked && !self.stw_active {
+                    Ok(StwCaptureState { ..self, stw_active = true })
+                } else { Err(Disabled) }
+            }
+            StwScanAndSweep => {
+                // STW GC scans live stack frames + `slot.jb` + `slot.pinned_root`; any live root
+                // absent from all three is prematurely swept (exact `gcgort` `"world"` UAF crash!).
+                if self.stw_active && self.parked {
+                    let visible = self.root_in_live_frame || self.root_in_jb || self.root_pinned
+                    Ok(StwCaptureState {
+                            ..self,
+                            swept_live = self.swept_live || (self.root_live && !visible),
+                    })
+                } else { Err(Disabled) }
+            }
+            StwFinish => {
+                if self.stw_active {
+                    Ok(StwCaptureState { ..self, stw_active = false })
+                } else { Err(Disabled) }
+            }
+            UnparkAndUseRoot => {
+                if self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = false,
+                            root_in_dead_frame = false,
+                            root_in_jb = false,
+                            root_pinned = false,
+                            parked = false,
+                            blocker_ran = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultDeadFrameHelperReturn => {
+                // Negative control: unscoped helper spills caller reg onto helper's stack,
+                // clobbers register with `&STW_MTX` before `_setjmp` (`root_in_jb = false`),
+                // sets `parked = true`, and RETURNS (`root_in_live_frame = false, root_in_dead_frame = true`)!
+                if !self.parked && !self.stw_active {
+                    Ok(StwCaptureState {
+                            ..self,
+                            root_in_live_frame = false,
+                            root_in_dead_frame = true,
+                            root_in_jb = false,
+                            root_pinned = false,
+                            parked = true,
+                            blocker_ran = false,
+                    })
                 } else { Err(Disabled) }
             }
         }
