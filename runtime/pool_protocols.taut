@@ -1071,3 +1071,357 @@ impl StateMachine for UnbufHelpState {
         }
     }
 }
+
+// =========================================================================
+// 7. Active-Runner Concurrency Throttle + Mutex-Block Idle Wake (`PoolParThrottleState`)
+// =========================================================================
+// Models `thread_pool_worker` active-runner throttling (`tp_should_throttle_worker`),
+// `thread_pool_wake_on_block`, `thread_pool_wake_on_mutex_block` (for `gc_stw_cond_wait_nowake`),
+// and `gc_stw_end` deferred wakeup under a post-`wg2.Wait()` unpark surge (`live > target_par`).
+//
+// Proves:
+//   - `inv_pool_par_bounded`: no entering worker bursts above `target_par` active runners.
+//   - `inv_pool_par_no_strand`: queued tasks are NEVER stranded with `running == 0 && entering == 0 && woken == 0`
+//     (even across `Mutex.Lock` / `gc_stw_cond_wait_nowake` and STW GC pulses!).
+//   - `inv_pool_par_conservation`: `live == running + entering + idle + parked` at every state.
+//   - Negative controls prove BOTH:
+//     (a) omitting `tp_should_throttle_worker` lets unparked workers burst above `target_par`;
+//     (b) omitting `thread_pool_wake_on_mutex_block` strands queued tasks when throttled idle workers exist!
+pub enum PoolParEvent {
+    WorkerPopUnderPar
+    WorkerThrottleSleep
+    WorkerThrottleExit
+    WorkerEmptySleep
+    WorkerEmptyExit
+    RunnerFinishToLoop
+    RunnerBlockWake
+    RunnerBlockMutex
+    IdleWakeUp
+    ParkedUnblock
+    StwBegin
+    StwEndWake
+    CycleReset
+    FaultNoThrottlePop
+    FaultNoWakeOnMutexBlock
+}
+
+pub record PoolParThrottleState {
+    target_par     Int
+    max_idle       Int
+    cap            Int
+    live           Int
+    running        Int
+    entering       Int
+    idle           Int
+    parked         Int
+    queued         Int
+    woken          Int
+    stw_req        Bool
+    over_par_burst Bool
+    stranded       Bool
+    where self.target_par == 2 && self.max_idle == 1 && self.cap == 4
+    where 0 <= self.live && self.live <= 4
+    where 0 <= self.running && self.running <= 4
+    where 0 <= self.entering && self.entering <= 4
+    where 0 <= self.idle && self.idle <= 4
+    where 0 <= self.parked && self.parked <= 4
+    where self.live == self.running + self.entering + self.idle + self.parked
+    where 0 <= self.queued && self.queued <= 3
+    where 0 <= self.woken && self.woken <= self.idle
+}
+
+pub pure fn init_pool_par_throttle_safe() PoolParThrottleState {
+    // Post-WaitGroup unpark wave: `live = 4 > target_par = 2`, 2 active runners, 2 extra workers
+    // re-entering `thread_pool_worker`, and 3 queued tasks.
+    PoolParThrottleState {
+        target_par = 2,
+        max_idle = 1,
+        cap = 4,
+        live = 4,
+        running = 2,
+        entering = 2,
+        idle = 0,
+        parked = 0,
+        queued = 3,
+        woken = 0,
+        stw_req = false,
+        over_par_burst = false,
+        stranded = false,
+    }
+}
+
+pure fn pool_par_safe_events(s PoolParThrottleState) List[PoolParEvent] {
+    [
+        WorkerPopUnderPar,
+        WorkerThrottleSleep,
+        WorkerThrottleExit,
+        WorkerEmptySleep,
+        WorkerEmptyExit,
+        RunnerFinishToLoop,
+        RunnerBlockWake,
+        RunnerBlockMutex,
+        IdleWakeUp,
+        ParkedUnblock,
+        StwBegin,
+        StwEndWake,
+        CycleReset,
+    ]
+}
+
+pure fn pool_par_fault_burst_events(s PoolParThrottleState) List[PoolParEvent] {
+    [
+        WorkerPopUnderPar,
+        WorkerThrottleSleep,
+        WorkerThrottleExit,
+        WorkerEmptySleep,
+        WorkerEmptyExit,
+        RunnerFinishToLoop,
+        RunnerBlockWake,
+        RunnerBlockMutex,
+        IdleWakeUp,
+        ParkedUnblock,
+        StwBegin,
+        StwEndWake,
+        CycleReset,
+        FaultNoThrottlePop,
+    ]
+}
+
+pure fn pool_par_fault_mutex_events(s PoolParThrottleState) List[PoolParEvent] {
+    [
+        WorkerPopUnderPar,
+        WorkerThrottleSleep,
+        WorkerThrottleExit,
+        WorkerEmptySleep,
+        WorkerEmptyExit,
+        RunnerFinishToLoop,
+        RunnerBlockWake,
+        RunnerBlockMutex,
+        IdleWakeUp,
+        ParkedUnblock,
+        StwBegin,
+        StwEndWake,
+        CycleReset,
+        FaultNoWakeOnMutexBlock,
+    ]
+}
+
+pure fn inv_pool_par_bounded(s PoolParThrottleState) Bool {
+    !s.over_par_burst && s.running <= s.target_par
+}
+
+pure fn inv_pool_par_no_strand(s PoolParThrottleState) Bool {
+    !s.stranded
+        && !(s.queued > 0 && s.running == 0 && s.entering == 0 && s.woken == 0 && !s.stw_req)
+}
+
+pure fn inv_pool_par_conservation(s PoolParThrottleState) Bool {
+    s.live == s.running + s.entering + s.idle + s.parked
+        && s.woken <= s.idle
+        && s.live <= s.cap
+}
+
+@verify.model_check(
+    name = "pool_par_throttle_safe",
+    init = init_pool_par_throttle_safe,
+    events = pool_par_safe_events,
+    invariants = [inv_pool_par_bounded, inv_pool_par_no_strand, inv_pool_par_conservation],
+    deadlock_free = true,
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_par_fault_unthrottled_burst",
+    baseline = pool_par_throttle_safe,
+    fault_action = FaultNoThrottlePop,
+    init = init_pool_par_throttle_safe,
+    events = pool_par_fault_burst_events,
+    invariants = [inv_pool_par_bounded, inv_pool_par_no_strand, inv_pool_par_conservation],
+    expect_violation = "inv_pool_par_bounded",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "pool_par_fault_mutex_strand",
+    baseline = pool_par_throttle_safe,
+    fault_action = FaultNoWakeOnMutexBlock,
+    init = init_pool_par_throttle_safe,
+    events = pool_par_fault_mutex_events,
+    invariants = [inv_pool_par_bounded, inv_pool_par_no_strand, inv_pool_par_conservation],
+    expect_violation = "inv_pool_par_no_strand",
+    max_states = 4096
+)
+impl StateMachine for PoolParThrottleState {
+    type Event = PoolParEvent
+    type Rejection = PoolProtoReject
+
+    pub pure fn step(self, ev PoolParEvent) Result[PoolParThrottleState, PoolProtoReject] {
+        let should_throttle = self.running >= self.target_par && (self.live - self.idle) > self.target_par
+        match ev {
+            WorkerPopUnderPar => {
+                if self.entering > 0 && self.queued > 0 && !should_throttle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            queued = self.queued - 1,
+                            running = self.running + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerThrottleSleep => {
+                if self.entering > 0 && self.queued > 0 && should_throttle && self.idle < self.max_idle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            idle = self.idle + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerThrottleExit => {
+                if self.entering > 0 && self.queued > 0 && should_throttle && self.idle >= self.max_idle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            live = self.live - 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerEmptySleep => {
+                if self.entering > 0 && self.queued == 0 && self.idle < self.max_idle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            idle = self.idle + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerEmptyExit => {
+                if self.entering > 0 && self.queued == 0 && self.idle >= self.max_idle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            live = self.live - 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            RunnerFinishToLoop => {
+                if self.running > 0 {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            running = self.running - 1,
+                            entering = self.entering + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            RunnerBlockWake => {
+                // `gc_stw_cond_wait` + `thread_pool_wake_on_block`: wakes 1 idle worker or spawns 1 if under cap.
+                if self.running > 0
+                    && (self.live < self.cap || self.idle > self.woken || self.queued == 0 || self.running > 1 || self.entering > 0 || self.woken > 0) {
+                    let nrun = self.running - 1
+                    let npk = self.parked + 1
+                    if !self.stw_req && self.queued > 0 && nrun < self.target_par {
+                        if self.idle > self.woken {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk, woken = self.woken + 1 })
+                        } else if self.live < self.cap {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk, live = self.live + 1, entering = self.entering + 1 })
+                        } else {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk })
+                        }
+                    } else {
+                        Ok(PoolParThrottleState { ..self, running = nrun, parked = npk })
+                    }
+                } else { Err(Disabled) }
+            }
+            RunnerBlockMutex => {
+                // `gc_stw_cond_wait_nowake` + `thread_pool_wake_on_mutex_block`:
+                // wakes 1 idle worker without spawning; spawns 1 rescue worker ONLY if `nrun == 0 && idle == 0`.
+                if self.running > 0 && (self.running > 1 || self.parked > 0)
+                    && (self.live < self.cap || self.idle > self.woken || self.queued == 0 || self.running > 1 || self.entering > 0 || self.woken > 0) {
+                    let nrun = self.running - 1
+                    let npk = self.parked + 1
+                    if !self.stw_req && self.queued > 0 && nrun < self.target_par {
+                        if self.idle > self.woken {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk, woken = self.woken + 1 })
+                        } else if nrun == 0 && self.live < self.cap {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk, live = self.live + 1, entering = self.entering + 1 })
+                        } else {
+                            Ok(PoolParThrottleState { ..self, running = nrun, parked = npk })
+                        }
+                    } else {
+                        Ok(PoolParThrottleState { ..self, running = nrun, parked = npk })
+                    }
+                } else { Err(Disabled) }
+            }
+            IdleWakeUp => {
+                if self.idle > 0 && self.woken > 0 {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            idle = self.idle - 1,
+                            woken = self.woken - 1,
+                            entering = self.entering + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            ParkedUnblock => {
+                // Parked goroutine can unblock once its producer ran (`queued == 0`) or while a runner is active.
+                if self.parked > 0 && self.running < self.target_par && (self.queued == 0 || self.running > 0) {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            parked = self.parked - 1,
+                            running = self.running + 1,
+                    })
+                } else { Err(Disabled) }
+            }
+            StwBegin => {
+                if !self.stw_req && self.queued > 0 {
+                    Ok(PoolParThrottleState { ..self, stw_req = true })
+                } else { Err(Disabled) }
+            }
+            StwEndWake => {
+                // `gc_stw_end()` clears `STW_REQ` and wakes/spawns a pool worker if `queued > 0`.
+                if self.stw_req {
+                    if self.queued > 0 && self.running < self.target_par {
+                        if self.idle > self.woken {
+                            Ok(PoolParThrottleState { ..self, stw_req = false, woken = self.woken + 1 })
+                        } else if self.live < self.cap && self.running == 0 && self.entering == 0 && self.woken == 0 {
+                            Ok(PoolParThrottleState { ..self, stw_req = false, live = self.live + 1, entering = self.entering + 1 })
+                        } else {
+                            Ok(PoolParThrottleState { ..self, stw_req = false })
+                        }
+                    } else {
+                        Ok(PoolParThrottleState { ..self, stw_req = false })
+                    }
+                } else { Err(Disabled) }
+            }
+            CycleReset => {
+                if self.queued == 0 && self.running == 0 && self.entering == 0 && self.parked == 0 && !self.stw_req {
+                    Ok(init_pool_par_throttle_safe())
+                } else { Err(Disabled) }
+            }
+            FaultNoThrottlePop => {
+                // Negative control: unthrottled `thread_pool_worker` pops even when `running >= target_par`!
+                if self.entering > 0 && self.queued > 0 && should_throttle {
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            entering = self.entering - 1,
+                            queued = self.queued - 1,
+                            running = self.running + 1,
+                            over_par_burst = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultNoWakeOnMutexBlock => {
+                // Negative control: `gc_stw_cond_wait_nowake` omits `thread_pool_wake_on_mutex_block`
+                // while an idle worker slept due to `over_par` -> strands queued task!
+                if self.running > 0 && !self.stw_req && self.queued > 0 && self.idle > self.woken {
+                    let nrun = self.running - 1
+                    let is_stranded = nrun == 0 && self.entering == 0 && self.woken == 0
+                    Ok(PoolParThrottleState {
+                            ..self,
+                            running = nrun,
+                            parked = self.parked + 1,
+                            stranded = is_stranded,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

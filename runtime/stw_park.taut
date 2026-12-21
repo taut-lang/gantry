@@ -375,9 +375,13 @@ impl RtStateHandle {
     }
 
     /// Live-frame atomic STW handoff for `thread_pool_worker` and `thread_pool_help_one`:
-    /// captures `rt_os_setjmp(slot.jb)` in THIS live frame, pins `env_ptr` in `slot.pinned_root`,
-    /// atomically transfers `TP_OFF_QUEUED (-1)` (and `RT_OFF_GO_ACTIVE (-1)` if `dec_active`)
-    /// under `STW_MTX`, unlocks `pool_mtx`, waits until `REQ == 0`, and unparks BEFORE returning!
+    /// - Fast path (`RT_OFF_GC_STW_REQ == 0` under `STW_MTX`): atomically decrements
+    ///   `TP_OFF_QUEUED` (and `RT_OFF_GO_ACTIVE` if `dec_active`) BEFORE releasing `pool_mtx`,
+    ///   with ZERO `_setjmp` and ZERO park/unpark round-trips, so `running` reflects `+1`
+    ///   immediately for subsequent pool workers.
+    /// - Slow path (`RT_OFF_GC_STW_REQ != 0`): captures `rt_os_setjmp(slot.jb)` in THIS live frame,
+    ///   pins `env_ptr` in `slot.pinned_root`, commits parked + decrements under `STW_MTX`,
+    ///   unlocks `pool_mtx`, and waits until `REQ == 0` before returning!
     pub fn gc_stw_handoff_and_unlock(
         self,
         pool_mtx MutexPtr,
@@ -391,6 +395,17 @@ impl RtStateHandle {
             pool_mtx.unlock()
             return
         }
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        if unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
+            if dec_queued_addr != 0 { rt_atomic_sat_dec(dec_queued_addr) }
+            if dec_active { rt_atomic_sat_dec(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+            sm.unlock()
+            pool_mtx.unlock()
+            return
+        }
+        sm.unlock()
         let tid = rt_cur_thread_id()
         var sp_lo = 0
         var sp_hi = 0
@@ -398,7 +413,6 @@ impl RtStateHandle {
         var can_jb = false
         let slot = self.stw_slot_prepare(tid, sp_lo, sp_hi, b_ok, can_jb)
         if can_jb { discard rt_os_setjmp(JmpBufPtr.from_int(slot.wrapping_add(STW_SLOT_JB))) }
-        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
         sm.lock()
         self.stw_slot_commit_parked_locked(slot, sp_lo, sp_hi, b_ok, env_ptr, dec_queued_addr, dec_active)
         sm.unlock()
@@ -567,8 +581,12 @@ impl RtStateHandle {
         self.stw_slot_commit_parked_locked(slot, sp_lo, sp_hi, b_ok, 0, 0, false)
         sm.unlock()
         let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
-        if wake_pool && unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
-            self.thread_pool_wake_on_block()
+        if unsafe { gantry_hw_atomic_load_i64(req_addr) } == 0 {
+            if wake_pool {
+                self.thread_pool_wake_on_block()
+            } else {
+                self.thread_pool_wake_on_mutex_block()
+            }
         }
         cnd.wait(mtx)
         sm.lock()

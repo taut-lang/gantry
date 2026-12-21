@@ -247,24 +247,48 @@ pub pure fn tp_should_spawn(idle Int, q Int, live Int, running Int, target_par I
     live == 0 || (running < target_par && live < cap)
 }
 
+/// Pure active-runner concurrency throttle for `thread_pool_worker`:
+/// Throttles an excess unparked worker (`running >= target_par && live - idle > target_par`)
+/// ONLY when at least `target_par` other pool workers are already actively running, preventing
+/// 100-200 post-WaitGroup unparked workers from simultaneously thrashing a small core budget
+/// (formally verified in `runtime/pool_protocols.taut`: `PoolParThrottleState :: pool_par_throttle_safe`).
+pub pure fn tp_should_throttle_worker(running Int, live Int, idle Int, target_par Int) Bool {
+    running >= target_par && live.wrapping_sub(idle) > target_par
+}
+
 impl RtStateHandle {
+    /// Target active-runner concurrency (`min(max(GOMAXPROCS, 8), cap)`).
+    pub fn tp_target_par(self, cap Int) Int {
+        let gmp = self.read_i64(RT_OFF_GOMAXPROCS)
+        let raw_par = if gmp > 8 { gmp } else { 8 }
+        if raw_par > cap { cap } else { raw_par }
+    }
+
     /// Wakes sleeping workers and reserves a fresh worker slot (`TP_OFF_LIVE++`) if burst load
-    /// exceeds sleeping workers (`idle < q`) and concurrency is below `min(max(GOMAXPROCS, 8), cap)`.
+    /// exceeds sleeping workers (`idle < q`) and concurrency is below `tp_target_par(cap)`.
+    /// Avoids broadcasting all idle workers when already at `target_par` or only 1 slot is needed.
     /// Caller MUST hold `TP_OFF_MTX`.
     fn tp_wake_or_reserve_spawn_locked(self, pool Int, cnd CondPtr, q Int, cap Int) Bool {
         let idle = rt_read_i64(pool, TP_OFF_IDLE)
-        if idle >= q {
-            if q > 1 { cnd.broadcast() } else { cnd.signal() }
-            return false
-        }
-        if idle > 0 { cnd.broadcast() }
         let live = rt_read_i64(pool, TP_OFF_LIVE)
         let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
         let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
         let running = act.wrapping_sub(pk).wrapping_sub(self.thread_pool_queued_count())
-        let gmp = self.read_i64(RT_OFF_GOMAXPROCS)
-        let raw_par = if gmp > 8 { gmp } else { 8 }
-        let target_par = if raw_par > cap { cap } else { raw_par }
+        let target_par = self.tp_target_par(cap)
+        let need_slots = target_par.wrapping_sub(running)
+        if need_slots <= 0 && live > 0 {
+            if idle > 0 && live <= idle {
+                cnd.signal()
+            }
+            return false
+        }
+        let want = if need_slots < 1 { 1 } else if need_slots < q { need_slots } else { q }
+        if idle > 0 {
+            if want > 1 && idle > 1 { cnd.broadcast() } else { cnd.signal() }
+        }
+        if idle >= want {
+            return false
+        }
         if !tp_should_spawn(idle, q, live, running, target_par, cap) { return false }
         rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_add(1))
         true
@@ -335,8 +359,55 @@ impl RtStateHandle {
         }
     }
 
-    /// Reusable OS-thread worker loop: drains queued goroutine thunks with live-frame atomic
-    /// `TP_OFF_QUEUED -> RT_OFF_GO_PARKED` STW handoff so `env_ptr` is rooted at every instant!
+    /// Zero-overspawn wake for `Mutex`/`RWMutex` blocking (`gc_stw_cond_wait_nowake`):
+    /// - Wakes 1 warm idle worker (`cnd.signal()`, zero spawn) if `idle > 0 && running < target_par`
+    ///   so `over_par`-throttled workers never strand queued tasks.
+    /// - Spawns 1 rescue worker ONLY if `idle == 0 && running <= 0 && live < cap` (all runners blocked).
+    pub fn thread_pool_wake_on_mutex_block(self) {
+        if self.is_null() { return }
+        if unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GC_STW_REQ)) } != 0 {
+            return
+        }
+        let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
+        if pool == 0 || unsafe { gantry_hw_atomic_load_i64(pool.wrapping_add(TP_OFF_QUEUED)) } <= 0 {
+            return
+        }
+        let wfn = self.read_i64(RT_OFF_POOL_WORKERFN)
+        let cap = self.tp_worker_cap()
+        let mtx = MutexPtr.from(pool.wrapping_add(TP_OFF_MTX))
+        let cnd = CondPtr.from(pool.wrapping_add(TP_OFF_COND))
+        mtx.lock()
+        let q = rt_read_i64(pool, TP_OFF_TAIL).wrapping_sub(rt_read_i64(pool, TP_OFF_HEAD))
+        var need_spawn = false
+        if q > 0 {
+            let idle = rt_read_i64(pool, TP_OFF_IDLE)
+            let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+            let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
+            let running = act.wrapping_sub(pk).wrapping_sub(self.thread_pool_queued_count())
+            let target_par = self.tp_target_par(cap)
+            if idle > 0 {
+                if running < target_par {
+                    cnd.signal()
+                }
+            } else if running <= 0 && wfn != 0 {
+                let live = rt_read_i64(pool, TP_OFF_LIVE)
+                if live < cap {
+                    rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_add(1))
+                    need_spawn = true
+                }
+            }
+        }
+        mtx.unlock()
+        if need_spawn && self.os_thread_spawn_capped(wfn, self.raw()) != 0 {
+            mtx.lock()
+            let lv2 = rt_read_i64(pool, TP_OFF_LIVE)
+            if lv2 > 0 { rt_write_i64(pool, TP_OFF_LIVE, lv2.wrapping_sub(1)) }
+            mtx.unlock()
+        }
+    }
+
+    /// Reusable OS-thread worker loop: drains queued goroutine thunks with active-runner
+    /// concurrency throttling (`tp_should_throttle_worker`) and atomic STW handoff.
     pub fn thread_pool_worker(self) Int {
         if self.is_null() { return 0 }
         let pool = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_POOL_PTR)) }
@@ -350,11 +421,25 @@ impl RtStateHandle {
         var pops = 0
         while true {
             mtx.lock()
-            while rt_read_i64(pool, TP_OFF_HEAD) >= rt_read_i64(pool, TP_OFF_TAIL) {
+            let tcap = self.tp_worker_cap()
+            let target_par = self.tp_target_par(tcap)
+            while true {
+                let q = rt_read_i64(pool, TP_OFF_TAIL).wrapping_sub(rt_read_i64(pool, TP_OFF_HEAD))
+                let live = rt_read_i64(pool, TP_OFF_LIVE)
                 let idle = rt_read_i64(pool, TP_OFF_IDLE)
+                let over_par = if q > 0 {
+                    let act = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_ACTIVE)) }
+                    let pk = unsafe { gantry_hw_atomic_load_i64(self.raw().wrapping_add(RT_OFF_GO_PARKED)) }
+                    let running = act.wrapping_sub(pk).wrapping_sub(self.thread_pool_queued_count())
+                    tp_should_throttle_worker(running, live, idle, target_par)
+                } else {
+                    false
+                }
+                if q > 0 && !over_par {
+                    break
+                }
                 if idle >= TP_MAX_IDLE {
-                    let lv = rt_read_i64(pool, TP_OFF_LIVE)
-                    if lv > 0 { rt_write_i64(pool, TP_OFF_LIVE, lv.wrapping_sub(1)) }
+                    if live > 0 { rt_write_i64(pool, TP_OFF_LIVE, live.wrapping_sub(1)) }
                     mtx.unlock()
                     self.stw_release_thread_slot()
                     self.os_thread_release()
