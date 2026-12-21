@@ -1,0 +1,698 @@
+// runtime/eh_dwarf.taut — Zero-Cost Itanium DWARF-EH Personality & Cold C-Boundary Unwind Fence
+//
+// Zero `.c` files, zero GC heap allocations on unwind paths, zero `.ovf` ops.
+// Implements:
+//   1. Standard Itanium C++ ABI Level 1 personality routine (`__gantry_eh_personality`) for
+//      macOS (ARM64/x86_64 Mach-O) and Linux (x86_64/AArch64 ELF64) matching Kova's LSDA format.
+//   2. Per-thread zero-malloc exception object pool (`GantryEhExcLayout`, 96B, 16-byte aligned).
+//   3. Exact DWARF-EH landingpad entry (`eh_lpad_enter`), `runtime.Goexit()` unwind (`panic_goexit`,
+//      `go_thunk_unwind`), and `debug.SetPanicOnFault` non-call instruction LSDA fallback.
+//   4. Cold C-boundary unwind fence (`cfence_push` / `cfence_pop` / `cfence_rethrow` / `cb_unwind`)
+//      used ONLY when whole-program `HasCCallback == true` so panics inside Go callbacks safely
+//      cross `-fno-asynchronous-unwind-tables` / `-fno-exceptions` / `musl` / C++ `noexcept` C frames.
+
+import std.ffi
+import std.verify
+
+pub const GANTRY_EH_CLASS Int = 0x47414E545259474F // "GANTRYGO"
+
+pub const GOEXIT_TYPE_ID Int = -999
+
+pub const EH_KIND_PANIC  Int = 0
+pub const EH_KIND_GOEXIT Int = 1
+pub const EH_KIND_FAULT  Int = 2
+
+const UA_SEARCH_PHASE  Int = 1
+const UA_CLEANUP_PHASE Int = 2
+
+const URC_FATAL_PHASE1_ERROR CInt = 3i32
+const URC_HANDLER_FOUND      CInt = 6i32
+const URC_INSTALL_CONTEXT    CInt = 7i32
+const URC_CONTINUE_UNWIND    CInt = 8i32
+
+@ffi.repr(C)
+pub record RtEhSlotsLayout {
+    cfence_top   Int
+    eh_pool_busy Int
+    eh_pool_buf  [UInt8; 96]
+}
+
+@ffi.repr(C)
+pub record GantryEhExcLayout {
+    exception_class   Int
+    exception_cleanup Int
+    priv0             Int
+    priv1             Int
+    priv2             Int
+    priv3             Int
+    priv4             Int
+    priv5             Int
+    state_ptr         Int
+    kind              Int
+    from_pool         Int
+    pad               Int
+}
+
+@ffi.repr(C)
+pub record CFenceFrameLayout {
+    prev             Int
+    pending_exc      Int
+    sp_anchor        Int
+    saved_gc_head    Int
+    saved_cs_len     Int
+    saved_call_depth Int
+    pad0             Int
+    pad1             Int
+    jb               [UInt8; 512]
+}
+
+const RT_EH_SLOTS_BASE       Int = 222880
+pub const RT_OFF_CFENCE_TOP   Int = RT_EH_SLOTS_BASE + RtEhSlotsLayout.type.offset_of(cfence_top)
+pub const RT_OFF_EH_POOL_BUSY Int = RT_EH_SLOTS_BASE + RtEhSlotsLayout.type.offset_of(eh_pool_busy)
+pub const RT_OFF_EH_POOL_BUF  Int = RT_EH_SLOTS_BASE + RtEhSlotsLayout.type.offset_of(eh_pool_buf)
+
+pub const PTX_OFF_CFENCE_TOP   Int = 32  // Reuses retired DWARF-EH `jmp_ptrs` region inside 7024B `PANIC_CTX` (Windows uses SJLJ only)
+pub const PTX_OFF_EH_POOL_BUSY Int = 40
+pub const PTX_OFF_EH_POOL_BUF  Int = 48  // 96B, 16-byte aligned (`48 & 15 == 0`)
+
+pub const EH_EXC_CLASS_OFF Int = GantryEhExcLayout.type.offset_of(exception_class)
+pub const EH_EXC_STATE_OFF Int = GantryEhExcLayout.type.offset_of(state_ptr)
+pub const EH_EXC_KIND_OFF  Int = GantryEhExcLayout.type.offset_of(kind)
+pub const EH_EXC_POOL_OFF  Int = GantryEhExcLayout.type.offset_of(from_pool)
+pub const EH_EXC_BYTES     Int = GantryEhExcLayout.type.size
+
+pub const CFENCE_OFF_PREV       Int = CFenceFrameLayout.type.offset_of(prev)
+pub const CFENCE_OFF_EXC        Int = CFenceFrameLayout.type.offset_of(pending_exc)
+pub const CFENCE_OFF_SP_ANCHOR  Int = CFenceFrameLayout.type.offset_of(sp_anchor)
+pub const CFENCE_OFF_GC_HEAD    Int = CFenceFrameLayout.type.offset_of(saved_gc_head)
+pub const CFENCE_OFF_CS_LEN     Int = CFenceFrameLayout.type.offset_of(saved_cs_len)
+pub const CFENCE_OFF_CALL_DEPTH Int = CFenceFrameLayout.type.offset_of(saved_call_depth)
+pub const CFENCE_OFF_JB         Int = CFenceFrameLayout.type.offset_of(jb)
+pub const CFENCE_FRAME_BYTES    Int = CFenceFrameLayout.type.size
+
+/// Compile-time formal ABI proof: Itanium `_Unwind_Exception` and `CFenceFrame.jb` require strict
+/// 16-byte alignment across ARM64 and x86_64.
+@verify.checkfree
+pub pure fn eh_layout_abi_aligned_proof() Bool
+    ensures result
+{
+    (RT_OFF_EH_POOL_BUF & 15) == 0
+        && (PTX_OFF_EH_POOL_BUF & 15) == 0
+        && EH_EXC_BYTES == 96
+        && EH_EXC_STATE_OFF == 64
+        && CFENCE_OFF_JB == 64
+        && CFENCE_FRAME_BYTES == 576
+        && (CFENCE_OFF_JB & 15) == 0
+        && (CFENCE_FRAME_BYTES & 15) == 0
+}
+
+@target(os = "macos")
+extern "C" fn _Unwind_RaiseException(ue MutPtr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn _Unwind_Resume(ue MutPtr[CVoid])
+@target(os = "macos")
+extern "C" fn _Unwind_GetIP(ctx MutPtr[CVoid]) Int
+@target(os = "macos")
+extern "C" fn _Unwind_GetCFA(ctx MutPtr[CVoid]) Int
+@target(os = "macos")
+extern "C" fn _Unwind_GetRegionStart(ctx MutPtr[CVoid]) Int
+@target(os = "macos")
+extern "C" fn _Unwind_GetLanguageSpecificData(ctx MutPtr[CVoid]) Int
+@target(os = "macos")
+extern "C" fn _Unwind_SetGR(ctx MutPtr[CVoid], reg CInt, val Int)
+@target(os = "macos")
+extern "C" fn _Unwind_SetIP(ctx MutPtr[CVoid], val Int)
+
+@target(os = "linux")
+extern "C" fn _Unwind_RaiseException(ue MutPtr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn _Unwind_Resume(ue MutPtr[CVoid])
+@target(os = "linux")
+extern "C" fn _Unwind_GetIP(ctx MutPtr[CVoid]) Int
+@target(os = "linux")
+extern "C" fn _Unwind_GetCFA(ctx MutPtr[CVoid]) Int
+@target(os = "linux")
+extern "C" fn _Unwind_GetRegionStart(ctx MutPtr[CVoid]) Int
+@target(os = "linux")
+extern "C" fn _Unwind_GetLanguageSpecificData(ctx MutPtr[CVoid]) Int
+@target(os = "linux")
+extern "C" fn _Unwind_SetGR(ctx MutPtr[CVoid], reg CInt, val Int)
+@target(os = "linux")
+extern "C" fn _Unwind_SetIP(ctx MutPtr[CVoid], val Int)
+
+// =========================================================================
+// 1. Itanium DWARF LSDA Decoder & Personality Routine
+// =========================================================================
+fn eh_read_uleb128(inout pos Int) Int {
+    var acc = 0
+    var shift = 0
+    var steps = 0
+    while steps < 10 {
+        let b = rt_read_u8(pos, 0)
+        pos = pos.wrapping_add(1)
+        acc = acc | ((b & 127) << (shift & 63))
+        if (b & 128) == 0 {
+            break
+        }
+        shift = shift.wrapping_add(7)
+        steps = steps.wrapping_add(1)
+    }
+    acc
+}
+
+fn eh_read_sleb128(inout pos Int) Int {
+    var acc = 0
+    var shift = 0
+    var b = 0
+    var steps = 0
+    while steps < 10 {
+        b = rt_read_u8(pos, 0)
+        pos = pos.wrapping_add(1)
+        acc = acc | ((b & 127) << (shift & 63))
+        shift = shift.wrapping_add(7)
+        if (b & 128) == 0 {
+            break
+        }
+        steps = steps.wrapping_add(1)
+    }
+    if shift < 64 && (b & 64) != 0 {
+        acc = acc | ((-1) << (shift & 63))
+    }
+    acc
+}
+
+fn eh_read_u16_le(addr Int) Int {
+    let b0 = rt_read_u8(addr, 0)
+    let b1 = rt_read_u8(addr, 1)
+    b0 | (b1 << 8)
+}
+
+fn eh_read_encoded(inout pos Int, enc Int) Int {
+    if enc == 0xFF {
+        return 0
+    }
+    let base = pos
+    let fmt = enc & 0x0F
+    var val = 0
+    if fmt.match(0x00 | 0x04 | 0x0C) {
+        val = rt_read_i64(pos, 0)
+        pos = pos.wrapping_add(8)
+    } else if fmt == 0x01 {
+        val = eh_read_uleb128(pos)
+    } else if fmt == 0x02 {
+        val = eh_read_u16_le(pos)
+        pos = pos.wrapping_add(2)
+    } else if fmt == 0x03 {
+        val = rt_read_u32_le(pos, 0)
+        pos = pos.wrapping_add(4)
+    } else if fmt == 0x09 {
+        val = eh_read_sleb128(pos)
+    } else if fmt == 0x0A {
+        let raw = eh_read_u16_le(pos)
+        pos = pos.wrapping_add(2)
+        val = if (raw & 0x8000) != 0 { raw | (-65536) } else { raw }
+    } else if fmt == 0x0B {
+        val = rt_read_i32_le(pos, 0).as(Int)
+        pos = pos.wrapping_add(4)
+    } else {
+        return 0
+    }
+    if val != 0 {
+        if (enc & 0x70) == 0x10 {
+            val = val.wrapping_add(base)
+        }
+        if (enc & 0x80) != 0 {
+            val = rt_read_i64(val, 0)
+        }
+    }
+    val
+}
+
+/// Scans an Itanium `.gcc_except_table` LSDA call-site table for `ip` inside `[func_start, ...)`.
+/// Returns landingpad address (non-zero) if matched, or `0` if no handler matches.
+/// Sets `out_has_handler = true` when `cs_act != 0` (catch-all) or fault fallback applies.
+fn eh_lsda_find_lpad(
+    lsda Int,
+    func_start Int,
+    ip Int,
+    is_fault Bool,
+    inout out_has_handler Bool
+) Int {
+    out_has_handler = false
+    if lsda == 0 {
+        return 0
+    }
+    var pos = lsda
+    let lp_start_enc = rt_read_u8(pos, 0)
+    pos = pos.wrapping_add(1)
+    let lp_start = if lp_start_enc != 0xFF { eh_read_encoded(pos, lp_start_enc) } else { func_start }
+
+    let ttype_enc = rt_read_u8(pos, 0)
+    pos = pos.wrapping_add(1)
+    if ttype_enc != 0xFF {
+        discard eh_read_uleb128(pos)
+    }
+
+    let cs_enc = rt_read_u8(pos, 0)
+    pos = pos.wrapping_add(1)
+    let cs_len_total = eh_read_uleb128(pos)
+    let cs_end = pos.wrapping_add(cs_len_total)
+
+    var first_catch_lp = 0
+    var guard = 0
+    while pos.wrapping_as(UInt64) < cs_end.wrapping_as(UInt64) && guard < 16384 {
+        let cs_start = eh_read_encoded(pos, cs_enc)
+        let cs_len = eh_read_encoded(pos, cs_enc)
+        let cs_lp = eh_read_encoded(pos, cs_enc)
+        let cs_act = eh_read_uleb128(pos)
+        if is_fault && cs_lp != 0 && cs_act != 0 && first_catch_lp == 0 {
+            first_catch_lp = cs_lp
+        }
+        let site_lo = func_start.wrapping_add(cs_start).wrapping_as(UInt64)
+        let site_hi = site_lo.wrapping_add(cs_len.wrapping_as(UInt64))
+        let ip_u = ip.wrapping_as(UInt64)
+        if ip_u >= site_lo && ip_u < site_hi {
+            if cs_lp != 0 {
+                out_has_handler = cs_act != 0
+                return lp_start.wrapping_add(cs_lp)
+            }
+            return 0
+        }
+        guard = guard.wrapping_add(1)
+    }
+    if is_fault && first_catch_lp != 0 && ip.wrapping_as(UInt64) >= func_start.wrapping_as(UInt64) {
+        out_has_handler = true
+        return lp_start.wrapping_add(first_catch_lp)
+    }
+    0
+}
+
+@target(os = "macos")
+fn eh_personality_impl(version CInt, actions CInt, ex_class Int, ue MutPtr[CVoid], ctx MutPtr[CVoid]) CInt {
+    if version != 1i32 {
+        return URC_FATAL_PHASE1_ERROR
+    }
+    let lsda = unsafe { _Unwind_GetLanguageSpecificData(ctx) }
+    if lsda == 0 {
+        return URC_CONTINUE_UNWIND
+    }
+    let func_start = unsafe { _Unwind_GetRegionStart(ctx) }
+    let ip = unsafe { _Unwind_GetIP(ctx) }.wrapping_sub(1)
+    let ue_addr = ue.as(Int)
+    let is_fault = ue_addr != 0 && ex_class == GANTRY_EH_CLASS
+        && rt_read_i64(ue_addr, EH_EXC_KIND_OFF) == EH_KIND_FAULT
+    var has_handler = false
+    let lp = eh_lsda_find_lpad(lsda, func_start, ip, is_fault, has_handler)
+    if lp == 0 {
+        return URC_CONTINUE_UNWIND
+    }
+    let act = actions.as(Int)
+    if (act & UA_SEARCH_PHASE) != 0 {
+        return if has_handler { URC_HANDLER_FOUND } else { URC_CONTINUE_UNWIND }
+    }
+    if (act & UA_CLEANUP_PHASE) != 0 {
+        // Step 1 (pre-context-install, while callee stack frames are still 100% pristine & above
+        // current SP): unlink every `GcShadowFrame` strictly below the catching frame's `CFA`.
+        // Catching frames with their own `self_gcf` immediately re-link it in `eh_lpad_enter`
+        // before any defer executes (zero GC safepoints between `URC_INSTALL_CONTEXT` and `eh_lpad_enter`).
+        if ue_addr != 0 && ex_class == GANTRY_EH_CLASS {
+            let st_raw = rt_read_i64(ue_addr, EH_EXC_STATE_OFF)
+            let cfa = unsafe { _Unwind_GetCFA(ctx) }
+            if st_raw != 0 && cfa != 0 {
+                RtStateHandle.from(st_raw).gc_unwind_frames_below(cfa, GcFramePtr.from(0))
+            }
+        }
+        unsafe {
+            _Unwind_SetGR(ctx, 0i32, ue_addr)
+            _Unwind_SetGR(ctx, 1i32, 1)
+            _Unwind_SetIP(ctx, lp)
+        }
+        return URC_INSTALL_CONTEXT
+    }
+    URC_CONTINUE_UNWIND
+}
+
+@target(os = "linux")
+fn eh_personality_impl(version CInt, actions CInt, ex_class Int, ue MutPtr[CVoid], ctx MutPtr[CVoid]) CInt {
+    if version != 1i32 {
+        return URC_FATAL_PHASE1_ERROR
+    }
+    let lsda = unsafe { _Unwind_GetLanguageSpecificData(ctx) }
+    if lsda == 0 {
+        return URC_CONTINUE_UNWIND
+    }
+    let func_start = unsafe { _Unwind_GetRegionStart(ctx) }
+    let ip = unsafe { _Unwind_GetIP(ctx) }.wrapping_sub(1)
+    let ue_addr = ue.as(Int)
+    let is_fault = ue_addr != 0 && ex_class == GANTRY_EH_CLASS
+        && rt_read_i64(ue_addr, EH_EXC_KIND_OFF) == EH_KIND_FAULT
+    var has_handler = false
+    let lp = eh_lsda_find_lpad(lsda, func_start, ip, is_fault, has_handler)
+    if lp == 0 {
+        return URC_CONTINUE_UNWIND
+    }
+    let act = actions.as(Int)
+    if (act & UA_SEARCH_PHASE) != 0 {
+        return if has_handler { URC_HANDLER_FOUND } else { URC_CONTINUE_UNWIND }
+    }
+    if (act & UA_CLEANUP_PHASE) != 0 {
+        if ue_addr != 0 && ex_class == GANTRY_EH_CLASS {
+            let st_raw = rt_read_i64(ue_addr, EH_EXC_STATE_OFF)
+            let cfa = unsafe { _Unwind_GetCFA(ctx) }
+            if st_raw != 0 && cfa != 0 {
+                RtStateHandle.from(st_raw).gc_unwind_frames_below(cfa, GcFramePtr.from(0))
+            }
+        }
+        unsafe {
+            _Unwind_SetGR(ctx, 0i32, ue_addr)
+            _Unwind_SetGR(ctx, 1i32, 1)
+            _Unwind_SetIP(ctx, lp)
+        }
+        return URC_INSTALL_CONTEXT
+    }
+    URC_CONTINUE_UNWIND
+}
+
+@target(os = "windows")
+fn eh_personality_impl(_version CInt, _actions CInt, _ex_class Int, _ue MutPtr[CVoid], _ctx MutPtr[CVoid]) CInt {
+    URC_CONTINUE_UNWIND
+}
+
+@ffi.export("__gantry_eh_personality")
+pub fn __gantry_eh_personality(
+    version CInt,
+    actions CInt,
+    ex_class Int,
+    ue MutPtr[CVoid],
+    ctx MutPtr[CVoid]
+) CInt {
+    eh_personality_impl(version, actions, ex_class, ue, ctx)
+}
+
+// =========================================================================
+// 2. Per-Thread Zero-Malloc Exception Pool & Unwind Entry Points
+// =========================================================================
+fn rt_eh_alloc_exc(state RtStateHandle, ctx Int, kind Int) Int {
+    var exc = 0
+    var from_pool = 0
+    if !state.is_null() && ctx >= 0 {
+        let busy = ptx_read_i64(state, ctx, RT_OFF_EH_POOL_BUSY, PTX_OFF_EH_POOL_BUSY)
+        if busy == 0 {
+            ptx_write_i64(state, ctx, RT_OFF_EH_POOL_BUSY, PTX_OFF_EH_POOL_BUSY, 1)
+            exc = if ctx != 0 {
+                ctx.wrapping_add(PTX_OFF_EH_POOL_BUF)
+            } else {
+                state.raw().wrapping_add(RT_OFF_EH_POOL_BUF)
+            }
+            rt_zero_bytes(exc, EH_EXC_BYTES)
+            from_pool = 1
+        }
+    }
+    if exc == 0 {
+        exc = rt_alloc_zero(EH_EXC_BYTES)
+    }
+    if exc != 0 {
+        rt_write_i64(exc, EH_EXC_CLASS_OFF, GANTRY_EH_CLASS)
+        rt_write_i64(exc, EH_EXC_STATE_OFF, state.raw())
+        rt_write_i64(exc, EH_EXC_KIND_OFF, kind)
+        rt_write_i64(exc, EH_EXC_POOL_OFF, from_pool)
+    }
+    exc
+}
+
+fn rt_eh_free_exc(state RtStateHandle, ctx Int, exc Int) {
+    if exc == 0 {
+        return
+    }
+    if rt_read_i64(exc, EH_EXC_POOL_OFF) != 0 {
+        if !state.is_null() && ctx >= 0 {
+            ptx_write_i64(state, ctx, RT_OFF_EH_POOL_BUSY, PTX_OFF_EH_POOL_BUSY, 0)
+        }
+        return
+    }
+    rt_free_raw(exc)
+}
+
+@target(os = "macos")
+fn rt_os_unwind_raise(exc Int) {
+    if exc != 0 {
+        discard unsafe { _Unwind_RaiseException(exc.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "linux")
+fn rt_os_unwind_raise(exc Int) {
+    if exc != 0 {
+        discard unsafe { _Unwind_RaiseException(exc.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "windows")
+fn rt_os_unwind_raise(_exc Int) {}
+
+@target(os = "macos")
+fn rt_os_unwind_resume(exc Int) {
+    if exc != 0 {
+        unsafe { _Unwind_Resume(exc.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "linux")
+fn rt_os_unwind_resume(exc Int) {
+    if exc != 0 {
+        unsafe { _Unwind_Resume(exc.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "windows")
+fn rt_os_unwind_resume(_exc Int) {}
+
+fn rt_cfence_jump_if_armed(state RtStateHandle, ctx Int, exc Int) {
+    if state.is_null() || ctx < 0 {
+        return
+    }
+    let fence = ptx_read_i64(state, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP)
+    if fence == 0 {
+        return
+    }
+    let prev = rt_read_i64(fence, CFENCE_OFF_PREV)
+    ptx_write_i64(state, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP, prev)
+    rt_write_i64(fence, CFENCE_OFF_EXC, exc)
+    let saved_cs = rt_read_i64(fence, CFENCE_OFF_CS_LEN)
+    let saved_cd = rt_read_i64(fence, CFENCE_OFF_CALL_DEPTH)
+    let sp_anchor = rt_read_i64(fence, CFENCE_OFF_SP_ANCHOR)
+    ptx_write_i64(state, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN, saved_cs)
+    ptx_write_i64(state, ctx, RT_OFF_PANIC_SNAP_BASE_DEPTH, PSNAP_BASE_DEPTH, saved_cs)
+    ptx_write_i64(state, ctx, RT_OFF_CALL_DEPTH, PTX_OFF_CALL_DEPTH, saved_cd)
+    state.gc_unwind_frames_below(sp_anchor, GcFramePtr.null())
+    rt_os_longjmp(JmpBufPtr.from_int(fence.wrapping_add(CFENCE_OFF_JB)), 1i32)
+}
+
+fn rt_panic_print_and_die(state RtStateHandle, ctx Int) {
+    if !state.is_null() {
+        let ptype = ptx_read_i64(state, ctx, RT_OFF_PANIC_TYPE, RT_OFF_PANIC_TYPE)
+        let pdata = ptx_read_i64(state, ctx, RT_OFF_PANIC_DATA, RT_OFF_PANIC_DATA)
+        let rterr_tag = state.read_i64(RT_OFF_RTERR_TAG)
+        if pdata != 0 && (ptype == 16 || ptype == 100071 || (rterr_tag != 0 && ptype == rterr_tag)) {
+            let sp = rt_read_i64(pdata, 0)
+            let sl = rt_read_i64(pdata, 8)
+            if sp != 0 && sl > 0 && sl <= 4096 {
+                let pfx = b"panic: "
+                let nl = b"\n"
+                rt_write_raw(pfx.as_ptr().as(Int), pfx.len())
+                rt_write_raw(sp, sl)
+                rt_write_raw(nl.as_ptr().as(Int), nl.len())
+                unsafe { exit(2i32) }
+            }
+        }
+    }
+    let msg = b"panic\n"
+    rt_write_raw(msg.as_ptr().as(Int), msg.len())
+    unsafe { exit(2i32) }
+}
+
+fn rt_eh_raise_existing(state RtStateHandle, ctx Int, exc Int) {
+    if exc != 0 {
+        // Clear libunwind private words before re-raising across a fence boundary.
+        rt_zero_bytes(exc.wrapping_add(16), 48)
+        rt_os_unwind_raise(exc)
+        rt_cfence_jump_if_armed(state, ctx, exc)
+        let kind = rt_read_i64(exc, EH_EXC_KIND_OFF)
+        rt_eh_free_exc(state, ctx, exc)
+        if kind == EH_KIND_GOEXIT {
+            unsafe { exit(0i32) }
+        }
+    }
+    rt_panic_print_and_die(state, ctx)
+}
+
+fn rt_eh_raise_current(state RtStateHandle, ctx Int, kind Int) {
+    let exc = rt_eh_alloc_exc(state, ctx, kind)
+    rt_eh_raise_existing(state, ctx, exc)
+}
+
+// =========================================================================
+// 3. `RtStateHandle` OOP Entry Points (DWARF-EH Landingpads, Goexit, Cold C-Fence)
+// =========================================================================
+impl RtStateHandle {
+    pub fn frame_depth(self) Int {
+        if self.is_null() { return 0 }
+        let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
+        ptx_read_i64(self, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN)
+    }
+
+    /// Cold DWARF-EH landingpad entry for defer-bearing Go functions:
+    /// retires `exc`, unlinks dead callee `GcShadowFrame`s strictly below `sp_anchor`
+    /// (preserving `self_gcf`), restores `CALL_STACK_LEN` if profiling, and arms `recover()`.
+    pub fn eh_lpad_enter(
+        self,
+        exc Int,
+        frame_depth Int,
+        self_gcf Int,
+        sp_anchor Int,
+        saved_cs_len Int
+    ) {
+        if self.is_null() { return }
+        let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
+        rt_eh_free_exc(self, ctx, exc)
+        discard sp_anchor
+        // Step 2: re-link this live catching frame's own `self_gcf` (dead callee frames `< CFA`
+        // were already unlinked cleanly in `__gantry_eh_personality` before SP moved up!).
+        if self_gcf != 0 {
+            self.gc_relink_frame(GcFramePtr.from(self_gcf))
+        }
+        if saved_cs_len >= 0 {
+            ptx_write_i64(self, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN, saved_cs_len)
+            ptx_write_i64(self, ctx, RT_OFF_PANIC_SNAP_BASE_DEPTH, PSNAP_BASE_DEPTH, saved_cs_len)
+        }
+        self.panic_epilogue_begin(frame_depth, 1)
+    }
+
+    /// Initiates a `runtime.Goexit()` unwind: runs all enclosing defers in LIFO order
+    /// without allowing `recover()` to intercept it, then terminates the goroutine cleanly.
+    pub fn panic_goexit(self) {
+        var ctx = 0
+        if !self.is_null() {
+            ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
+            let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
+            let slot = PanicSlotIdx.from(if pd >= 0 && pd < RT_PSTACK_MAX { pd } else { RT_PSTACK_MAX - 1 })
+            let eoff = slot.entry_off()
+            let r_off = RT_OFF_PSTACK_DATA + eoff
+            let p_off = PTX_OFF_PSTACK_DATA + eoff
+            ptx_write_i64(self, ctx, r_off, p_off, GOEXIT_TYPE_ID)
+            ptx_write_i64(self, ctx, r_off + 8, p_off + 8, 0)
+            ptx_write_i64(self, ctx, r_off + 16, p_off + 16, -2)
+            ptx_write_i64(self, ctx, r_off + 24, p_off + 24, -2)
+            if pd >= 0 && pd < RT_PSTACK_MAX {
+                ptx_write_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH, pd + 1)
+            }
+            rt_panic_sync_legacy_top(self, ctx)
+        }
+        rt_panic_unwind_or_die_kind(self, ctx, EH_KIND_GOEXIT)
+    }
+
+    /// Cold landingpad at the root of an OS-thread goroutine thunk: catches `runtime.Goexit()`
+    /// cleanly (running `go_done()` and returning so worker pool threads remain alive); real
+    /// unhandled panics print `"panic: ..."` and exit(2).
+    pub fn go_thunk_unwind(self, exc Int, sp_anchor Int) {
+        var ctx = 0
+        var is_goexit = false
+        if !self.is_null() {
+            ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
+            let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
+            if pd > 0 && pd <= RT_PSTACK_MAX {
+                let slot = PanicSlotIdx.from(pd - 1)
+                let eoff = slot.entry_off()
+                let top_tid = ptx_read_i64(
+                    self,
+                    ctx,
+                    RT_OFF_PSTACK_DATA + eoff,
+                    PTX_OFF_PSTACK_DATA + eoff
+                )
+                if top_tid == GOEXIT_TYPE_ID {
+                    is_goexit = true
+                    ptx_write_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH, pd - 1)
+                    rt_panic_sync_legacy_top(self, ctx)
+                }
+            }
+            if !is_goexit && exc != 0 && rt_read_i64(exc, EH_EXC_KIND_OFF) == EH_KIND_GOEXIT {
+                is_goexit = true
+            }
+            discard sp_anchor
+            rt_eh_free_exc(self, ctx, exc)
+        }
+        if is_goexit {
+            self.go_done()
+            return
+        }
+        rt_panic_print_and_die(self, ctx)
+    }
+
+    /// Pushes a live stack-allocated `CFenceFrame` onto the current thread's cold C-fence stack.
+    pub fn cfence_push(self, fence Int) {
+        if self.is_null() || fence == 0 { return }
+        let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
+        let prev = ptx_read_i64(self, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP)
+        let cs_len = ptx_read_i64(self, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN)
+        let cdepth = ptx_read_i64(self, ctx, RT_OFF_CALL_DEPTH, PTX_OFF_CALL_DEPTH)
+        rt_write_i64(fence, CFENCE_OFF_PREV, prev)
+        rt_write_i64(fence, CFENCE_OFF_EXC, 0)
+        rt_write_i64(fence, CFENCE_OFF_SP_ANCHOR, fence)
+        rt_write_i64(fence, CFENCE_OFF_GC_HEAD, self.gc_peek_frame_head().raw())
+        rt_write_i64(fence, CFENCE_OFF_CS_LEN, cs_len)
+        rt_write_i64(fence, CFENCE_OFF_CALL_DEPTH, cdepth)
+        ptx_write_i64(self, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP, fence)
+    }
+
+    /// Pops the top `CFenceFrame` on normal return from a fenced foreign C call.
+    pub fn cfence_pop(self) {
+        if self.is_null() { return }
+        let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
+        let top = ptx_read_i64(self, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP)
+        if top != 0 {
+            let prev = rt_read_i64(top, CFENCE_OFF_PREV)
+            ptx_write_i64(self, ctx, RT_OFF_CFENCE_TOP, PTX_OFF_CFENCE_TOP, prev)
+        }
+    }
+
+    /// Re-throws the intercepted `GantryEhExc` from outside a no-`.eh_frame` C frame
+    /// straight into the enclosing Go caller's native DWARF-EH landingpad.
+    pub fn cfence_rethrow(self, fence Int) {
+        var ctx = 0
+        var exc = 0
+        if !self.is_null() {
+            // Balance caller's `gantry_rt_enter_c` / `gantry_rt_entersyscall` whose normal
+            // post-call `exit_c` / `exitsyscall` will be skipped as DWARF-EH unwinds out of `$cfence`.
+            self.exit_c()
+            self.gc_stw_exit_syscall()
+            ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
+            if fence != 0 {
+                exc = rt_read_i64(fence, CFENCE_OFF_EXC)
+                rt_write_i64(fence, CFENCE_OFF_EXC, 0)
+            }
+        }
+        if exc != 0 {
+            rt_eh_raise_existing(self, ctx, exc)
+        } else {
+            rt_eh_raise_current(self, ctx, EH_KIND_PANIC)
+        }
+    }
+
+    /// Cold landingpad at the exit of a C->Go callback trampoline: balances `callback_exit()`,
+    /// intercepts into any armed C-boundary fence BEFORE touching potentially no-`.eh_frame` C
+    /// frames, or resumes native DWARF-EH unwinding when no fence is armed.
+    pub fn cb_unwind(self, exc Int) {
+        self.callback_exit()
+        if !self.is_null() {
+            let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
+            rt_cfence_jump_if_armed(self, ctx, exc)
+        }
+        rt_os_unwind_resume(exc)
+        let ctx2 = if !self.is_null() && self.read_i64(RT_OFF_MT_EVER) != 0 {
+            rt_panic_ctx_for_cur_thread(self, false)
+        } else {
+            0
+        }
+        rt_panic_print_and_die(self, ctx2)
+    }
+}
