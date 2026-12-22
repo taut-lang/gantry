@@ -2,20 +2,15 @@
 //
 // Transforms eligible pure-Go `go` statements (`gantry_rt_go_spawn`) into zero-OS-thread
 // stackless coroutine state machines (`fn @<sym>__coro_resume(i64 %frame) -> (i64) cc(c)`):
-//   - Powered directly by `taut_kit.coro_kit`: exact cross-suspend CFG backward liveness
-//     (`CoroMirFn` with explicit `entry_state_id = 0` + actual suspend blocks ONLY, eliminating
-//     intra-suspend BB overspill), 2D byte-interval packing (`pack_frame_aligned(..., 16)` with
-//     contiguous `ptrdata` prefix + `verify_packed_layout()`), and graceful `> 60`-state fallback.
-//   - Compact 32B `CoroFrameHeader` (`{resume_fn, meta(state_id|queued|frame_sz), wait_head, env_ptr}`)
-//     with on-demand suspend scratch (16B for single-channel ops, 40B only for multi-way `select`).
-//   - Rematerializes immutable constants, `Param`s, and Go closure-env capture pointers directly
-//     from `frame.env_ptr`, preserving static `OpenDefer` epilogues while eliding dead `_setjmp`/GC
-//     scaffolding in non-GC-allocating coroutines.
-//   - Automatically falls back to OS-thread `gantry_rt_go_spawn` for blocking FFI / mutex / recover funcs.
+//   - Pre-split compression (`mir/coro_opt.taut`): aggregate SROA, multi-width dead-alloca/store
+//     DCE, exact `MirGcRoot` pointer provenance, two-tier monotone rematerialization, and
+//     kill-aware backward liveness for `Direct` & `ChanSlot` allocas.
+//   - Packing & verification (`taut_kit.coro_kit` + `mir/coro_verify.taut`): 2D byte-interval
+//     slot coloring with contiguous `[CF_HDR_BYTES..ptrdata_bytes)` GC prefix, on-demand suspend
+//     scratch (8B recv-only, 16B single-chan, 40B multi-way `select`), cold park-path dead GC
+//     pointer slot zeroing (`coro_park_<sid>`, 0 fast-path overhead), and `CoroFrameDebugMap` (`C-2`).
 
 import std.collections
-import std.verify
-import kernels
 import kernels.coro as coro_abi
 import layout
 import taut_kit.coro_kit as coro_kit
@@ -27,1094 +22,14 @@ pub record CoroLowerStats {
     pub layouts        List[coro_kit.CoroFrameLayout]
 }
 
-// Single-authority `CoroFrameHeader` offsets, `meta` bit-field masks/shifts, scratch sizes,
-// poll return codes, and `select` ABI constants live exclusively in `kernels/coro/coro_abi.taut`.
-
-/// Formally proved by Z3 on every compiler build: `coro_abi.rt_coro_pack_meta`, `rt_coro_unpack_*`,
-/// `rt_coro_meta_with_state_id`, and `rt_coro_meta_with_queued` satisfy exact roundtrip &
-/// bit-level non-interference across ALL valid `(state_id, frame_bytes)`.
-@verify.checkfree
-@verify.unique_result
-pub pure fn verify_coro_meta_abi_roundtrip(
-    state_id Int where 0 <= self && self <= coro_abi.CORO_META_STATE_MASK,
-    frame_bytes Int where 0 <= self && self <= coro_abi.CORO_MAX_FRAME_BYTES
-) Bool
-    ensures result == true
-{
-    let m0 = coro_abi.rt_coro_pack_meta(0, 0, frame_bytes)
-    let m1 = coro_abi.rt_coro_meta_with_state_id(m0, state_id)
-    let m2 = coro_abi.rt_coro_meta_with_queued(m1, 1)
-    let m3 = coro_abi.rt_coro_meta_with_queued(m2, 0)
-    coro_abi.rt_coro_unpack_state_id(m0) == 0
-        && coro_abi.rt_coro_unpack_queued(m0) == 0
-        && coro_abi.rt_coro_unpack_frame_size(m0) == frame_bytes
-        && coro_abi.rt_coro_unpack_state_id(m1) == state_id
-        && coro_abi.rt_coro_unpack_queued(m1) == 0
-        && coro_abi.rt_coro_unpack_frame_size(m1) == frame_bytes
-        && coro_abi.rt_coro_unpack_state_id(m2) == state_id
-        && coro_abi.rt_coro_unpack_queued(m2) == 1
-        && coro_abi.rt_coro_unpack_frame_size(m2) == frame_bytes
-        && coro_abi.rt_coro_unpack_state_id(m3) == state_id
-        && coro_abi.rt_coro_unpack_queued(m3) == 0
-        && coro_abi.rt_coro_unpack_frame_size(m3) == frame_bytes
-}
-
-/// Fail-closed ABI contract validator linking a packed `coro_kit.CoroFrameLayout`, the emitted
-/// `gantry_rt_coro_spawn(..., frame_bytes)` argument, and single-authority `coro_abi.CoroFrameHeader`.
-pub pure fn verify_coro_frame_layout_abi(
-    lay coro_kit.CoroFrameLayout,
-    spawn_frame_bytes Int,
-    max_state_id Int
-) Result[Bool, Text] {
-    if lay.header_bytes != coro_abi.CF_HDR_BYTES {
-        return Err(
-            f"E_CORO_ABI_HDR: `{lay.fn_name}` header_bytes {lay.header_bytes} != CF_HDR_BYTES ({coro_abi.CF_HDR_BYTES})"
-        )
-    }
-    if lay.frame_align != coro_abi.CORO_FRAME_ALIGN {
-        return Err(
-            f"E_CORO_ABI_ALIGN: `{lay.fn_name}` frame_align {lay.frame_align} != CORO_FRAME_ALIGN ({coro_abi.CORO_FRAME_ALIGN})"
-        )
-    }
-    if !coro_abi.coro_frame_bytes_valid(lay.total_bytes) {
-        return Err(
-            f"E_CORO_ABI_SIZE: `{lay.fn_name}` total_bytes {lay.total_bytes} violates [{coro_abi.CF_HDR_BYTES}, {coro_abi.CORO_MAX_FRAME_BYTES}] % {coro_abi.CORO_FRAME_ALIGN} == 0"
-        )
-    }
-    if coro_abi.coro_frame_align_size(lay.total_bytes) != lay.total_bytes {
-        return Err(f"E_CORO_ABI_ALIGN_SIZE: `{lay.fn_name}` total_bytes {lay.total_bytes} not fixed under coro_frame_align_size")
-    }
-    if spawn_frame_bytes != lay.total_bytes || !coro_abi.coro_frame_bytes_valid(spawn_frame_bytes) {
-        return Err(
-            f"E_CORO_ABI_SPAWN_MISMATCH: `{lay.fn_name}` spawn frame_bytes {spawn_frame_bytes} != layout total_bytes {lay.total_bytes}"
-        )
-    }
-    if lay.ptrdata_bytes < 0 || (lay.ptrdata_bytes > 0 && lay.ptrdata_bytes < coro_abi.CF_HDR_BYTES)
-        || lay.ptrdata_bytes > lay.total_bytes || (lay.ptrdata_bytes % 8) != 0 {
-        return Err(
-            f"E_CORO_ABI_PTRDATA: `{lay.fn_name}` ptrdata_bytes {lay.ptrdata_bytes} outside {{0}} U [{coro_abi.CF_HDR_BYTES}, {lay.total_bytes}]"
-        )
-    }
-    for _, sl in lay.slots {
-        if !coro_abi.coro_slot_in_frame_bounds(sl.offset, sl.size_bytes, lay.total_bytes) {
-            return Err(
-                f"E_CORO_ABI_SLOT_BOUNDS: `{lay.fn_name}` slot `{sl.name}` [{sl.offset}..{sl.offset + sl.size_bytes}) outside [{coro_abi.CF_HDR_BYTES}..{lay.total_bytes})"
-            )
-        }
-        if sl.is_gc_ptr {
-            if sl.offset + sl.size_bytes > lay.ptrdata_bytes {
-                return Err(
-                    f"E_CORO_ABI_PTR_PREFIX: `{lay.fn_name}` GC slot `{sl.name}` exceeds ptrdata_bytes {lay.ptrdata_bytes}"
-                )
-            }
-        } else if sl.offset < lay.ptrdata_bytes {
-            return Err(
-                f"E_CORO_ABI_NONPTR_PREFIX: `{lay.fn_name}` non-GC slot `{sl.name}` overlaps ptrdata prefix {lay.ptrdata_bytes}"
-            )
-        }
-    }
-    if !lay.verify_packed_layout() {
-        return Err(f"E_CORO_ABI_PACKED: `{lay.fn_name}` failed coro_kit.verify_packed_layout()")
-    }
-    if max_state_id < 0 || max_state_id > coro_abi.CORO_META_STATE_MASK {
-        return Err(
-            f"E_CORO_ABI_STATE_ID: `{lay.fn_name}` max_state_id {max_state_id} outside [0, {coro_abi.CORO_META_STATE_MASK}]"
-        )
-    }
-    if !verify_coro_meta_abi_roundtrip(max_state_id, lay.total_bytes) {
-        return Err(f"E_CORO_ABI_META_ROUNDTRIP: `{lay.fn_name}` failed meta pack/unpack roundtrip")
-    }
-    Ok(true)
-}
-
-/// Canonical single-authority target ABI identifier for Gantry's 32B-header, 16B-aligned coroutine frames.
-pub const GANTRY_CORO_TARGET_ABI Text = "gantry-coro-v1:hdr32-align16-slot8-ptrprefix"
-
-/// Builds Gantry's canonical cross-package layout contract spec (`taut_kit.coro_kit -> Gantry`).
-/// Its SHA-256 (`contract_sha256()`) binds ONLY Gantry's ABI contract & target ABI,
-/// independent of which `coro_kit` packing algorithm implementation produced the concrete layout.
-pub pure fn gantry_coro_layout_contract_spec(target_abi Text) coro_kit.CoroLayoutContractSpec {
-    coro_kit.CoroLayoutContractSpec.new(
-        coro_kit.CORO_LAYOUT_CONTRACT_ABI_V1,
-        coro_abi.CF_HDR_BYTES,
-        coro_abi.CORO_FRAME_ALIGN,
-        coro_abi.CORO_MAX_FRAME_BYTES,
-        8,
-        target_abi,
-    )
-}
-
-/// Consumer-side caller proof receipt binding ONLY `(expected_contract_sha256, target_abi, spawn_frame_bytes)`.
-/// Strictly independent of `provider_impl_sha256` so swapping to an equivalent verified `coro_kit`
-/// packer reuses this caller proof receipt with zero caller re-verification.
-pub record CoroCallerProofReceipt {
-    pub expected_contract_sha256 Text
-    pub target_abi               Text
-    pub spawn_frame_bytes        Int
-}
-
-impl CoroCallerProofReceipt {
-    pub pure fn for_contract(
-        spec coro_kit.CoroLayoutContractSpec,
-        spawn_frame_bytes Int,
-    ) CoroCallerProofReceipt {
-        CoroCallerProofReceipt {
-            expected_contract_sha256 = spec.contract_sha256(),
-            target_abi = spec.target_abi,
-            spawn_frame_bytes,
-        }
-    }
-}
-
-/// Fail-closed cross-package consumer verifier combining:
-///   1. Caller proof receipt contract & target ABI check (demands re-verification on contract/ABI drift)
-///   2. Consumer cost-witness binding (`L_raw <= U`, no `Contradiction`, `u_actual_bytes == spawn_frame_bytes`)
-///   3. Provider witness & layout artifact verification (`spec.verify_provider_layout_witness`)
-///   4. Single-authority Gantry ABI verification (`verify_coro_frame_layout_abi`)
-pub pure fn verify_coro_frame_layout_with_witness(
-    lay coro_kit.CoroFrameLayout,
-    spec coro_kit.CoroLayoutContractSpec,
-    witness coro_kit.CoroProviderWitness,
-    receipt CoroCallerProofReceipt,
-    max_state_id Int,
-) Result[Bool, Text] {
-    discard spec.validate()?
-    let spec_sha = spec.contract_sha256()
-    if spec.target_abi != receipt.target_abi {
-        return Err(
-            f"E_CORO_CALLER_ABI_DRIFT: contract target_abi `{spec.target_abi}` != caller receipt target_abi `{receipt.target_abi}`",
-        )
-    }
-    if spec_sha != receipt.expected_contract_sha256 {
-        return Err(
-            f"E_CORO_CALLER_CONTRACT_DRIFT: contract_sha256 `{spec_sha}` != caller receipt `{receipt.expected_contract_sha256}` (caller re-verification required)",
-        )
-    }
-    if witness.contract_sha256 != receipt.expected_contract_sha256 {
-        return Err(
-            f"E_CORO_CALLER_WITNESS_CONTRACT_MISMATCH: provider witness contract `{witness.contract_sha256}` != caller receipt `{receipt.expected_contract_sha256}`",
-        )
-    }
-    if witness.optimality_verdict.tag() == 4
-        || (witness.l_raw_bytes >= 0 && witness.l_raw_bytes > witness.u_actual_bytes)
-    {
-        return Err(
-            f"E_CORO_CALLER_COST_CONTRADICTION: provider cost witness contradiction L_raw={witness.l_raw_bytes} > U={witness.u_actual_bytes}",
-        )
-    }
-    if witness.u_actual_bytes != receipt.spawn_frame_bytes {
-        return Err(
-            f"E_CORO_CALLER_COST_SPAWN_MISMATCH: provider witness u_actual_bytes={witness.u_actual_bytes} != caller spawn_frame_bytes={receipt.spawn_frame_bytes}",
-        )
-    }
-    discard spec.verify_provider_layout_witness(lay, witness)?
-    discard verify_coro_frame_layout_abi(lay, receipt.spawn_frame_bytes, max_state_id)?
-    Ok(true)
-}
-
-const REMAT_NONE       Int = 0
-const REMAT_CONST_INT  Int = 1
-const REMAT_CONST_STR  Int = 2
-const REMAT_SYM_ADDR   Int = 3
-const REMAT_PARAM      Int = 4
-const REMAT_CLOS_CAP   Int = 5
-const REMAT_CLOS_PTR   Int = 6
-
-const ALLOCA_NONE      Int = 0
-const ALLOCA_DIRECT    Int = 1
-const ALLOCA_RECV_OK   Int = 2
-const ALLOCA_ESCAPING  Int = 3
-
-@deny(wildcard_match)
-pub pure fn is_elided_coro_rt_call(sym Text) Bool {
-    match classify_rt_helper(sym) {
-        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.DeferPanicFrame => true
-        RtHelperClass.GcFrame | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf
-            | RtHelperClass.NonGcGeneral | RtHelperClass.SetJmp | RtHelperClass.DeferPushOrRecover
-            | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
-            | RtHelperClass.CoroSuspend | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
-            | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
-            | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
-            | RtHelperClass.General => false
-    }
-}
-
-@deny(wildcard_match)
-pure fn is_coro_non_gc_helper_call(sym Text) Bool {
-    match classify_rt_helper(sym) {
-        RtHelperClass.GcFrame | RtHelperClass.NonGcCoroLeaf | RtHelperClass.PanicRaise
-            | RtHelperClass.PanicRterr | RtHelperClass.CoroSafeNoSuspend | RtHelperClass.AllocNoGc => true
-        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.NonGcMem
-            | RtHelperClass.NonGcGeneral | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp
-            | RtHelperClass.DeferPushOrRecover | RtHelperClass.PanicAlloc | RtHelperClass.CoroSuspend
-            | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
-            | RtHelperClass.GoroutineSpawn | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc
-            | RtHelperClass.General => false
-    }
-}
-
-@deny(wildcard_match)
-pure fn is_unsupported_coro_rt_call(sym Text) Bool {
-    if sym.match(
-        "gantry_rt_panic_goexit" | "gantry_rt_cfence_push" | "gantry_rt_cfence_pop"
-        | "gantry_rt_cfence_rethrow" | "gantry_rt_cb_unwind"
-    ) {
-        return true
-    }
-    match classify_rt_helper(sym) {
-        RtHelperClass.DeferPushOrRecover | RtHelperClass.SyncLockBlocking
-            | RtHelperClass.SleepBlocking | RtHelperClass.GoroutineSpawn => true
-        RtHelperClass.NonGcMetadata | RtHelperClass.CallDepth | RtHelperClass.GcFrame
-            | RtHelperClass.NonGcMem | RtHelperClass.NonGcCoroLeaf | RtHelperClass.NonGcGeneral
-            | RtHelperClass.DeferPanicFrame | RtHelperClass.SetJmp | RtHelperClass.PanicRaise
-            | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr | RtHelperClass.CoroSuspend
-            | RtHelperClass.CoroSafeNoSuspend | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc
-            | RtHelperClass.AllocNoGc | RtHelperClass.General => false
-    }
-}
-
-pure fn is_float_producing_op(op MirOp) Bool {
-    op.match(MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv | MirOp.FNeg | MirOp.SIToFP | MirOp.UIToFP | MirOp.FExt |
-        MirOp.FTrunc)
-}
-
-pure fn inst_produces_value(ins MirInst) Bool {
-    match ins.op {
-        MirOp.Nop | MirOp.Store | MirOp.MemCopy | MirOp.AtomicStore
-            | MirOp.Jump | MirOp.Branch | MirOp.Ret | MirOp.Unreachable | MirOp.Switch => false
-        MirOp.Call | MirOp.CallIndirect => ins.aux > 0
-        _ => true
-    }
-}
-
-pure fn inst_uses_a0_val(op MirOp) Bool {
-    op != MirOp.Nop
-        && op != MirOp.ConstInt
-        && op != MirOp.ConstStr
-        && op != MirOp.SymAddr
-        && op != MirOp.Param
-        && op != MirOp.Alloca
-        && op != MirOp.Call
-        && op != MirOp.Jump
-        && op != MirOp.Unreachable
-        && op != MirOp.LandingPad
-}
-
-pure fn inst_uses_a1_val(op MirOp) Bool {
-    op != MirOp.Nop
-        && op != MirOp.ConstInt
-        && op != MirOp.ConstStr
-        && op != MirOp.SymAddr
-        && op != MirOp.Param
-        && op != MirOp.Alloca
-        && op != MirOp.Call
-        && op != MirOp.CallIndirect
-        && op != MirOp.SetJmp
-        && op != MirOp.LandingPad
-        && op != MirOp.Load
-        && op != MirOp.PtrAddImm
-        && op != MirOp.Neg
-        && op != MirOp.FNeg
-        && op != MirOp.BitNot
-        && op != MirOp.LogicNot
-        && op != MirOp.SIToFP
-        && op != MirOp.UIToFP
-        && op != MirOp.FPToSI
-        && op != MirOp.FPToUI
-        && op != MirOp.FExt
-        && op != MirOp.FTrunc
-        && op != MirOp.AtomicLoad
-        && op != MirOp.RetVal
-        && op != MirOp.Jump
-        && op != MirOp.Branch
-        && op != MirOp.Ret
-        && op != MirOp.Unreachable
-        && op != MirOp.Switch
-}
-
-/// Checks if `src` can be cleanly lowered into a zero-OS-thread stackless coroutine resume function.
-pure fn is_coro_split_eligible(
-    src MirFunc,
-    sym_idx collections.Map[Text, MirFuncId],
-    may_susp_set collections.Set[MirFuncId]
-) Bool {
-    if src.cc != layout.CallConv.Go || src.ret_w != 0 || len(src.ret_ws) != 0 || src.is_cabi_tramp
-        || len(src.blocks) == 0 {
-        return false
-    }
-    var n_susp = 0
-    var has_gc_frame = false
-    var has_non_leaf_call = false
-    var gc_frame_id = VNONE
-    var panic_bb_insts = collections.Set[MirVReg].new()
-    var bi_p = 0
-    while bi_p < len(src.blocks) {
-        let bids = src.blocks[bi_p].insts
-        var is_pan_bb = false
-        for _, bid in bids {
-            if src.insts[bid.idx()].op == MirOp.Call
-                && (src.insts[bid.idx()].sym_name == "gantry_rt_panic_raise"
-                || src.insts[bid.idx()].sym_name == "gantry_rt_panic_reraise") {
-                is_pan_bb = true
-                break
-            }
-        }
-        if is_pan_bb {
-            for _, bid in bids {
-                panic_bb_insts.insert(bid)
-            }
-        }
-        bi_p += 1
-    }
-    var total_alloca_bytes = 0
-    var ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
-            has_gc_frame = true
-            gc_frame_id = ins.args[1]
-        }
-        ii += 1
-    }
-    ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        let cur_v = MirVReg.from(ii)
-        if is_float_producing_op(ins.op) || ins.op == MirOp.Switch {
-            return false
-        }
-        if ins.op == MirOp.Alloca {
-            if ins.int_val != 512 && cur_v != gc_frame_id {
-                total_alloca_bytes += if ins.int_val > 8 { ins.int_val } else { 8 }
-            }
-        } else if ins.op == MirOp.Call {
-            if is_unsupported_coro_rt_call(ins.sym_name) {
-                return false
-            }
-            if is_coro_lowerable_suspend(ins.sym_name) {
-                n_susp += 1
-            } else if !ins.sym_name.is_empty() && !is_elided_coro_rt_call(ins.sym_name) {
-                if !is_coro_non_gc_helper_call(ins.sym_name) && !panic_bb_insts.contains(cur_v) {
-                    has_non_leaf_call = true
-                }
-                match sym_idx.get(ins.sym_name) {
-                    Some(ci) if may_susp_set.contains(ci) => { return false }
-                    _ => {}
-                }
-            }
-        } else if ins.op == MirOp.CallIndirect {
-            // Allow only the dead loop-defer indirect call inside `ep_drain_loop_defers`
-            // (which is provably dead since `gantry_rt_defer_push` is forbidden above).
-            let mut_ok = ii >= 4 && src.insts[ii - 1].op == MirOp.Load
-            var in_drain_bb = false
-            var bi = 0
-            while bi < len(src.blocks) {
-                if src.blocks[bi].label == "ep_ld_run" || src.blocks[bi].label == "ep_drain_loop_defers"
-                    || src.blocks[bi].label == "ep_run_loop_defer" {
-                    var ki = 0
-                    while ki < len(src.blocks[bi].insts) {
-                        if src.blocks[bi].insts[ki] == cur_v {
-                            in_drain_bb = true
-                            break
-                        }
-                        ki += 1
-                    }
-                }
-                bi += 1
-            }
-            if !in_drain_bb && !mut_ok {
-                return false
-            }
-            if !in_drain_bb {
-                return false
-            }
-        }
-        ii += 1
-    }
-    // If the function carries a GC shadow-stack frame (or declarative `gc_roots`), lower to
-    // stackless coroutine ONLY when it makes no GC-allocating/user calls (so eliding GC rooting
-    // is 100% GC-safe; GC-allocating goroutines run on an OS thread with full `GcShadowFrame`).
-    if (has_gc_frame || len(src.gc_roots) > 0) && has_non_leaf_call {
-        return false
-    }
-    n_susp >= 1 && n_susp <= coro_abi.CORO_META_STATE_MASK && total_alloca_bytes <= 2048
-}
-
-/// Identifies all instructions belonging purely to a GC shadow-stack frame in a non-GC-allocating
-/// coroutine (`gcf` Alloca, `PtrAddImm(gcf, ...)`, `Store`s into `gcf`, `push_frame`/`pop_frame`).
-pure fn find_elided_gcframe_insts(src MirFunc) collections.Set[MirVReg] {
-    var out = collections.Set[MirVReg].new()
-    var gcf = VNONE
-    var ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && len(ins.args) >= 2 {
-            gcf = ins.args[1]
-            break
-        }
-        ii += 1
-    }
-    if gcf.is_none() {
-        return out
-    }
-    var gcf_ptrs = collections.Set[MirVReg].new()
-    out.insert(gcf)
-    ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        if ins.op == MirOp.PtrAddImm && ins.a0 == gcf {
-            let v = MirVReg.from(ii)
-            gcf_ptrs.insert(v)
-            out.insert(v)
-        }
-        ii += 1
-    }
-    ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        if ins.op == MirOp.Store && (ins.a0 == gcf || gcf_ptrs.contains(ins.a0)) {
-            out.insert(MirVReg.from(ii))
-        } else if ins.op == MirOp.Call
-            && (ins.sym_name == "gantry_rt_gc_push_frame" || ins.sym_name == "gantry_rt_gc_pop_frame") {
-            out.insert(MirVReg.from(ii))
-        }
-        ii += 1
-    }
-    out
-}
-
-/// Identifies `Alloca` slots used ONLY by `SetJmp` / `gantry_rt_panic_push_jmp` so 512B `jmp_buf` is omitted.
-pure fn find_elided_jmpbuf_allocas(src MirFunc) collections.Set[MirVReg] {
-    var jmp_slots = collections.Set[MirVReg].new()
-    var other_uses = collections.Set[MirVReg].new()
-    var ii = 0
-    while ii < len(src.insts) {
-        let ins = src.insts[ii]
-        if ins.op == MirOp.SetJmp && ins.a0.is_valid() {
-            jmp_slots.insert(ins.a0)
-        } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_panic_push_jmp" && len(ins.args) >= 2 {
-            jmp_slots.insert(ins.args[1])
-        } else {
-            if inst_uses_a0_val(ins.op) && ins.a0.is_valid() { other_uses.insert(ins.a0) }
-            if inst_uses_a1_val(ins.op) && ins.a1.is_valid() { other_uses.insert(ins.a1) }
-            var ai = 0
-            while ai < len(ins.args) {
-                if ins.args[ai].is_valid() { other_uses.insert(ins.args[ai]) }
-                ai += 1
-            }
-        }
-        ii += 1
-    }
-    var out = collections.Set[MirVReg].new()
-    ii = 0
-    while ii < len(src.insts) {
-        let v = MirVReg.from(ii)
-        if src.insts[ii].op == MirOp.Alloca && jmp_slots.contains(v) && !other_uses.contains(v) {
-            out.insert(v)
-        }
-        ii += 1
-    }
-    out
-}
-
-/// Eliminates provably dead `Store`s to strictly non-escaping 8-byte `Alloca` slots
-/// (e.g. write-only GC shadow copies and dead `defer_mask`/`is_unwind` writes after `SetJmp` elision)
-/// and removes any non-escaping `Alloca` with zero remaining reads.
-pure fn coro_elim_dead_alloca_stores(inout f MirFunc) Int {
-    let ni = len(f.insts)
-    let nb = len(f.blocks)
-    if ni == 0 || nb == 0 {
-        return 0
-    }
-    var eligible = List.filled(ni, false)
-    var has_cand = false
-    var i = 0
-    while i < ni {
-        if f.insts[i].op == MirOp.Alloca && f.insts[i].int_val == 8 {
-            eligible[i] = true
-            has_cand = true
-        }
-        i += 1
-    }
-    if !has_cand {
-        return 0
-    }
-    // Disqualify any candidate whose address escapes or is accessed with non-8B width
-    i = 0
-    while i < ni {
-        let ins = f.insts[i]
-        if ins.op == MirOp.Nop || ins.op == MirOp.Alloca {
-            i += 1
-            continue
-        }
-        if ins.op == MirOp.Load {
-            if ins.a0.is_valid() && ins.a0.idx() < ni && eligible[ins.a0.idx()] && ins.aux != 8 {
-                eligible[ins.a0.idx()] = false
-            }
-        } else if ins.op == MirOp.Store {
-            if ins.a1.is_valid() && ins.a1.idx() < ni && eligible[ins.a1.idx()] {
-                eligible[ins.a1.idx()] = false
-            }
-            if ins.a0.is_valid() && ins.a0.idx() < ni && eligible[ins.a0.idx()] && ins.aux != 8 {
-                eligible[ins.a0.idx()] = false
-            }
-        } else {
-            if inst_uses_a0_val(ins.op) && ins.a0.is_valid() && ins.a0.idx() < ni && eligible[ins.a0.idx()] {
-                eligible[ins.a0.idx()] = false
-            }
-            if inst_uses_a1_val(ins.op) && ins.a1.is_valid() && ins.a1.idx() < ni && eligible[ins.a1.idx()] {
-                eligible[ins.a1.idx()] = false
-            }
-            var ai = 0
-            while ai < len(ins.args) {
-                let av = ins.args[ai]
-                if av.is_valid() && av.idx() < ni && eligible[av.idx()] {
-                    eligible[av.idx()] = false
-                }
-                ai += 1
-            }
-        }
-        i += 1
-    }
-
-    // Build block successor lists
-    var succs List[List[Int]] = []
-    var bi = 0
-    while bi < nb {
-        var bs List[Int] = []
-        let bis = f.blocks[bi].insts
-        var k = 0
-        while k < len(bis) {
-            let ins = f.insts[bis[k].idx()]
-            if ins.op == MirOp.Jump {
-                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
-                    bs.push(ins.target_bb.idx())
-                }
-                break
-            } else if ins.op == MirOp.Branch {
-                if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
-                    bs.push(ins.target_bb.idx())
-                }
-                if ins.false_bb.is_valid() && ins.false_bb.idx() < nb && ins.false_bb != ins.target_bb {
-                    bs.push(ins.false_bb.idx())
-                }
-                break
-            } else if ins.op.is_terminator() {
-                break
-            }
-            k += 1
-        }
-        succs.push(bs)
-        bi += 1
-    }
-
-    var removed = 0
-    bi = 0
-    while bi < nb {
-        let bis = f.blocks[bi].insts
-        var ki = 0
-        while ki < len(bis) {
-            let sid = bis[ki]
-            let ins = f.insts[sid.idx()]
-            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni && eligible[ins.a0.idx()] {
-                let slot = ins.a0
-                var live = false
-                var killed = false
-                var j = ki + 1
-                while j < len(bis) {
-                    let jins = f.insts[bis[j].idx()]
-                    if jins.op == MirOp.Load && jins.a0 == slot {
-                        live = true
-                        break
-                    }
-                    if jins.op == MirOp.Store && jins.a0 == slot {
-                        killed = true
-                        break
-                    }
-                    if jins.op.is_terminator() {
-                        break
-                    }
-                    j += 1
-                }
-                if !live && !killed {
-                    var vis = List.filled(nb, false)
-                    var q List[Int] = []
-                    for _, sbb in succs[bi] {
-                        if !vis[sbb] {
-                            vis[sbb] = true
-                            q.push(sbb)
-                        }
-                    }
-                    var qh = 0
-                    while qh < len(q) && !live {
-                        let cur = q[qh]
-                        qh += 1
-                        let cbis = f.blocks[cur].insts
-                        var ck = 0
-                        var ckill = false
-                        while ck < len(cbis) {
-                            let cins = f.insts[cbis[ck].idx()]
-                            if cins.op == MirOp.Load && cins.a0 == slot {
-                                live = true
-                                break
-                            }
-                            if cins.op == MirOp.Store && cins.a0 == slot {
-                                ckill = true
-                                break
-                            }
-                            if cins.op.is_terminator() {
-                                break
-                            }
-                            ck += 1
-                        }
-                        if !live && !ckill {
-                            for _, nxt in succs[cur] {
-                                if !vis[nxt] {
-                                    vis[nxt] = true
-                                    q.push(nxt)
-                                }
-                            }
-                        }
-                    }
-                }
-                if !live {
-                    var np = ins
-                    np.op = MirOp.Nop
-                    np.a0 = VNONE
-                    np.a1 = VNONE
-                    np.args = []
-                    np.arg_w = []
-                    np.sym_name = ""
-                    f.insts[sid.idx()] = np
-                    removed += 1
-                }
-            }
-            ki += 1
-        }
-        bi += 1
-    }
-
-    // Drop any eligible Alloca with 0 remaining Load/Store references
-    var ref_cnt = List.filled(ni, 0)
-    i = 0
-    while i < ni {
-        let ins = f.insts[i]
-        if (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.a0.is_valid() && ins.a0.idx() < ni
-            && eligible[ins.a0.idx()] {
-            ref_cnt[ins.a0.idx()] += 1
-        }
-        i += 1
-    }
-    i = 0
-    while i < ni {
-        if eligible[i] && ref_cnt[i] == 0 {
-            var np = f.insts[i]
-            np.op = MirOp.Nop
-            np.a0 = VNONE
-            np.a1 = VNONE
-            np.args = []
-            np.arg_w = []
-            np.sym_name = ""
-            f.insts[i] = np
-            removed += 1
-        }
-        i += 1
-    }
-    removed
-}
-
-/// Prepares a clean local MIR clone for coroutine analysis & splitting: elides `SetJmp`,
-/// `GcShadowFrame`, and dead defer/panic scaffolding, then runs Gantry's standard intra-function
-/// constant folding, branch simplification, dead-store elimination, and load forwarding.
-pure fn prepare_coro_src_func(src MirFunc) MirFunc {
-    var f = src
-    let elided_jmp = find_elided_jmpbuf_allocas(f)
-    let elided_gc = find_elided_gcframe_insts(f)
-    f.gc_roots = []
-    f.gc_root_witnesses = []
-    f.bce_certs = []
-    f.esc_certs = []
-    f.defer_cert = None
-    f.devirt_certs = []
-    f.nil_certs = []
-    f.prove_bce_certs = []
-    f.load_cse_certs = []
-    f.dead_load_certs = []
-    f.eh_personality = ""
-    var ebi = 0
-    while ebi < len(f.blocks) {
-        if f.blocks[ebi].eh_lpad.is_valid() {
-            var eblk = f.blocks[ebi]
-            eblk.eh_lpad = BNONE
-            f.blocks[ebi] = eblk
-        }
-        ebi += 1
-    }
-
-    var i = 0
-    while i < len(f.insts) {
-        let vi = MirVReg.from(i)
-        var ins = f.insts[i]
-        if elided_jmp.contains(vi) || elided_gc.contains(vi) {
-            ins.op = MirOp.Nop
-            ins.a0 = VNONE
-            ins.a1 = VNONE
-            ins.args = []
-            ins.arg_w = []
-            ins.sym_name = ""
-            f.insts[i] = ins
-        } else if ins.op == MirOp.SetJmp || ins.op == MirOp.LandingPad {
-            ins.op = MirOp.ConstInt
-            ins.a0 = VNONE
-            ins.a1 = VNONE
-            ins.aux = 0
-            ins.int_val = 0
-            ins.args = []
-            ins.arg_w = []
-            ins.sym_name = ""
-            f.insts[i] = ins
-        } else if ins.op == MirOp.Call && is_elided_coro_rt_call(ins.sym_name) {
-            if ins.aux > 0 {
-                ins.op = MirOp.ConstInt
-                ins.a0 = VNONE
-                ins.a1 = VNONE
-                ins.aux = 0
-                ins.int_val = 0
-                ins.args = []
-                ins.arg_w = []
-                ins.sym_name = ""
-            } else {
-                ins.op = MirOp.Nop
-                ins.a0 = VNONE
-                ins.a1 = VNONE
-                ins.args = []
-                ins.arg_w = []
-                ins.sym_name = ""
-            }
-            f.insts[i] = ins
-        }
-        i += 1
-    }
-
-    var round = 0
-    while round < 2 {
-        discard fold_constants_in_func(f)
-        discard simplify_bool_branches(f)
-        discard prune_unreachable_blocks(f)
-        discard merge_trivial_blocks(f)
-        discard coro_elim_dead_alloca_stores(f)
-        discard promote_entry_ssa_locals(f)
-        discard f.forward_local_alloca_loads()
-        discard f.prune_dead_pure_insts()
-        round += 1
-    }
-    discard fold_constants_in_func(f)
-    discard simplify_bool_branches(f)
-    discard prune_unreachable_blocks(f)
-    discard merge_trivial_blocks(f)
-    discard coro_elim_dead_alloca_stores(f)
-    discard f.prune_dead_pure_insts()
-    f
-}
-
-/// Rematerializes an immutable value (constant, `Param`, or closure capture cell pointer) directly
-/// without occupying any heap `CoroFrame` slot.
-pure fn coro_emit_remat(
-    inout rf MirFunc,
-    cur_bb MirBlockId,
-    frame_val MirVReg,
-    ins MirInst,
-    rkind Int,
-    roff Int,
-    env_word_off Int
-) MirVReg {
-    if rkind == REMAT_CONST_INT {
-        return rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, ins.int_val, ""))
-    }
-    if rkind == REMAT_CONST_STR {
-        return rf.emit(cur_bb, MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, ins.int_val, ins.sym_name))
-    }
-    if rkind == REMAT_SYM_ADDR {
-        return rf.emit(cur_bb, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, ins.sym_name))
-    }
-    let ep_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, coro_abi.CF_OFF_ENV_PTR, ""))
-    let ep = rf.emit(cur_bb, MirInst.new(MirOp.Load, ep_a, VNONE, 8, 0, ""))
-    if rkind == REMAT_PARAM {
-        let slot_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, ep, VNONE, 0, env_word_off + ins.int_val * 8, ""))
-        return rf.emit(cur_bb, MirInst.new(MirOp.Load, slot_a, VNONE, 8, 0, ""))
-    }
-    // `REMAT_CLOS_CAP` / `REMAT_CLOS_PTR`: `clos_env = *(frame.env_ptr + 8)`
-    let clos_a = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, ep, VNONE, 0, 8, ""))
-    let clos_env = rf.emit(cur_bb, MirInst.new(MirOp.Load, clos_a, VNONE, 8, 0, ""))
-    let cap_ptr = if roff == 0 {
-        clos_env
-    } else {
-        rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, clos_env, VNONE, 0, roff, ""))
-    }
-    if rkind == REMAT_CLOS_PTR {
-        return cap_ptr
-    }
-    rf.emit(cur_bb, MirInst.new(MirOp.Load, cap_ptr, VNONE, 8, ins.int_val, ""))
-}
-
-/// Resolves an operand `v` in the current segment:
-///   1. Frame-allocated `Alloca` -> `PtrAddImm(frame, alloca_off[v])`
-///   2. Stack-only `Alloca` -> native `stack_alloca_map[v]`
-///   3. Same-segment cached SSA -> `seg_map[v]`
-///   4. Immutable constant / `Param` / closure-env capture -> direct rematerialization (0B frame)
-///   5. Spilled cross-suspend SSA -> reload from `frame + spill_off[v]`
-///   6. Non-spilled intra-suspend cross-BB SSA -> dominating `global_stack_ssa[v]`
-pure fn coro_resolve_val(
-    inout rf MirFunc,
-    src MirFunc,
-    cur_bb MirBlockId,
-    frame_val MirVReg,
-    v MirVReg,
-    env_word_off Int,
-    alloca_off List[Int],
-    spill_off List[Int],
-    remat_kind List[Int],
-    remat_off List[Int],
-    stack_alloca_map collections.Map[MirVReg, MirVReg],
-    global_stack_ssa collections.Map[MirVReg, MirVReg],
-    inout seg_map collections.Map[MirVReg, MirVReg]
-) MirVReg {
-    if v.is_none() || v.idx() >= len(alloca_off) {
-        return rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
-    }
-    let vi = v.idx()
-    let ao = alloca_off[vi]
-    if ao >= 0 {
-        return rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, ao, ""))
-    }
-    match stack_alloca_map.get(v) {
-        Some(sa) => { return sa }
-        None => {}
-    }
-    match seg_map.get(v) {
-        Some(nv) => { return nv }
-        None => {}
-    }
-    let rk = remat_kind[vi]
-    if rk != REMAT_NONE {
-        let rv = coro_emit_remat(rf, cur_bb, frame_val, src.insts[vi], rk, remat_off[vi], env_word_off)
-        seg_map.set(v, rv)
-        return rv
-    }
-    let so = spill_off[vi]
-    if so >= 0 {
-        let sp = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, so, ""))
-        let lv = rf.emit(cur_bb, MirInst.new(MirOp.Load, sp, VNONE, 8, 0, ""))
-        seg_map.set(v, lv)
-        return lv
-    }
-    match global_stack_ssa.get(v) {
-        Some(gv) => gv
-        None => rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
-    }
-}
-
-pure fn coro_record_def(
-    inout rf MirFunc,
-    cur_bb MirBlockId,
-    frame_val MirVReg,
-    orig_v MirVReg,
-    new_v MirVReg,
-    spill_off List[Int],
-    remat_kind List[Int],
-    inout seg_map collections.Map[MirVReg, MirVReg],
-    inout global_stack_ssa collections.Map[MirVReg, MirVReg]
-) {
-    seg_map.set(orig_v, new_v)
-    if orig_v.is_valid() && orig_v.idx() < len(spill_off) {
-        let vi = orig_v.idx()
-        if spill_off[vi] >= 0 {
-            let sp = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, spill_off[vi], ""))
-            discard rf.emit(cur_bb, MirInst.new(MirOp.Store, sp, new_v, 8, 0, ""))
-        } else if remat_kind[vi] == REMAT_NONE {
-            global_stack_ssa.set(orig_v, new_v)
-        }
-    }
-}
-
-/// Refines `coro_kit`'s suspend-boundary `LivenessResult` with exact intra-segment point-wise
-/// interference (`2 * pos` read vs `2 * pos + 1` write) so eager-spill / mutable-alloca writes
-/// inside an inter-suspend region NEVER overwrite another spilled value that is still read later
-/// in the same region (preserving 100% disjoint-state slot reuse whenever lifetimes do not overlap!).
-pure fn refine_liveness_intra_segment_conflicts(
-    seg_list List[coro_kit.CfgSegment],
-    val_list List[coro_kit.CoroVal],
-    liveness coro_kit.LivenessResult,
-    scratch_val_idx Int,
-    ev_first List[List[Int]],
-    ev_last List[List[Int]],
-    val_is_escaping List[Bool]
-) coro_kit.LivenessResult {
-    if liveness.fallback_sequential || len(liveness.spilled_val_ids) <= 1 {
-        return liveness
-    }
-    let nsegs = len(seg_list)
-    let nvals = len(val_list)
-    // Build predecessor adjacency list on `seg_list` (indexed 0..nsegs-1)
-    var preds List[List[Int]] = []
-    var si = 0
-    while si < nsegs {
-        preds.push([])
-        si += 1
-    }
-    for bi, seg in seg_list {
-        for _, succ_id in seg.succs {
-            if succ_id >= 0 && succ_id < nsegs {
-                preds[succ_id].push(bi)
-            }
-        }
-    }
-
-    // Compute exact segment-level `live_in[u][seg]` and `live_out[u][seg]` for every non-scratch spilled value
-    var sp_vids List[Int] = []
-    var sp_live_in List[List[Bool]] = []
-    var sp_live_out List[List[Bool]] = []
-    for _, vid in liveness.spilled_val_ids {
-        if vid == scratch_val_idx || vid < 0 || vid >= nvals {
-            continue
-        }
-        sp_vids.push(vid)
-        let v = val_list[vid]
-        var lin = List.filled(nsegs, false)
-        var lout = List.filled(nsegs, false)
-        if val_is_escaping[vid] {
-            // Escaping alloca is conservatively live across all segments reachable from `v.def_seg`
-            var q List[Int] = []
-            if v.def_seg >= 0 && v.def_seg < nsegs {
-                lout[v.def_seg] = true
-                q.push(v.def_seg)
-            }
-            var qh = 0
-            while qh < len(q) {
-                let cur = q[qh]
-                qh += 1
-                for _, succ_id in seg_list[cur].succs {
-                    if succ_id >= 0 && succ_id < nsegs && !lin[succ_id] {
-                        lin[succ_id] = true
-                        lout[succ_id] = true
-                        q.push(succ_id)
-                    }
-                }
-            }
-        } else {
-            var work List[Int] = []
-            for _, uid in v.use_segs {
-                if uid >= 0 && uid < nsegs && uid != v.def_seg && !lin[uid] {
-                    lin[uid] = true
-                    work.push(uid)
-                }
-            }
-            var qh = 0
-            while qh < len(work) {
-                let cur = work[qh]
-                qh += 1
-                for _, pidx in preds[cur] {
-                    lout[pidx] = true
-                    if pidx != v.def_seg && !lin[pidx] {
-                        lin[pidx] = true
-                        work.push(pidx)
-                    }
-                }
-            }
-        }
-        sp_live_in.push(lin)
-        sp_live_out.push(lout)
-    }
-
-    var masks = liveness.live_state_masks
-    var next_st = liveness.suspend_state_count
-    var fallback = false
-    let mcnt = len(sp_vids)
-    var a = 0
-    while a < mcnt && !fallback {
-        let va = sp_vids[a]
-        var b = a + 1
-        while b < mcnt && !fallback {
-            let vb = sp_vids[b]
-            if (masks[va] & masks[vb]) == 0 {
-                // Check whether `va` and `vb` are simultaneously live inside ANY segment `seg`
-                var conflict = false
-                var seg = 0
-                while seg < nsegs {
-                    let ain = sp_live_in[a][seg]
-                    let aout = sp_live_out[a][seg]
-                    let af = ev_first[va][seg]
-                    let al = ev_last[va][seg]
-                    let a_present = ain || aout || af >= 0
-                    if a_present {
-                        let bin = sp_live_in[b][seg]
-                        let bout = sp_live_out[b][seg]
-                        let bf = ev_first[vb][seg]
-                        let bl = ev_last[vb][seg]
-                        let b_present = bin || bout || bf >= 0
-                        if b_present {
-                            let lo_a = if ain { -1 } else if af >= 0 { af } else { 1000000000 }
-                            let hi_a = if aout { 1000000000 } else if al >= 0 { al } else { -2 }
-                            let lo_b = if bin { -1 } else if bf >= 0 { bf } else { 1000000000 }
-                            let hi_b = if bout { 1000000000 } else if bl >= 0 { bl } else { -2 }
-                            if lo_a <= hi_a && lo_b <= hi_b && lo_a <= hi_b && lo_b <= hi_a {
-                                conflict = true
-                                break
-                            }
-                        }
-                    }
-                    seg += 1
-                }
-                if conflict {
-                    if next_st >= 0 && next_st < coro_kit.CORO_MAX_SUSPEND_STATES {
-                        let cbit = coro_kit.coro_state_bit(next_st)
-                        next_st += 1
-                        masks[va] = masks[va] | cbit
-                        masks[vb] = masks[vb] | cbit
-                    } else {
-                        fallback = true
-                    }
-                }
-            }
-            b += 1
-        }
-        a += 1
-    }
-
-    if fallback {
-        var fb_masks = List.filled(nvals, 0)
-        for _, vid in liveness.spilled_val_ids {
-            if vid >= 0 && vid < nvals {
-                fb_masks[vid] = coro_kit.CORO_FALLBACK_STATE_MASK
-            }
-        }
-        return coro_kit.LivenessResult {
-            live_state_masks = fb_masks,
-            spilled_val_ids = liveness.spilled_val_ids,
-            stack_only_val_ids = liveness.stack_only_val_ids,
-            suspend_state_count = coro_kit.CORO_MAX_SUSPEND_STATES + 1,
-            fallback_sequential = true,
-            entry_state_id = liveness.entry_state_id,
-        }
-    }
-
-    coro_kit.LivenessResult {
-        live_state_masks = masks,
-        spilled_val_ids = liveness.spilled_val_ids,
-        stack_only_val_ids = liveness.stack_only_val_ids,
-        suspend_state_count = next_st,
-        fallback_sequential = false,
-        entry_state_id = liveness.entry_state_id,
-    }
-}
-
-/// Lowers `src` into a complete `fn @<resume_name>(i64 %frame) -> (i64) cc(c)` state machine
-/// using `taut_kit.coro_kit` exact CFG backward liveness + 2D byte-interval frame packing.
-/// Returns `Ok((resume_func, packed_layout, suspend_count))` or `Err(...)` fail-closed.
+/// Lowers `src_raw` into a complete `fn @<resume_name>(i64 %frame) -> (i64) cc(c)` state machine
+/// using `mir/coro_opt.taut` pre-split compression, `taut_kit.coro_kit` 2D byte-interval packing,
+/// cold park-path dead GC pointer zeroing, and `CoroFrameDebugMap` (`C-2`).
 fn build_coro_resume_fn(
     src_raw MirFunc,
     resume_name Text,
-    env_word_off Int
+    env_word_off Int,
+    rodata_syms collections.Set[Text]
 ) Result[(MirFunc, coro_kit.CoroFrameLayout, Int), Text] {
     let src = prepare_coro_src_func(src_raw)
     let n_inst = len(src.insts)
@@ -1131,88 +46,10 @@ fn build_coro_resume_fn(
         in_rpo[bi] = true
     }
 
-    // 1. Identify immutable rematerializable values (`Const*`, `SymAddr`, `Param`, Go closure-env captures)
-    var p0_vreg = VNONE
-    for _, bi in rpo {
-        for _, iid in src.blocks[bi].insts {
-            let ins = src.insts[iid.idx()]
-            if ins.op == MirOp.Param && ins.int_val == 0 {
-                p0_vreg = iid
-                break
-            }
-        }
-        if p0_vreg.is_valid() { break }
-    }
-    var p0_ptr_off = List.filled(n_inst, -1)
-    var p0_immutable = env_word_off == 8 && p0_vreg.is_valid()
-    if p0_immutable {
-        for _, bi in rpo {
-            for _, iid in src.blocks[bi].insts {
-                let ins = src.insts[iid.idx()]
-                if ins.op == MirOp.PtrAddImm && ins.a0 == p0_vreg && ins.int_val >= 0 {
-                    p0_ptr_off[iid.idx()] = ins.int_val
-                }
-            }
-        }
-        for _, bi in rpo {
-            for _, iid in src.blocks[bi].insts {
-                let ins = src.insts[iid.idx()]
-                if ins.op == MirOp.Nop || ins.op == MirOp.Param { continue }
-                if ins.op == MirOp.PtrAddImm && ins.a0 == p0_vreg && ins.int_val >= 0 {
-                    continue
-                }
-                if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid()
-                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) {
-                    continue
-                }
-                if inst_uses_a0_val(ins.op) && ins.a0.is_valid() && ins.a0.idx() < n_inst
-                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) {
-                    p0_immutable = false
-                    break
-                }
-                if inst_uses_a1_val(ins.op) && ins.a1.is_valid() && ins.a1.idx() < n_inst
-                    && (ins.a1 == p0_vreg || p0_ptr_off[ins.a1.idx()] >= 0) {
-                    p0_immutable = false
-                    break
-                }
-                for _, av in ins.args {
-                    if av.is_valid() && av.idx() < n_inst && (av == p0_vreg || p0_ptr_off[av.idx()] >= 0) {
-                        p0_immutable = false
-                        break
-                    }
-                }
-                if !p0_immutable { break }
-            }
-            if !p0_immutable { break }
-        }
-    }
+    // 1. Tier-1 pre-liveness pure rematerialization (constants, Param, closure caps, AllocaAddr, rodata)
+    var remat = coro_compute_tier1_remat(src, rpo, env_word_off, rodata_syms)
 
-    var remat_kind = List.filled(n_inst, REMAT_NONE)
-    var remat_off = List.filled(n_inst, 0)
-    for _, bi in rpo {
-        for _, iid in src.blocks[bi].insts {
-            let idx = iid.idx()
-            let ins = src.insts[idx]
-            match ins.op {
-                MirOp.ConstInt => { remat_kind[idx] = REMAT_CONST_INT }
-                MirOp.ConstStr => { remat_kind[idx] = REMAT_CONST_STR }
-                MirOp.SymAddr => { remat_kind[idx] = REMAT_SYM_ADDR }
-                MirOp.Param => { remat_kind[idx] = REMAT_PARAM }
-                MirOp.PtrAddImm if p0_immutable && ins.a0 == p0_vreg && ins.int_val >= 0 => {
-                    remat_kind[idx] = REMAT_CLOS_PTR
-                    remat_off[idx] = ins.int_val
-                }
-                MirOp.Load if p0_immutable && ins.aux == 8 && ins.a0.is_valid()
-                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) => {
-                    remat_kind[idx] = REMAT_CLOS_CAP
-                    remat_off[idx] = if ins.a0 == p0_vreg { 0 } else { p0_ptr_off[ins.a0.idx()] }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 2. Split reachable MIR blocks into `coro_kit.CfgSegment`s ONLY at actual suspend calls!
+    // 2. Split reachable MIR blocks into `coro_kit.CfgSegment`s ONLY at actual suspend calls
     var seg_list List[coro_kit.CfgSegment] = []
     var bb_entry_seg = List.filled(n_bb, -1)
     var bb_exit_seg = List.filled(n_bb, -1)
@@ -1222,6 +59,8 @@ fn build_coro_resume_fn(
     var suspend_inst_ids List[MirVReg] = []
     var suspend_after_segs List[Int] = []
     var has_select = false
+    var has_chan_send_any = false
+    var has_chan_send_gen = false
     var has_chan_recv_i64 = false
     var has_chan_recv_gen = false
 
@@ -1237,15 +76,19 @@ fn build_coro_resume_fn(
             let idx = iid.idx()
             let ins = src.insts[idx]
             if ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
-                if ins.sym_name == "gantry_rt_select_run" {
-                    has_select = true
-                } else if ins.sym_name == "gantry_rt_chan_recv_i64" {
-                    has_chan_recv_i64 = true
-                } else if ins.sym_name == "gantry_rt_chan_recv" {
-                    has_chan_recv_gen = true
+                match ins.sym_name {
+                    "gantry_rt_select_run" => { has_select = true }
+                    "gantry_rt_chan_recv_i64" => { has_chan_recv_i64 = true }
+                    "gantry_rt_chan_recv" => { has_chan_recv_gen = true }
+                    "gantry_rt_chan_send" => {
+                        has_chan_send_any = true
+                        has_chan_send_gen = true
+                    }
+                    "gantry_rt_chan_send_i64" => { has_chan_send_any = true }
+                    _ => { has_chan_send_any = true }
                 }
                 suspend_inst_ids.push(iid)
-                let sid = len(suspend_inst_ids) // 1-indexed (`0` reserved for `entry_state_id`)
+                let sid = len(suspend_inst_ids)
                 inst_use_seg[idx] = cur_seg_id
                 inst_seg_pos[idx] = pos
                 let next_seg_id = len(seg_list)
@@ -1279,7 +122,6 @@ fn build_coro_resume_fn(
         return Err(f"coroutine `{resume_name}` has unsupported live suspend count {n_susp}")
     }
 
-    // Wire inter-block CFG edges on `seg_list`
     for _, bi in rpo {
         let exit_sid = bb_exit_seg[bi]
         let ids = src.blocks[bi].insts
@@ -1307,10 +149,11 @@ fn build_coro_resume_fn(
         }
     }
 
-    // 3. Classify every `Alloca` (`DIRECT`, `RECV_OK`, or `ESCAPING`) & trace `PtrAddImm` chains
+    // 3. Classify every `Alloca` (`Direct`, `RecvOk`, `ChanSlot`, `Escaping`) & trace `PtrAddImm` chains
     var root_alloca = List.filled(n_inst, -1)
     var alloca_direct = List.filled(n_inst, false)
     var alloca_recv_ok = List.filled(n_inst, false)
+    var alloca_chan_slot = List.filled(n_inst, false)
     var alloca_self_ref = List.filled(n_inst, false)
     var alloca_has_ptradd = List.filled(n_inst, false)
     for _, bi in rpo {
@@ -1321,6 +164,7 @@ fn build_coro_resume_fn(
                 root_alloca[idx] = idx
                 alloca_direct[idx] = true
                 alloca_recv_ok[idx] = ins.int_val == 8
+                alloca_chan_slot[idx] = true
             } else if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < n_inst {
                 let r = root_alloca[ins.a0.idx()]
                 if r >= 0 {
@@ -1340,6 +184,7 @@ fn build_coro_resume_fn(
                     let r = root_alloca[ins.a1.idx()]
                     alloca_direct[r] = false
                     alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
                 }
             } else if ins.op == MirOp.Load {
                 if ins.a0.is_valid() && ins.a0.idx() < n_inst {
@@ -1359,6 +204,7 @@ fn build_coro_resume_fn(
                     let r = root_alloca[ins.a1.idx()]
                     alloca_direct[r] = false
                     alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
                     alloca_self_ref[r] = true
                 }
             } else if ins.op == MirOp.MemCopy {
@@ -1373,13 +219,29 @@ fn build_coro_resume_fn(
                     let r = root_alloca[ins.args[0].idx()]
                     alloca_direct[r] = false
                     alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
                 }
                 if ins.args[1].is_valid() && ins.args[1].idx() < n_inst && root_alloca[ins.args[1].idx()] >= 0 {
                     let r = root_alloca[ins.args[1].idx()]
                     alloca_direct[r] = false
+                    alloca_chan_slot[r] = false
                     if ins.args[1].idx() != r {
                         alloca_recv_ok[r] = false
                     }
+                }
+            } else if ins.op == MirOp.Call
+                && ins.sym_name.match("gantry_rt_chan_recv" | "gantry_rt_chan_send")
+                && len(ins.args) >= 2 {
+                if ins.args[0].is_valid() && ins.args[0].idx() < n_inst && root_alloca[ins.args[0].idx()] >= 0 {
+                    let r = root_alloca[ins.args[0].idx()]
+                    alloca_direct[r] = false
+                    alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
+                }
+                if ins.args[1].is_valid() && ins.args[1].idx() < n_inst && root_alloca[ins.args[1].idx()] >= 0 {
+                    let r = root_alloca[ins.args[1].idx()]
+                    alloca_direct[r] = false
+                    alloca_recv_ok[r] = false
                 }
             } else {
                 if inst_uses_a0_val(ins.op) && ins.a0.is_valid() && ins.a0.idx() < n_inst
@@ -1387,41 +249,66 @@ fn build_coro_resume_fn(
                     let r = root_alloca[ins.a0.idx()]
                     alloca_direct[r] = false
                     alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
                 }
                 if inst_uses_a1_val(ins.op) && ins.a1.is_valid() && ins.a1.idx() < n_inst
                     && root_alloca[ins.a1.idx()] >= 0 {
                     let r = root_alloca[ins.a1.idx()]
                     alloca_direct[r] = false
                     alloca_recv_ok[r] = false
+                    alloca_chan_slot[r] = false
                 }
                 for _, av in ins.args {
                     if av.is_valid() && av.idx() < n_inst && root_alloca[av.idx()] >= 0 {
                         let r = root_alloca[av.idx()]
                         alloca_direct[r] = false
                         alloca_recv_ok[r] = false
+                        alloca_chan_slot[r] = false
                     }
                 }
             }
         }
     }
 
-    var alloca_class = List.filled(n_inst, ALLOCA_NONE)
+    var alloca_class = List.filled(n_inst, AllocaKind.None)
     for _, bi in rpo {
         for _, iid in src.blocks[bi].insts {
             let idx = iid.idx()
             if src.insts[idx].op == MirOp.Alloca {
                 if alloca_direct[idx] {
-                    alloca_class[idx] = ALLOCA_DIRECT
+                    alloca_class[idx] = AllocaKind.Direct
                 } else if alloca_recv_ok[idx] && !alloca_has_ptradd[idx] {
-                    alloca_class[idx] = ALLOCA_RECV_OK
+                    alloca_class[idx] = AllocaKind.RecvOk
+                } else if alloca_chan_slot[idx] {
+                    alloca_class[idx] = AllocaKind.ChanSlot
                 } else {
-                    alloca_class[idx] = ALLOCA_ESCAPING
+                    alloca_class[idx] = AllocaKind.Escaping
                 }
             }
         }
     }
 
-    // 4. Construct `coro_kit.CoroMirFn` (`entry_state_id = 0` + suspend states `1..n_susp`)
+    // Check whether `scr_arg1` is ever needed (enables 8B compact scratch on recv-only coroutines!)
+    var needs_scr_arg1 = has_select || has_chan_send_any || has_chan_recv_gen
+    if !needs_scr_arg1 {
+        for _, sid_v in suspend_inst_ids {
+            let sins = src.insts[sid_v.idx()]
+            if sins.sym_name == "gantry_rt_chan_recv_i64" && len(sins.args) >= 2 {
+                let okv = sins.args[1]
+                let is_ok_slot = okv.is_valid() && okv.idx() < n_inst
+                    && alloca_class[okv.idx()] == AllocaKind.RecvOk
+                let is_ok_null = okv.is_valid() && okv.idx() < n_inst
+                    && src.insts[okv.idx()].op == MirOp.ConstInt && src.insts[okv.idx()].int_val == 0
+                if !is_ok_slot && !is_ok_null {
+                    needs_scr_arg1 = true
+                    break
+                }
+            }
+        }
+    }
+
+    // 4. Exact GC pointer provenance & `coro_kit.CoroMirFn` construction
+    let (vreg_is_gc_ptr, _) = coro_compute_gc_ptr_vregs(src, rpo, alloca_self_ref)
     let nsegs = len(seg_list)
     var val_list List[coro_kit.CoroVal] = []
     var vreg_to_val = List.filled(n_inst, -1)
@@ -1431,14 +318,13 @@ fn build_coro_resume_fn(
     var ev_last List[List[Int]] = []
     var recv_ok_write_segs = collections.Map[Int, List[Int]].new()
 
-    // Pre-scan `ALLOCA_RECV_OK` post-resume write segments so single-recv `ok` slots get exact `def_seg`
     for _, bi in rpo {
         for _, iid in src.blocks[bi].insts {
             let idx = iid.idx()
             let ins = src.insts[idx]
             if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_chan_recv_i64" && len(ins.args) >= 2 {
                 let okv = ins.args[1]
-                if okv.is_valid() && okv.idx() < n_inst && alloca_class[okv.idx()] == ALLOCA_RECV_OK {
+                if okv.is_valid() && okv.idx() < n_inst && alloca_class[okv.idx()] == AllocaKind.RecvOk {
                     var ws = recv_ok_write_segs.get(okv.idx()).unwrap_or([])
                     ws.push(inst_def_seg[idx])
                     recv_ok_write_segs.set(okv.idx(), ws)
@@ -1447,7 +333,6 @@ fn build_coro_resume_fn(
         }
     }
 
-    // Add candidate values (Allocas + non-rematerializable SSA values)
     for _, bi in rpo {
         for _, iid in src.blocks[bi].insts {
             let idx = iid.idx()
@@ -1456,12 +341,11 @@ fn build_coro_resume_fn(
             if ins.op == MirOp.Alloca {
                 let cls = alloca_class[idx]
                 let sz = if ins.int_val > 8 { ((ins.int_val + 7) / 8) * 8 } else { 8 }
-                let is_ptr = ins.int_val >= 16
+                let is_ptr = vreg_is_gc_ptr[idx]
                 var def_s = inst_def_seg[idx]
-                if cls == ALLOCA_RECV_OK {
+                if cls == AllocaKind.RecvOk {
                     let ws = recv_ok_write_segs.get(idx).unwrap_or([])
                     if len(ws) == 1 {
-                        // Verify zero `Store`s to this `ok` slot outside the single `chan_recv_i64`
                         var has_other_store = false
                         for _, bi2 in rpo {
                             for _, id2 in src.blocks[bi2].insts {
@@ -1484,20 +368,21 @@ fn build_coro_resume_fn(
                 val_list.push(cv)
                 vreg_to_val[idx] = vid
                 val_to_vreg.push(idx)
-                val_is_escaping.push(cls == ALLOCA_ESCAPING)
+                val_is_escaping.push(cls == AllocaKind.Escaping)
                 var ef = List.filled(nsegs, -1)
                 var el = List.filled(nsegs, -1)
-                if cls == ALLOCA_ESCAPING && def_s >= 0 && def_s < nsegs {
+                if cls == AllocaKind.Escaping && def_s >= 0 && def_s < nsegs {
                     let t0 = inst_seg_pos[idx] * 2
                     ef[def_s] = t0
                     el[def_s] = t0
                 }
                 ev_first.push(ef)
                 ev_last.push(el)
-            } else if remat_kind[idx] == REMAT_NONE && inst_produces_value(ins) {
+            } else if remat.kind[idx] == RematKind.None && inst_produces_value(ins) {
                 let def_s = inst_def_seg[idx]
                 let vid = len(val_to_vreg)
-                let cv = coro_kit.CoroVal.new(vid, f"ssa_v{idx}", 8, 8, false, def_s)
+                let is_ptr = vreg_is_gc_ptr[idx]
+                let cv = coro_kit.CoroVal.new(vid, f"ssa_v{idx}", 8, 8, is_ptr, def_s)
                 val_list.push(cv)
                 vreg_to_val[idx] = vid
                 val_to_vreg.push(idx)
@@ -1515,7 +400,6 @@ fn build_coro_resume_fn(
         }
     }
 
-    // Record exact use segments & intra-segment read/write event timestamps for all values
     var val_uses List[List[Int]] = []
     var vi_u = 0
     while vi_u < len(val_to_vreg) {
@@ -1532,10 +416,9 @@ fn build_coro_resume_fn(
             let t_read = pos * 2
             let t_write = pos * 2 + 1
 
-            // Record `ALLOCA_RECV_OK` post-resume write event (in `inst_def_seg[idx]`, AFTER suspend!)
             if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_chan_recv_i64" && len(ins.args) >= 2 {
                 let okv = ins.args[1]
-                if okv.is_valid() && okv.idx() < n_inst && alloca_class[okv.idx()] == ALLOCA_RECV_OK {
+                if okv.is_valid() && okv.idx() < n_inst && alloca_class[okv.idx()] == AllocaKind.RecvOk {
                     let vid = vreg_to_val[okv.idx()]
                     let ws = inst_def_seg[idx]
                     if vid >= 0 && ws >= 0 && ws < nsegs {
@@ -1544,13 +427,35 @@ fn build_coro_resume_fn(
                         if 1 > ev_last[vid][ws] { ev_last[vid][ws] = 1 }
                     }
                 }
+            } else if ins.op == MirOp.Call
+                && ins.sym_name.match("gantry_rt_chan_recv" | "gantry_rt_chan_send")
+                && len(ins.args) >= 2 {
+                let cv = ins.args[1]
+                if cv.is_valid() && cv.idx() < n_inst {
+                    let ra = root_alloca[cv.idx()]
+                    if ra >= 0 && alloca_class[ra] == AllocaKind.ChanSlot {
+                        let vid = vreg_to_val[ra]
+                        let ws = inst_def_seg[idx]
+                        if vid >= 0 && use_s >= 0 && use_s < nsegs {
+                            val_uses[vid].push(use_s)
+                            if ev_first[vid][use_s] < 0 || t_read < ev_first[vid][use_s] {
+                                ev_first[vid][use_s] = t_read
+                            }
+                            if t_write > ev_last[vid][use_s] { ev_last[vid][use_s] = t_write }
+                        }
+                        if vid >= 0 && ws >= 0 && ws < nsegs {
+                            val_uses[vid].push(ws)
+                            if ev_first[vid][ws] < 0 || 1 < ev_first[vid][ws] { ev_first[vid][ws] = 1 }
+                            if 1 > ev_last[vid][ws] { ev_last[vid][ws] = 1 }
+                        }
+                    }
+                }
             }
 
-            // Record direct Alloca access (`Load`/`Store`/`MemCopy`) via `root_alloca`
             if (ins.op == MirOp.Load || ins.op == MirOp.Store || ins.op == MirOp.MemCopy) && ins.a0.is_valid()
                 && ins.a0.idx() < n_inst {
                 let ra = root_alloca[ins.a0.idx()]
-                if ra >= 0 && alloca_class[ra] != ALLOCA_ESCAPING {
+                if ra >= 0 && alloca_class[ra] != AllocaKind.Escaping {
                     let vid = vreg_to_val[ra]
                     if vid >= 0 && use_s >= 0 && use_s < nsegs {
                         val_uses[vid].push(use_s)
@@ -1562,7 +467,7 @@ fn build_coro_resume_fn(
             }
             if ins.op == MirOp.MemCopy && ins.a1.is_valid() && ins.a1.idx() < n_inst {
                 let ra1 = root_alloca[ins.a1.idx()]
-                if ra1 >= 0 && alloca_class[ra1] != ALLOCA_ESCAPING {
+                if ra1 >= 0 && alloca_class[ra1] != AllocaKind.Escaping {
                     let vid = vreg_to_val[ra1]
                     if vid >= 0 && use_s >= 0 && use_s < nsegs {
                         val_uses[vid].push(use_s)
@@ -1572,10 +477,15 @@ fn build_coro_resume_fn(
                 }
             }
 
-            // Record SSA operand uses (skipping `Alloca`s already accounted for above)
+            // Record SSA operand uses (and belt-and-suspenders `AllocaAddr` base liveness)
             if inst_uses_a0_val(ins.op) && ins.a0.is_valid() && ins.a0.idx() < n_inst {
                 let oi = ins.a0.idx()
-                if src.insts[oi].op != MirOp.Alloca {
+                if remat.kind[oi] == RematKind.AllocaAddr && remat.base[oi] >= 0 {
+                    let bvid = vreg_to_val[remat.base[oi]]
+                    if bvid >= 0 && use_s >= 0 && use_s < nsegs {
+                        val_uses[bvid].push(use_s)
+                    }
+                } else if src.insts[oi].op != MirOp.Alloca {
                     let vid = vreg_to_val[oi]
                     if vid >= 0 && use_s >= 0 && use_s < nsegs {
                         val_uses[vid].push(use_s)
@@ -1586,7 +496,12 @@ fn build_coro_resume_fn(
             }
             if inst_uses_a1_val(ins.op) && ins.a1.is_valid() && ins.a1.idx() < n_inst {
                 let oi = ins.a1.idx()
-                if src.insts[oi].op != MirOp.Alloca {
+                if remat.kind[oi] == RematKind.AllocaAddr && remat.base[oi] >= 0 {
+                    let bvid = vreg_to_val[remat.base[oi]]
+                    if bvid >= 0 && use_s >= 0 && use_s < nsegs {
+                        val_uses[bvid].push(use_s)
+                    }
+                } else if src.insts[oi].op != MirOp.Alloca {
                     let vid = vreg_to_val[oi]
                     if vid >= 0 && use_s >= 0 && use_s < nsegs {
                         val_uses[vid].push(use_s)
@@ -1600,7 +515,12 @@ fn build_coro_resume_fn(
                 let av = ins.args[ai]
                 if av.is_valid() && av.idx() < n_inst {
                     let oi = av.idx()
-                    if src.insts[oi].op != MirOp.Alloca {
+                    if remat.kind[oi] == RematKind.AllocaAddr && remat.base[oi] >= 0 {
+                        let bvid = vreg_to_val[remat.base[oi]]
+                        if bvid >= 0 && use_s >= 0 && use_s < nsegs {
+                            val_uses[bvid].push(use_s)
+                        }
+                    } else if src.insts[oi].op != MirOp.Alloca {
                         let vid = vreg_to_val[oi]
                         if vid >= 0 && use_s >= 0 && use_s < nsegs {
                             val_uses[vid].push(use_s)
@@ -1616,7 +536,6 @@ fn build_coro_resume_fn(
         }
     }
 
-    // For escaping allocas, conservatively add all segments reachable from `def_seg`
     var vidx = 0
     while vidx < len(val_to_vreg) {
         if val_is_escaping[vidx] {
@@ -1643,7 +562,6 @@ fn build_coro_resume_fn(
         vidx += 1
     }
 
-    // Attach deduplicated `use_segs` to each `CoroVal` and populate `coro_kit.CoroMirFn`
     var cfn = coro_kit.CoroMirFn.new(resume_name, false)
     cfn.enable_entry_state()
     for _, seg in seg_list {
@@ -1665,8 +583,14 @@ fn build_coro_resume_fn(
         vidx += 1
     }
 
-    // Add on-demand `suspend_scratch` (`16B` for single-channel, `40B` only for `select`) live across all suspends!
-    let scratch_bytes = if has_select { coro_abi.CORO_SCRATCH_SELECT } else { coro_abi.CORO_SCRATCH_SINGLE }
+    // On-demand suspend scratch: 8B recv-only, 16B single-channel, 40B multi-way `select`
+    let scratch_bytes = if has_select {
+        coro_abi.CORO_SCRATCH_SELECT
+    } else if needs_scr_arg1 {
+        coro_abi.CORO_SCRATCH_SINGLE
+    } else {
+        8
+    }
     let scratch_val_idx = len(val_to_vreg)
     var scr_val = coro_kit.CoroVal.new(
         scratch_val_idx,
@@ -1690,13 +614,39 @@ fn build_coro_resume_fn(
     ev_first.push(List.filled(nsegs, -1))
     ev_last.push(List.filled(nsegs, -1))
 
-    // 5. Run `coro_kit` exact CFG backward liveness + intra-segment interference refinement + 2D packing!
+    // 5. Exact CFG liveness -> kill-aware alloca narrowing -> Tier-2 monotone remat -> intra-segment conflicts -> 2D packing!
     discard cfn.validate_cfg()?
     let liveness_raw = cfn.compute_liveness()?
+    let ltab_kill = coro_refine_kill_aware_alloca_liveness(
+        src,
+        rpo,
+        seg_list,
+        val_to_vreg,
+        vreg_to_val,
+        root_alloca,
+        alloca_class,
+        inst_use_seg,
+        liveness_raw
+    )
+    let liveness_t2 = coro_promote_tier2_remat(
+        src,
+        rpo,
+        vreg_to_val,
+        alloca_class,
+        scratch_val_idx,
+        remat,
+        ltab_kill.liveness
+    )
+    let ltab_final = CoroLivenessTables {
+        liveness = liveness_t2,
+        kill_live_in = ltab_kill.kill_live_in,
+        kill_live_out = ltab_kill.kill_live_out,
+        has_kill_info = ltab_kill.has_kill_info,
+    }
     let liveness = refine_liveness_intra_segment_conflicts(
         seg_list,
         final_vals,
-        liveness_raw,
+        ltab_final,
         scratch_val_idx,
         ev_first,
         ev_last,
@@ -1714,7 +664,6 @@ fn build_coro_resume_fn(
     let caller_receipt = CoroCallerProofReceipt.for_contract(contract, packed.total_bytes)
     discard verify_coro_frame_layout_with_witness(packed, contract, witness, caller_receipt, n_susp)?
 
-    // Extract packed offsets for frame-resident allocas, cross-suspend SSA spills, and on-demand scratch
     var alloca_off = List.filled(n_inst, -1)
     var spill_off = List.filled(n_inst, -1)
     var scr_base = -1
@@ -1738,9 +687,23 @@ fn build_coro_resume_fn(
     let scr_arg0 = scr_base + coro_abi.CORO_SCRATCH_ARG0_OFF
     let scr_arg1 = scr_base + coro_abi.CORO_SCRATCH_ARG1_OFF
     let scr_ok = scr_base + coro_abi.CORO_SCRATCH_SELECT_OUT
+    let may_have_ptr_in_scr1 = has_select || has_chan_send_gen || has_chan_recv_gen
 
-    // 6. Create resume function + single-authority `coro_abi` packed-meta dispatcher + park block + stack-only allocas
+    // 6. Create resume function + packed-meta dispatcher + park block + stack-only allocas
     var rf = MirFunc.new(resume_name, layout.CallConv.C, 1, 8)
+    let dbg_map = CoroFrameDebugMap.build(
+        src,
+        resume_name,
+        packed,
+        val_to_vreg,
+        remat.kind,
+        remat.off,
+        alloca_off,
+        spill_off
+    )
+    discard dbg_map.verify(packed)?
+    rf.coro_debug = Some(dbg_map)
+
     let bb_disp = rf.add_block("coro_disp")
     let frame_val = rf.emit(bb_disp, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
     let meta_addr = rf.emit(bb_disp, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, coro_abi.CF_OFF_META, ""))
@@ -1754,7 +717,6 @@ fn build_coro_resume_fn(
     let mask16 = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_META_STATE_MASK, ""))
     let state_val = rf.emit(bb_disp, MirInst.new(MirOp.BitAnd, meta_shifted, mask16, 0, 0, ""))
 
-    // Emit native C-stack scratch slots for synchronous post-resume `{val, ok}` outputs (0B heap frame!)
     let local_pair = if has_chan_recv_i64 || has_chan_recv_gen {
         rf.emit(bb_disp, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, 16, ""))
     } else {
@@ -1801,7 +763,6 @@ fn build_coro_resume_fn(
         orig_entry_bbs[bi] = rf.add_block(f"coro_bb_{bi}")
     }
 
-    // Wire `bb_disp` switch chain: state == 1..n_susp -> retry_bbs[s-1]; default (0) -> orig_entry_bbs[0]
     si = 0
     while si < n_susp {
         let chk_bb = disp_checks[si]
@@ -1824,12 +785,7 @@ fn build_coro_resume_fn(
             let iid = ids[ki]
             let idx = iid.idx()
             let ins = src.insts[idx]
-            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop {
-                ki += 1
-                continue
-            }
-            if remat_kind[idx] != REMAT_NONE {
-                // Lazily rematerialized on use (0B frame, zero dead loads!)
+            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop || remat.kind[idx] != RematKind.None {
                 ki += 1
                 continue
             }
@@ -1842,10 +798,9 @@ fn build_coro_resume_fn(
                 var ai = 0
                 while ai < len(ins.args) {
                     if ins.sym_name == "gantry_rt_chan_recv_i64" && ai == 1 {
-                        // Resolved lazily in `cbb` if `ALLOCA_RECV_OK` / literal 0; resolved here otherwise
                         let okv = ins.args[1]
                         let is_ok_slot = okv.is_valid() && okv.idx() < n_inst
-                            && alloca_class[okv.idx()] == ALLOCA_RECV_OK
+                            && alloca_class[okv.idx()] == AllocaKind.RecvOk
                         let is_ok_null = okv.is_valid() && okv.idx() < n_inst
                             && src.insts[okv.idx()].op == MirOp.ConstInt && src.insts[okv.idx()].int_val == 0
                         if is_ok_slot || is_ok_null {
@@ -1861,8 +816,7 @@ fn build_coro_resume_fn(
                                     env_word_off,
                                     alloca_off,
                                     spill_off,
-                                    remat_kind,
-                                    remat_off,
+                                    remat,
                                     stack_alloca_map,
                                     global_stack_ssa,
                                     seg_map
@@ -1880,8 +834,7 @@ fn build_coro_resume_fn(
                                 env_word_off,
                                 alloca_off,
                                 spill_off,
-                                remat_kind,
-                                remat_off,
+                                remat,
                                 stack_alloca_map,
                                 global_stack_ssa,
                                 seg_map
@@ -1890,7 +843,8 @@ fn build_coro_resume_fn(
                     }
                     ai += 1
                 }
-                if ins.sym_name == "gantry_rt_chan_send_i64" || ins.sym_name == "gantry_rt_chan_send" {
+                if ins.sym_name.match("gantry_rt_chan_send_i64" | "gantry_rt_chan_send") {
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
                     let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
                     discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
                     let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
@@ -1913,16 +867,18 @@ fn build_coro_resume_fn(
                     let hit = rf.emit(rbb, ci)
                     let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
                     let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
-                    discard rf.emit(rbb, MirInst.branch(ok, cbb, bb_park))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
 
                     cur_bb = cbb
                     seg_map = collections.Map[MirVReg, MirVReg].new()
                 } else if ins.sym_name == "gantry_rt_chan_recv_i64" {
                     let okv_orig = ins.args[1]
                     let is_ok_slot = okv_orig.is_valid() && okv_orig.idx() < n_inst
-                        && alloca_class[okv_orig.idx()] == ALLOCA_RECV_OK
+                        && alloca_class[okv_orig.idx()] == AllocaKind.RecvOk
                     let is_ok_null = okv_orig.is_valid() && okv_orig.idx() < n_inst
                         && src.insts[okv_orig.idx()].op == MirOp.ConstInt && src.insts[okv_orig.idx()].int_val == 0
+                    let zero_scr1 = (is_ok_slot || is_ok_null) && may_have_ptr_in_scr1 && needs_scr_arg1
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, zero_scr1, scr_arg1)
 
                     let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
                     discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
@@ -1941,7 +897,7 @@ fn build_coro_resume_fn(
                     let hit = rf.emit(rbb, ci)
                     let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
                     let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
-                    discard rf.emit(rbb, MirInst.branch(ok, cbb, bb_park))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
 
                     if is_ok_slot {
                         cur_bb = cbb
@@ -1955,8 +911,7 @@ fn build_coro_resume_fn(
                             env_word_off,
                             alloca_off,
                             spill_off,
-                            remat_kind,
-                            remat_off,
+                            remat,
                             stack_alloca_map,
                             global_stack_ssa,
                             seg_map
@@ -1972,7 +927,7 @@ fn build_coro_resume_fn(
                             iid,
                             d_val,
                             spill_off,
-                            remat_kind,
+                            remat.kind,
                             seg_map,
                             global_stack_ssa
                         )
@@ -1987,12 +942,11 @@ fn build_coro_resume_fn(
                             iid,
                             d_val,
                             spill_off,
-                            remat_kind,
+                            remat.kind,
                             seg_map,
                             global_stack_ssa
                         )
                     } else {
-                        // General runtime `ok_ptr`: store `ok` if non-null, then reload `val` from `local_pair`
                         let c_ok_wr = rf.add_block(f"coro_okw_{sid}")
                         let c_done = rf.add_block(f"coro_okd_{sid}")
                         let c_p1 = rf.emit(cbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
@@ -2016,12 +970,13 @@ fn build_coro_resume_fn(
                             iid,
                             d_val,
                             spill_off,
-                            remat_kind,
+                            remat.kind,
                             seg_map,
                             global_stack_ssa
                         )
                     }
                 } else if ins.sym_name == "gantry_rt_chan_recv" {
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
                     let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
                     discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
                     let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
@@ -2042,7 +997,7 @@ fn build_coro_resume_fn(
                     let hit = rf.emit(rbb, ci)
                     let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
                     let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
-                    discard rf.emit(rbb, MirInst.branch(ok, cbb, bb_park))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
 
                     cur_bb = cbb
                     seg_map = collections.Map[MirVReg, MirVReg].new()
@@ -2054,12 +1009,12 @@ fn build_coro_resume_fn(
                         iid,
                         c_okv,
                         spill_off,
-                        remat_kind,
+                        remat.kind,
                         seg_map,
                         global_stack_ssa
                     )
                 } else {
-                    // `gantry_rt_select_run(state, cases_ptr, n_cases, has_default)` (`CORO_SCRATCH_SELECT` scratch)
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
                     let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
                     discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[1], 8, 0, ""))
                     let one_sh = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_PACK_SHIFT, ""))
@@ -2082,7 +1037,7 @@ fn build_coro_resume_fn(
                     discard rf.emit(rbb, MirInst.new(MirOp.Store, r_out, res, 8, 0, ""))
                     let neg2 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_RET_PARKED, ""))
                     let parked = rf.emit(rbb, MirInst.new(MirOp.CmpEq, res, neg2, 0, 0, ""))
-                    discard rf.emit(rbb, MirInst.branch(parked, bb_park, cbb))
+                    discard rf.emit(rbb, MirInst.branch(parked, park_dst, cbb))
 
                     cur_bb = cbb
                     seg_map = collections.Map[MirVReg, MirVReg].new()
@@ -2095,7 +1050,7 @@ fn build_coro_resume_fn(
                         iid,
                         c_ov,
                         spill_off,
-                        remat_kind,
+                        remat.kind,
                         seg_map,
                         global_stack_ssa
                     )
@@ -2117,13 +1072,15 @@ fn build_coro_resume_fn(
                     env_word_off,
                     alloca_off,
                     spill_off,
-                    remat_kind,
-                    remat_off,
+                    remat,
                     stack_alloca_map,
                     global_stack_ssa,
                     seg_map
                 )
-                discard rf.emit(cur_bb, MirInst.branch(cv, orig_entry_bbs[ins.target_bb.idx()], orig_entry_bbs[ins.false_bb.idx()]))
+                discard rf.emit(
+                    cur_bb,
+                    MirInst.branch(cv, orig_entry_bbs[ins.target_bb.idx()], orig_entry_bbs[ins.false_bb.idx()])
+                )
                 break
             }
             if ins.op == MirOp.Ret {
@@ -2136,7 +1093,6 @@ fn build_coro_resume_fn(
                 break
             }
 
-            // General instruction copy with operand resolution
             let na0 = if inst_uses_a0_val(ins.op) && ins.a0.is_valid() {
                 coro_resolve_val(
                     rf,
@@ -2147,8 +1103,7 @@ fn build_coro_resume_fn(
                     env_word_off,
                     alloca_off,
                     spill_off,
-                    remat_kind,
-                    remat_off,
+                    remat,
                     stack_alloca_map,
                     global_stack_ssa,
                     seg_map
@@ -2166,8 +1121,7 @@ fn build_coro_resume_fn(
                     env_word_off,
                     alloca_off,
                     spill_off,
-                    remat_kind,
-                    remat_off,
+                    remat,
                     stack_alloca_map,
                     global_stack_ssa,
                     seg_map
@@ -2188,8 +1142,7 @@ fn build_coro_resume_fn(
                         env_word_off,
                         alloca_off,
                         spill_off,
-                        remat_kind,
-                        remat_off,
+                        remat,
                         stack_alloca_map,
                         global_stack_ssa,
                         seg_map
@@ -2209,7 +1162,7 @@ fn build_coro_resume_fn(
                     iid,
                     nv,
                     spill_off,
-                    remat_kind,
+                    remat.kind,
                     seg_map,
                     global_stack_ssa
                 )
@@ -2221,109 +1174,9 @@ fn build_coro_resume_fn(
     Ok((rf, packed, n_susp))
 }
 
-/// Traces `env_ptr` at a `gantry_rt_go_spawn` site inside `caller` back to the statically known
-/// closure target symbol (e.g. `@__gantry_clos_6`), returning `""` if dynamic/unknown.
-pure fn trace_closure_sym_in_caller(caller MirFunc, env_ptr MirVReg, spawn_iid MirVReg) Text {
-    // Find `Store(env_ptr, fn_val)` immediately preceding `spawn_iid`
-    var fn_val = VNONE
-    let spawn_i = spawn_iid.idx()
-    var k = spawn_i - 1
-    let min_k = if spawn_i > 48 { spawn_i - 48 } else { 0 }
-    while k >= min_k {
-        let ins = caller.insts[k]
-        if ins.op == MirOp.Store && ins.a0 == env_ptr {
-            fn_val = ins.a1
-            break
-        }
-        if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < len(caller.insts) {
-            let p_ins = caller.insts[ins.a0.idx()]
-            if p_ins.op == MirOp.PtrAddImm && p_ins.a0 == env_ptr && p_ins.int_val == 0 {
-                fn_val = ins.a1
-                break
-            }
-        }
-        k -= 1
-    }
-    if fn_val.is_none() || fn_val.idx() >= len(caller.insts) { return "" }
-    let fv_ins = caller.insts[fn_val.idx()]
-    if fv_ins.op == MirOp.SymAddr {
-        return fv_ins.sym_name
-    }
-    if fv_ins.op == MirOp.Load && fv_ins.a0.is_valid() {
-        let clos_slot = fv_ins.a0
-        let fvi = fn_val.idx()
-        var j = fvi - 1
-        let min_j = if fvi > 32 { fvi - 32 } else { 0 }
-        while j >= min_j {
-            let s_ins = caller.insts[j]
-            if s_ins.op == MirOp.Store && s_ins.a0 == clos_slot && s_ins.a1.is_valid()
-                && s_ins.a1.idx() < len(caller.insts) {
-                let src_i = caller.insts[s_ins.a1.idx()]
-                if src_i.op == MirOp.SymAddr {
-                    return src_i.sym_name
-                }
-                break
-            }
-            j -= 1
-        }
-    }
-    ""
-}
-
-pure fn ensure_coro_externs(inout m MirModule) {
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_spawn",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 0,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_chan_send_i64",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 8,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_chan_recv_i64",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 8,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_chan_send",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 8,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_chan_recv",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 8,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-    m.ensure_extern(MirExternFn {
-            name = "gantry_rt_coro_select",
-            cc = layout.CallConv.C,
-            param_w = [8, 8, 8, 8],
-            ret_w = 8,
-            ret_twice = false,
-            fixed_param_count = -1,
-    })
-}
-
 /// Phase-2 stackless coroutine lowering pass: rewrites eligible `gantry_rt_go_spawn` sites to
-/// zero-OS-thread `gantry_rt_coro_spawn` with `coro_kit`-packed 16B-aligned state machines and
-/// reconciles `rep.plans` with the single authoritative `coro_kit.CoroFrameLayout`.
+/// zero-OS-thread `gantry_rt_coro_spawn` with pre-split compressed, 16B-aligned state machines
+/// and reconciles `rep.plans` with the single authoritative `coro_kit.CoroFrameLayout`.
 impl MirModule {
     pub fn lower_stackless_coros(inout self, inout rep CoroAnalysisReport) CoroLowerStats {
         let nf = len(self.funcs)
@@ -2332,6 +1185,19 @@ impl MirModule {
         while i < nf {
             sym_idx.set(self.funcs[i].name, MirFuncId.from(i))
             i += 1
+        }
+        var rodata_syms = collections.Set[Text].new()
+        var ri = 0
+        while ri < len(self.rodata) {
+            if !self.rodata[ri].is_mut {
+                rodata_syms.insert(self.rodata[ri].sym_name)
+            }
+            ri += 1
+        }
+        var si = 0
+        while si < len(self.strings) {
+            rodata_syms.insert(self.strings[si].sym_name)
+            si += 1
         }
         var plan_idx = collections.Map[Text, Int].new()
         var may_susp_set = collections.Set[MirFuncId].new()
@@ -2378,8 +1244,7 @@ impl MirModule {
                                     while tii < len(tf.insts) {
                                         let tins = tf.insts[tii]
                                         if tins.op == MirOp.Call
-                                            && tins.sym_name != "gantry_rt_go_done"
-                                            && tins.sym_name != "gantry_rt_go_thunk_unwind" {
+                                            && !tins.sym_name.match("gantry_rt_go_done" | "gantry_rt_go_thunk_unwind") {
                                             target_sym = tins.sym_name
                                             env_off = 0
                                             break
@@ -2411,7 +1276,7 @@ impl MirModule {
                                             if is_coro_split_eligible(tgt_f, sym_idx, may_susp_set) {
                                                 let sfx = if env_off == 8 { "c" } else { "d" }
                                                 let rname = f"{target_sym}__coro_resume_{sfx}"
-                                                match build_coro_resume_fn(tgt_f, rname, env_off) {
+                                                match build_coro_resume_fn(tgt_f, rname, env_off, rodata_syms) {
                                                     Ok((rf, lay, ns)) => {
                                                         new_funcs.push(rf)
                                                         layouts.push(lay)
@@ -2435,7 +1300,6 @@ impl MirModule {
                                 }
                             }
                             if !resume_sym.is_empty() {
-                                // Rewrite `gantry_rt_go_spawn(st, thunk, env)` -> `gantry_rt_coro_spawn(st, resume_fn, env, frame_bytes)`
                                 let raddr_id = MirVReg.from(len(f.insts))
                                 var raddr_i = MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, resume_sym)
                                 raddr_i.id = raddr_id
@@ -2487,147 +1351,5 @@ impl MirModule {
             suspend_points = total_susp,
             layouts,
         }
-    }
-
-    /// Independent fail-closed verifier auditing EVERY lowered `gantry_rt_coro_spawn` call site,
-    /// its emitted resume function's `CoroFrameHeader` accesses, its authoritative `coro_kit.CoroFrameLayout`,
-    /// and its reconciled `CoroFramePlan` against single-authority `kernels/coro/coro_abi.taut`.
-    pub pure fn verify_coro_lower_consistency(
-        self,
-        layouts List[coro_kit.CoroFrameLayout],
-        plans List[CoroFramePlan]
-    ) Result[Int, Text] {
-        var lay_by_name = collections.Map[Text, Int].new()
-        var li = 0
-        while li < len(layouts) {
-            let nm = layouts[li].fn_name
-            if lay_by_name.has(nm) {
-                return Err(f"E_CORO_ABI_DUP_LAYOUT: duplicate layout entry for `{nm}`")
-            }
-            lay_by_name.set(nm, li)
-            li += 1
-        }
-        var fn_by_name = collections.Map[Text, Int].new()
-        var fi = 0
-        while fi < len(self.funcs) {
-            fn_by_name.set(self.funcs[fi].name, fi)
-            fi += 1
-        }
-
-        // 1. Audit every `gantry_rt_coro_spawn(state, resume_fn, env_ptr, frame_bytes)` call site
-        var verified_spawns = 0
-        fi = 0
-        while fi < len(self.funcs) {
-            let f = self.funcs[fi]
-            var ii = 0
-            while ii < len(f.insts) {
-                let ins = f.insts[ii]
-                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_coro_spawn" {
-                    if len(ins.args) != 4 {
-                        return Err(
-                            f"E_CORO_ABI_SPAWN_ARITY: `gantry_rt_coro_spawn` in `@{f.name}` has {len(ins.args)} args (expected 4)"
-                        )
-                    }
-                    let r_v = ins.args[1]
-                    let fb_v = ins.args[3]
-                    if r_v.is_none() || r_v.idx() >= len(f.insts) || f.insts[r_v.idx()].op != MirOp.SymAddr {
-                        return Err(f"E_CORO_ABI_SPAWN_SYM: `gantry_rt_coro_spawn` in `@{f.name}` missing SymAddr resume fn")
-                    }
-                    if fb_v.is_none() || fb_v.idx() >= len(f.insts) || f.insts[fb_v.idx()].op != MirOp.ConstInt {
-                        return Err(f"E_CORO_ABI_SPAWN_SIZE: `gantry_rt_coro_spawn` in `@{f.name}` missing ConstInt frame_bytes")
-                    }
-                    let rsym = f.insts[r_v.idx()].sym_name
-                    let spawn_fb = f.insts[fb_v.idx()].int_val
-                    let lidx = match lay_by_name.get(rsym) {
-                        Some(idx) => idx
-                        None => {
-                            return Err(f"E_CORO_ABI_MISSING_LAYOUT: `@{rsym}` spawned in `@{f.name}` has no CoroFrameLayout")
-                        }
-                    }
-                    let lay = layouts[lidx]
-                    discard verify_coro_frame_layout_abi(lay, spawn_fb, coro_abi.CORO_META_STATE_MASK)?
-                    let rf_idx = match fn_by_name.get(rsym) {
-                        Some(idx) => idx
-                        None => {
-                            return Err(f"E_CORO_ABI_MISSING_FN: `@{rsym}` spawned in `@{f.name}` missing from MirModule")
-                        }
-                    }
-                    let rf = self.funcs[rf_idx]
-                    if len(rf.blocks) == 0 {
-                        return Err(f"E_CORO_ABI_EMPTY_FN: resume function `@{rsym}` has 0 blocks")
-                    }
-                    // Identify `frame` Param(0) and verify every `PtrAddImm(frame, off)` in `rf`
-                    var frame_param = VNONE
-                    var rii = 0
-                    while rii < len(rf.insts) {
-                        let rins = rf.insts[rii]
-                        if rins.op == MirOp.Param && rins.int_val == 0 {
-                            frame_param = MirVReg.from(rii)
-                            break
-                        }
-                        rii += 1
-                    }
-                    if frame_param.is_none() {
-                        return Err(f"E_CORO_ABI_NO_FRAME_PARAM: resume function `@{rsym}` missing frame Param(0)")
-                    }
-                    var saw_meta_load = false
-                    var saw_state_mask = false
-                    rii = 0
-                    while rii < len(rf.insts) {
-                        let rins = rf.insts[rii]
-                        if rins.op == MirOp.PtrAddImm && rins.a0 == frame_param {
-                            let off = rins.int_val
-                            if off == coro_abi.CF_OFF_META {
-                                saw_meta_load = true
-                            } else if off != coro_abi.CF_OFF_ENV_PTR {
-                                if off < coro_abi.CF_HDR_BYTES || off >= lay.total_bytes {
-                                    return Err(
-                                        f"E_CORO_ABI_HDR_OVERLAP: resume fn `@{rsym}` accesses frame offset {off} outside header/payload [{coro_abi.CF_HDR_BYTES}..{lay.total_bytes})"
-                                    )
-                                }
-                            }
-                        } else if rins.op == MirOp.BitAnd && rins.a1.is_valid() && rins.a1.idx() < len(rf.insts) {
-                            let mask_ins = rf.insts[rins.a1.idx()]
-                            if mask_ins.op == MirOp.ConstInt && mask_ins.int_val == coro_abi.CORO_META_STATE_MASK {
-                                saw_state_mask = true
-                            }
-                        }
-                        rii += 1
-                    }
-                    if !saw_meta_load || !saw_state_mask {
-                        return Err(
-                            f"E_CORO_ABI_DISP: resume fn `@{rsym}` missing CF_OFF_META ({coro_abi.CF_OFF_META}) load or CORO_META_STATE_MASK ({coro_abi.CORO_META_STATE_MASK}) dispatch"
-                        )
-                    }
-                    verified_spawns += 1
-                }
-                ii += 1
-            }
-            fi += 1
-        }
-
-        // 2. Audit every reconciled `CoroFramePlan` carrying a lowered `CoroFrameLayout`
-        var pi = 0
-        while pi < len(plans) {
-            let p = plans[pi]
-            match p.lowered_layout {
-                Some(pl) => {
-                    if p.frame_bytes != pl.total_bytes || p.ptr_end_off != pl.ptrdata_bytes {
-                        return Err(
-                            f"E_CORO_ABI_PLAN_DRIFT: CoroFramePlan `{p.fn_name}` ({p.frame_bytes}B, ptr_end={p.ptr_end_off}) disagrees with CoroFrameLayout ({pl.total_bytes}B, ptrdata={pl.ptrdata_bytes})"
-                        )
-                    }
-                    let sid_chk = if p.suspend_pts >= 0 && p.suspend_pts <= coro_abi.CORO_META_STATE_MASK {
-                        p.suspend_pts
-                    } else {
-                        0
-                    }
-                    discard verify_coro_frame_layout_abi(pl, p.frame_bytes, sid_chk)?
-                }
-                None => {}
-            }
-            pi += 1
-        }
-        Ok(verified_spawns)
     }
 }

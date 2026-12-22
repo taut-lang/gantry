@@ -1,0 +1,897 @@
+// mir/coro_liveness.taut — C-1 Coroutine GC Pointer Provenance, Monotone Rematerialization & Kill-Aware Liveness
+//
+// Sibling file of `mir/coro_opt.taut` (D-26 package `mir`).
+
+import std.collections
+import taut_kit.coro_kit as coro_kit
+
+/// Computes exact per-vreg GC pointer classification `(is_gc_ptr, ptr_masks)` using surviving
+/// `src.gc_roots`, self-referential allocas, pointer-producing runtime calls, and load/store flow.
+pure fn coro_compute_gc_ptr_vregs(
+    src MirFunc,
+    rpo List[Int],
+    alloca_self_ref List[Bool]
+) (List[Bool], List[Int]) {
+    let ni = len(src.insts)
+    var is_ptr = List.filled(ni, false)
+    var pmask = List.filled(ni, 0)
+
+    var ri = 0
+    while ri < len(src.gc_roots) {
+        let gr = src.gc_roots[ri]
+        if gr.vreg.is_valid() && gr.vreg.idx() < ni {
+            let idx = gr.vreg.idx()
+            if gr.is_boxed {
+                is_ptr[idx] = true
+                pmask[idx] = 1
+            } else if gr.ptr_mask != 0 {
+                is_ptr[idx] = true
+                if pmask[idx] == 0 {
+                    pmask[idx] = gr.ptr_mask
+                } else if pmask[idx] < 0 || gr.ptr_mask < 0 {
+                    pmask[idx] = -1
+                } else {
+                    pmask[idx] = pmask[idx] | gr.ptr_mask
+                }
+            }
+        }
+        ri += 1
+    }
+
+    for _, bi in rpo {
+        for _, iid in src.blocks[bi].insts {
+            let idx = iid.idx()
+            let ins = src.insts[idx]
+            if ins.op == MirOp.Alloca && idx < len(alloca_self_ref) && alloca_self_ref[idx] {
+                is_ptr[idx] = true
+                pmask[idx] = -1
+            } else if ins.op == MirOp.Call && ins.aux == 8 {
+                if ins.sym_name.starts_with("gantry_rt_gc_alloc")
+                    || ins.sym_name.match("gantry_rt_chan_make" | "gantry_rt_map_make" | "gantry_rt_slice_make") {
+                    is_ptr[idx] = true
+                    pmask[idx] = 1
+                }
+            }
+        }
+    }
+
+    // Two-pass provenance propagation across `Load` / `Store` on known GC-pointer allocas
+    var pass = 0
+    while pass < 2 {
+        for _, bi in rpo {
+            for _, iid in src.blocks[bi].insts {
+                let idx = iid.idx()
+                let ins = src.insts[idx]
+                if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let (ra, ro) = coro_resolve_alloca_chain(src, ins.a0)
+                    if ra >= 0 && is_ptr[ra] && (ro % 8) == 0 {
+                        let widx = ro / 8
+                        let m = pmask[ra]
+                        if m < 0 || (widx >= 0 && widx < 62 && ((m >> widx) & 1) != 0) {
+                            is_ptr[idx] = true
+                            pmask[idx] = 1
+                        }
+                    }
+                } else if ins.op == MirOp.Store && ins.aux == 8 && ins.a0.is_valid() && ins.a1.is_valid()
+                    && ins.a1.idx() < ni && is_ptr[ins.a1.idx()] {
+                    let (ra, ro) = coro_resolve_alloca_chain(src, ins.a0)
+                    if ra >= 0 && (ro % 8) == 0 {
+                        is_ptr[ra] = true
+                        let widx = ro / 8
+                        if pmask[ra] < 0 || widx < 0 || widx >= 60 {
+                            pmask[ra] = -1
+                        } else {
+                            pmask[ra] = pmask[ra] | (1 << widx)
+                        }
+                    }
+                }
+            }
+        }
+        pass += 1
+    }
+    (is_ptr, pmask)
+}
+
+/// Computes Tier-1 (zero-dependency, pre-liveness) pure rematerialization:
+/// constants, `SymAddr`, `Param`, immutable closure captures, `AllocaAddr` (`PtrAddImm` from any
+/// `Alloca`), `BasePtrAddImm` (`PtrAddImm` from Tier-1 base), `ElemAddr` (`PtrAdd` from Tier-1
+/// base & index), and `RodataLoad` (`Load` from immutable `.rodata` / `ConstStr`).
+pure fn coro_compute_tier1_remat(
+    src MirFunc,
+    rpo List[Int],
+    env_word_off Int,
+    rodata_syms collections.Set[Text]
+) CoroRematState {
+    let n_inst = len(src.insts)
+    var st = CoroRematState.empty(n_inst)
+
+    // Detect immutable Go closure-env `Param(0)`
+    var p0_vreg = VNONE
+    for _, bi in rpo {
+        for _, iid in src.blocks[bi].insts {
+            let ins = src.insts[iid.idx()]
+            if ins.op == MirOp.Param && ins.int_val == 0 {
+                p0_vreg = iid
+                break
+            }
+        }
+        if p0_vreg.is_valid() { break }
+    }
+    var p0_ptr_off = List.filled(n_inst, -1)
+    var p0_immutable = env_word_off == 8 && p0_vreg.is_valid()
+    if p0_immutable {
+        for _, bi in rpo {
+            for _, iid in src.blocks[bi].insts {
+                let ins = src.insts[iid.idx()]
+                if ins.op == MirOp.PtrAddImm && ins.a0 == p0_vreg && ins.int_val >= 0 {
+                    p0_ptr_off[iid.idx()] = ins.int_val
+                }
+            }
+        }
+        for _, bi in rpo {
+            for _, iid in src.blocks[bi].insts {
+                let ins = src.insts[iid.idx()]
+                if ins.op == MirOp.Nop || ins.op == MirOp.Param { continue }
+                if ins.op == MirOp.PtrAddImm && ins.a0 == p0_vreg && ins.int_val >= 0 { continue }
+                if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid()
+                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) {
+                    continue
+                }
+                if inst_uses_a0_val(ins.op) && ins.a0.is_valid() && ins.a0.idx() < n_inst
+                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) {
+                    p0_immutable = false
+                    break
+                }
+                if inst_uses_a1_val(ins.op) && ins.a1.is_valid() && ins.a1.idx() < n_inst
+                    && (ins.a1 == p0_vreg || p0_ptr_off[ins.a1.idx()] >= 0) {
+                    p0_immutable = false
+                    break
+                }
+                for _, av in ins.args {
+                    if av.is_valid() && av.idx() < n_inst && (av == p0_vreg || p0_ptr_off[av.idx()] >= 0) {
+                        p0_immutable = false
+                        break
+                    }
+                }
+                if !p0_immutable { break }
+            }
+            if !p0_immutable { break }
+        }
+    }
+
+    var is_ro_ptr = List.filled(n_inst, false)
+
+    // Pass 1: Leaf constants, `Param`, closure captures, `.rodata` pointers, and `AllocaAddr`
+    for _, bi in rpo {
+        for _, iid in src.blocks[bi].insts {
+            let idx = iid.idx()
+            let ins = src.insts[idx]
+            match ins.op {
+                MirOp.ConstInt => { st.kind[idx] = RematKind.ConstInt }
+                MirOp.ConstStr => {
+                    st.kind[idx] = RematKind.ConstStr
+                    is_ro_ptr[idx] = true
+                }
+                MirOp.SymAddr => {
+                    st.kind[idx] = RematKind.SymAddr
+                    if rodata_syms.contains(ins.sym_name) {
+                        is_ro_ptr[idx] = true
+                    }
+                }
+                MirOp.Param => { st.kind[idx] = RematKind.Param }
+                MirOp.PtrAddImm if p0_immutable && ins.a0 == p0_vreg && ins.int_val >= 0 => {
+                    st.kind[idx] = RematKind.ClosPtr
+                    st.off[idx] = ins.int_val
+                }
+                MirOp.Load if p0_immutable && ins.aux == 8 && ins.a0.is_valid()
+                    && (ins.a0 == p0_vreg || p0_ptr_off[ins.a0.idx()] >= 0) => {
+                    st.kind[idx] = RematKind.ClosCap
+                    st.off[idx] = if ins.a0 == p0_vreg { 0 } else { p0_ptr_off[ins.a0.idx()] }
+                }
+                MirOp.PtrAddImm => {
+                    let (ra, ro) = coro_resolve_alloca_chain(src, iid)
+                    if ra >= 0 {
+                        st.kind[idx] = RematKind.AllocaAddr
+                        st.base[idx] = ra
+                        st.off[idx] = ro
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2 (bounded 3 rounds): Chained `BasePtrAddImm`, `ElemAddr`, and immutable `RodataLoad`
+    var rd = 0
+    while rd < 3 {
+        var chg = false
+        for _, bi in rpo {
+            for _, iid in src.blocks[bi].insts {
+                let idx = iid.idx()
+                if st.kind[idx] != RematKind.None { continue }
+                let ins = src.insts[idx]
+                if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < n_inst {
+                    let bidx = ins.a0.idx()
+                    if st.kind[bidx] != RematKind.None {
+                        if st.kind[bidx] == RematKind.BasePtrAddImm && st.base[bidx] >= 0 {
+                            st.kind[idx] = RematKind.BasePtrAddImm
+                            st.base[idx] = st.base[bidx]
+                            st.off[idx] = st.off[bidx] + ins.int_val
+                        } else {
+                            st.kind[idx] = RematKind.BasePtrAddImm
+                            st.base[idx] = bidx
+                            st.off[idx] = ins.int_val
+                        }
+                        if is_ro_ptr[bidx] { is_ro_ptr[idx] = true }
+                        chg = true
+                    }
+                } else if ins.op == MirOp.PtrAdd && ins.a0.is_valid() && ins.a1.is_valid()
+                    && ins.a0.idx() < n_inst && ins.a1.idx() < n_inst {
+                    let b0 = ins.a0.idx()
+                    let b1 = ins.a1.idx()
+                    if st.kind[b0] != RematKind.None && st.kind[b1] != RematKind.None {
+                        st.kind[idx] = RematKind.ElemAddr
+                        st.base[idx] = b0
+                        st.off[idx] = b1
+                        if is_ro_ptr[b0] { is_ro_ptr[idx] = true }
+                        chg = true
+                    }
+                } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < n_inst
+                    && is_ro_ptr[ins.a0.idx()] && st.kind[ins.a0.idx()] != RematKind.None {
+                    st.kind[idx] = RematKind.RodataLoad
+                    st.base[idx] = ins.a0.idx()
+                    chg = true
+                }
+            }
+        }
+        if !chg { break }
+        rd += 1
+    }
+    st
+}
+
+/// Rebuilds `(spilled_val_ids, stack_only_val_ids)` consistently from `masks` so `coro_kit`
+/// invariants (`verify_against_liveness`) ALWAYS hold after liveness narrowing or Tier-2 remat.
+pure fn rebuild_liveness_from_masks(
+    masks List[Int],
+    suspend_state_count Int,
+    fallback_sequential Bool,
+    entry_state_id Int
+) coro_kit.LivenessResult {
+    var spilled List[Int] = []
+    var stack_only List[Int] = []
+    var i = 0
+    while i < len(masks) {
+        if masks[i] != 0 {
+            spilled.push(i)
+        } else {
+            stack_only.push(i)
+        }
+        i += 1
+    }
+    coro_kit.LivenessResult {
+        live_state_masks = masks,
+        spilled_val_ids = spilled,
+        stack_only_val_ids = stack_only,
+        suspend_state_count,
+        fallback_sequential,
+        entry_state_id,
+    }
+}
+
+/// Computes exact kill-aware backward liveness for `AllocaKind.Direct` and `AllocaKind.ChanSlot`
+/// slots so full-width overwrites (`Store(A, val)` with `aux == A.int_val` or `chan_recv(ch, A)`)
+/// kill backward liveness, letting disjoint-phase `var` scalars and GC pointers share frame slots!
+pure fn coro_refine_kill_aware_alloca_liveness(
+    src MirFunc,
+    rpo List[Int],
+    seg_list List[coro_kit.CfgSegment],
+    val_to_vreg List[Int],
+    vreg_to_val List[Int],
+    root_alloca List[Int],
+    alloca_class List[AllocaKind],
+    inst_use_seg List[Int],
+    liveness coro_kit.LivenessResult
+) CoroLivenessTables {
+    let nvals = len(val_to_vreg)
+    let nsegs = len(seg_list)
+    let ni = len(src.insts)
+    var kill_in List[List[Bool]] = []
+    var kill_out List[List[Bool]] = []
+    var has_kill = List.filled(nvals, false)
+    var vi = 0
+    while vi < nvals {
+        kill_in.push([])
+        kill_out.push([])
+        vi += 1
+    }
+    if liveness.fallback_sequential || nsegs == 0 {
+        return CoroLivenessTables {
+            liveness,
+            kill_live_in = kill_in,
+            kill_live_out = kill_out,
+            has_kill_info = has_kill,
+        }
+    }
+
+    // Build segment predecessor lists once
+    var preds List[List[Int]] = []
+    var si = 0
+    while si < nsegs {
+        preds.push([])
+        si += 1
+    }
+    for bi, seg in seg_list {
+        for _, succ_id in seg.succs {
+            if succ_id >= 0 && succ_id < nsegs {
+                preds[succ_id].push(bi)
+            }
+        }
+    }
+
+    // Identify Direct / ChanSlot candidate val IDs
+    var cand_vids List[Int] = []
+    var vid_to_cpos = List.filled(nvals, -1)
+    vi = 0
+    while vi < nvals {
+        let orig = val_to_vreg[vi]
+        if orig >= 0 && orig < ni && src.insts[orig].op == MirOp.Alloca
+            && alloca_class[orig].match(AllocaKind.Direct | AllocaKind.ChanSlot) {
+            vid_to_cpos[vi] = len(cand_vids)
+            cand_vids.push(vi)
+        }
+        vi += 1
+    }
+    let nc = len(cand_vids)
+    if nc == 0 {
+        return CoroLivenessTables {
+            liveness,
+            kill_live_in = kill_in,
+            kill_live_out = kill_out,
+            has_kill_info = has_kill,
+        }
+    }
+
+    // Per-candidate per-segment `(use_before_kill, killed, force_live_out)`
+    var use_bk List[List[Bool]] = []
+    var killed List[List[Bool]] = []
+    var force_out List[List[Bool]] = []
+    var ci = 0
+    while ci < nc {
+        use_bk.push(List.filled(nsegs, false))
+        killed.push(List.filled(nsegs, false))
+        force_out.push(List.filled(nsegs, false))
+        ci += 1
+    }
+
+    // Scan RPO instructions in exact segment execution order
+    for _, bi in rpo {
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let iid = ids[ki]
+            let idx = iid.idx()
+            let ins = src.insts[idx]
+            let use_s = inst_use_seg[idx]
+            if use_s >= 0 && use_s < nsegs {
+                if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let ra = root_alloca[ins.a0.idx()]
+                    if ra >= 0 && vreg_to_val[ra] >= 0 {
+                        let cp = vid_to_cpos[vreg_to_val[ra]]
+                        if cp >= 0 && !killed[cp][use_s] {
+                            use_bk[cp][use_s] = true
+                        }
+                    }
+                } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let ra = root_alloca[ins.a0.idx()]
+                    if ra >= 0 && vreg_to_val[ra] >= 0 {
+                        let cp = vid_to_cpos[vreg_to_val[ra]]
+                        if cp >= 0 {
+                            let full_w = ins.a0.idx() == ra && ins.aux == src.insts[ra].int_val
+                            if full_w {
+                                killed[cp][use_s] = true
+                            } else if !killed[cp][use_s] {
+                                // Partial field store preserves other bytes of the aggregate
+                                use_bk[cp][use_s] = true
+                            }
+                        }
+                    }
+                } else if ins.op == MirOp.MemCopy {
+                    if ins.a1.is_valid() && ins.a1.idx() < ni {
+                        let ra1 = root_alloca[ins.a1.idx()]
+                        if ra1 >= 0 && vreg_to_val[ra1] >= 0 {
+                            let cp1 = vid_to_cpos[vreg_to_val[ra1]]
+                            if cp1 >= 0 && !killed[cp1][use_s] {
+                                use_bk[cp1][use_s] = true
+                            }
+                        }
+                    }
+                    if ins.a0.is_valid() && ins.a0.idx() < ni {
+                        let ra0 = root_alloca[ins.a0.idx()]
+                        if ra0 >= 0 && vreg_to_val[ra0] >= 0 {
+                            let cp0 = vid_to_cpos[vreg_to_val[ra0]]
+                            if cp0 >= 0 {
+                                if ins.a0.idx() == ra0 && ins.int_val >= src.insts[ra0].int_val {
+                                    killed[cp0][use_s] = true
+                                } else if !killed[cp0][use_s] {
+                                    use_bk[cp0][use_s] = true
+                                }
+                            }
+                        }
+                    }
+                } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_chan_recv" && len(ins.args) >= 2 {
+                    let dstv = ins.args[1]
+                    if dstv.is_valid() && dstv.idx() < ni {
+                        let ra = root_alloca[dstv.idx()]
+                        if ra >= 0 && vreg_to_val[ra] >= 0 {
+                            let cp = vid_to_cpos[vreg_to_val[ra]]
+                            if cp >= 0 {
+                                // `chan_recv` overwrites `ra` upon completion; `ra` must be frame-live
+                                // across this suspend (`force_out[cp][use_s]`) so `rbb` can write into it!
+                                if dstv.idx() == ra {
+                                    killed[cp][use_s] = true
+                                } else if !killed[cp][use_s] {
+                                    use_bk[cp][use_s] = true
+                                }
+                                force_out[cp][use_s] = true
+                            }
+                        }
+                    }
+                } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_chan_send" && len(ins.args) >= 2 {
+                    let srcv = ins.args[1]
+                    if srcv.is_valid() && srcv.idx() < ni {
+                        let ra = root_alloca[srcv.idx()]
+                        if ra >= 0 && vreg_to_val[ra] >= 0 {
+                            let cp = vid_to_cpos[vreg_to_val[ra]]
+                            if cp >= 0 {
+                                if !killed[cp][use_s] {
+                                    use_bk[cp][use_s] = true
+                                }
+                                force_out[cp][use_s] = true
+                            }
+                        }
+                    }
+                }
+            }
+            if ins.op.is_terminator() {
+                break
+            }
+            ki += 1
+        }
+    }
+
+    // Standard O(V + E) backward worklist liveness with exact kills per candidate
+    var masks = liveness.live_state_masks
+    ci = 0
+    while ci < nc {
+        let vid = cand_vids[ci]
+        var lin = List.filled(nsegs, false)
+        var lout = List.filled(nsegs, false)
+        var work List[Int] = []
+        var in_work = List.filled(nsegs, false)
+        si = 0
+        while si < nsegs {
+            if use_bk[ci][si] {
+                lin[si] = true
+                if !in_work[si] {
+                    in_work[si] = true
+                    work.push(si)
+                }
+            }
+            if force_out[ci][si] {
+                lout[si] = true
+            }
+            si += 1
+        }
+        var qh = 0
+        while qh < len(work) {
+            let cur = work[qh]
+            qh += 1
+            for _, pidx in preds[cur] {
+                if !lout[pidx] {
+                    lout[pidx] = true
+                }
+                if !killed[ci][pidx] && !lin[pidx] {
+                    lin[pidx] = true
+                    if !in_work[pidx] {
+                        in_work[pidx] = true
+                        work.push(pidx)
+                    }
+                }
+            }
+        }
+        var kmask = 0
+        si = 0
+        while si < nsegs {
+            let seg = seg_list[si]
+            if seg.ends_with_suspend && lout[si] {
+                let st_id = seg.suspend_state_id
+                if st_id >= 0 && st_id < coro_kit.CORO_MAX_SUSPEND_STATES {
+                    kmask = kmask | coro_kit.coro_state_bit(st_id)
+                }
+            }
+            si += 1
+        }
+        masks[vid] = kmask
+        kill_in[vid] = lin
+        kill_out[vid] = lout
+        has_kill[vid] = true
+        ci += 1
+    }
+
+    CoroLivenessTables {
+        liveness = rebuild_liveness_from_masks(
+            masks,
+            liveness.suspend_state_count,
+            liveness.fallback_sequential,
+            liveness.entry_state_id
+        ),
+        kill_live_in = kill_in,
+        kill_live_out = kill_out,
+        has_kill_info = has_kill,
+    }
+}
+
+/// Checks whether non-escaping `ALLOCA_DIRECT` `ra` is strictly write-once in entry `bb0` (with
+/// zero incoming edges to `bb0`) and never mutated after `load_pos_in_bb0` (or at all outside `bb0`).
+pure fn coro_alloca_immutable_after_load(
+    src MirFunc,
+    rpo List[Int],
+    bb0_has_pred Bool,
+    ra Int,
+    load_bb Int,
+    load_pos Int
+) Bool {
+    if bb0_has_pred {
+        return false
+    }
+    let ni = len(src.insts)
+    var saw_susp_in_bb0 = false
+    for _, bi in rpo {
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let iid = ids[ki]
+            let ins = src.insts[iid.idx()]
+            if bi == 0 && ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
+                saw_susp_in_bb0 = true
+            }
+            if ins.op.match(
+                MirOp.Store | MirOp.MemCopy | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas
+            ) {
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let (wra, _) = coro_resolve_alloca_chain(src, ins.a0)
+                    if wra == ra {
+                        if bi != 0 || saw_susp_in_bb0 {
+                            return false
+                        }
+                        if load_bb == 0 && ki >= load_pos {
+                            return false
+                        }
+                    }
+                }
+            }
+            if ins.op.is_terminator() {
+                break
+            }
+            ki += 1
+        }
+    }
+    true
+}
+
+/// Post-liveness monotone Tier-2 rematerialization: promotes spilled `PtrAddImm`, `PtrAdd`, and
+/// immutable `ALLOCA_DIRECT` `Load`s to 0B remat ONLY when every non-zero-cost dependency is
+/// ALREADY spilled across a superset of `v`'s live suspend states (`(mask[v] & ~mask[dep]) == 0`).
+/// Mathematically guaranteed NEVER to widen any live range or inflate frame size!
+pure fn coro_promote_tier2_remat(
+    src MirFunc,
+    rpo List[Int],
+    vreg_to_val List[Int],
+    alloca_class List[AllocaKind],
+    scratch_val_idx Int,
+    inout remat CoroRematState,
+    liveness coro_kit.LivenessResult
+) coro_kit.LivenessResult {
+    if liveness.fallback_sequential {
+        return liveness
+    }
+    let ni = len(src.insts)
+    var bb0_has_pred = false
+    for _, bi in rpo {
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < len(ids) {
+            let ins = src.insts[ids[ki].idx()]
+            if ins.op == MirOp.Jump && ins.target_bb.is_valid() && ins.target_bb.idx() == 0 {
+                bb0_has_pred = true
+                break
+            } else if ins.op == MirOp.Branch
+                && ((ins.target_bb.is_valid() && ins.target_bb.idx() == 0)
+                || (ins.false_bb.is_valid() && ins.false_bb.idx() == 0)) {
+                bb0_has_pred = true
+                break
+            } else if ins.op.is_terminator() {
+                break
+            }
+            ki += 1
+        }
+        if bb0_has_pred { break }
+    }
+
+    var masks = liveness.live_state_masks
+    var promoted_any = false
+    var round = 0
+    while round < 3 {
+        var chg = false
+        for _, bi in rpo {
+            let ids = src.blocks[bi].insts
+            var ki = 0
+            while ki < len(ids) {
+                let iid = ids[ki]
+                let idx = iid.idx()
+                let vid = vreg_to_val[idx]
+                if vid >= 0 && vid != scratch_val_idx && masks[vid] != 0 && remat.kind[idx] == RematKind.None {
+                    let ins = src.insts[idx]
+                    let vm = masks[vid]
+                    if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+                        let bidx = ins.a0.idx()
+                        let dep_ok = if remat.kind[bidx] != RematKind.None {
+                            true
+                        } else {
+                            let bvid = vreg_to_val[bidx]
+                            bvid >= 0 && masks[bvid] != 0 && (vm & (~masks[bvid])) == 0
+                        }
+                        if dep_ok {
+                            remat.kind[idx] = RematKind.BasePtrAddImm
+                            remat.base[idx] = bidx
+                            remat.off[idx] = ins.int_val
+                            masks[vid] = 0
+                            chg = true
+                            promoted_any = true
+                        }
+                    } else if ins.op == MirOp.PtrAdd && ins.a0.is_valid() && ins.a1.is_valid()
+                        && ins.a0.idx() < ni && ins.a1.idx() < ni {
+                        let b0 = ins.a0.idx()
+                        let b1 = ins.a1.idx()
+                        let ok0 = if remat.kind[b0] != RematKind.None {
+                            true
+                        } else {
+                            let bv0 = vreg_to_val[b0]
+                            bv0 >= 0 && masks[bv0] != 0 && (vm & (~masks[bv0])) == 0
+                        }
+                        let ok1 = if remat.kind[b1] != RematKind.None {
+                            true
+                        } else {
+                            let bv1 = vreg_to_val[b1]
+                            bv1 >= 0 && masks[bv1] != 0 && (vm & (~masks[bv1])) == 0
+                        }
+                        if ok0 && ok1 {
+                            remat.kind[idx] = RematKind.ElemAddr
+                            remat.base[idx] = b0
+                            remat.off[idx] = b1
+                            masks[vid] = 0
+                            chg = true
+                            promoted_any = true
+                        }
+                    } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+                        let (ra, ro) = coro_resolve_alloca_chain(src, ins.a0)
+                        if ra >= 0 && alloca_class[ra] == AllocaKind.Direct {
+                            let avid = vreg_to_val[ra]
+                            if avid >= 0 && masks[avid] != 0 && (vm & (~masks[avid])) == 0
+                                && coro_alloca_immutable_after_load(src, rpo, bb0_has_pred, ra, bi, ki) {
+                                remat.kind[idx] = RematKind.FrameFieldLoad
+                                remat.base[idx] = ra
+                                remat.off[idx] = ro
+                                masks[vid] = 0
+                                chg = true
+                                promoted_any = true
+                            }
+                        }
+                    }
+                }
+                if src.insts[idx].op.is_terminator() {
+                    break
+                }
+                ki += 1
+            }
+        }
+        if !chg { break }
+        round += 1
+    }
+    if !promoted_any {
+        return liveness
+    }
+    rebuild_liveness_from_masks(
+        masks,
+        liveness.suspend_state_count,
+        liveness.fallback_sequential,
+        liveness.entry_state_id
+    )
+}
+
+/// Refines suspend-boundary `LivenessResult` with exact intra-segment point-wise interference
+/// (`2 * pos` read vs `2 * pos + 1` write), reusing exact kill-aware `live_in`/`live_out` tables
+/// for `Direct`/`ChanSlot` allocas and coalescing segment conflict bits if nearing the 60-bit cap.
+pure fn refine_liveness_intra_segment_conflicts(
+    seg_list List[coro_kit.CfgSegment],
+    val_list List[coro_kit.CoroVal],
+    ltab CoroLivenessTables,
+    scratch_val_idx Int,
+    ev_first List[List[Int]],
+    ev_last List[List[Int]],
+    val_is_escaping List[Bool]
+) coro_kit.LivenessResult {
+    let liveness = ltab.liveness
+    if liveness.fallback_sequential || len(liveness.spilled_val_ids) <= 1 {
+        return liveness
+    }
+    let nsegs = len(seg_list)
+    let nvals = len(val_list)
+    var preds List[List[Int]] = []
+    var si = 0
+    while si < nsegs {
+        preds.push([])
+        si += 1
+    }
+    for bi, seg in seg_list {
+        for _, succ_id in seg.succs {
+            if succ_id >= 0 && succ_id < nsegs {
+                preds[succ_id].push(bi)
+            }
+        }
+    }
+
+    var sp_vids List[Int] = []
+    var sp_live_in List[List[Bool]] = []
+    var sp_live_out List[List[Bool]] = []
+    for _, vid in liveness.spilled_val_ids {
+        if vid == scratch_val_idx || vid < 0 || vid >= nvals {
+            continue
+        }
+        sp_vids.push(vid)
+        if vid < len(ltab.has_kill_info) && ltab.has_kill_info[vid] {
+            sp_live_in.push(ltab.kill_live_in[vid])
+            sp_live_out.push(ltab.kill_live_out[vid])
+        } else {
+            let v = val_list[vid]
+            var lin = List.filled(nsegs, false)
+            var lout = List.filled(nsegs, false)
+            if val_is_escaping[vid] {
+                var q List[Int] = []
+                if v.def_seg >= 0 && v.def_seg < nsegs {
+                    lout[v.def_seg] = true
+                    q.push(v.def_seg)
+                }
+                var qh = 0
+                while qh < len(q) {
+                    let cur = q[qh]
+                    qh += 1
+                    for _, succ_id in seg_list[cur].succs {
+                        if succ_id >= 0 && succ_id < nsegs && !lin[succ_id] {
+                            lin[succ_id] = true
+                            lout[succ_id] = true
+                            q.push(succ_id)
+                        }
+                    }
+                }
+            } else {
+                var work List[Int] = []
+                for _, uid in v.use_segs {
+                    if uid >= 0 && uid < nsegs && uid != v.def_seg && !lin[uid] {
+                        lin[uid] = true
+                        work.push(uid)
+                    }
+                }
+                var qh = 0
+                while qh < len(work) {
+                    let cur = work[qh]
+                    qh += 1
+                    for _, pidx in preds[cur] {
+                        lout[pidx] = true
+                        if pidx != v.def_seg && !lin[pidx] {
+                            lin[pidx] = true
+                            work.push(pidx)
+                        }
+                    }
+                }
+            }
+            sp_live_in.push(lin)
+            sp_live_out.push(lout)
+        }
+    }
+
+    var masks = liveness.live_state_masks
+    var next_st = liveness.suspend_state_count
+    var seg_shared_bit = List.filled(nsegs, -1)
+    var fallback = false
+    let mcnt = len(sp_vids)
+    var a = 0
+    while a < mcnt && !fallback {
+        let va = sp_vids[a]
+        var b = a + 1
+        while b < mcnt && !fallback {
+            let vb = sp_vids[b]
+            if (masks[va] & masks[vb]) == 0 {
+                var conflict_seg = -1
+                var seg = 0
+                while seg < nsegs {
+                    let ain = sp_live_in[a][seg]
+                    let aout = sp_live_out[a][seg]
+                    let af = ev_first[va][seg]
+                    let al = ev_last[va][seg]
+                    let a_present = ain || aout || af >= 0
+                    if a_present {
+                        let bin = sp_live_in[b][seg]
+                        let bout = sp_live_out[b][seg]
+                        let bf = ev_first[vb][seg]
+                        let bl = ev_last[vb][seg]
+                        let b_present = bin || bout || bf >= 0
+                        if b_present {
+                            let lo_a = if ain { -1 } else if af >= 0 { af } else { 1000000000 }
+                            let hi_a = if aout { 1000000000 } else if al >= 0 { al } else { -2 }
+                            let lo_b = if bin { -1 } else if bf >= 0 { bf } else { 1000000000 }
+                            let hi_b = if bout { 1000000000 } else if bl >= 0 { bl } else { -2 }
+                            if lo_a <= hi_a && lo_b <= hi_b && lo_a <= hi_b && lo_b <= hi_a {
+                                conflict_seg = seg
+                                break
+                            }
+                        }
+                    }
+                    seg += 1
+                }
+                if conflict_seg >= 0 {
+                    // Use exact pairwise state bit while headroom remains; coalesce per-segment when
+                    // nearing `CORO_MAX_SUSPEND_STATES` to prevent unnecessary sequential fallback!
+                    let sb_idx = seg_shared_bit[conflict_seg]
+                    if next_st >= 0 && next_st < coro_kit.CORO_MAX_SUSPEND_STATES - 4 {
+                        let cbit = coro_kit.coro_state_bit(next_st)
+                        next_st += 1
+                        masks[va] = masks[va] | cbit
+                        masks[vb] = masks[vb] | cbit
+                    } else if sb_idx >= 0 && sb_idx < coro_kit.CORO_MAX_SUSPEND_STATES {
+                        let cbit = coro_kit.coro_state_bit(sb_idx)
+                        masks[va] = masks[va] | cbit
+                        masks[vb] = masks[vb] | cbit
+                    } else if next_st >= 0 && next_st < coro_kit.CORO_MAX_SUSPEND_STATES {
+                        seg_shared_bit[conflict_seg] = next_st
+                        let cbit = coro_kit.coro_state_bit(next_st)
+                        next_st += 1
+                        masks[va] = masks[va] | cbit
+                        masks[vb] = masks[vb] | cbit
+                    } else {
+                        fallback = true
+                    }
+                }
+            }
+            b += 1
+        }
+        a += 1
+    }
+
+    if fallback {
+        var fb_masks = List.filled(nvals, 0)
+        for _, vid in liveness.spilled_val_ids {
+            if vid >= 0 && vid < nvals {
+                fb_masks[vid] = coro_kit.CORO_FALLBACK_STATE_MASK
+            }
+        }
+        return coro_kit.LivenessResult {
+            live_state_masks = fb_masks,
+            spilled_val_ids = liveness.spilled_val_ids,
+            stack_only_val_ids = liveness.stack_only_val_ids,
+            suspend_state_count = coro_kit.CORO_MAX_SUSPEND_STATES + 1,
+            fallback_sequential = true,
+            entry_state_id = liveness.entry_state_id,
+        }
+    }
+
+    coro_kit.LivenessResult {
+        live_state_masks = masks,
+        spilled_val_ids = liveness.spilled_val_ids,
+        stack_only_val_ids = liveness.stack_only_val_ids,
+        suspend_state_count = next_st,
+        fallback_sequential = false,
+        entry_state_id = liveness.entry_state_id,
+    }
+}
