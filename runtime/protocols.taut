@@ -2078,3 +2078,198 @@ impl StateMachine for EhCFenceState {
         }
     }
 }
+
+// =========================================================================
+// 16. Mixed MT Coroutine `select` Post-Registration Linearization Protocol
+//     (`CoroFramePtr.select` Pass 1 probe -> Pass 2 link under `CS_OFF_MTX`
+//      -> Pass 3 post-registration re-check under `ch.mtx` -> commit park).
+//     Proves zero lost wakeups when a concurrent OS thread sends/closes on a
+//     case channel during the unlocked gap between Pass 1 and Pass 2!
+// =========================================================================
+
+pub enum CoroSelectMtEvent {
+    Pass1SawEmpty
+    Pass2LinkWaiters
+    Pass3RecheckReady
+    Pass3RecheckEmpty
+    CommitParkOrRetry
+    T1SendCh0
+    ResetSelectCycle
+    FaultParkWithoutRecheck
+}
+
+pub record CoroSelectMtState {
+    // 0 = entry, 1 = pass1_empty_gap, 2 = linked_need_recheck, 3 = rechecked_empty_returning,
+    // 4 = completed, 5 = parked_idle
+    sel_pc       Int
+    linked       Bool
+    pending_wake Bool
+    ch0_ready    Bool
+    where 0 <= self.sel_pc && self.sel_pc <= 5
+}
+
+pub pure fn init_coro_select_mt() CoroSelectMtState {
+    CoroSelectMtState {
+        sel_pc = 0,
+        linked = false,
+        pending_wake = false,
+        ch0_ready = false,
+    }
+}
+
+pure fn coro_select_mt_safe_events(s CoroSelectMtState) List[CoroSelectMtEvent] {
+    [
+        Pass1SawEmpty,
+        Pass2LinkWaiters,
+        Pass3RecheckReady,
+        Pass3RecheckEmpty,
+        CommitParkOrRetry,
+        T1SendCh0,
+        ResetSelectCycle,
+    ]
+}
+
+pure fn coro_select_mt_fault_events(s CoroSelectMtState) List[CoroSelectMtEvent] {
+    [
+        Pass1SawEmpty,
+        Pass2LinkWaiters,
+        Pass3RecheckReady,
+        Pass3RecheckEmpty,
+        CommitParkOrRetry,
+        T1SendCh0,
+        ResetSelectCycle,
+        FaultParkWithoutRecheck,
+    ]
+}
+
+pure fn inv_coro_select_no_lost_wakeup(s CoroSelectMtState) Bool {
+    !(s.sel_pc == 5 && s.ch0_ready)
+}
+
+@verify.model_check(
+    name = "coro_select_mt_safe",
+    init = init_coro_select_mt,
+    events = coro_select_mt_safe_events,
+    invariants = [inv_coro_select_no_lost_wakeup],
+    deadlock_free = true,
+    max_states = 512
+)
+@verify.model_check(
+    name = "coro_select_mt_fault",
+    baseline = coro_select_mt_safe,
+    fault_action = FaultParkWithoutRecheck,
+    init = init_coro_select_mt,
+    events = coro_select_mt_fault_events,
+    invariants = [inv_coro_select_no_lost_wakeup],
+    expect_violation = "inv_coro_select_no_lost_wakeup",
+    max_states = 512
+)
+impl StateMachine for CoroSelectMtState {
+    type Event = CoroSelectMtEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev CoroSelectMtEvent) Result[CoroSelectMtState, ProtoReject] {
+        match ev {
+            Pass1SawEmpty => {
+                if self.sel_pc == 0 && !self.ch0_ready {
+                    Ok(CoroSelectMtState { ..self, sel_pc = 1 })
+                } else { Err(Disabled) }
+            }
+            Pass2LinkWaiters => {
+                if self.sel_pc == 1 {
+                    Ok(CoroSelectMtState {
+                            ..self,
+                            sel_pc = 2,
+                            linked = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            Pass3RecheckReady => {
+                // Post-registration re-check under `ch0.mtx` observes `ch0_ready == true`,
+                // consumes item, then unlinks waiters and clears `pending_wake` under `cs.mtx`.
+                if self.sel_pc == 2 && self.ch0_ready {
+                    Ok(CoroSelectMtState {
+                            sel_pc = 4,
+                            linked = false,
+                            pending_wake = false,
+                            ch0_ready = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Pass3RecheckEmpty => {
+                if self.sel_pc == 2 && !self.ch0_ready {
+                    Ok(CoroSelectMtState { ..self, sel_pc = 3 })
+                } else { Err(Disabled) }
+            }
+            CommitParkOrRetry => {
+                // `coro_exec_claimed` commits `Parked` under `cs.mtx`: if `pending_wake` was set
+                // while `running == 1`, immediately requeue (`sel_pc = 0`); else park (`sel_pc = 5`).
+                if self.sel_pc == 3 {
+                    if self.pending_wake {
+                        Ok(CoroSelectMtState {
+                                ..self,
+                                sel_pc = 0,
+                                pending_wake = false,
+                        })
+                    } else {
+                        Ok(CoroSelectMtState { ..self, sel_pc = 5 })
+                    }
+                } else { Err(Disabled) }
+            }
+            T1SendCh0 => {
+                // Concurrent OS thread sends onto `ch0` under `ch0.mtx`, then runs `coro_wake_one`
+                // under `cs.mtx`: if `linked`, unlinks and sets `pending_wake` (if running) or
+                // wakes parked frame immediately (`sel_pc = 5 -> 0`).
+                if !self.ch0_ready && self.sel_pc != 4 {
+                    if self.linked {
+                        if self.sel_pc == 5 {
+                            Ok(CoroSelectMtState {
+                                    sel_pc = 0,
+                                    linked = false,
+                                    pending_wake = false,
+                                    ch0_ready = true,
+                            })
+                        } else {
+                            Ok(CoroSelectMtState {
+                                    ..self,
+                                    linked = false,
+                                    pending_wake = true,
+                                    ch0_ready = true,
+                            })
+                        }
+                    } else {
+                        Ok(CoroSelectMtState { ..self, ch0_ready = true })
+                    }
+                } else if self.sel_pc == 0 && self.ch0_ready {
+                    // Pass 1 consumes already-ready item directly
+                    Ok(CoroSelectMtState {
+                            sel_pc = 4,
+                            linked = false,
+                            pending_wake = false,
+                            ch0_ready = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            ResetSelectCycle => {
+                if self.sel_pc == 4 {
+                    Ok(init_coro_select_mt())
+                } else { Err(Disabled) }
+            }
+            FaultParkWithoutRecheck => {
+                // Negative control: returning `CORO_SELECT_RET_PARKED` right after Pass 2 linking
+                // WITHOUT Pass 3 re-check strands `frame` parked (`sel_pc = 5`) while `ch0_ready`!
+                if self.sel_pc == 2 {
+                    if self.pending_wake {
+                        Ok(CoroSelectMtState {
+                                ..self,
+                                sel_pc = 0,
+                                pending_wake = false,
+                        })
+                    } else {
+                        Ok(CoroSelectMtState { ..self, sel_pc = 5 })
+                    }
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

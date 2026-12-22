@@ -109,6 +109,11 @@ impl CoroFramePtr {
         self.write_i64(coro_abi.CF_OFF_META, m | CORO_META_PENDING_WAKE_BIT)
     }
 
+    pub fn clear_pending_wake(self) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        self.write_i64(coro_abi.CF_OFF_META, m & (-1 - CORO_META_PENDING_WAKE_BIT))
+    }
+
     pub fn clear_run_flags(self) {
         let m = self.read_i64(coro_abi.CF_OFF_META)
         self.write_i64(coro_abi.CF_OFF_META, m & CORO_META_CLEAR_RUN_FLAGS)
@@ -455,15 +460,47 @@ fn coro_chan_has_waiter(state RtStateHandle, ch ChanPtr, is_snd Int, use_lock Bo
     has
 }
 
-/// Wakes ONE parked stackless coroutine with `cs.CS_OFF_MTX` ALREADY HELD (or single-threaded).
-/// Enforces `coro_park_handoff_safe`: if `frame` is still returning out of `rfn(frame)` on another
-/// thread (`is_running() == true`), records `pending_wake` instead of pushing prematurely.
-fn coro_wake_one_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int) Int {
+/// Checks whether channel `ch` has a parked coroutine waiter other than `exclude` under `cs.mtx`.
+fn coro_chan_has_other_waiter(
+    state RtStateHandle,
+    ch ChanPtr,
+    is_snd Int,
+    exclude CoroFramePtr,
+    use_lock Bool
+) Bool {
+    if ch.is_null() { return false }
+    let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
+    if exclude.is_null() {
+        return coro_chan_has_waiter(state, ch, is_snd, use_lock)
+    }
+    let cs = state.coro_ensure_sched()
+    if cs.is_null() { return false }
+    if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+    var cur = WaitNodePtr.from(ch.read_i64(h_off))
+    var found = false
+    while !cur.is_null() {
+        if cur.read_i64(WN_OFF_FRAME) != exclude.raw() {
+            found = true
+            break
+        }
+        cur = WaitNodePtr.from(cur.read_i64(WN_OFF_NEXT))
+    }
+    if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+    found
+}
+
+/// Wakes ONE parked stackless coroutine (excluding `exclude` if non-null) with `cs.CS_OFF_MTX`
+/// ALREADY HELD (or single-threaded). Enforces `coro_park_handoff_safe`: if `frame` is still
+/// returning out of `rfn(frame)` on another thread (`is_running() == true`), records `pending_wake`.
+fn coro_wake_one_other_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int, exclude CoroFramePtr) Int {
     if cs.is_null() || ch.is_null() { return 0 }
     let h_off = if is_snd != 0 { CH_OFF_CORO_SND_HEAD } else { CH_OFF_CORO_RCV_HEAD }
-    let head_wn = WaitNodePtr.from(ch.read_i64(h_off))
-    if head_wn.is_null() { return 0 }
-    let frame = CoroFramePtr.from(head_wn.read_i64(WN_OFF_FRAME))
+    var wn = WaitNodePtr.from(ch.read_i64(h_off))
+    while !wn.is_null() && !exclude.is_null() && wn.read_i64(WN_OFF_FRAME) == exclude.raw() {
+        wn = WaitNodePtr.from(wn.read_i64(WN_OFF_NEXT))
+    }
+    if wn.is_null() { return 0 }
+    let frame = CoroFramePtr.from(wn.read_i64(WN_OFF_FRAME))
     coro_unlink_all_waiters(cs, frame)
     if frame.is_running() {
         frame.set_pending_wake()
@@ -471,6 +508,27 @@ fn coro_wake_one_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int) Int {
         coro_ring_push(cs, frame)
     }
     1
+}
+
+/// Wakes ONE parked stackless coroutine with `cs.CS_OFF_MTX` ALREADY HELD (or single-threaded).
+fn coro_wake_one_locked(cs CoroSchedHandle, ch ChanPtr, is_snd Int) Int {
+    coro_wake_one_other_locked(cs, ch, is_snd, CoroFramePtr.null())
+}
+
+/// Wakes ONE parked stackless coroutine other than `exclude` waiting on channel `ch`.
+fn coro_wake_one_other(state RtStateHandle, ch ChanPtr, is_snd Int, exclude CoroFramePtr) Int {
+    if state.is_null() || ch.is_null() { return 0 }
+    if exclude.is_null() { return state.coro_wake_one(ch, is_snd) }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    let cs = state.coro_ensure_sched()
+    if cs.is_null() { return 0 }
+    if !use_lock {
+        return coro_wake_one_other_locked(cs, ch, is_snd, exclude)
+    }
+    cs.mutex_at(CS_OFF_MTX).lock()
+    let woke = coro_wake_one_other_locked(cs, ch, is_snd, exclude)
+    cs.mutex_at(CS_OFF_MTX).unlock()
+    woke
 }
 
 /// Wakes ONE parked stackless coroutine waiting on channel `ch` (`is_snd=1` wakes a sender, `is_snd=0` wakes a receiver) in O(1).
@@ -1141,8 +1199,8 @@ impl CoroFramePtr {
             let okp = rt_read_i64(cp, coro_abi.SC_OFF_OK_PTR)
             if !ch.is_null() {
                 let hit = match dir {
-                    ChanSelectDir.Send => coro_try_send_nonblock(st, ch, vp)
-                    ChanSelectDir.Recv => coro_try_recv_nonblock(st, ch, vp, okp)
+                    ChanSelectDir.Send => coro_try_send_nonblock(st, ch, vp, CoroFramePtr.null())
+                    ChanSelectDir.Recv => coro_try_recv_nonblock(st, ch, vp, okp, CoroFramePtr.null())
                 }
                 if hit != 0 {
                     return idx
@@ -1164,17 +1222,62 @@ impl CoroFramePtr {
             if !ch.is_null() {
                 coro_chan_link_waiter(cs, ch, dir, self, pi)
                 if dir == coro_abi.CORO_SELECT_DIR_RECV && ch.read_i64(CH_OFF_CAP) == 0 {
-                    discard coro_wake_one_locked(cs, ch, 1)
+                    discard coro_wake_one_other_locked(cs, ch, 1, self)
                 }
             }
             pi = pi.wrapping_add(1)
         }
         if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+        // MT post-registration linearization re-check (`CoroSelectMtState :: coro_select_mt_safe`):
+        // A concurrent OS thread may have sent/recved/closed a case channel in the unlocked gap
+        // between Pass 1 and Pass 2. Re-probing after WaitNodes are globally visible closes the
+        // lost-wakeup window while preserving strict `ch.mtx -> cs.mtx` lock ordering!
+        if use_lock {
+            var rk = 0
+            while rk < n_cases {
+                let sum2 = start.wrapping_add(rk)
+                let idx2 = if sum2 >= n_cases { sum2.wrapping_sub(n_cases) } else { sum2 }
+                let cp2 = cases_ptr.wrapping_add(idx2.wrapping_mul(coro_abi.SC_STRIDE))
+                let dir2 = ChanSelectDir.from_raw(rt_read_i64(cp2, coro_abi.SC_OFF_DIR))
+                let ch2 = ChanPtr.from(rt_read_i64(cp2, coro_abi.SC_OFF_CH))
+                let vp2 = rt_read_i64(cp2, coro_abi.SC_OFF_VAL_PTR)
+                let okp2 = rt_read_i64(cp2, coro_abi.SC_OFF_OK_PTR)
+                if !ch2.is_null() {
+                    let hit2 = match dir2 {
+                        ChanSelectDir.Send => coro_try_send_nonblock(st, ch2, vp2, self)
+                        ChanSelectDir.Recv => coro_try_recv_nonblock(st, ch2, vp2, okp2, self)
+                    }
+                    if hit2 != 0 {
+                        cs.mutex_at(CS_OFF_MTX).lock()
+                        let had_pw = self.is_pending_wake()
+                        coro_unlink_all_waiters(cs, self)
+                        self.clear_pending_wake()
+                        if had_pw {
+                            var oi = 0
+                            while oi < n_cases {
+                                if oi != idx2 {
+                                    let ocp = cases_ptr.wrapping_add(oi.wrapping_mul(coro_abi.SC_STRIDE))
+                                    let odir = rt_read_i64(ocp, coro_abi.SC_OFF_DIR)
+                                    let och = ChanPtr.from(rt_read_i64(ocp, coro_abi.SC_OFF_CH))
+                                    if !och.is_null() {
+                                        discard coro_wake_one_locked(cs, och, odir)
+                                    }
+                                }
+                                oi = oi.wrapping_add(1)
+                            }
+                        }
+                        cs.mutex_at(CS_OFF_MTX).unlock()
+                        return idx2
+                    }
+                }
+                rk = rk.wrapping_add(1)
+            }
+        }
         coro_abi.CORO_SELECT_RET_PARKED
     }
 }
 
-fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int) Int {
+fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int, exclude CoroFramePtr) Int {
     let use_lock = !st.is_null() && st.read_i64(RT_OFF_MT_EVER) != 0
     let mtx = ch.mutex_at(CH_OFF_MTX)
     let esz = ch.read_i64(CH_OFF_ELEM_SZ)
@@ -1183,6 +1286,13 @@ fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int) Int {
     if use_lock { mtx.lock() }
     if ch.read_i64(CH_OFF_CLOSED) != 0 {
         if use_lock { mtx.unlock() }
+        if !exclude.is_null() {
+            let cs = st.coro_ensure_sched()
+            if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+            coro_unlink_all_waiters(cs, exclude)
+            exclude.clear_pending_wake()
+            if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+        }
         st.panic_raise(3, 1)
     }
     if cap > 0 {
@@ -1194,7 +1304,7 @@ fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int) Int {
             let nxt = tail.wrapping_add(1)
             ch.write_i64(CH_OFF_TAIL, if nxt >= cap { 0 } else { nxt })
             ch.write_i64(CH_OFF_COUNT, cnt.wrapping_add(1))
-            discard st.coro_wake_one(ch, 0)
+            discard coro_wake_one_other(st, ch, 0, exclude)
             if use_lock {
                 if ch.read_i64(CH_OFF_WAIT_RCV) > 0 { ch.cond_at(CH_OFF_COND_RCV).signal() }
                 mtx.unlock()
@@ -1206,10 +1316,10 @@ fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int) Int {
         return 0
     }
     if ch.read_i64(CH_OFF_UNBUF_ST) == 0
-        && (coro_chan_has_waiter(st, ch, 0, use_lock) || ch.read_i64(CH_OFF_UNBUF_RCV) > 0) {
+        && (coro_chan_has_other_waiter(st, ch, 0, exclude, use_lock) || ch.read_i64(CH_OFF_UNBUF_RCV) > 0) {
         if esz == 8 { rt_write_i64(buf, 0, rt_read_i64(val_ptr, 0)) } else { discard rt_copy_bytes(buf, val_ptr, esz) }
         ch.write_i64(CH_OFF_UNBUF_ST, 3)
-        discard st.coro_wake_one(ch, 0)
+        discard coro_wake_one_other(st, ch, 0, exclude)
         if use_lock {
             ch.cond_at(CH_OFF_COND_RCV).broadcast()
             mtx.unlock()
@@ -1221,7 +1331,7 @@ fn coro_try_send_nonblock(st RtStateHandle, ch ChanPtr, val_ptr Int) Int {
     0
 }
 
-fn coro_try_recv_nonblock(st RtStateHandle, ch ChanPtr, out_ptr Int, ok_ptr Int) Int {
+fn coro_try_recv_nonblock(st RtStateHandle, ch ChanPtr, out_ptr Int, ok_ptr Int, exclude CoroFramePtr) Int {
     let use_lock = !st.is_null() && st.read_i64(RT_OFF_MT_EVER) != 0
     let mtx = ch.mutex_at(CH_OFF_MTX)
     let esz = ch.read_i64(CH_OFF_ELEM_SZ)
@@ -1240,7 +1350,7 @@ fn coro_try_recv_nonblock(st RtStateHandle, ch ChanPtr, out_ptr Int, ok_ptr Int)
             let nxt = head.wrapping_add(1)
             ch.write_i64(CH_OFF_HEAD, if nxt >= cap { 0 } else { nxt })
             ch.write_i64(CH_OFF_COUNT, cnt.wrapping_sub(1))
-            discard st.coro_wake_one(ch, 1)
+            discard coro_wake_one_other(st, ch, 1, exclude)
             if use_lock {
                 if ch.read_i64(CH_OFF_WAIT_SND) > 0 { ch.cond_at(CH_OFF_COND_SND).signal() }
                 mtx.unlock()

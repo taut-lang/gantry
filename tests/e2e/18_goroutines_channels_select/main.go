@@ -224,6 +224,47 @@ func main() {
 	}
 	packCheck := rA + rB + outSum
 
+	// 5c. MT coroutine `select` post-registration re-check stress (`CoroSelectMtState`):
+	//     exercises tight `pAck <- 1` / `pSel <- v` races between main thread and `coro_mt_worker`!
+	mtIn := make(chan int64, 4)
+	mtAck := make(chan int64, 4)
+	mtSel := make(chan int64, 4)
+	mtAlt1 := make(chan int64, 1)
+	mtAlt2 := make(chan int64, 1)
+	mtAlt3 := make(chan int64, 1)
+	mtOut := make(chan int64, 4)
+	go func() {
+		for {
+			base, ok := <-mtIn
+			if !ok {
+				return
+			}
+			mtAck <- 1
+			select {
+			case v := <-mtSel:
+				mtOut <- base + v
+			case v := <-mtAlt1:
+				mtOut <- base + v
+			case v := <-mtAlt2:
+				mtOut <- base + v
+			case v := <-mtAlt3:
+				mtOut <- base + v
+			}
+		}
+	}()
+	var mtSum int64 = 0
+	for k := int64(1); k <= 200; k++ {
+		mtIn <- k
+		<-mtAck
+		mtSel <- 10
+		mtSum += <-mtOut
+	}
+	close(mtIn)
+	// sum(k=1..200) + 200*10 = 20100 + 2000 = 22100
+	if mtSum != 22100 {
+		panic("mt coro select stress mismatch")
+	}
+
 	fmt.Printf("PASS 18_goroutines_channels_select: unbuf=%d shared=%d atom=%d res=%d sel=%d cas=%d once=%d pack=%d\n",
 		a+b, sharedSum, atomIDs.Load(), resSum, selSum, raw, onceHits, packCheck)
 }
