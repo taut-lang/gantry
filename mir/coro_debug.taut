@@ -1,0 +1,369 @@
+// mir/coro_debug.taut — C-2 Coroutine Frame Variable Debug Mapping (`CoroFrameDebugMap`)
+//
+// Records exact Go source variable -> coroutine frame offset mappings:
+//   - `(src_var_name, frame_offset, type_size, is_ptr, state_mask, remat_desc, decl_line)`
+//   - Stored directly on each lowered coroutine resume `MirFunc.coro_debug`
+//   - Verified fail-closed against `coro_kit.CoroFrameLayout` (`ptrdata` partition & frame bounds)
+//   - Feeds MIR dumps (`MirModule.display`), KIR `dbg.var` + `; coro.var` comments, and KBC
+//     Wave-7 debug metadata (`__coro_frame` parameter binding on `%frame` / `OP_PARAM 0`)
+//     while honestly modeling `DW_OP_breg0(+off)` frame-relative expressions until Kova DWARF
+//     carries arbitrary pointer-deref location expressions.
+
+import std.collections
+import std.text
+import kernels.coro as coro_abi
+import taut_kit.coro_kit as coro_kit
+
+/// Single Go source variable / frame slot mapping inside a lowered stackless coroutine frame.
+pub record CoroFrameVarEntry {
+    pub src_var_name Text
+    pub frame_offset Int  // >= CF_HDR_BYTES for frame-resident slots; -1 for rematerialized/stack-only
+    pub type_size    Int  // byte width (>= 1)
+    pub is_ptr       Bool // true iff GC-traced pointer / pointer-bearing slot
+    pub state_mask   Int  // suspend-state bitmask where variable lives at `frame_offset`
+    pub remat_desc   Text // "" when frame-resident; e.g. "param+0", "clos_cap+8", "frame_addr+32", "stack_only"
+    pub decl_line    Int
+}
+
+impl CoroFrameVarEntry {
+    pub pure fn is_frame_resident(self) Bool {
+        self.frame_offset >= coro_abi.CF_HDR_BYTES
+    }
+
+    /// Canonical DWARF v5 location expression for this coroutine variable relative to `%frame` (`reg 0`).
+    pub pure fn dwarf_loc_expr(self) Text {
+        if self.is_frame_resident() {
+            f"DW_OP_breg0(+{self.frame_offset})"
+        } else if !self.remat_desc.is_empty() {
+            f"remat:{self.remat_desc}"
+        } else {
+            "stack_only"
+        }
+    }
+}
+
+/// Complete debug mapping for a lowered coroutine resume function (`@<sym>__coro_resume_*`).
+pub record CoroFrameDebugMap {
+    pub resume_fn_name Text
+    pub src_fn_name    Text
+    pub frame_bytes    Int
+    pub ptrdata_bytes  Int
+    pub vars           List[CoroFrameVarEntry]
+}
+
+impl CoroFrameDebugMap {
+    /// Constructs a deterministic `CoroFrameDebugMap` linking every packed non-scratch slot in
+    /// `packed` AND every rematerialized / stack-only source variable in `src.local_debug`.
+    pub pure fn build(
+        src MirFunc,
+        resume_fn_name Text,
+        packed coro_kit.CoroFrameLayout,
+        val_to_vreg List[Int],
+        remat_kind List[RematKind],
+        remat_off List[Int],
+        alloca_off List[Int],
+        spill_off List[Int]
+    ) CoroFrameDebugMap {
+        let ni = len(src.insts)
+        // Map `vreg_idx -> first MirLocalDebug` for source variable naming & line provenance.
+        var dbg_by_vreg = collections.Map[Int, MirLocalDebug].new()
+        var di = 0
+        while di < len(src.local_debug) {
+            let ld = src.local_debug[di]
+            if ld.slot_vreg.is_valid() && ld.slot_vreg.idx() < ni && !dbg_by_vreg.has(ld.slot_vreg.idx()) {
+                dbg_by_vreg.set(ld.slot_vreg.idx(), ld)
+            }
+            di += 1
+        }
+
+        var entries List[CoroFrameVarEntry] = []
+        var emitted_vregs = collections.Set[Int].new()
+
+        // 1. Emit every frame-resident packed slot (excluding internal `__coro_suspend_scratch`).
+        var si = 0
+        while si < len(packed.slots) {
+            let sl = packed.slots[si]
+            if sl.name != "__coro_suspend_scratch" {
+                let orig_v = if sl.val_id >= 0 && sl.val_id < len(val_to_vreg) {
+                    val_to_vreg[sl.val_id]
+                } else {
+                    -1
+                }
+                var vname = sl.name
+                var dline = 0
+                if orig_v >= 0 {
+                    emitted_vregs.insert(orig_v)
+                    match dbg_by_vreg.get(orig_v) {
+                        Some(ld) => {
+                            vname = ld.var_name
+                            dline = ld.decl_line
+                        }
+                        None => {}
+                    }
+                }
+                entries.push(CoroFrameVarEntry {
+                        src_var_name = vname,
+                        frame_offset = sl.offset,
+                        type_size = sl.size_bytes,
+                        is_ptr = sl.is_gc_ptr,
+                        state_mask = sl.state_mask,
+                        remat_desc = "",
+                        decl_line = dline,
+                })
+            }
+            si += 1
+        }
+
+        // 2. Emit source-named locals that were rematerialized or kept stack-only (0B frame cost).
+        var emitted_names = collections.Set[Text].new()
+        var ei = 0
+        while ei < len(entries) {
+            emitted_names.insert(entries[ei].src_var_name)
+            ei += 1
+        }
+        di = 0
+        while di < len(src.local_debug) {
+            let ld = src.local_debug[di]
+            let vi = ld.slot_vreg.idx()
+            if ld.slot_vreg.is_valid() && vi < ni && !emitted_vregs.contains(vi)
+                && !emitted_names.contains(ld.var_name) {
+                let is_spilled = (vi < len(alloca_off) && alloca_off[vi] >= 0)
+                    || (vi < len(spill_off) && spill_off[vi] >= 0)
+                if !is_spilled {
+                    let desc = if vi < len(remat_kind) && remat_kind[vi] != RematKind.None {
+                        remat_kind[vi].debug_desc(
+                            if vi < len(remat_off) { remat_off[vi] } else { 0 },
+                            src.insts[vi].int_val
+                        )
+                    } else if src.insts[vi].op == MirOp.Nop {
+                        "elided_dead"
+                    } else {
+                        "stack_only"
+                    }
+                    let sz = if ld.type_size > 0 { ld.type_size } else { 8 }
+                    emitted_names.insert(ld.var_name)
+                    entries.push(CoroFrameVarEntry {
+                            src_var_name = ld.var_name,
+                            frame_offset = -1,
+                            type_size = sz,
+                            is_ptr = ld.is_ptr,
+                            state_mask = 0,
+                            remat_desc = desc,
+                            decl_line = ld.decl_line,
+                    })
+                }
+            }
+            di += 1
+        }
+
+        CoroFrameDebugMap {
+            resume_fn_name,
+            src_fn_name = src.name,
+            frame_bytes = packed.total_bytes,
+            ptrdata_bytes = packed.ptrdata_bytes,
+            vars = entries,
+        }
+    }
+
+    pub pure fn find_var(self, name Text) Option[CoroFrameVarEntry] {
+        var i = 0
+        while i < len(self.vars) {
+            if self.vars[i].src_var_name == name {
+                return Some(self.vars[i])
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn frame_var_count(self) Int {
+        var cnt = 0
+        var i = 0
+        while i < len(self.vars) {
+            if self.vars[i].is_frame_resident() {
+                cnt += 1
+            }
+            i += 1
+        }
+        cnt
+    }
+
+    /// Fail-closed verifier checking that every frame-resident entry matches an actual packed slot
+    /// in `lay`, obeys `[CF_HDR_BYTES .. total_bytes)` bounds, and respects `ptrdata_bytes`.
+    pub pure fn verify(self, lay coro_kit.CoroFrameLayout) Result[Int, Text] {
+        if self.resume_fn_name != lay.fn_name {
+            return Err(
+                f"E_CORO_DBG_FN: debug map resume_fn `{self.resume_fn_name}` != layout `{lay.fn_name}`"
+            )
+        }
+        if self.frame_bytes != lay.total_bytes {
+            return Err(
+                f"E_CORO_DBG_SIZE: debug map `{self.resume_fn_name}` frame_bytes {self.frame_bytes} != layout {lay.total_bytes}"
+            )
+        }
+        if self.ptrdata_bytes != lay.ptrdata_bytes {
+            return Err(
+                f"E_CORO_DBG_PTRDATA: debug map `{self.resume_fn_name}` ptrdata_bytes {self.ptrdata_bytes} != layout {lay.ptrdata_bytes}"
+            )
+        }
+        var verified = 0
+        var vi = 0
+        while vi < len(self.vars) {
+            let e = self.vars[vi]
+            if e.src_var_name.is_empty() {
+                return Err(f"E_CORO_DBG_NAME: empty variable name in `{self.resume_fn_name}`")
+            }
+            if e.type_size <= 0 {
+                return Err(
+                    f"E_CORO_DBG_TYSIZE: variable `{e.src_var_name}` in `{self.resume_fn_name}` has invalid type_size={e.type_size}"
+                )
+            }
+            if e.frame_offset >= 0 {
+                if !coro_abi.coro_slot_in_frame_bounds(e.frame_offset, e.type_size, lay.total_bytes) {
+                    return Err(
+                        f"E_CORO_DBG_BOUNDS: variable `{e.src_var_name}` [{e.frame_offset}..{e.frame_offset + e.type_size}) outside [{coro_abi.CF_HDR_BYTES}..{lay.total_bytes})"
+                    )
+                }
+                if e.is_ptr {
+                    if e.frame_offset + e.type_size > lay.ptrdata_bytes {
+                        return Err(
+                            f"E_CORO_DBG_PTR_PREFIX: ptr variable `{e.src_var_name}` exceeds ptrdata_bytes {lay.ptrdata_bytes}"
+                        )
+                    }
+                } else if e.frame_offset < lay.ptrdata_bytes {
+                    return Err(
+                        f"E_CORO_DBG_NONPTR_PREFIX: non-ptr variable `{e.src_var_name}` overlaps ptrdata_bytes {lay.ptrdata_bytes}"
+                    )
+                }
+                var matched_slot = false
+                var si = 0
+                while si < len(lay.slots) {
+                    let sl = lay.slots[si]
+                    if sl.offset == e.frame_offset && sl.size_bytes == e.type_size
+                        && sl.is_gc_ptr == e.is_ptr && sl.state_mask == e.state_mask {
+                        matched_slot = true
+                        break
+                    }
+                    si += 1
+                }
+                if !matched_slot {
+                    return Err(
+                        f"E_CORO_DBG_SLOT_MISMATCH: variable `{e.src_var_name}` off={e.frame_offset} sz={e.type_size} ptr={e.is_ptr} mask={e.state_mask} has no matching CoroFrameLayout slot"
+                    )
+                }
+            } else if e.frame_offset != -1 || e.remat_desc.is_empty() {
+                return Err(
+                    f"E_CORO_DBG_REMAT: non-frame variable `{e.src_var_name}` must have frame_offset=-1 and non-empty remat_desc"
+                )
+            }
+            verified += 1
+            vi += 1
+        }
+        Ok(verified)
+    }
+
+    /// Renders canonical structured comment lines for `--emit-mir` and `--emit-kir`.
+    pub pure fn render_mir_comments(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push(
+            f"; coro.frame_debug fn=@{self.resume_fn_name} src=@{self.src_fn_name} frame_bytes={self.frame_bytes} ptrdata_bytes={self.ptrdata_bytes} vars={len(self.vars)}\n"
+        )
+        var i = 0
+        while i < len(self.vars) {
+            let e = self.vars[i]
+            let pflag = if e.is_ptr { 1 } else { 0 }
+            let loc = e.dwarf_loc_expr()
+            tb.push(
+                f"; coro.var name=\"{e.src_var_name}\" frame_off={e.frame_offset} size={e.type_size} is_ptr={pflag} state_mask={e.state_mask} line={e.decl_line} loc=\"{loc}\"\n"
+            )
+            i += 1
+        }
+        tb.finish()
+    }
+}
+
+impl MirFunc {
+    /// Keeps `MirFunc.local_debug` vreg references synchronized after `promote_entry_ssa_locals`.
+    pub pure fn sync_local_debug_after_promote(
+        inout self,
+        dead_allocas List[Bool],
+        prom_alloca_val List[MirVReg],
+        rep List[MirVReg],
+        has_rep Bool
+    ) {
+        let n_dbg = len(self.local_debug)
+        if n_dbg == 0 {
+            return
+        }
+        let ni = len(dead_allocas)
+        var i = 0
+        while i < n_dbg {
+            var ld = self.local_debug[i]
+            if ld.slot_vreg.is_valid() && ld.slot_vreg.idx() < ni {
+                let idx = ld.slot_vreg.idx()
+                if dead_allocas[idx] {
+                    let pv = prom_alloca_val[idx]
+                    if pv.is_valid() {
+                        ld.slot_vreg = if has_rep { resolve_ssa_rep_dense(rep, pv) } else { pv }
+                    }
+                } else if has_rep && rep[idx].is_valid() {
+                    ld.slot_vreg = resolve_ssa_rep_dense(rep, ld.slot_vreg)
+                }
+                self.local_debug[i] = ld
+            }
+            i += 1
+        }
+    }
+
+    /// Preserves `MirFunc.local_debug` Go source names before eliminating write-only scalar
+    /// `Alloca`s (`dead_slot[i] == true`) whose loads were already forwarded into SSA values.
+    pub pure fn sync_local_debug_before_kill_allocas(inout self, dead_slot List[Bool]) {
+        if len(self.local_debug) == 0 {
+            return
+        }
+        let ni = len(self.insts)
+        var st_cnt = List.filled(ni, 0)
+        var st_val = List.filled(ni, VNONE)
+        var nz_cnt = List.filled(ni, 0)
+        var nz_val = List.filled(ni, VNONE)
+        var i = 0
+        while i < ni {
+            let sins = self.insts[i]
+            if sins.op == MirOp.Store && sins.a0.is_valid() && sins.a0.idx() < ni {
+                let ai = sins.a0.idx()
+                if ai < len(dead_slot) && dead_slot[ai] && sins.a1.is_valid() && sins.a1.idx() < ni {
+                    st_cnt[ai] += 1
+                    st_val[ai] = sins.a1
+                    let sv = self.insts[sins.a1.idx()]
+                    if !(sv.op == MirOp.ConstInt && sv.int_val == 0) {
+                        nz_cnt[ai] += 1
+                        nz_val[ai] = sins.a1
+                    }
+                }
+            }
+            i += 1
+        }
+        var di = 0
+        while di < len(self.local_debug) {
+            var ld = self.local_debug[di]
+            if ld.type_size <= 8 && ld.slot_vreg.is_valid() && ld.slot_vreg.idx() < ni {
+                let ai = ld.slot_vreg.idx()
+                if ai < len(dead_slot) && dead_slot[ai] && self.insts[ai].op == MirOp.Alloca
+                    && self.insts[ai].int_val <= 8 {
+                    let target_v = if st_cnt[ai] == 1 {
+                        st_val[ai]
+                    } else if nz_cnt[ai] == 1 {
+                        nz_val[ai]
+                    } else {
+                        VNONE
+                    }
+                    if target_v.is_valid() {
+                        ld.slot_vreg = target_v
+                        self.local_debug[di] = ld
+                    }
+                }
+            }
+            di += 1
+        }
+    }
+}
