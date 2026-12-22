@@ -1,10 +1,10 @@
 // runtime/stdlib_rt.taut — Pure-Taut OS File I/O & `fmt.Sprintf` Runtime (ZERO `.c`!)
 //
-// Provides real, standalone, cross-OS (macOS / Linux / Windows) pure-Taut runtime support for
-// the narrow external stdlib boundary:
-//   - `os.Open` / `(*os.File).Read` / `(*os.File).Close` via ISO C `fopen`/`fread`/`fclose`
+// Strongly-typed OOP implementation (`impl RtFileRef`, `impl GoStrView`, `impl GoOwnedStr`,
+// `impl RtStateHandle`, `impl FmtBuf`) powering:
+//   - `os.Open` / `os.Create` / `os.ReadFile` / `(*os.File).Read` / `(*os.File).Write` / `os.Pipe` / `os.Getenv`
 //   - `fmt.{Sprintf, Fprintf, Printf, Errorf}` (`%s`, `%q`, `%d`, `%x`, `%X`, `%c`, `%t`, `%p`, `%v`, `%T`, widths)
-// (`path/filepath` shims retired in Phase 4 — untouched GOROOT `path/filepath` compiles natively!)
+// ZERO `rt_alloc_zero(8)` out-param heap boxing, ZERO raw `Int` internal pointers/fds, ZERO magic sentinels!
 
 import std.ffi
 import std.mem
@@ -59,489 +59,53 @@ extern "C" fn rmdir(path CStr) CInt
 extern "C" fn _rmdir(path CStr) CInt
 
 // =========================================================================
-// 1. Cross-OS File I/O (`os.Open`, `(*os.File).Read`, `(*os.File).Close`)
+// 1. Platform Stream Locking, Directory Syscalls & Path Separator
 // =========================================================================
 
-pub fn rt_os_open(path_ptr Int, path_len Int) Int {
-    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return 0
-    }
-    let cpath = rt_alloc_uninit(path_len + 1)
-    discard rt_copy_bytes(cpath, path_ptr, path_len)
-    rt_write_u8(cpath, path_len, 0)
-    let fp = unsafe { fopen(cpath.as(CStr), c"rb") }
-    rt_free_raw(cpath)
-    fp.as_int()
-}
-
-/// Deadline-aware `(*os.File).Read` runtime helper:
-/// - Zero-length reads check ONLY already-expired deadlines (never block on empty pipes).
-/// - Pollable FDs (`S_IFIFO`/`S_IFSOCK`) monotonically enable `O_NONBLOCK` and retry
-///   `EINTR`/`EAGAIN` via `rt_os_file_wait_deadline` (preventing spurious `EAGAIN` errors).
-/// - Regular `FILE*` streams read via `fread` + `ferror`, ALWAYS recording exact partial bytes in `out_n_ptr`.
-/// Returns `0` on ok/EOF, `-2` on deadline exceeded, `-1` on I/O error.
-pub fn rt_os_file_read_with_state(state Int, fp Int, dst_ptr Int, max_len Int, out_n_ptr Int) Int {
-    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, 0) }
-    if max_len <= 0 {
-        if state != 0 {
-            let chk = rt_os_file_wait_deadline(state, fp, 2)
-            return if chk == -2 { -2 } else { 0 }
-        }
-        return 0
-    }
-    if fp == 0 || dst_ptr == 0 {
-        return 0
-    }
-    if fp == -3 {
-        let nr_in = rt_os_read_nonreg_with_state(state, fp, dst_ptr, max_len, out_n_ptr)
-        if nr_in != -99 {
-            return nr_in
-        }
-        let got = rt_os_read_stdin(dst_ptr, max_len)
-        if got < 0 { return -1 }
-        if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, got) }
-        return 0
-    }
-    if fp < 0 {
-        return 0
-    }
-    let nr = rt_os_read_nonreg_with_state(state, fp, dst_ptr, max_len, out_n_ptr)
-    if nr != -99 {
-        return nr
-    }
-    let stream = FileStreamPtr.from_int(fp)
-    let got = unsafe {
-        fread(dst_ptr.as(MutPtr[CVoid]), 1usize, max_len.as(USize), stream)
-    }.wrapping_as(Int)
-    let clamped = if got < 0 { 0 } else if got > max_len { max_len } else { got }
-    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, clamped) }
-    if unsafe { ferror(stream) } != 0i32 {
-        return -1
-    }
-    0
-}
-
-/// State-less file read helper (used by internal `rt_os_read` / `os_read_file`).
-pub fn rt_os_file_read(fp Int, dst_ptr Int, max_len Int, out_n_ptr Int) Int {
-    rt_os_file_read_with_state(0, fp, dst_ptr, max_len, out_n_ptr)
-}
-
-pub fn rt_os_read(fp Int, dst_ptr Int, max_len Int) Int {
-    let nbox = rt_alloc_zero(8)
-    let rc = rt_os_file_read(fp, dst_ptr, max_len, nbox)
-    let got = rt_read_i64(nbox, 0)
-    rt_free_raw(nbox)
-    if rc < 0 { -1 } else { got }
-}
-
-/// Reads an entire file into a dynamically grown, zero-initialized GC byte slice
-/// (`out_slice_hdr = {ptr, len, cap}`), checking EOF before doubling capacity and
-/// propagating `ferror` I/O errors instead of silent EOF.
-/// Returns `0` on success, or non-zero OS error code (`1`=ENOENT, `3`=EACCES, `4`=EIO).
-impl RtStateHandle {
-    pub fn os_read_file(self, path_ptr Int, path_len Int, out_slice_hdr Int) Int {
-        if out_slice_hdr != 0 {
-            rt_write_i64(out_slice_hdr, 0, 0)
-            rt_write_i64(out_slice_hdr, 8, 0)
-            rt_write_i64(out_slice_hdr, 16, 0)
-        }
-        let fp = rt_os_open(path_ptr, path_len)
-        if fp == 0 {
-            return rt_os_last_err_code()
-        }
-        let max_file_bytes = RT_MAX_SINGLE_ALLOC - 64
-        var cap = 8192
-        var total = 0
-        // `alloc_mode = 1` (noscan, zero-initialized) so `b[len:cap]` never exposes stale heap bytes!
-        var buf = self.gc_alloc_nogc(cap, 0, 1)
-        let peek_buf = rt_alloc_zero(8)
-        let nbox = rt_alloc_zero(8)
-        var io_err = false
-        while true {
-            if total >= cap {
-                // Probe EOF via 1-byte read BEFORE doubling `cap` so an exact 256 MiB file
-                // at EOF never attempts a 512 MiB (+32B header) allocation past `RT_MAX_SINGLE_ALLOC`!
-                let rc1 = rt_os_file_read(fp, peek_buf, 1, nbox)
-                let got1 = rt_read_i64(nbox, 0)
-                if rc1 < 0 {
-                    io_err = true
-                    break
-                }
-                if got1 == 0 {
-                    break
-                }
-                if total >= max_file_bytes {
-                    io_err = true
-                    break
-                }
-                let dbl = cap.wrapping_mul(2)
-                let ncap = if dbl > cap && dbl <= max_file_bytes { dbl } else { max_file_bytes }
-                if ncap <= cap {
-                    io_err = true
-                    break
-                }
-                let nbuf = self.gc_alloc_nogc(ncap, 0, 1)
-                if total > 0 {
-                    discard rt_copy_bytes(nbuf, buf, total)
-                }
-                rt_write_u8(nbuf, total, rt_read_u8(peek_buf, 0))
-                buf = nbuf
-                cap = ncap
-                total = total.wrapping_add(1)
-                continue
-            }
-            let avail = cap.wrapping_sub(total)
-            let rc = rt_os_file_read(fp, buf.wrapping_add(total), avail, nbox)
-            let got = rt_read_i64(nbox, 0)
-            if got > 0 {
-                total = total.wrapping_add(got)
-            }
-            if rc < 0 {
-                io_err = true
-                break
-            }
-            if got == 0 || got < avail {
-                break
-            }
-        }
-        rt_free_raw(nbox)
-        rt_free_raw(peek_buf)
-        discard rt_os_close(fp)
-        // Populate `out_slice_hdr` even on I/O error so callers observe partial bytes read (Go `os.ReadFile` parity).
-        if out_slice_hdr != 0 {
-            rt_write_i64(out_slice_hdr, 0, buf)
-            rt_write_i64(out_slice_hdr, 8, total)
-            rt_write_i64(out_slice_hdr, 16, cap)
-        }
-        if io_err {
-            return 4
-        }
-        0
-    }
-}
-
-pub fn rt_os_close(fp Int) Int {
-    if fp.match(0 | -1 | -2 | -3) {
-        return 0
-    }
-    let rc = unsafe { fclose(FileStreamPtr.from_int(fp)) }
-    rc.as(Int)
-}
-
 @target(os = "macos")
-fn rt_os_stream_lock(stream FileStreamPtr) {
-    unsafe { flockfile(stream) }
-}
-
-@target(os = "macos")
-fn rt_os_stream_unlock(stream FileStreamPtr) {
-    unsafe { funlockfile(stream) }
+impl FileStreamPtr {
+    fn lock_stream(self) { unsafe { flockfile(self) } }
+    fn unlock_stream(self) { unsafe { funlockfile(self) } }
 }
 
 @target(os = "linux")
-fn rt_os_stream_lock(stream FileStreamPtr) {
-    unsafe { flockfile(stream) }
-}
-
-@target(os = "linux")
-fn rt_os_stream_unlock(stream FileStreamPtr) {
-    unsafe { funlockfile(stream) }
+impl FileStreamPtr {
+    fn lock_stream(self) { unsafe { flockfile(self) } }
+    fn unlock_stream(self) { unsafe { funlockfile(self) } }
 }
 
 @target(os = "windows")
-fn rt_os_stream_lock(stream FileStreamPtr) {
-    unsafe { _lock_file(stream) }
-}
-
-@target(os = "windows")
-fn rt_os_stream_unlock(stream FileStreamPtr) {
-    unsafe { _unlock_file(stream) }
+impl FileStreamPtr {
+    fn lock_stream(self) { unsafe { _lock_file(self) } }
+    fn unlock_stream(self) { unsafe { _unlock_file(self) } }
 }
 
 @target(os = "macos")
-fn rt_os_is_nonseek_err(_fd Int, err Int) Bool {
-    err == 29 // ESPIPE
+impl RtFd {
+    fn is_nonseek_err(self, err Int) Bool {
+        discard self
+        err == 29 // ESPIPE
+    }
 }
 
 @target(os = "linux")
-fn rt_os_is_nonseek_err(_fd Int, err Int) Bool {
-    err == 29 // ESPIPE
+impl RtFd {
+    fn is_nonseek_err(self, err Int) Bool {
+        discard self
+        err == 29 // ESPIPE
+    }
 }
 
 @target(os = "windows")
-fn rt_os_is_nonseek_err(fd Int, err Int) Bool {
-    if err == 29 { return true } // ESPIPE
-    if err != 22 || fd < 0 || fd > 2147483647 { return false }
-    let h = unsafe { _get_osfhandle(fd.as(CInt)) }.as(Int)
-    if h == -1 || h == 0 { return false }
-    let ft = unsafe { GetFileType(WinHandle.from_int(h)) }
-    ft == 2u32 || ft == 3u32 // FILE_TYPE_CHAR or FILE_TYPE_PIPE (never disk file or unknown error)
-}
-
-/// Writes `n` bytes directly to the underlying OS descriptor of a `FILE*` stream under the
-/// stream's recursive stdio lock (`flockfile`/`_lock_file`) so concurrent writers on the same
-/// regular-file `FILE*` never race on `ftell`/`lseek` and overwrite each other.
-/// Guarantees `out_n_ptr` ALWAYS holds the exact number of bytes transferred to the OS kernel
-/// and fails closed on non-`ESPIPE` `tell`/pre-/post-write seek errors (preserving `out_n_ptr`).
-/// Returns `0` on full success or `-1` on error.
-pub fn rt_os_write_stream(fp Int, src_ptr Int, n Int, out_n_ptr Int) Int {
-    if out_n_ptr != 0 { rt_write_i64(out_n_ptr, 0, 0) }
-    if fp <= 0 || src_ptr == 0 || n < 0 { return -1 }
-    let stream = FileStreamPtr.from_int(fp)
-    rt_os_stream_lock(stream)
-    let fd = rt_os_file_fd(fp)
-    if fd < 0 {
-        rt_os_stream_unlock(stream)
-        return -1
+impl RtFd {
+    fn is_nonseek_err(self, err Int) Bool {
+        if err == 29 { return true } // ESPIPE
+        if err != 22 { return false }
+        let h = unsafe { _get_osfhandle(self.as_c_fd()) }.as(Int)
+        if h == -1 || h == 0 { return false }
+        let ft = unsafe { GetFileType(WinHandle.from_int(h)) }
+        ft == 2u32 || ft == 3u32 // FILE_TYPE_CHAR or FILE_TYPE_PIPE
     }
-    rt_os_clear_errno()
-    let p0 = rt_os_stream_tell(fp)
-    let tell_err = if p0 < 0 { rt_os_last_errno() } else { 0 }
-    if p0 < 0 && !rt_os_is_nonseek_err(fd, tell_err) {
-        rt_os_stream_unlock(stream)
-        return -1
-    }
-    if unsafe { fflush(stream) } != 0i32 || unsafe { ferror(stream) } != 0i32 {
-        rt_os_stream_unlock(stream)
-        return -1
-    }
-    if n == 0 {
-        rt_os_stream_unlock(stream)
-        return 0
-    }
-    var seekable = false
-    if p0 >= 0 {
-        rt_os_clear_errno()
-        if rt_os_fd_lseek(fd, p0, 0) < 0 {
-            if !rt_os_is_nonseek_err(fd, rt_os_last_errno()) {
-                rt_os_stream_unlock(stream)
-                return -1
-            }
-        } else {
-            seekable = true
-        }
-    }
-    var rc = rt_os_write_fd_all(fd, src_ptr, n, out_n_ptr)
-    if seekable {
-        let p1 = rt_os_fd_lseek(fd, 0, 1)
-        if p1 < 0 || rt_os_seek(fp, p1, 0) < 0 {
-            rc = -1
-        }
-    }
-    rt_os_stream_unlock(stream)
-    rc
-}
-
-pub fn rt_os_write(fp Int, src_ptr Int, n Int) Int {
-    if src_ptr == 0 || n <= 0 || n > RT_MAX_SINGLE_ALLOC {
-        return 0
-    }
-    if fp == -1 {
-        return if rt_os_write_fd_all(1, src_ptr, n, 0) == 0 { n } else { -1 }
-    }
-    if fp == -2 {
-        return if rt_os_write_fd_all(2, src_ptr, n, 0) == 0 { n } else { -1 }
-    }
-    if fp == 0 || fp == -3 {
-        return -1
-    }
-    let nw = rt_os_try_write_nonreg(fp, src_ptr, n)
-    if nw != -99 {
-        return nw
-    }
-    if rt_os_write_stream(fp, src_ptr, n, 0) == 0 { n } else { -1 }
-}
-
-fn rt_read_i32_le(addr Int, off Int) Int32 {
-    let b0 = rt_read_u8(addr, off) & 255
-    let b1 = rt_read_u8(addr, off.wrapping_add(1)) & 255
-    let b2 = rt_read_u8(addr, off.wrapping_add(2)) & 255
-    let b3 = rt_read_u8(addr, off.wrapping_add(3)) & 255
-    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).wrapping_as(Int32)
-}
-
-@target(os = "macos")
-pub fn rt_os_pipe(out_pair Int) Int {
-    if out_pair == 0 { return -1 }
-    let fds = rt_alloc_zero(8)
-    let rc = unsafe { pipe(fds.as(MutPtr[CInt])) }
-    if (rc.as(Int)) != 0 {
-        rt_free_raw(fds)
-        return -1
-    }
-    let fd_r = rt_read_i32_le(fds, 0)
-    let fd_w = rt_read_i32_le(fds, 4)
-    rt_free_raw(fds)
-    let fp_r = unsafe { fdopen(fd_r, c"rb") }
-    let fp_w = unsafe { fdopen(fd_w, c"wb") }
-    rt_write_i64(out_pair, 0, fp_r.as_int())
-    rt_write_i64(out_pair, 8, fp_w.as_int())
-    if fp_r.is_null() || fp_w.is_null() { -1 } else { 0 }
-}
-
-@target(os = "linux")
-pub fn rt_os_pipe(out_pair Int) Int {
-    if out_pair == 0 { return -1 }
-    let fds = rt_alloc_zero(8)
-    let rc = unsafe { pipe(fds.as(MutPtr[CInt])) }
-    if (rc.as(Int)) != 0 {
-        rt_free_raw(fds)
-        return -1
-    }
-    let fd_r = rt_read_i32_le(fds, 0)
-    let fd_w = rt_read_i32_le(fds, 4)
-    rt_free_raw(fds)
-    let fp_r = unsafe { fdopen(fd_r, c"rb") }
-    let fp_w = unsafe { fdopen(fd_w, c"wb") }
-    rt_write_i64(out_pair, 0, fp_r.as_int())
-    rt_write_i64(out_pair, 8, fp_w.as_int())
-    if fp_r.is_null() || fp_w.is_null() { -1 } else { 0 }
-}
-
-@target(os = "windows")
-pub fn rt_os_pipe(out_pair Int) Int {
-    if out_pair == 0 { return -1 }
-    let fds = rt_alloc_zero(8)
-    let rc = unsafe { _pipe(fds.as(MutPtr[CInt]), 4096u32, 0x8000i32) }
-    if (rc.as(Int)) != 0 {
-        rt_free_raw(fds)
-        return -1
-    }
-    let fd_r = rt_read_i32_le(fds, 0)
-    let fd_w = rt_read_i32_le(fds, 4)
-    rt_free_raw(fds)
-    let fp_r = unsafe { _fdopen(fd_r, c"rb") }
-    let fp_w = unsafe { _fdopen(fd_w, c"wb") }
-    rt_write_i64(out_pair, 0, fp_r.as_int())
-    rt_write_i64(out_pair, 8, fp_w.as_int())
-    if fp_r.is_null() || fp_w.is_null() { -1 } else { 0 }
-}
-
-pub fn rt_os_getenv(name_ptr Int, name_len Int, out_hdr Int) Int {
-    if out_hdr != 0 {
-        rt_write_i64(out_hdr, 0, 0)
-        rt_write_i64(out_hdr, 8, 0)
-    }
-    if name_ptr == 0 || name_len <= 0 || name_len > 4096 {
-        return 0
-    }
-    let cname = rt_alloc_uninit(name_len + 1)
-    discard rt_copy_bytes(cname, name_ptr, name_len)
-    rt_write_u8(cname, name_len, 0)
-    let p = unsafe { getenv(cname.as(CStr)) }
-    rt_free_raw(cname)
-    let p_addr = p.as(Int)
-    if p_addr == 0 {
-        return 0
-    }
-    var slen = 0
-    while slen < 65536 && rt_read_u8(p_addr, slen) != 0 {
-        slen += 1
-    }
-    if out_hdr != 0 {
-        let buf = rt_alloc_uninit(slen + 1)
-        discard rt_copy_bytes(buf, p_addr, slen)
-        rt_write_u8(buf, slen, 0)
-        rt_write_i64(out_hdr, 0, buf)
-        rt_write_i64(out_hdr, 8, slen)
-    }
-    1
-}
-
-pub fn rt_os_exit(code Int) {
-    unsafe { exit((code & 255).as(CInt)) }
-}
-
-pub fn rt_os_create(path_ptr Int, path_len Int) Int {
-    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return 0
-    }
-    let cpath = rt_alloc_uninit(path_len + 1)
-    discard rt_copy_bytes(cpath, path_ptr, path_len)
-    rt_write_u8(cpath, path_len, 0)
-    let fp = unsafe { fopen(cpath.as(CStr), c"w+b") }
-    rt_free_raw(cpath)
-    fp.as_int()
-}
-
-/// Exclusive file create (`O_WRONLY | O_CREAT | O_EXCL` via C11 `"wbx"`): fails with 0 if file exists.
-pub fn rt_os_create_excl(path_ptr Int, path_len Int) Int {
-    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return 0
-    }
-    let cpath = rt_alloc_uninit(path_len + 1)
-    discard rt_copy_bytes(cpath, path_ptr, path_len)
-    rt_write_u8(cpath, path_len, 0)
-    let fp = unsafe { fopen(cpath.as(CStr), c"wbx") }
-    rt_free_raw(cpath)
-    fp.as_int()
-}
-
-pub fn rt_os_create_temp(dir_ptr Int, dir_len Int, out_hdr Int) Int {
-    if out_hdr != 0 {
-        rt_write_i64(out_hdr, 0, 0)
-        rt_write_i64(out_hdr, 8, 0)
-    }
-    var base_ptr = dir_ptr
-    var base_len = dir_len
-    var owned_base = 0
-    if base_ptr == 0 || base_len <= 0 || base_len >= 4000 {
-        let thdr = rt_alloc_zero(16)
-        rt_os_temp_dir(thdr)
-        base_ptr = rt_read_i64(thdr, 0)
-        base_len = rt_read_i64(thdr, 8)
-        rt_free_raw(thdr)
-        owned_base = base_ptr
-    }
-    if base_ptr == 0 || base_len <= 0 || base_len >= 4000 {
-        if owned_base != 0 { rt_free_raw(owned_base) }
-        return 0
-    }
-    let sep = rt_os_path_sep()
-    let ns_base = rt_time_now_ns() & 0x7FFFFFFFFFFFFFFF
-    let buf = rt_alloc_zero(base_len.wrapping_add(64))
-    let tmpd = rt_alloc_uninit(24)
-    discard rt_copy_bytes(buf, base_ptr, base_len)
-    var pos = base_len
-    if owned_base != 0 { rt_free_raw(owned_base) }
-    if pos > 0 && rt_read_u8(buf, pos.wrapping_sub(1)) != 47 && rt_read_u8(buf, pos.wrapping_sub(1)) != 92 {
-        rt_write_u8(buf, pos, sep)
-        pos = pos.wrapping_add(1)
-    }
-    let pfx = b"gf_"
-    discard rt_copy_bytes(wrapping { buf + pos }, pfx.as_ptr().as(Int), pfx.len())
-    pos = wrapping { pos + pfx.len() }
-    var x = (ns_base ^ (buf & 0xFFFFF)).wrapping_as(UInt64)
-    var digs = 0
-    if x == 0u64 {
-        rt_write_u8(tmpd, 0, 48)
-        digs = 1
-    } else {
-        while x > 0u64 && digs < 20 {
-            let d = (x % 10u64).as(Int)
-            rt_write_u8(tmpd, digs, 48.wrapping_add(d))
-            x = x / 10u64
-            digs = digs.wrapping_add(1)
-        }
-    }
-    var di = digs
-    while di > 0 {
-        di = di.wrapping_sub(1)
-        rt_write_u8(buf, pos, rt_read_u8(tmpd, di))
-        pos = pos.wrapping_add(1)
-    }
-    rt_write_u8(buf, pos, 0)
-    rt_free_raw(tmpd)
-    let fp = rt_os_create(buf, pos)
-    if fp == 0 {
-        rt_free_raw(buf)
-        return 0
-    }
-    if out_hdr != 0 {
-        rt_write_i64(out_hdr, 0, buf)
-        rt_write_i64(out_hdr, 8, pos)
-    }
-    fp
 }
 
 @target(os = "macos")
@@ -574,771 +138,1104 @@ fn rt_os_rmdir_cstr(cpath CStr) Int {
     (unsafe { _rmdir(cpath) }.as(Int)) & 0xFFFFFFFF
 }
 
-pub fn rt_os_mkdir(path_ptr Int, path_len Int) Int {
-    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return 1
-    }
-    let cpath = rt_alloc_uninit(path_len + 1)
-    discard rt_copy_bytes(cpath, path_ptr, path_len)
-    rt_write_u8(cpath, path_len, 0)
-    let rc = rt_os_mkdir_cstr(cpath.as(CStr))
-    let code = if rc == 0 { 0 } else { rt_os_last_err_code() }
-    rt_free_raw(cpath)
-    code
-}
-
-pub fn rt_os_remove(path_ptr Int, path_len Int) Int {
-    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
-        return -1
-    }
-    let cpath = rt_alloc_uninit(path_len + 1)
-    discard rt_copy_bytes(cpath, path_ptr, path_len)
-    rt_write_u8(cpath, path_len, 0)
-    let cstr = cpath.as(CStr)
-    let rc1 = (unsafe { remove(cstr) }.as(Int)) & 0xFFFFFFFF
-    let rc = if rc1 == 0 { 0 } else { rt_os_rmdir_cstr(cstr) }
-    rt_free_raw(cpath)
-    if rc == 0 { 0 } else { -1 }
-}
-
 @target(os = "macos")
-fn rt_os_path_sep() Int {
-    47
-}
+pub pure fn rt_os_path_sep() Int { 47 }
 
 @target(os = "linux")
-fn rt_os_path_sep() Int {
-    47
-}
+pub pure fn rt_os_path_sep() Int { 47 }
 
 @target(os = "windows")
-fn rt_os_path_sep() Int {
-    92
-}
-
-fn rt_os_getenv_nonempty(name_ptr Int, name_len Int, out_hdr Int) Int {
-    let found = rt_os_getenv(name_ptr, name_len, out_hdr)
-    if found == 0 {
-        return 0
-    }
-    let ptr = rt_read_i64(out_hdr, 0)
-    let slen = rt_read_i64(out_hdr, 8)
-    if ptr == 0 || slen <= 0 || slen >= 4000 {
-        if ptr != 0 {
-            rt_free_raw(ptr)
-        }
-        rt_write_i64(out_hdr, 0, 0)
-        rt_write_i64(out_hdr, 8, 0)
-        return 0
-    }
-    var n = slen
-    while n > 1 {
-        let last = rt_read_u8(ptr, n.wrapping_sub(1))
-        if last != 47 && last != 92 {
-            break
-        }
-        if n == 3 && rt_read_u8(ptr, 1) == 58 {
-            break
-        }
-        n = n.wrapping_sub(1)
-    }
-    if n < slen {
-        rt_write_u8(ptr, n, 0)
-        rt_write_i64(out_hdr, 8, n)
-    }
-    1
-}
-
-fn rt_os_temp_dir_unix(out_hdr Int) {
-    if out_hdr == 0 {
-        return
-    }
-    rt_write_i64(out_hdr, 0, 0)
-    rt_write_i64(out_hdr, 8, 0)
-    let k = b"TMPDIR"
-    if rt_os_getenv_nonempty(k.as_ptr().as(Int), k.len(), out_hdr) != 0 {
-        return
-    }
-    // Heap-owned copy of "/tmp" (callers like `rt_os_mkdir_temp` free `owned_base`).
-    let def_tmp = b"/tmp"
-    let fb = rt_alloc_uninit(def_tmp.len() + 1)
-    discard rt_copy_bytes(fb, def_tmp.as_ptr().as(Int), def_tmp.len())
-    rt_write_u8(fb, def_tmp.len(), 0)
-    rt_write_i64(out_hdr, 0, fb)
-    rt_write_i64(out_hdr, 8, def_tmp.len())
-}
-
-@target(os = "macos")
-pub fn rt_os_temp_dir(out_hdr Int) {
-    rt_os_temp_dir_unix(out_hdr)
-}
-
-@target(os = "linux")
-pub fn rt_os_temp_dir(out_hdr Int) {
-    rt_os_temp_dir_unix(out_hdr)
-}
-
-@target(os = "windows")
-pub fn rt_os_temp_dir(out_hdr Int) {
-    if out_hdr == 0 {
-        return
-    }
-    rt_write_i64(out_hdr, 0, 0)
-    rt_write_i64(out_hdr, 8, 0)
-    let k_temp = b"TEMP"
-    if rt_os_getenv_nonempty(k_temp.as_ptr().as(Int), k_temp.len(), out_hdr) != 0 {
-        return
-    }
-    let k_tmp = b"TMP"
-    if rt_os_getenv_nonempty(k_tmp.as_ptr().as(Int), k_tmp.len(), out_hdr) != 0 {
-        return
-    }
-    let k_home = b"USERPROFILE"
-    if rt_os_getenv_nonempty(k_home.as_ptr().as(Int), k_home.len(), out_hdr) != 0 {
-        return
-    }
-    // Fallback "." on Windows (heap-owned for callers that free `owned_base`).
-    let def_dot = b"."
-    let fb = rt_alloc_uninit(def_dot.len() + 1)
-    discard rt_copy_bytes(fb, def_dot.as_ptr().as(Int), def_dot.len())
-    rt_write_u8(fb, def_dot.len(), 0)
-    rt_write_i64(out_hdr, 0, fb)
-    rt_write_i64(out_hdr, 8, def_dot.len())
-}
-
-pub fn rt_os_mkdir_temp(dir_ptr Int, dir_len Int, out_hdr Int) Int {
-    if out_hdr != 0 {
-        rt_write_i64(out_hdr, 0, 0)
-        rt_write_i64(out_hdr, 8, 0)
-    }
-    var base_ptr = dir_ptr
-    var base_len = dir_len
-    var owned_base = 0
-    if base_ptr == 0 || base_len <= 0 || base_len >= 4000 {
-        let thdr = rt_alloc_zero(16)
-        rt_os_temp_dir(thdr)
-        base_ptr = rt_read_i64(thdr, 0)
-        base_len = rt_read_i64(thdr, 8)
-        rt_free_raw(thdr)
-        owned_base = base_ptr
-    }
-    if base_ptr == 0 || base_len <= 0 || base_len >= 4000 {
-        if owned_base != 0 {
-            rt_free_raw(owned_base)
-        }
-        return 0
-    }
-    let sep = rt_os_path_sep()
-    let ns_base = rt_time_now_ns() & 0x7FFFFFFFFFFFFFFF
-    let buf = rt_alloc_zero(base_len.wrapping_add(64))
-    let tmpd = rt_alloc_uninit(24)
-    discard rt_copy_bytes(buf, base_ptr, base_len)
-    var prefix_pos = base_len
-    if owned_base != 0 {
-        rt_free_raw(owned_base)
-    }
-    if prefix_pos > 0
-        && rt_read_u8(buf, prefix_pos.wrapping_sub(1)) != 47
-        && rt_read_u8(buf, prefix_pos.wrapping_sub(1)) != 92
-    {
-        rt_write_u8(buf, prefix_pos, sep)
-        prefix_pos = prefix_pos.wrapping_add(1)
-    }
-    let pfx = b"gantry_t_"
-    discard rt_copy_bytes(wrapping { buf + prefix_pos }, pfx.as_ptr().as(Int), pfx.len())
-    prefix_pos = wrapping { prefix_pos + pfx.len() }
-
-    var ok = 0
-    var final_len = 0
-    var attempt = 0
-    while attempt < 64 {
-        let seq = ns_base.wrapping_add(attempt.wrapping_mul(1009)) & 0x7FFFFFFFFFFFFFFF
-        var x = seq.as(UInt64)
-        var digs = 0
-        if x == 0u64 {
-            rt_write_u8(tmpd, 0, 48)
-            digs = 1
-        } else {
-            while x > 0u64 && digs < 20 {
-                rt_write_u8(tmpd, digs, 48.wrapping_add((x % 10u64).as(Int)))
-                x = x / 10u64
-                digs = digs.wrapping_add(1)
-            }
-        }
-        var pos = prefix_pos
-        var k = digs.wrapping_sub(1)
-        while k >= 0 {
-            rt_write_u8(buf, pos, rt_read_u8(tmpd, k))
-            pos = pos.wrapping_add(1)
-            k = k.wrapping_sub(1)
-        }
-        rt_write_u8(buf, pos, 0)
-        if rt_os_mkdir_cstr(buf.as(CStr)) == 0 {
-            ok = 1
-            final_len = pos
-            break
-        }
-        attempt = attempt.wrapping_add(1)
-    }
-    rt_free_raw(tmpd)
-    if ok == 0 {
-        rt_free_raw(buf)
-        return 0
-    }
-    if out_hdr != 0 {
-        rt_write_i64(out_hdr, 0, buf)
-        rt_write_i64(out_hdr, 8, final_len)
-    } else {
-        rt_free_raw(buf)
-    }
-    1
-}
+pub pure fn rt_os_path_sep() Int { 92 }
 
 // =========================================================================
-// 2. Pure-Taut `fmt.Sprintf` Engine (`%s`, `%q`, `%d`, `%x`, `%X`, `%c`, `%t`, `%p`, `%v`, `%T`)
+// 2. Strongly-Typed Cross-OS File I/O (`impl RtFileRef` & `impl RtStateHandle`)
 // =========================================================================
 
-fn fmt_buf_ensure(inout buf Int, inout cap Int, need Int) {
-    if need <= cap || need > 16777216 {
-        return
+impl RtFileRef {
+    pub fn open_readonly(path GoStrView) RtFileRef {
+        if path.is_empty() || path.len > 65536 {
+            return RtFileRef.closed()
+        }
+        let cpath = path.dup_cstr()
+        let fp = unsafe { fopen(cpath.as_cstr(), c"rb") }
+        cpath.free_raw()
+        if fp.is_null() { RtFileRef.closed() } else { RtFileRef.from_stream(fp) }
     }
-    var ncap = if cap < 64 { 64 } else { cap }
-    while ncap < need && ncap < 16777216 {
-        ncap = ncap.wrapping_mul(2)
-    }
-    if ncap < need {
-        ncap = need
-    }
-    let nb = rt_alloc_uninit(ncap)
-    if buf != 0 && cap > 0 {
-        discard rt_copy_bytes(nb, buf, cap)
-        rt_free_raw(buf)
-    }
-    buf = nb
-    cap = ncap
-}
 
-fn fmt_push_byte(inout buf Int, inout blen Int, inout cap Int, b Int) {
-    if blen < 0 || blen > 16000000 {
-        return
+    pub fn create_rw(path GoStrView) RtFileRef {
+        if path.is_empty() || path.len > 65536 {
+            return RtFileRef.closed()
+        }
+        let cpath = path.dup_cstr()
+        let fp = unsafe { fopen(cpath.as_cstr(), c"w+b") }
+        cpath.free_raw()
+        if fp.is_null() { RtFileRef.closed() } else { RtFileRef.from_stream(fp) }
     }
-    fmt_buf_ensure(buf, cap, blen + 2)
-    rt_write_u8(buf, blen, b)
-    blen += 1
-}
 
-fn fmt_push_bytes(inout buf Int, inout blen Int, inout cap Int, src Int, n Int) {
-    if src == 0 || n <= 0 || n > 1048576 || blen < 0 || blen > 15000000 {
-        return
+    /// Exclusive file create (`O_WRONLY | O_CREAT | O_EXCL` via C11 `"wbx"`): returns `.closed()` if file exists.
+    pub fn create_excl(path GoStrView) RtFileRef {
+        if path.is_empty() || path.len > 65536 {
+            return RtFileRef.closed()
+        }
+        let cpath = path.dup_cstr()
+        let fp = unsafe { fopen(cpath.as_cstr(), c"wbx") }
+        cpath.free_raw()
+        if fp.is_null() { RtFileRef.closed() } else { RtFileRef.from_stream(fp) }
     }
-    fmt_buf_ensure(buf, cap, blen + n + 2)
-    discard rt_copy_bytes(buf.wrapping_add(blen), src, n)
-    blen += n
-}
 
-fn fmt_push_dec_i64(inout buf Int, inout blen Int, inout cap Int, val Int, is_unsigned Bool, width Int, zero_pad Bool) {
-    let tmp = rt_alloc_uninit(32)
-    var n = 0
-    var neg = false
-    var u UInt64 = val.wrapping_as(UInt64)
-    if !is_unsigned && val < 0 {
-        neg = true
-        u = 0u64.wrapping_sub(u)
-    }
-    if u == 0u64 {
-        rt_write_u8(tmp, 0, 48)
-        n = 1
-    } else {
-        while u > 0u64 && n < 24 {
-            let d = (u % 10u64).as(Int)
-            rt_write_u8(tmp, n, 48 + d)
-            u = u / 10u64
-            n += 1
-        }
-    }
-    let total = n + (if neg { 1 } else { 0 })
-    let pad_ch = if zero_pad { 48 } else { 32 }
-    var p = total
-    if neg && zero_pad {
-        fmt_push_byte(buf, blen, cap, 45)
-    }
-    while p < width {
-        fmt_push_byte(buf, blen, cap, pad_ch)
-        p += 1
-    }
-    if neg && !zero_pad {
-        fmt_push_byte(buf, blen, cap, 45)
-    }
-    var k = n - 1
-    while k >= 0 {
-        fmt_push_byte(buf, blen, cap, rt_read_u8(tmp, k))
-        k -= 1
-    }
-    rt_free_raw(tmp)
-}
-
-fn fmt_push_hex(inout buf Int, inout blen Int, inout cap Int, val Int, upper Bool, width Int, zero_pad Bool) {
-    let tmp = rt_alloc_uninit(24)
-    var u UInt64 = val.wrapping_as(UInt64)
-    var n = 0
-    let a_base = if upper { 65 } else { 97 }
-    if u == 0u64 {
-        rt_write_u8(tmp, 0, 48)
-        n = 1
-    } else {
-        while u > 0u64 && n < 16 {
-            let d = (u & 15u64).as(Int)
-            let ch = if d < 10 { 48 + d } else { a_base + (d - 10) }
-            rt_write_u8(tmp, n, ch)
-            u = u >> 4u64
-            n += 1
-        }
-    }
-    let pad_ch = if zero_pad { 48 } else { 32 }
-    var p = n
-    while p < width {
-        fmt_push_byte(buf, blen, cap, pad_ch)
-        p += 1
-    }
-    var k = n - 1
-    while k >= 0 {
-        fmt_push_byte(buf, blen, cap, rt_read_u8(tmp, k))
-        k -= 1
-    }
-    rt_free_raw(tmp)
-}
-
-fn fmt_push_f64(inout buf Int, inout blen Int, inout cap Int, bits Int) {
-    let u = bits.wrapping_as(UInt64)
-    let sign = (u >> 63u64) & 1u64
-    let exp = ((u >> 52u64) & 0x7FFu64).as(Int)
-    let frac = u & 0x000FFFFFFFFFFFFFu64
-    if exp == 2047 {
-        if frac != 0u64 {
-            fmt_push_byte(buf, blen, cap, 78)
-            fmt_push_byte(buf, blen, cap, 97)
-            fmt_push_byte(buf, blen, cap, 78)
-            return
-        }
-        fmt_push_byte(buf, blen, cap, if sign != 0u64 { 45 } else { 43 })
-        fmt_push_byte(buf, blen, cap, 73)
-        fmt_push_byte(buf, blen, cap, 110)
-        fmt_push_byte(buf, blen, cap, 102)
-        return
-    }
-    var fv = Float.from_bits(bits)
-    if sign != 0u64 {
-        fmt_push_byte(buf, blen, cap, 45)
-        fv = 0.0 - fv
-    }
-    if fv >= 1000000000000.0 || (fv > 0.0 && fv < 0.000001) {
-        let ip = if fv >= 9007199254740992.0 { 9007199254740992 } else { fv.as!(Int) }
-        fmt_push_dec_i64(buf, blen, cap, ip, false, 0, false)
-        return
-    }
-    var ip = fv.as!(Int)
-    let rem = fv - (ip.as(Float))
-    var frac6 = ((rem * 1000000.0) + 0.5).as!(Int)
-    if frac6 >= 1000000 {
-        ip = ip.wrapping_add(1)
-        frac6 = 0
-    } else if frac6 < 0 {
-        frac6 = 0
-    }
-    fmt_push_dec_i64(buf, blen, cap, ip, false, 0, false)
-    if frac6 > 0 {
-        fmt_push_byte(buf, blen, cap, 46)
-        let dtmp = rt_alloc_uninit(8)
-        var x = frac6
-        var k = 5
-        while k >= 0 {
-            rt_write_u8(dtmp, k, 48 + (x % 10))
-            x = x / 10
-            k -= 1
-        }
-        var last = 5
-        while last > 0 && rt_read_u8(dtmp, last) == 48 {
-            last -= 1
-        }
-        var j = 0
-        while j <= last {
-            fmt_push_byte(buf, blen, cap, rt_read_u8(dtmp, j))
-            j += 1
-        }
-        rt_free_raw(dtmp)
-    }
-}
-
-/// Helper: maps a runtime Go `type_id_tag` (from `any` interface `{tag, data}`) to `akind`.
-/// Built-in tags from `front/checker.taut`: Bool=2, Int..Int64=3..7, Uint..Uintptr=8..13, Float=14..15, String=16.
-fn fmt_any_kind_for_tag(tag Int) Int {
-    if tag == 0 {
-        9 // <nil>
-    } else if tag == 16 {
-        2 // string (`data` is `*GoString`)
-    } else if tag == 2 {
-        3 // bool
-    } else if tag == 15 {
-        8 // float64 bits
-    } else if tag >= 3 && tag <= 7 {
-        0 // signed int
-    } else if tag >= 8 && tag <= 13 {
-        1 // unsigned int
-    } else if tag == 17 {
-        6 // unsafe.Pointer
-    } else {
-        5 // *Iface (error, Stringer, struct, etc. via RTTI/itab)
-    }
-}
-
-/// Formats a Go `[]any` slice (`args...`) with space separation (optional trailing `\n`) into `out_hdr`.
-pub fn rt_fmt_sprint_any(slice_hdr Int, add_nl Int, out_hdr Int) {
-    if out_hdr == 0 {
-        return
-    }
-    if slice_hdr == 0 {
-        let empty = rt_alloc_uninit(2)
-        if add_nl != 0 {
-            rt_write_u8(empty, 0, 10)
-            rt_write_u8(empty, 1, 0)
-            rt_write_i64(out_hdr, 0, empty)
-            rt_write_i64(out_hdr, 8, 1)
-        } else {
-            rt_write_u8(empty, 0, 0)
-            rt_write_i64(out_hdr, 0, empty)
-            rt_write_i64(out_hdr, 8, 0)
-        }
-        return
-    }
-    let sptr = rt_read_i64(slice_hdr, 0)
-    let slen = rt_read_i64(slice_hdr, 8)
-    if sptr == 0 || slen <= 0 {
-        rt_fmt_sprint_any(0, add_nl, out_hdr)
-        return
-    }
-    let eff_n = if slen > 64 { 64 } else { slen }
-    let fcap = eff_n * 3 + 4
-    let fbuf = rt_alloc_uninit(fcap)
-    var flen = 0
-    var i = 0
-    while i < eff_n && flen >= 0 && flen < 256 {
-        if i > 0 {
-            rt_write_u8(fbuf, flen, 32)
-            flen += 1
-        }
-        rt_write_u8(fbuf, flen, 37)
-        rt_write_u8(fbuf, flen + 1, 118)
-        flen += 2
-        i += 1
-    }
-    if add_nl != 0 && flen >= 0 && flen < 260 {
-        rt_write_u8(fbuf, flen, 10)
-        flen += 1
-    }
-    rt_write_u8(fbuf, flen, 0)
-    let fhdr = rt_alloc_uninit(16)
-    rt_write_i64(fhdr, 0, fbuf)
-    rt_write_i64(fhdr, 8, flen)
-    rt_fmt_sprintf_any(fhdr, slice_hdr, out_hdr)
-    rt_free_raw(fhdr)
-    rt_free_raw(fbuf)
-}
-
-/// Formats `fmt_hdr` (`*GoString`) with a Go `[]any` slice (`{ptr, len, cap}` where each `any` is 16B `{tag, data}`)
-/// for variadic forwarding (`fmt.Sprintf(format, args...)` / `fmt.Fprintf(w, format, args...)`).
-pub fn rt_fmt_sprintf_any(fmt_hdr Int, slice_hdr Int, out_hdr Int) {
-    if slice_hdr == 0 {
-        rt_fmt_sprintf(fmt_hdr, 0, 0, out_hdr)
-        return
-    }
-    let sptr = rt_read_i64(slice_hdr, 0)
-    let slen = rt_read_i64(slice_hdr, 8)
-    if sptr == 0 || slen <= 0 {
-        rt_fmt_sprintf(fmt_hdr, 0, 0, out_hdr)
-        return
-    }
-    let eff_n = if slen > 64 { 64 } else { slen }
-    let abuf = rt_alloc_uninit(eff_n * 16)
-    var i = 0
-    while i < eff_n {
-        let elem_ptr = sptr.wrapping_add(i.wrapping_mul(16))
-        let tag = rt_read_i64(elem_ptr, 0)
-        let data = rt_read_i64(elem_ptr, 8)
-        let ak = fmt_any_kind_for_tag(tag)
-        rt_write_i64(abuf, i.wrapping_mul(16), ak)
-        rt_write_i64(abuf, i.wrapping_mul(16).wrapping_add(8), if ak == 5 { elem_ptr } else { data })
-        i += 1
-    }
-    rt_fmt_sprintf(fmt_hdr, abuf, eff_n, out_hdr)
-    rt_free_raw(abuf)
-}
-
-/// Formats `fmt_hdr` (`*GoString`) with `argc` typed entries at `args_buf` (`(kind, val)` 16B each)
-/// into `out_hdr` (`*GoString`).
-/// Arg kinds: `0=i64`, `1=u64`, `2=*GoString`, `3=bool`, `4=rune`, `5=*Iface`, `6=ptr`, `7=*ByteSlice`.
-pub fn rt_fmt_sprintf(fmt_hdr Int, args_buf Int, argc Int, out_hdr Int) {
-    if out_hdr == 0 {
-        return
-    }
-    let st_ptr = rt_read_i64(out_hdr, 0)
-    let fp = if fmt_hdr != 0 { rt_read_i64(fmt_hdr, 0) } else { 0 }
-    let raw_flen = if fmt_hdr != 0 { rt_read_i64(fmt_hdr, 8) } else { 0 }
-    let flen = if raw_flen < 0 { 0 } else if raw_flen > 65536 { 65536 } else { raw_flen }
-    var cap = if flen > 32 { flen * 2 } else { 64 }
-    var buf = rt_alloc_uninit(cap)
-    var blen = 0
-    var ai = 0
-    var i = 0
-    while i < flen {
-        let ch = rt_read_u8(fp, i)
-        if ch != 37 {
-            fmt_push_byte(buf, blen, cap, ch)
-            i += 1
-            continue
-        }
-        i += 1
-        if i >= flen {
-            fmt_push_byte(buf, blen, cap, 37)
-            break
-        }
-        if rt_read_u8(fp, i) == 37 {
-            fmt_push_byte(buf, blen, cap, 37)
-            i += 1
-            continue
-        }
-        // Parse optional flags (`+`, `-`, `#`, ` `, `0`) and width digits
-        var zero_pad = false
-        var sharp = false
-        while i < flen {
-            let fc = rt_read_u8(fp, i)
-            if fc == 48 {
-                zero_pad = true
-                i += 1
-            } else if fc == 35 {
-                sharp = true
-                i += 1
-            } else if fc.match(43 | 45 | 32) {
-                i += 1
-            } else {
-                break
-            }
-        }
-        var width = 0
-        while i < flen {
-            let dc = rt_read_u8(fp, i)
-            if dc >= 48 && dc <= 57 {
-                if width >= 0 && width < 1024 {
-                    width = width * 10 + (dc - 48)
-                }
-                i += 1
-            } else {
-                break
-            }
-        }
-        if i < flen && rt_read_u8(fp, i) == 46 {
-            i += 1
-            while i < flen && rt_read_u8(fp, i) >= 48 && rt_read_u8(fp, i) <= 57 {
-                i += 1
-            }
-        }
-        if i >= flen {
-            break
-        }
-        let verb = rt_read_u8(fp, i)
-        i += 1
-
-        var akind = 0
-        var aval = 0
-        if args_buf != 0 && ai < argc && ai < 1024 {
-            akind = rt_read_i64(args_buf, ai * 16)
-            aval = rt_read_i64(args_buf, ai * 16 + 8)
-            ai += 1
-        }
-        if akind == 5 && aval != 0 && verb != 84 {
-            let itag = rt_read_i64(aval, 0)
-            let idata = rt_read_i64(aval, 8)
-            let rterr_tag = if st_ptr != 0 { RtStateHandle.from(st_ptr).read_i64(RT_OFF_RTERR_TAG) } else { 0 }
-            if itag == 100071 || (rterr_tag != 0 && itag == rterr_tag) {
-                akind = 2
-                aval = idata
-            } else {
-                let mapped = fmt_any_kind_for_tag(itag)
-                if mapped != 5 {
-                    akind = mapped
-                    aval = idata
+    /// Deadline-aware `(*os.File).Read` returning single-register `IoCountResult`
+    /// (zero `out_n_ptr` heap boxing and zero Perceus allocations!).
+    pub fn read_with_state(self, state RtStateHandle, dst GoMutBytePtr, max_len Int) IoCountResult {
+        if max_len <= 0 {
+            if !state.is_null() {
+                let chk = self.wait_deadline(state, .ReadNonBlock)
+                if chk.is_deadline_exceeded() {
+                    return IoCountResult.err(.DeadlineExceeded, 0)
                 }
             }
+            return IoCountResult.ok(0)
         }
-
-        if verb == 115 || verb == 113 {
-            // `%s` or `%q`
-            if verb == 113 { fmt_push_byte(buf, blen, cap, 34) }
-            if (akind == 2 || akind == 7) && aval != 0 {
-                let sp = rt_read_i64(aval, 0)
-                let sl = rt_read_i64(aval, 8)
-                fmt_push_bytes(buf, blen, cap, sp, sl)
-            } else if akind == 3 {
-                if aval != 0 {
-                    fmt_push_byte(buf, blen, cap, 116)
-                    fmt_push_byte(buf, blen, cap, 114)
-                    fmt_push_byte(buf, blen, cap, 117)
-                    fmt_push_byte(buf, blen, cap, 101)
-                } else {
-                    fmt_push_byte(buf, blen, cap, 102)
-                    fmt_push_byte(buf, blen, cap, 97)
-                    fmt_push_byte(buf, blen, cap, 108)
-                    fmt_push_byte(buf, blen, cap, 115)
-                    fmt_push_byte(buf, blen, cap, 101)
+        if dst.is_null() {
+            return IoCountResult.ok(0)
+        }
+        match self.kind() {
+            .Closed | .Stdout | .Stderr => IoCountResult.ok(0)
+            .Stdin => {
+                let nr_in = self.read_nonreg(state, dst, max_len)
+                if !nr_in.status().is_not_pollable() {
+                    return nr_in
                 }
-            } else {
-                fmt_push_dec_i64(buf, blen, cap, aval, akind == 1, 0, false)
+                let got = RtFileRef.read_stdin(dst, max_len)
+                if got < 0 { IoCountResult.err(.IoError, 0) } else { IoCountResult.ok(got) }
             }
-            if verb == 113 { fmt_push_byte(buf, blen, cap, 34) }
-        } else if verb == 100 {
-            // `%d`
-            fmt_push_dec_i64(buf, blen, cap, aval, akind == 1, width, zero_pad)
-        } else if verb == 120 || verb == 88 {
-            // `%x` / `%X` (and `%#x` / `%#X`)
-            if sharp {
-                fmt_push_byte(buf, blen, cap, 48)
-                fmt_push_byte(buf, blen, cap, if verb == 88 { 88 } else { 120 })
+            .Stream => {
+                let nr = self.read_nonreg(state, dst, max_len)
+                if !nr.status().is_not_pollable() {
+                    return nr
+                }
+                let stream = self.as_stream()
+                if stream.is_null() { return IoCountResult.ok(0) }
+                let got = unsafe {
+                    fread(dst.as_cvoid(), 1usize, max_len.as(USize), stream)
+                }.wrapping_as(Int)
+                let clamped = if got < 0 { 0 } else if got > max_len { max_len } else { got }
+                if unsafe { ferror(stream) } != 0i32 {
+                    return IoCountResult.err(.IoError, clamped)
+                }
+                IoCountResult.ok(clamped)
             }
-            fmt_push_hex(buf, blen, cap, aval, verb == 88, width, zero_pad)
-        } else if verb == 112 {
-            // `%p`
-            fmt_push_byte(buf, blen, cap, 48)
-            fmt_push_byte(buf, blen, cap, 120)
-            fmt_push_hex(buf, blen, cap, aval, false, 0, false)
-        } else if verb == 99 {
-            // `%c`
-            let tmp = rt_alloc_uninit(8)
-            let w = rt_utf8_encode_rune(aval, tmp)
-            fmt_push_bytes(buf, blen, cap, tmp, w)
-            rt_free_raw(tmp)
-        } else if verb == 116 {
-            // `%t`
-            if aval != 0 {
-                fmt_push_byte(buf, blen, cap, 116)
-                fmt_push_byte(buf, blen, cap, 114)
-                fmt_push_byte(buf, blen, cap, 117)
-                fmt_push_byte(buf, blen, cap, 101)
-            } else {
-                fmt_push_byte(buf, blen, cap, 102)
-                fmt_push_byte(buf, blen, cap, 97)
-                fmt_push_byte(buf, blen, cap, 108)
-                fmt_push_byte(buf, blen, cap, 115)
-                fmt_push_byte(buf, blen, cap, 101)
+        }
+    }
+
+    /// Direct read returning single-register `IoCountResult` (eliminates `rt_alloc_zero(8)` box!).
+    pub fn read_direct(self, dst GoMutBytePtr, max_len Int) IoCountResult {
+        self.read_with_state(RtStateHandle.null(), dst, max_len)
+    }
+
+    pub fn close_stream(self) RtIoStatus {
+        let stream = self.as_stream()
+        if stream.is_null() { return .Ok }
+        if unsafe { fclose(stream) } == 0i32 { .Ok } else { .IoError }
+    }
+
+    /// Writes `n` bytes directly to the underlying OS descriptor of a `FILE*` stream under the
+    /// stream's recursive stdio lock (`flockfile`/`_lock_file`), returning exact `IoCountResult`.
+    pub fn write_stream(self, src GoBytePtr, n Int) IoCountResult {
+        if src.is_null() || n < 0 { return IoCountResult.err(.IoError, 0) }
+        let stream = self.as_stream()
+        if stream.is_null() { return IoCountResult.err(.IoError, 0) }
+        stream.lock_stream()
+        let fd = match self.fd() {
+            Some(f) => f
+            None => {
+                stream.unlock_stream()
+                return IoCountResult.err(.IoError, 0)
             }
-        } else if verb.match(102 | 103 | 101 | 71 | 69) {
-            // `%f` / `%g` / `%e` / `%G` / `%E`
-            fmt_push_f64(buf, blen, cap, aval)
-        } else if verb == 84 {
-            // `%T`: print exact Go RTTI type name
-            if akind == 5 && aval != 0 {
-                let tag = rt_read_i64(aval, 0)
-                if tag == 0 {
-                    fmt_push_byte(buf, blen, cap, 60)  // <
-                    fmt_push_byte(buf, blen, cap, 110) // n
-                    fmt_push_byte(buf, blen, cap, 105) // i
-                    fmt_push_byte(buf, blen, cap, 108) // l
-                    fmt_push_byte(buf, blen, cap, 62)  // >
-                } else {
-                    let st = st_ptr
-                    let dp = if st != 0 { RtStateHandle.from(st).rtti_lookup(tag) } else { TypeDescPtr.null() }
-                    if !dp.is_null() {
-                        let tmp = rt_alloc_zero(16)
-                        RtStateHandle.from(st).rtype_string(dp, tmp)
-                        let np = rt_read_i64(tmp, 0)
-                        let nl = rt_read_i64(tmp, 8)
-                        rt_free_raw(tmp)
-                        if np != 0 && nl > 0 {
-                            fmt_push_bytes(buf, blen, cap, np, nl)
-                        } else {
-                            fmt_push_byte(buf, blen, cap, 84)
-                            fmt_push_byte(buf, blen, cap, 35)
-                            fmt_push_dec_i64(buf, blen, cap, tag, false, 0, false)
-                        }
-                    } else {
-                        fmt_push_byte(buf, blen, cap, 84)
-                        fmt_push_byte(buf, blen, cap, 35)
-                        fmt_push_dec_i64(buf, blen, cap, tag, false, 0, false)
+        }
+        RtOsErrCode.clear_errno()
+        let p0_opt = self.tell()
+        let p0 = match p0_opt {
+            Some(v) => v.raw()
+            None => {
+                let tell_err = RtOsErrCode.last_errno()
+                if !fd.is_nonseek_err(tell_err) {
+                    stream.unlock_stream()
+                    return IoCountResult.err(.IoError, 0)
+                }
+                -1
+            }
+        }
+        if unsafe { fflush(stream) } != 0i32 || unsafe { ferror(stream) } != 0i32 {
+            stream.unlock_stream()
+            return IoCountResult.err(.IoError, 0)
+        }
+        if n == 0 {
+            stream.unlock_stream()
+            return IoCountResult.ok(0)
+        }
+        var seekable = false
+        if p0 >= 0 {
+            RtOsErrCode.clear_errno()
+            match fd.lseek(p0, 0) {
+                Some(_) => { seekable = true }
+                None => {
+                    if !fd.is_nonseek_err(RtOsErrCode.last_errno()) {
+                        stream.unlock_stream()
+                        return IoCountResult.err(.IoError, 0)
                     }
                 }
-            } else if akind == 0 {
-                fmt_push_byte(buf, blen, cap, 105)
-                fmt_push_byte(buf, blen, cap, 110)
-                fmt_push_byte(buf, blen, cap, 116)
-            } else if akind == 1 {
-                fmt_push_byte(buf, blen, cap, 117)
-                fmt_push_byte(buf, blen, cap, 105)
-                fmt_push_byte(buf, blen, cap, 110)
-                fmt_push_byte(buf, blen, cap, 116)
-            } else if akind == 2 {
-                fmt_push_byte(buf, blen, cap, 115)
-                fmt_push_byte(buf, blen, cap, 116)
-                fmt_push_byte(buf, blen, cap, 114)
-                fmt_push_byte(buf, blen, cap, 105)
-                fmt_push_byte(buf, blen, cap, 110)
-                fmt_push_byte(buf, blen, cap, 103)
-            } else if akind == 3 {
-                fmt_push_byte(buf, blen, cap, 98)
-                fmt_push_byte(buf, blen, cap, 111)
-                fmt_push_byte(buf, blen, cap, 111)
-                fmt_push_byte(buf, blen, cap, 108)
-            } else if akind == 8 {
-                fmt_push_byte(buf, blen, cap, 102)
-                fmt_push_byte(buf, blen, cap, 108)
-                fmt_push_byte(buf, blen, cap, 111)
-                fmt_push_byte(buf, blen, cap, 97)
-                fmt_push_byte(buf, blen, cap, 116)
-                fmt_push_byte(buf, blen, cap, 54)
-                fmt_push_byte(buf, blen, cap, 52)
-            } else {
-                fmt_push_byte(buf, blen, cap, 84)
-                fmt_push_byte(buf, blen, cap, 35)
-                fmt_push_dec_i64(buf, blen, cap, akind, false, 0, false)
             }
-        } else {
-            // `%v` and default
-            if akind == 9 {
-                fmt_push_byte(buf, blen, cap, 60)
-                fmt_push_byte(buf, blen, cap, 110)
-                fmt_push_byte(buf, blen, cap, 105)
-                fmt_push_byte(buf, blen, cap, 108)
-                fmt_push_byte(buf, blen, cap, 62)
-            } else if (akind == 2 || akind == 7) && aval != 0 {
-                let sp = rt_read_i64(aval, 0)
-                let sl = rt_read_i64(aval, 8)
-                fmt_push_bytes(buf, blen, cap, sp, sl)
-            } else if akind == 8 {
-                fmt_push_f64(buf, blen, cap, aval)
-            } else if akind == 3 {
-                if aval != 0 {
-                    fmt_push_byte(buf, blen, cap, 116)
-                    fmt_push_byte(buf, blen, cap, 114)
-                    fmt_push_byte(buf, blen, cap, 117)
-                    fmt_push_byte(buf, blen, cap, 101)
-                } else {
-                    fmt_push_byte(buf, blen, cap, 102)
-                    fmt_push_byte(buf, blen, cap, 97)
-                    fmt_push_byte(buf, blen, cap, 108)
-                    fmt_push_byte(buf, blen, cap, 115)
-                    fmt_push_byte(buf, blen, cap, 101)
+        }
+        let wres = fd.write_all(src, n)
+        var final_status = wres.status()
+        if seekable {
+            match fd.lseek(0, 1) {
+                Some(p1) => {
+                    match self.seek(p1.raw(), 0) {
+                        Some(_) => {}
+                        None => { final_status = .IoError }
+                    }
                 }
-            } else if akind == 5 && aval != 0 {
-                let data = rt_read_i64(aval, 8)
-                fmt_push_dec_i64(buf, blen, cap, data, false, 0, false)
-            } else if akind == 6 {
-                fmt_push_byte(buf, blen, cap, 48)
-                fmt_push_byte(buf, blen, cap, 120)
-                fmt_push_hex(buf, blen, cap, aval, false, 0, false)
-            } else {
-                fmt_push_dec_i64(buf, blen, cap, aval, akind == 1, width, zero_pad)
+                None => { final_status = .IoError }
+            }
+        }
+        stream.unlock_stream()
+        IoCountResult.err(final_status, wres.count())
+    }
+
+    pub fn write_direct(self, src GoBytePtr, n Int) IoCountResult {
+        if src.is_null() || n <= 0 || n > RT_MAX_SINGLE_ALLOC {
+            return IoCountResult.ok(0)
+        }
+        match self.kind() {
+            .Stdout => {
+                let r = RtFd.from(1).write_all(src, n)
+                if r.is_ok() { IoCountResult.ok(n) } else { IoCountResult.err(.IoError, 0) }
+            }
+            .Stderr => {
+                let r = RtFd.from(2).write_all(src, n)
+                if r.is_ok() { IoCountResult.ok(n) } else { IoCountResult.err(.IoError, 0) }
+            }
+            .Closed | .Stdin => IoCountResult.err(.IoError, 0)
+            .Stream => {
+                let nw = self.try_write_nonreg(src, n)
+                if !nw.status().is_not_pollable() {
+                    return nw
+                }
+                let ws = self.write_stream(src, n)
+                if ws.is_ok() { IoCountResult.ok(n) } else { IoCountResult.err(.IoError, 0) }
             }
         }
     }
-    fmt_buf_ensure(buf, cap, blen.wrapping_add(1))
-    rt_write_u8(buf, blen, 0)
-    rt_write_i64(out_hdr, 0, buf)
-    rt_write_i64(out_hdr, 8, blen)
+}
+
+@target(os = "macos")
+impl RtFileRef {
+    pub fn pipe_pair(out_pair GoPipePairPtr) RtIoStatus {
+        if out_pair.is_null() { return .IoError }
+        var fds = CPipeFdsWord.zero()
+        if unsafe { pipe(MutPtr.of(fds).as(MutPtr[CInt])) } != 0i32 {
+            return .IoError
+        }
+        let fp_r = unsafe { fdopen(fds.read_fd(), c"rb") }
+        let fp_w = unsafe { fdopen(fds.write_fd(), c"wb") }
+        out_pair.write_pair(fp_r, fp_w)
+        if fp_r.is_null() || fp_w.is_null() { .IoError } else { .Ok }
+    }
+}
+
+@target(os = "linux")
+impl RtFileRef {
+    pub fn pipe_pair(out_pair GoPipePairPtr) RtIoStatus {
+        if out_pair.is_null() { return .IoError }
+        var fds = CPipeFdsWord.zero()
+        if unsafe { pipe(MutPtr.of(fds).as(MutPtr[CInt])) } != 0i32 {
+            return .IoError
+        }
+        let fp_r = unsafe { fdopen(fds.read_fd(), c"rb") }
+        let fp_w = unsafe { fdopen(fds.write_fd(), c"wb") }
+        out_pair.write_pair(fp_r, fp_w)
+        if fp_r.is_null() || fp_w.is_null() { .IoError } else { .Ok }
+    }
+}
+
+@target(os = "windows")
+impl RtFileRef {
+    pub fn pipe_pair(out_pair GoPipePairPtr) RtIoStatus {
+        if out_pair.is_null() { return .IoError }
+        var fds = CPipeFdsWord.zero()
+        if unsafe { _pipe(MutPtr.of(fds).as(MutPtr[CInt]), 4096u32, 0x8000i32) } != 0i32 {
+            return .IoError
+        }
+        let fp_r = unsafe { _fdopen(fds.read_fd(), c"rb") }
+        let fp_w = unsafe { _fdopen(fds.write_fd(), c"wb") }
+        out_pair.write_pair(fp_r, fp_w)
+        if fp_r.is_null() || fp_w.is_null() { .IoError } else { .Ok }
+    }
+}
+
+/// Reads an entire file into a dynamically grown, zero-initialized GC byte slice with
+/// ZERO `rt_alloc_zero(8)` heap boxes (direct `IoCountResult` value return + stack `peek_byte`!).
+impl RtStateHandle {
+    pub fn read_file_owned(self, path GoStrView) ReadFileResult {
+        let file = RtFileRef.open_readonly(path)
+        if file.is_closed() {
+            return ReadFileResult.fail(RtOsErrCode.last())
+        }
+        let max_file_bytes = RT_MAX_SINGLE_ALLOC - 64
+        var cap = 8192
+        var total = 0
+        // `alloc_mode = 1` (noscan, zero-initialized) so `b[len:cap]` never exposes stale heap bytes!
+        var buf = GoMutBytePtr.from_int(self.gc_alloc_nogc(cap, 0, 1))
+        var peek_byte UInt8 = 0u8
+        let peek_ptr = GoMutBytePtr.from(MutPtr.of(peek_byte))
+        var io_err = false
+        while true
+            invariant 0 <= total && total <= cap
+        {
+            if total >= cap {
+                // Probe EOF via 1-byte stack read BEFORE doubling `cap` so an exact 256 MiB file
+                // at EOF never attempts a 512 MiB (+32B header) allocation past `RT_MAX_SINGLE_ALLOC`!
+                let r1 = file.read_with_state(RtStateHandle.null(), peek_ptr, 1)
+                if !r1.is_ok() {
+                    io_err = true
+                    break
+                }
+                if r1.count() == 0 {
+                    break
+                }
+                if total >= max_file_bytes {
+                    io_err = true
+                    break
+                }
+                let dbl = cap.wrapping_mul(2)
+                let ncap = if dbl > cap && dbl <= max_file_bytes { dbl } else { max_file_bytes }
+                if ncap <= cap {
+                    io_err = true
+                    break
+                }
+                let nbuf = GoMutBytePtr.from_int(self.gc_alloc_nogc(ncap, 0, 1))
+                if total > 0 {
+                    discard rt_copy_bytes(nbuf.as_int(), buf.as_int(), total)
+                }
+                nbuf.write_u8(total, peek_byte.as(Int))
+                buf = nbuf
+                cap = ncap
+                total += 1
+                continue
+            }
+            let avail = cap - total
+            let r = file.read_with_state(RtStateHandle.null(), buf.offset(total), avail)
+            let got = r.count()
+            if got > 0 && got <= avail {
+                total += got
+            }
+            if !r.is_ok() {
+                io_err = true
+                break
+            }
+            if got == 0 || got < avail {
+                break
+            }
+        }
+        discard file.close_stream()
+        let code = if io_err { RtOsErrCode.Io } else { RtOsErrCode.Ok }
+        ReadFileResult { err = code, ptr = buf, len = total, cap = cap }
+    }
+
+    pub fn os_read_file(self, path GoStrView, out_slice_hdr GoSliceHdrPtr) RtOsErrCode {
+        out_slice_hdr.clear()
+        let res = self.read_file_owned(path)
+        // Populate `out_slice_hdr` even on I/O error so callers observe partial bytes read (Go parity).
+        res.write_to(out_slice_hdr)
+        res.err
+    }
+}
+
+pub fn rt_os_exit(code Int) {
+    unsafe { exit((code & 255).as(CInt)) }
+}
+
+// =========================================================================
+// 3. Strongly-Typed Env, Temp Dir & Directory Operations (`impl GoStrView` / `impl GoOwnedStr`)
+// =========================================================================
+
+impl GoStrView {
+    pub fn getenv_owned(self) GoOwnedStr {
+        if self.is_empty() || self.len > 4096 {
+            return GoOwnedStr.not_found()
+        }
+        let cname = self.dup_cstr()
+        let p = unsafe { getenv(cname.as_cstr()) }
+        cname.free_raw()
+        let p_ptr = GoBytePtr.from_int(p.as(Int))
+        if p_ptr.is_null() {
+            return GoOwnedStr.not_found()
+        }
+        var slen = 0
+        while slen < 65536 && p_ptr.read_u8(slen) != 0
+            invariant 0 <= slen && slen <= 65536
+        {
+            slen += 1
+        }
+        let buf = GoMutBytePtr.from_int(rt_alloc_uninit(slen + 1))
+        discard rt_copy_bytes(buf.as_int(), p_ptr.as_int(), slen)
+        buf.write_u8(slen, 0)
+        GoOwnedStr { ptr = buf, len = slen, found = true }
+    }
+
+    fn getenv_nonempty_trimmed(self) GoOwnedStr {
+        let owned = self.getenv_owned()
+        if !owned.found { return GoOwnedStr.not_found() }
+        if owned.ptr.is_null() || owned.len <= 0 || owned.len >= 4000 {
+            owned.free_raw()
+            return GoOwnedStr.not_found()
+        }
+        var n = owned.len
+        while n > 1
+            invariant 1 <= n && n <= owned.len
+        {
+            let last = owned.ptr.read_u8(n - 1)
+            if last != 47 && last != 92 {
+                break
+            }
+            if n == 3 && owned.ptr.read_u8(1) == 58 {
+                break
+            }
+            n -= 1
+        }
+        if n < owned.len {
+            owned.ptr.write_u8(n, 0)
+        }
+        GoOwnedStr { ptr = owned.ptr, len = n, found = true }
+    }
+
+    pub fn mkdir_path(self) RtOsErrCode {
+        if self.is_empty() || self.len > 65536 {
+            return .NotExist
+        }
+        let cpath = self.dup_cstr()
+        let rc = rt_os_mkdir_cstr(cpath.as_cstr())
+        let code = if rc == 0 { RtOsErrCode.Ok } else { RtOsErrCode.last() }
+        cpath.free_raw()
+        code
+    }
+
+    pub fn remove_path(self) RtIoStatus {
+        if self.is_empty() || self.len > 65536 {
+            return .IoError
+        }
+        let cpath = self.dup_cstr()
+        let cstr = cpath.as_cstr()
+        let rc1 = (unsafe { remove(cstr) }.as(Int)) & 0xFFFFFFFF
+        let rc = if rc1 == 0 { 0 } else { rt_os_rmdir_cstr(cstr) }
+        cpath.free_raw()
+        if rc == 0 { .Ok } else { .IoError }
+    }
+
+    /// Unified Go `os.CreateTemp` / `os.MkdirTemp` path builder (zero `thdr`/`len_slot`/`tmpd` boxes!).
+    pub fn build_temp_path(self, pat GoStrView, seq Int, default_pfx GoStrView) GoOwnedStr {
+        var base_ptr = self.ptr
+        var base_len = self.len
+        var owned_base = GoMutBytePtr.null()
+        if base_ptr.is_null() || base_len <= 0 || base_len >= 4000 {
+            let td = GoOwnedStr.temp_dir()
+            base_ptr = td.ptr.as_const()
+            base_len = td.len
+            owned_base = td.ptr
+        }
+        if base_ptr.is_null() || base_len <= 0 || base_len >= 4000 {
+            owned_base.free_raw()
+            return GoOwnedStr.empty()
+        }
+        let eff_pat_len = if !pat.ptr.is_null() && pat.len > 0 && pat.len < 512 { pat.len } else { 0 }
+        var star = -1
+        var pi = 0
+        while pi < eff_pat_len
+            invariant 0 <= pi && pi <= eff_pat_len
+            invariant -1 <= star && star < eff_pat_len
+        {
+            let cur = pi
+            let ch = pat.ptr.read_u8(cur) & 255
+            if ch == 42 { star = cur }
+            pi = cur + 1
+        }
+        let sep = rt_os_path_sep()
+        let buf = GoMutBytePtr.from_int(rt_alloc_zero(base_len.wrapping_add(eff_pat_len).wrapping_add(64)))
+        discard rt_copy_bytes(buf.as_int(), base_ptr.as_int(), base_len)
+        var pos = base_len
+        owned_base.free_raw()
+        if pos > 0 && buf.read_u8(pos - 1) != 47 && buf.read_u8(pos - 1) != 92 {
+            buf.write_u8(pos, sep)
+            pos = pos.wrapping_add(1)
+        }
+        if eff_pat_len > 0 {
+            let pre_len = if star >= 0 { star } else { eff_pat_len }
+            if pre_len > 0 {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), pat.ptr.as_int(), pre_len)
+                pos = pos.wrapping_add(pre_len)
+            }
+        } else if !default_pfx.is_empty() {
+            discard rt_copy_bytes(buf.offset(pos).as_int(), default_pfx.ptr.as_int(), default_pfx.len)
+            pos = pos.wrapping_add(default_pfx.len)
+        }
+        var tmpd [UInt8; 24] = [0u8; 24]
+        var x = (seq & 0x7FFFFFFFFFFFFFFF).wrapping_as(UInt64)
+        var digs = 0
+        if x == 0u64 {
+            tmpd[0] = 48u8
+            digs = 1
+        } else {
+            while x > 0u64 && digs < 20
+                invariant 0 <= digs && digs <= 20
+            {
+                let d = (x % 10u64).as(Int)
+                tmpd[digs] = (48 + d).wrapping_as(UInt8)
+                x = x / 10u64
+                digs += 1
+            }
+        }
+        var di = digs
+        while di > 0
+            invariant 0 <= di && di <= digs && digs <= 20
+        {
+            di -= 1
+            buf.write_u8(pos, tmpd[di].as(Int))
+            pos = pos.wrapping_add(1)
+        }
+        if star >= 0 && star + 1 < eff_pat_len {
+            let suf_off = star + 1
+            let suf_len = eff_pat_len - suf_off
+            discard rt_copy_bytes(buf.offset(pos).as_int(), pat.ptr.offset(suf_off).as_int(), suf_len)
+            pos = pos.wrapping_add(suf_len)
+        }
+        let fin_len = if pos >= 0 { pos } else { 0 }
+        buf.write_u8(fin_len, 0)
+        GoOwnedStr { ptr = buf, len = fin_len, found = true }
+    }
+
+    pub fn create_temp_pat(self, pat GoStrView, out_hdr GoStrHdrPtr) RtFileRef {
+        out_hdr.clear()
+        let ns_base = rt_time_now_ns() & 0x7FFFFFFFFFFFFFFF
+        var salt_probe Int = 0
+        let salt = MutPtr.of(salt_probe).as(Int) & 0xFFFFF
+        let cand = self.build_temp_path(pat, ns_base ^ salt, GoStrView.from_span(b"gf_"))
+        if cand.is_empty() {
+            cand.free_raw()
+            return RtFileRef.closed()
+        }
+        let fp = RtFileRef.create_rw(cand.as_view())
+        if fp.is_open() {
+            if !out_hdr.is_null() {
+                cand.write_to(out_hdr)
+            } else {
+                cand.free_raw()
+            }
+            return fp
+        }
+        cand.free_raw()
+        RtFileRef.closed()
+    }
+
+    pub fn mkdir_temp_pat(self, pat GoStrView, out_hdr GoStrHdrPtr) Bool {
+        out_hdr.clear()
+        let ns_base = rt_time_now_ns() & 0x7FFFFFFFFFFFFFFF
+        let def_pfx = GoStrView.from_span(b"gantry_t_")
+        var attempt = 0
+        while attempt < 64
+            invariant 0 <= attempt && attempt <= 64
+        {
+            let seq = ns_base.wrapping_add(attempt.wrapping_mul(1009)) & 0x7FFFFFFFFFFFFFFF
+            let cand = self.build_temp_path(pat, seq, def_pfx)
+            if cand.is_empty() {
+                cand.free_raw()
+                return false
+            }
+            if rt_os_mkdir_cstr(cand.ptr.as_cstr()) == 0 {
+                if !out_hdr.is_null() {
+                    cand.write_to(out_hdr)
+                } else {
+                    cand.free_raw()
+                }
+                return true
+            }
+            cand.free_raw()
+            attempt += 1
+        }
+        false
+    }
+}
+
+fn os_temp_dir_unix_owned() GoOwnedStr {
+    let env_v = GoStrView.from_span(b"TMPDIR").getenv_nonempty_trimmed()
+    if env_v.found {
+        return env_v
+    }
+    // Heap-owned copy of Unix default temp dir (callers free via `.free_raw()`).
+    let def_tmp = b"/tmp" // @allow(hardcoded_posix_path: Unix-only POSIX fallback when TMPDIR is unset)
+    let fb = GoMutBytePtr.from_int(rt_alloc_uninit(def_tmp.len() + 1))
+    discard rt_copy_bytes(fb.as_int(), def_tmp.as_ptr().as(Int), def_tmp.len())
+    fb.write_u8(def_tmp.len(), 0)
+    GoOwnedStr { ptr = fb, len = def_tmp.len(), found = true }
+}
+
+@target(os = "macos")
+impl GoOwnedStr {
+    pub fn temp_dir() GoOwnedStr { os_temp_dir_unix_owned() }
+}
+
+@target(os = "linux")
+impl GoOwnedStr {
+    pub fn temp_dir() GoOwnedStr { os_temp_dir_unix_owned() }
+}
+
+@target(os = "windows")
+impl GoOwnedStr {
+    pub fn temp_dir() GoOwnedStr {
+        let v1 = GoStrView.from_span(b"TEMP").getenv_nonempty_trimmed()
+        if v1.found { return v1 }
+        let v2 = GoStrView.from_span(b"TMP").getenv_nonempty_trimmed()
+        if v2.found { return v2 }
+        let v3 = GoStrView.from_span(b"USERPROFILE").getenv_nonempty_trimmed()
+        if v3.found { return v3 }
+        let def_dot = b"."
+        let fb = GoMutBytePtr.from_int(rt_alloc_uninit(def_dot.len() + 1))
+        discard rt_copy_bytes(fb.as_int(), def_dot.as_ptr().as(Int), def_dot.len())
+        fb.write_u8(def_dot.len(), 0)
+        GoOwnedStr { ptr = fb, len = def_dot.len(), found = true }
+    }
+}
+
+// =========================================================================
+// 4. Strongly-Typed `fmt.Sprintf` Engine (`impl FmtBuf`, `impl GoStrView`, `impl GoSliceHdrPtr`)
+// =========================================================================
+
+pub record FmtBuf {
+    pub ptr GoMutBytePtr
+    pub len Int
+    pub cap Int
+    where len >= 0 && cap >= 0
+}
+
+impl FmtBuf {
+    pub fn with_cap(init_cap Int) FmtBuf {
+        let c = if init_cap < 32 { 32 } else if init_cap > 16777216 { 16777216 } else { init_cap }
+        FmtBuf { ptr = GoMutBytePtr.from_int(rt_alloc_uninit(c)), len = 0, cap = c }
+    }
+
+    pub fn ensure(inout self, need Int) {
+        if need <= self.cap || need > 16777216 {
+            return
+        }
+        var ncap = if self.cap < 64 { 64 } else { self.cap }
+        while ncap < need && ncap < 16777216 {
+            ncap = ncap.wrapping_mul(2)
+        }
+        if ncap < need {
+            ncap = need
+        }
+        if ncap < 0 { return }
+        let nb = GoMutBytePtr.from_int(rt_alloc_uninit(ncap))
+        if !self.ptr.is_null() && self.cap > 0 {
+            discard rt_copy_bytes(nb.as_int(), self.ptr.as_int(), self.cap)
+            self.ptr.free_raw()
+        }
+        self.ptr = nb
+        self.cap = ncap
+    }
+
+    pub fn push_byte(inout self, b Int) {
+        if self.len > 16000000 { return }
+        self.ensure(self.len + 2)
+        self.ptr.write_u8(self.len, b)
+        self.len += 1
+    }
+
+    pub fn push_bytes(inout self, src GoBytePtr, n Int) {
+        if src.is_null() || n <= 0 || n > 1048576 || self.len > 15000000 {
+            return
+        }
+        self.ensure(self.len + n + 2)
+        discard rt_copy_bytes(self.ptr.offset(self.len).as_int(), src.as_int(), n)
+        self.len += n
+    }
+
+    pub fn push_span(inout self, s Span[UInt8]) {
+        self.push_bytes(GoBytePtr.from(s.as_ptr()), s.len())
+    }
+
+    pub fn push_dec_i64(inout self, val Int, is_unsigned Bool, width Int, zero_pad Bool) {
+        var tmp [UInt8; 32] = [0u8; 32]
+        var n = 0
+        var neg = false
+        var u UInt64 = val.wrapping_as(UInt64)
+        if !is_unsigned && val < 0 {
+            neg = true
+            u = 0u64.wrapping_sub(u)
+        }
+        if u == 0u64 {
+            tmp[0] = 48u8
+            n = 1
+        } else {
+            while u > 0u64 && n < 24
+                invariant 0 <= n && n <= 24
+            {
+                let d = (u % 10u64).as(Int)
+                tmp[n] = (48 + d).wrapping_as(UInt8)
+                u = u / 10u64
+                n += 1
+            }
+        }
+        let total = n + (if neg { 1 } else { 0 })
+        let pad_ch = if zero_pad { 48 } else { 32 }
+        var p = total
+        if neg && zero_pad {
+            self.push_byte(45)
+        }
+        while p < width {
+            self.push_byte(pad_ch)
+            p = p.wrapping_add(1)
+        }
+        if neg && !zero_pad {
+            self.push_byte(45)
+        }
+        var k = n
+        while k > 0
+            invariant 0 <= k && k <= n && n <= 24
+        {
+            k -= 1
+            self.push_byte(tmp[k].as(Int))
+        }
+    }
+
+    pub fn push_hex(inout self, val Int, upper Bool, width Int, zero_pad Bool) {
+        var tmp [UInt8; 24] = [0u8; 24]
+        var u UInt64 = val.wrapping_as(UInt64)
+        var n = 0
+        let a_base = if upper { 65 } else { 97 }
+        if u == 0u64 {
+            tmp[0] = 48u8
+            n = 1
+        } else {
+            while u > 0u64 && n < 16
+                invariant 0 <= n && n <= 16
+            {
+                let d = (u & 15u64).as(Int)
+                let ch = if d < 10 { 48 + d } else { a_base + (d - 10) }
+                tmp[n] = ch.wrapping_as(UInt8)
+                u = u >> 4u64
+                n += 1
+            }
+        }
+        let pad_ch = if zero_pad { 48 } else { 32 }
+        var p = n
+        while p < width {
+            self.push_byte(pad_ch)
+            p = p.wrapping_add(1)
+        }
+        var k = n
+        while k > 0
+            invariant 0 <= k && k <= n && n <= 16
+        {
+            k -= 1
+            self.push_byte(tmp[k].as(Int))
+        }
+    }
+
+    pub fn push_f64(inout self, bits Int) {
+        let u = bits.wrapping_as(UInt64)
+        let sign = (u >> 63u64) & 1u64
+        let exp = ((u >> 52u64) & 0x7FFu64).as(Int)
+        let frac = u & 0x000FFFFFFFFFFFFFu64
+        if exp == 2047 {
+            if frac != 0u64 {
+                self.push_span(b"NaN")
+                return
+            }
+            if sign != 0u64 {
+                self.push_span(b"-Inf")
+            } else {
+                self.push_span(b"+Inf")
+            }
+            return
+        }
+        var fv = Float.from_bits(bits)
+        if sign != 0u64 {
+            self.push_byte(45)
+            fv = 0.0 - fv
+        }
+        if fv >= 1000000000000.0 || (fv > 0.0 && fv < 0.000001) {
+            let ip = if fv >= 9007199254740992.0 { 9007199254740992 } else { fv.as!(Int) }
+            self.push_dec_i64(ip, false, 0, false)
+            return
+        }
+        var ip = fv.as!(Int)
+        let rem = fv - (ip.as(Float))
+        var frac6 = ((rem * 1000000.0) + 0.5).as!(Int)
+        if frac6 >= 1000000 {
+            ip = ip.wrapping_add(1)
+            frac6 = 0
+        } else if frac6 < 0 {
+            frac6 = 0
+        }
+        self.push_dec_i64(ip, false, 0, false)
+        if frac6 > 0 {
+            self.push_byte(46)
+            var dtmp [UInt8; 8] = [0u8; 8]
+            var x = frac6
+            var k = 5
+            while k >= 0
+                invariant -1 <= k && k <= 5
+            {
+                dtmp[k] = (48 + (x % 10)).wrapping_as(UInt8)
+                x = x / 10
+                k -= 1
+            }
+            var last = 5
+            while last > 0 && dtmp[last] == 48u8
+                invariant 0 <= last && last <= 5
+            {
+                last -= 1
+            }
+            var j = 0
+            while j <= last
+                invariant 0 <= j && j <= last + 1 && last <= 5
+            {
+                self.push_byte(dtmp[j].as(Int))
+                j += 1
+            }
+        }
+    }
+
+    pub fn push_bool(inout self, v Bool) {
+        if v {
+            self.push_span(b"true")
+        } else {
+            self.push_span(b"false")
+        }
+    }
+}
+
+impl GoSliceHdrPtr {
+    /// Formats a Go `[]any` slice (`args...`) with space separation (optional trailing `\n`) into `out_hdr`.
+    pub fn sprint_any(self, add_nl Bool, out_hdr GoStrHdrPtr) {
+        if out_hdr.is_null() { return }
+        if self.is_null() {
+            let empty = GoMutBytePtr.from_int(rt_alloc_uninit(2))
+            if add_nl {
+                empty.write_u8(0, 10)
+                empty.write_u8(1, 0)
+                out_hdr.write_str(empty, 1)
+            } else {
+                empty.write_u8(0, 0)
+                out_hdr.write_str(empty, 0)
+            }
+            return
+        }
+        let sptr = self.read_ptr()
+        let slen = self.read_len()
+        if sptr.is_null() || slen <= 0 {
+            GoSliceHdrPtr.null().sprint_any(add_nl, out_hdr)
+            return
+        }
+        let eff_n = if slen > 64 { 64 } else { slen }
+        var fbuf [UInt8; 264] = [0u8; 264]
+        var flen = 0
+        var i = 0
+        while i < eff_n && flen < 256
+            invariant 0 <= i && i <= eff_n
+            invariant 0 <= flen && flen <= 258
+        {
+            if i > 0 {
+                fbuf[flen] = 32u8
+                flen += 1
+            }
+            fbuf[flen] = 37u8
+            fbuf[flen + 1] = 118u8
+            flen += 2
+            i += 1
+        }
+        if add_nl && flen < 260 {
+            fbuf[flen] = 10u8
+            flen += 1
+        }
+        fbuf[flen] = 0u8
+        let fmt_view = GoStrView.from_raw(GoBytePtr.from(MutPtr.of(fbuf).as(Ptr[UInt8])), flen)
+        fmt_view.format_sprintf_any(self, out_hdr)
+    }
+}
+
+impl GoStrView {
+    /// Formats `self` with a Go `[]any` slice (`{ptr, len, cap}` where each `any` is 16B `{tag, data}`).
+    pub fn format_sprintf_any(self, slice_hdr GoSliceHdrPtr, out_hdr GoStrHdrPtr) {
+        if slice_hdr.is_null() {
+            self.format_sprintf(GoBytePtr.null(), 0, out_hdr)
+            return
+        }
+        let sptr = slice_hdr.read_ptr()
+        let slen = slice_hdr.read_len()
+        if sptr.is_null() || slen <= 0 {
+            self.format_sprintf(GoBytePtr.null(), 0, out_hdr)
+            return
+        }
+        let eff_n = if slen > 64 { 64 } else { slen }
+        let abuf = GoMutBytePtr.from_int(rt_alloc_uninit(eff_n * 16))
+        var i = 0
+        while i < eff_n
+            invariant 0 <= i && i <= eff_n
+        {
+            let elem_ptr = sptr.offset(i.wrapping_mul(16))
+            let tag = elem_ptr.read_i64(GO_IFACE_TAG_OFF)
+            let data = elem_ptr.read_i64(GO_IFACE_DATA_OFF)
+            let ak = FmtArgKind.for_go_type_tag(tag)
+            let slot_off = i.wrapping_mul(16)
+            abuf.write_i64(slot_off, ak.to_abi())
+            let is_iface = match ak {
+                .IfacePtr => true
+                .SignedInt | .UnsignedInt | .GoString | .BoolVal | .RuneVal | .RawPtr | .ByteSlice | .Float64Bits
+                    | .NilVal => false
+            }
+            abuf.write_i64(slot_off.wrapping_add(8), if is_iface { elem_ptr.as_int() } else { data })
+            i += 1
+        }
+        self.format_sprintf(abuf.as_const(), eff_n, out_hdr)
+        abuf.free_raw()
+    }
+
+    /// Formats `self` with `argc` typed entries at `args_buf` (`(kind, val)` 16B each) into `out_hdr`.
+    pub fn format_sprintf(self, args_buf GoBytePtr, argc Int, out_hdr GoStrHdrPtr) {
+        if out_hdr.is_null() { return }
+        let st = RtStateHandle.from(out_hdr.read_ptr().as_int())
+        let flen = if self.len > 65536 { 65536 } else { self.len }
+        var fb = FmtBuf.with_cap(if flen > 32 { flen * 2 } else { 64 })
+        var ai = 0
+        var i = 0
+        while i < flen
+            invariant 0 <= i && i <= flen && flen <= 65536
+        {
+            let ch = self.ptr.read_u8(i)
+            if ch != 37 {
+                fb.push_byte(ch)
+                i += 1
+                continue
+            }
+            i += 1
+            if i >= flen {
+                fb.push_byte(37)
+                break
+            }
+            if self.ptr.read_u8(i) == 37 {
+                fb.push_byte(37)
+                i += 1
+                continue
+            }
+            // Parse optional flags (`+`, `-`, `#`, ` `, `0`) and width digits
+            var zero_pad = false
+            var sharp = false
+            while i < flen
+                invariant 0 <= i && i <= flen
+            {
+                let fc = self.ptr.read_u8(i)
+                if fc == 48 {
+                    zero_pad = true
+                    i += 1
+                } else if fc == 35 {
+                    sharp = true
+                    i += 1
+                } else if fc.match(43 | 45 | 32) {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            var width = 0
+            while i < flen
+                invariant 0 <= i && i <= flen
+            {
+                let dc = self.ptr.read_u8(i)
+                if dc >= 48 && dc <= 57 {
+                    if width >= 0 && width < 1024 {
+                        width = width * 10 + (dc - 48)
+                    }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i < flen && self.ptr.read_u8(i) == 46 {
+                i += 1
+                while i < flen && self.ptr.read_u8(i) >= 48 && self.ptr.read_u8(i) <= 57
+                    invariant 0 <= i && i <= flen
+                {
+                    i += 1
+                }
+            }
+            if i >= flen { break }
+            let verb = self.ptr.read_u8(i)
+            i += 1
+
+            var akind = FmtArgKind.SignedInt
+            var aval = 0
+            if !args_buf.is_null() && ai < argc && ai < 1024 {
+                akind = FmtArgKind.from_abi(args_buf.read_i64(ai * 16))
+                aval = args_buf.read_i64(ai * 16 + 8)
+                ai += 1
+            }
+            let unwrap_iface = match akind {
+                .IfacePtr => aval != 0 && verb != 84
+                .SignedInt | .UnsignedInt | .GoString | .BoolVal | .RuneVal | .RawPtr | .ByteSlice | .Float64Bits
+                    | .NilVal => false
+            }
+            if unwrap_iface {
+                let ifp = GoIfacePtr.from_int(aval)
+                let itag = ifp.read_tag()
+                let idata = ifp.read_data()
+                let rterr_tag = if !st.is_null() { st.read_i64(RT_OFF_RTERR_TAG) } else { 0 }
+                if itag == 100071 || (rterr_tag != 0 && itag == rterr_tag) {
+                    akind = .GoString
+                    aval = idata
+                } else {
+                    let mapped = FmtArgKind.for_go_type_tag(itag)
+                    let stay_iface = match mapped {
+                        .IfacePtr => true
+                        .SignedInt | .UnsignedInt | .GoString | .BoolVal | .RuneVal | .RawPtr | .ByteSlice
+                            | .Float64Bits | .NilVal => false
+                    }
+                    if !stay_iface {
+                        akind = mapped
+                        aval = idata
+                    }
+                }
+            }
+
+            if verb == 115 || verb == 113 {
+                // `%s` or `%q`
+                if verb == 113 { fb.push_byte(34) }
+                match akind {
+                    .GoString | .ByteSlice => {
+                        if aval != 0 {
+                            let hv = GoStrHdrPtr.from_int(aval)
+                            fb.push_bytes(hv.read_ptr(), hv.read_len())
+                        }
+                    }
+                    .BoolVal => fb.push_bool(aval != 0)
+                    .UnsignedInt => fb.push_dec_i64(aval, true, 0, false)
+                    .SignedInt | .RuneVal | .IfacePtr | .RawPtr | .Float64Bits | .NilVal => {
+                        fb.push_dec_i64(aval, false, 0, false)
+                    }
+                }
+                if verb == 113 { fb.push_byte(34) }
+            } else if verb == 100 {
+                // `%d`
+                let is_u = match akind {
+                    .UnsignedInt => true
+                    .SignedInt | .GoString | .BoolVal | .RuneVal | .IfacePtr | .RawPtr | .ByteSlice | .Float64Bits
+                        | .NilVal => false
+                }
+                fb.push_dec_i64(aval, is_u, width, zero_pad)
+            } else if verb == 120 || verb == 88 {
+                // `%x` / `%X`
+                if sharp {
+                    if verb == 88 {
+                        fb.push_span(b"0X")
+                    } else {
+                        fb.push_span(b"0x")
+                    }
+                }
+                fb.push_hex(aval, verb == 88, width, zero_pad)
+            } else if verb == 112 {
+                // `%p`
+                fb.push_span(b"0x")
+                fb.push_hex(aval, false, 0, false)
+            } else if verb == 99 {
+                // `%c`
+                let enc = EncodedRune.encode(aval)
+                let ew = enc.width()
+                var idx = 0
+                while idx < ew && idx < 4
+                    invariant 0 <= idx && idx <= 4
+                {
+                    fb.push_byte(enc.byte_at(idx).as(Int))
+                    idx += 1
+                }
+            } else if verb == 116 {
+                // `%t`
+                fb.push_bool(aval != 0)
+            } else if verb.match(102 | 103 | 101 | 71 | 69) {
+                // `%f` / `%g` / `%e` / `%G` / `%E`
+                fb.push_f64(aval)
+            } else if verb == 84 {
+                // `%T`: exact Go RTTI type name (stack `GoStrHdr`, zero `rt_alloc_zero(16)`!)
+                match akind {
+                    .IfacePtr => {
+                        if aval != 0 {
+                            let tag = GoIfacePtr.from_int(aval).read_tag()
+                            if tag == 0 {
+                                fb.push_span(b"<nil>")
+                            } else {
+                                let dp = if !st.is_null() { st.rtti_lookup(tag) } else { TypeDescPtr.null() }
+                                if !dp.is_null() {
+                                    var thdr [Int; 2] = [0; 2]
+                                    st.rtype_string(dp, MutPtr.of(thdr).as(Int))
+                                    let np = GoBytePtr.from_int(thdr[0])
+                                    let nlen = thdr[1]
+                                    if !np.is_null() && nlen > 0 {
+                                        fb.push_bytes(np, nlen)
+                                    } else {
+                                        fb.push_span(b"T#")
+                                        fb.push_dec_i64(tag, false, 0, false)
+                                    }
+                                } else {
+                                    fb.push_span(b"T#")
+                                    fb.push_dec_i64(tag, false, 0, false)
+                                }
+                            }
+                        } else {
+                            fb.push_span(b"T#")
+                            fb.push_dec_i64(akind.to_abi(), false, 0, false)
+                        }
+                    }
+                    .SignedInt => fb.push_span(b"int")
+                    .UnsignedInt => fb.push_span(b"uint")
+                    .GoString => fb.push_span(b"string")
+                    .BoolVal => fb.push_span(b"bool")
+                    .Float64Bits => fb.push_span(b"float64")
+                    .RuneVal | .RawPtr | .ByteSlice | .NilVal => {
+                        fb.push_span(b"T#")
+                        fb.push_dec_i64(akind.to_abi(), false, 0, false)
+                    }
+                }
+            } else {
+                // `%v` and default
+                match akind {
+                    .NilVal => fb.push_span(b"<nil>")
+                    .GoString | .ByteSlice => {
+                        if aval != 0 {
+                            let hv = GoStrHdrPtr.from_int(aval)
+                            fb.push_bytes(hv.read_ptr(), hv.read_len())
+                        }
+                    }
+                    .Float64Bits => fb.push_f64(aval)
+                    .BoolVal => fb.push_bool(aval != 0)
+                    .IfacePtr => {
+                        if aval != 0 {
+                            let data = GoIfacePtr.from_int(aval).read_data()
+                            fb.push_dec_i64(data, false, 0, false)
+                        } else {
+                            fb.push_dec_i64(0, false, 0, false)
+                        }
+                    }
+                    .RawPtr => {
+                        fb.push_span(b"0x")
+                        fb.push_hex(aval, false, 0, false)
+                    }
+                    .UnsignedInt => fb.push_dec_i64(aval, true, width, zero_pad)
+                    .SignedInt | .RuneVal => fb.push_dec_i64(aval, false, width, zero_pad)
+                }
+            }
+        }
+        fb.ensure(fb.len.wrapping_add(1))
+        fb.ptr.write_u8(fb.len, 0)
+        out_hdr.write_str(fb.ptr, fb.len)
+    }
 }
