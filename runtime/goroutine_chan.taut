@@ -1,7 +1,7 @@
 // runtime/goroutine_chan.taut — Pure-Taut Multi-Threaded Goroutines, Channels, `select`, `sync` & `time`
 //
 // ZERO `.c` files! Directly binds OS threading & synchronization primitives:
-//   - macOS (`libSystem.B.dylib`): pthread_create/detach/mutex/cond, sched_yield, nanosleep, clock_gettime
+//   - macOS (`libSystem.B.dylib`): pthread_create/detach/mutex/cond, nanosleep, clock_gettime
 //   - Linux (`libc.so.6` glibc >= 2.34): pthread_create/detach/mutex/cond, sched_yield, nanosleep, clock_gettime
 //   - Windows (`msvcrt.dll` + Kova hardware atomics): _beginthreadex, clock, gantry_hw_atomic_*_i64
 //
@@ -46,8 +46,6 @@ extern "C" fn pthread_cond_wait(c MutPtr[CVoid], m MutPtr[CVoid]) CInt
 extern "C" fn pthread_cond_signal(c MutPtr[CVoid]) CInt
 @target(os = "macos")
 extern "C" fn pthread_cond_broadcast(c MutPtr[CVoid]) CInt
-@target(os = "macos")
-extern "C" fn sched_yield() CInt
 @target(os = "macos")
 extern "C" fn nanosleep(req Ptr[CTimeSpec], rem MutPtr[CTimeSpec]) CInt
 @target(os = "macos")
@@ -480,17 +478,15 @@ pub fn rt_time_now_ns() Int {
 
 @target(os = "macos")
 pub fn rt_time_sleep_ns(ns Int) {
-    if ns <= 0 {
-        unsafe { discard sched_yield() }
-        return
+    // Avoid XNU `sched_yield()` (`swtch_pri(0)`), which sets `TH_SFLAG_DEPRESSED_MASK` (priority 0
+    // for 10-50ms) and starves runnable goroutines under CPU oversubscription. Matches Go's
+    // `$GOROOT/src/runtime/os_darwin.go` (`osyield() -> usleep(1)`), with zero heap allocation.
+    let eff = if ns <= 0 { 1000 } else { ns }
+    var ts = CTimeSpec {
+        tv_sec = (eff / 1000000000).as(Int64),
+        tv_nsec = (eff % 1000000000).as(Int64),
     }
-    let ts = rt_alloc_zero(16)
-    let sec = ns / 1000000000
-    let rem = ns % 1000000000
-    rt_write_i64(ts, 0, sec)
-    rt_write_i64(ts, 8, rem)
-    unsafe { discard nanosleep(ts.as(Ptr[CTimeSpec]), 0.as(MutPtr[CTimeSpec])) }
-    rt_free_raw(ts)
+    unsafe { discard nanosleep(MutPtr.of(ts).as(Ptr[CTimeSpec]), 0.as(MutPtr[CTimeSpec])) }
 }
 
 @target(os = "linux")
@@ -499,13 +495,11 @@ pub fn rt_time_sleep_ns(ns Int) {
         unsafe { discard sched_yield() }
         return
     }
-    let ts = rt_alloc_zero(16)
-    let sec = ns / 1000000000
-    let rem = ns % 1000000000
-    rt_write_i64(ts, 0, sec)
-    rt_write_i64(ts, 8, rem)
-    unsafe { discard nanosleep(ts.as(Ptr[CTimeSpec]), 0.as(MutPtr[CTimeSpec])) }
-    rt_free_raw(ts)
+    var ts = CTimeSpec {
+        tv_sec = (ns / 1000000000).as(Int64),
+        tv_nsec = (ns % 1000000000).as(Int64),
+    }
+    unsafe { discard nanosleep(MutPtr.of(ts).as(Ptr[CTimeSpec]), 0.as(MutPtr[CTimeSpec])) }
 }
 
 @target(os = "windows")
@@ -658,7 +652,7 @@ impl RtStateHandle {
         let buf_bytes = if c > 0 {
             c.wrapping_mul(esz)
         } else {
-            ((esz.wrapping_add(7)) & (-8)).wrapping_add(96)
+            ((esz.wrapping_add(7)) & (-8)).wrapping_add(104)
         }
         let buf = if use_gc {
             self.gc_alloc_nogc(buf_bytes, -1, 0)
@@ -725,6 +719,63 @@ impl ChanPtr {
         CondPtr.from(self.read_i64(CH_OFF_BUF_PTR).wrapping_add(off))
     }
 
+    pub fn unbuf_ack_ptr_addr(self) Int {
+        let esz = self.read_i64(CH_OFF_ELEM_SZ)
+        let off = ((esz.wrapping_add(7)) & (-8)).wrapping_add(96)
+        self.read_i64(CH_OFF_BUF_PTR).wrapping_add(off)
+    }
+
+    /// Single-authority unbuffered receive completion (called under `ch.mtx` when `use_lock`).
+    /// For per-sender ack senders (`ack_ptr != 0`), writes `*ack_ptr = 2`, clears `ack_ptr`,
+    /// and IMMEDIATELY resets `CH_OFF_UNBUF_ST = 0` so subsequent senders never deadlock waiting
+    /// on a sender buried inside inline work-helping (`UnbufHelpState :: unbuf_help_safe`).
+    pub fn unbuf_complete_recv_locked(self, st RtStateHandle, ust Int, use_lock Bool) {
+        if ust == 1 {
+            let ap_addr = self.unbuf_ack_ptr_addr()
+            let ap = rt_read_i64(ap_addr, 0)
+            if ap != 0 {
+                rt_write_i64(ap, 0, 2)
+                rt_write_i64(ap_addr, 0, 0)
+                self.write_i64(CH_OFF_UNBUF_ST, 0)
+                let woke_s = st.coro_wake_one(self, 1)
+                if use_lock {
+                    if self.read_i64(CH_OFF_WAIT_SND) > 0 {
+                        rt_ch_claim_woken_locked(self, 1000000)
+                    }
+                    self.unbuf_ack_cond().broadcast()
+                    self.cond_at(CH_OFF_COND_SND).signal()
+                    if woke_s != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 {
+                        self.cond_at(CH_OFF_COND_RCV).broadcast()
+                    }
+                }
+            } else {
+                self.write_i64(CH_OFF_UNBUF_ST, 2)
+                let woke_s = st.coro_wake_one(self, 1)
+                if use_lock {
+                    if self.read_i64(CH_OFF_WAIT_SND) > 0 {
+                        rt_ch_claim_woken_locked(self, 1)
+                    }
+                    self.unbuf_ack_cond().broadcast()
+                    if woke_s != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 {
+                        self.cond_at(CH_OFF_COND_RCV).broadcast()
+                    }
+                }
+            }
+        } else {
+            self.write_i64(CH_OFF_UNBUF_ST, 0)
+            let woke_s = st.coro_wake_one(self, 1)
+            if use_lock {
+                if self.read_i64(CH_OFF_WAIT_SND) > 0 {
+                    rt_ch_claim_woken_locked(self, 1)
+                    self.cond_at(CH_OFF_COND_SND).signal()
+                }
+                if woke_s != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 {
+                    self.cond_at(CH_OFF_COND_RCV).broadcast()
+                }
+            }
+        }
+    }
+
     pub fn len(self) Int {
         if self.is_null() { return 0 }
         let mtx = self.mutex_at(CH_OFF_MTX)
@@ -756,6 +807,15 @@ impl ChanPtr {
             st.panic_raise(3, 1)
         }
         self.write_i64(CH_OFF_CLOSED, 1)
+        if self.read_i64(CH_OFF_CAP) == 0 && self.read_i64(CH_OFF_UNBUF_ST) == 1 {
+            let ap_addr = self.unbuf_ack_ptr_addr()
+            let ap = rt_read_i64(ap_addr, 0)
+            if ap != 0 {
+                rt_write_i64(ap, 0, 1)
+                rt_write_i64(ap_addr, 0, 0)
+                self.write_i64(CH_OFF_UNBUF_ST, 0)
+            }
+        }
         st.coro_wake_all(self)
         if use_lock {
             let ws = self.read_i64(CH_OFF_WAIT_SND)
@@ -909,6 +969,9 @@ impl ChanPtr {
             if sw1 > 0 { rt_select_notify(st) }
             return
         }
+        var ack Int = 0
+        let ack_addr = MutPtr.of(ack).as(Int)
+        rt_write_i64(self.unbuf_ack_ptr_addr(), 0, ack_addr)
         self.write_i64(CH_OFF_UNBUF_ST, 1)
         discard st.coro_wake_one(self, 0)
         let wr1 = self.read_i64(CH_OFF_WAIT_RCV)
@@ -923,7 +986,7 @@ impl ChanPtr {
             mtx.lock()
         }
         let c_ack = self.unbuf_ack_cond()
-        while self.read_i64(CH_OFF_UNBUF_ST) == 1 && self.read_i64(CH_OFF_CLOSED) == 0 {
+        while rt_read_i64(ack_addr, 0) == 0 {
             if st.coro_has_runnable() != 0 {
                 mtx.unlock()
                 discard st.coro_drive_one()
@@ -939,14 +1002,7 @@ impl ChanPtr {
                 if ws1 > 0 { self.write_i64(CH_OFF_WAIT_SND, ws1.wrapping_sub(1)) }
             }
         }
-        let fst = self.read_i64(CH_OFF_UNBUF_ST)
-        self.write_i64(CH_OFF_UNBUF_ST, 0)
-        let woke_s1 = st.coro_wake_one(self, 1)
-        if self.read_i64(CH_OFF_WAIT_SND) > 0 {
-            rt_ch_claim_woken_locked(self, 1)
-            cs.signal()
-        }
-        if woke_s1 != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 { cr.broadcast() }
+        let fst = rt_read_i64(ack_addr, 0)
         mtx.unlock()
         if fst != 2 {
             st.panic_raise(3, 1)
@@ -998,8 +1054,7 @@ impl ChanPtr {
                 if out_ptr != 0 {
                     if esz == 8 { rt_write_i64(out_ptr, 0, rt_read_i64(buf, 0)) } else { discard rt_copy_bytes(out_ptr, buf, esz) }
                 }
-                self.write_i64(CH_OFF_UNBUF_ST, if ust0 == 1 { 2 } else { 0 })
-                discard st.coro_wake_one(self, 1)
+                self.unbuf_complete_recv_locked(st, ust0, false)
                 return 1
             }
             rt_zero_bytes(out_ptr, esz)
@@ -1096,17 +1151,7 @@ impl ChanPtr {
                     discard rt_copy_bytes(out_ptr, buf, esz)
                 }
             }
-            self.write_i64(CH_OFF_UNBUF_ST, if ust == 1 { 2 } else { 0 })
-            let woke_s2 = st.coro_wake_one(self, 1)
-            if self.read_i64(CH_OFF_WAIT_SND) > 0 {
-                rt_ch_claim_woken_locked(self, 1)
-                if ust == 1 {
-                    self.unbuf_ack_cond().signal()
-                } else {
-                    cs.signal()
-                }
-            }
-            if woke_s2 != 0 && self.read_i64(CH_OFF_WAIT_RCV) > 0 { cr.broadcast() }
+            self.unbuf_complete_recv_locked(st, ust, true)
             let sw2 = self.read_i64(CH_OFF_SEL_WAIT)
             mtx.unlock()
             if sw2 > 0 { rt_select_notify(st) }
@@ -1232,10 +1277,7 @@ impl ChanPtr {
                 let ust0 = self.read_i64(CH_OFF_UNBUF_ST)
                 if ust0 == 1 || ust0 == 3 {
                     let v = rt_read_i64(buf, 0)
-                    self.write_i64(CH_OFF_UNBUF_ST, if ust0 == 1 { 2 } else { 0 })
-                    if self.read_i64(CH_OFF_CORO_SND_HEAD) != 0 {
-                        discard st.coro_wake_one(self, 1)
-                    }
+                    self.unbuf_complete_recv_locked(st, ust0, false)
                     if ok_ptr != 0 { rt_write_i64(ok_ptr, 0, 1) }
                     return v
                 }
