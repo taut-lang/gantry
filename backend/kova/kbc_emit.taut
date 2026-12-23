@@ -1,592 +1,15 @@
-// backend/kova/kbc_emit.taut — Direct Go-MIR -> Kova Binary `.kbc` v1 Encoder & Package Splitter
+// backend/kova/kbc_emit.taut — Direct Go-MIR -> Kova Binary `.kbc` v1 Function Lowering
 //
-// Eliminates multi-megabyte KIR text formatting & re-parsing by encoding `mir.MirModule`
-// directly into Kova's canonical `.kbc` v1 binary wire format (`KBC\0`, `KBC_FLAG_HAS_EXT_META`,
-// `KBC_FLAG_HAS_DATA_SYM_FLAGS`), with exact semantic parity to `kir_emit.taut`:
-//   - Single-unit encoding (`emit_kbc_module`) for small programs, cross-target `kova exe`,
-//     and Windows ARM64 (avoiding COFF `RELOC_EXT_GOT_LOAD_PC` on cross-unit extern data).
-//   - Deterministic multi-unit package splitting (`emit_kbc_units`):
-//       * Unit 0 (`__gantry_data_rt`): shared `.rodata` (with `SYM_VIS_HIDDEN`), `.data`,
-//         `.bss` globals, reloc-referenced strings, and `gantry_hw_atomic_*` helpers.
-//       * Per-Go-package (sharded for giant packages) code units with deterministic unit-local
-//         string normalization (`__gantry_ls_0`, `__gantry_ls_1`, ...) and local fast-path
-//         wrappers (`__gantry_fast_{ret_buf,gc_push,gc_pop}` with `SYM_LINK_LOCAL`), so edits
-//         in one Go package NEVER shift string symbols or invalidate cached `.o` files of
-//         unchanged packages!
+// Lowers `mir.MirFunc` directly into `KbcFuncEnc` using canonical `taut_kit.kova_sdk`
+// `.kbc` v1 opcodes, type tags, instruction flags, comparison predicates, and intrinsics,
+// with exact semantic parity to `kir_emit.taut` / `kir_inst.taut`.
+// Binary wire framing (`KbcFuncEnc`, `encode_kbc_module_bytes`) lives in `kbc_wire.taut`;
+// synthetic runtime helpers live in `kbc_helpers.taut`; package splitting lives in `kbc_units.taut`.
 
 import std.collections
-import kernels
+import taut_kit.kova_sdk as ksdk
 import layout
 import mir
-
-const KBC_MAGIC   Int = 0x0043424B // "KBC\0" LE
-const KBC_VERSION Int = 1
-
-const KBC_FLAG_HAS_EXT_META       Int = 1
-const KBC_FLAG_HAS_DATA_SYM_FLAGS Int = 2
-const KBC_FLAG_HAS_EH_PERSONALITY Int = 4
-const KBC_FLAG_HAS_CABI           Int = 64
-
-const KTY_VOID    Int = 0
-const KTY_I1      Int = 1
-const KTY_I8      Int = 2
-const KTY_I16     Int = 3
-const KTY_I32     Int = 4
-const KTY_I64     Int = 5
-const KTY_F32     Int = 8
-const KTY_F64     Int = 9
-const KTY_PTR_AS0 Int = 10
-
-const KCC_C       Int = 1
-const KCC_STDCALL Int = 4
-const KCC_WIN64   Int = 5
-
-const KFLAG_NONE      Int = 0
-const KFLAG_WRAP      Int = 1
-const KFLAG_CALL_CABI Int = 2048
-
-const KSYM_NONE          Int = 0
-const KSYM_LINK_LOCAL    Int = 1
-const KSYM_VIS_HIDDEN    Int = 4
-const KSYM_RETURNS_TWICE Int = 512
-
-const KDK_RODATA Int = 0
-const KDK_DATA   Int = 1
-const KDK_BSS    Int = 2
-
-const KOP_PARAM         Int = 1
-const KOP_CONST_INT     Int = 2
-const KOP_ADD           Int = 10
-const KOP_SUB           Int = 11
-const KOP_MUL           Int = 12
-const KOP_SDIV          Int = 13
-const KOP_UDIV          Int = 14
-const KOP_SREM          Int = 15
-const KOP_UREM          Int = 16
-const KOP_NEG           Int = 17
-const KOP_AND           Int = 20
-const KOP_OR            Int = 21
-const KOP_XOR           Int = 22
-const KOP_SHL           Int = 23
-const KOP_LSHR          Int = 24
-const KOP_ASHR          Int = 25
-const KOP_ICMP          Int = 30
-const KOP_ZEXT          Int = 35
-const KOP_SEXT          Int = 36
-const KOP_TRUNC         Int = 37
-const KOP_STACK_SLOT    Int = 40
-const KOP_PTR_ADD       Int = 41
-const KOP_LOAD          Int = 42
-const KOP_STORE         Int = 43
-const KOP_SYM_ADDR      Int = 45
-const KOP_CALL          Int = 50
-const KOP_RET_VAL       Int = 51
-const KOP_CALL_INDIRECT Int = 52
-const KOP_JMP           Int = 60
-const KOP_BR            Int = 61
-const KOP_SWITCH        Int = 62
-const KOP_RET             Int = 64
-const KOP_UNREACHABLE     Int = 66
-const KOP_INVOKE          Int = 67
-const KOP_INVOKE_INDIRECT Int = 69
-const KOP_FADD            Int = 70
-const KOP_FSUB          Int = 71
-const KOP_FMUL          Int = 72
-const KOP_FDIV          Int = 73
-const KOP_FNEG          Int = 74
-const KOP_FCMP          Int = 75
-const KOP_SITOFP        Int = 76
-const KOP_FPTOSI        Int = 77
-const KOP_FEXT          Int = 78
-const KOP_FTRUNC        Int = 79
-const KOP_UITOFP        Int = 85
-const KOP_FPTOUI        Int = 86
-const KOP_BITCAST       Int = 87
-const KOP_ATOMIC_LOAD   Int = 90
-const KOP_ATOMIC_STORE  Int = 91
-const KOP_ATOMIC_ADD    Int = 92
-const KOP_ATOMIC_CAS    Int = 93
-const KOP_ATOMIC_XCHG   Int = 94
-const KOP_INTRIN     Int = 96
-const KOP_LANDINGPAD Int = 101
-
-const KORD_SEQ_CST Int = 4
-
-const KICMP_EQ  Int = 0
-const KICMP_NE  Int = 1
-const KICMP_SLT Int = 2
-const KICMP_SLE Int = 3
-const KICMP_SGT Int = 4
-const KICMP_SGE Int = 5
-const KICMP_ULT Int = 6
-const KICMP_ULE Int = 7
-const KICMP_UGT Int = 8
-const KICMP_UGE Int = 9
-
-const KFCMP_OEQ Int = 0
-const KFCMP_OLT Int = 2
-const KFCMP_OLE Int = 3
-const KFCMP_OGT Int = 4
-const KFCMP_OGE Int = 5
-
-/// Self-contained `.kbc` v1 binary compilation unit ready for caching and parallel Kova codegen.
-pub record KbcUnit {
-    pub name     Text
-    pub kbc      Bytes
-    pub fn_count Int
-    pub has_sjlj Bool
-}
-
-record KbcInstWord {
-    op_flags Int32
-    ty_extra Int32
-    arg0     Int32
-    arg1     Int32
-}
-
-record KbcBlockWord {
-    inst_start  Int32
-    inst_count  Int32
-    param_count Int32
-    flags       Int32
-}
-
-record KbcFnSig {
-    name              Text
-    cc                Int
-    param_tys         List[Int]
-    param_attrs       List[Int]
-    ret_tys           List[Int]
-    sym_flags         Int
-    fixed_param_count Int
-}
-
-record KbcCabiSig {
-    name              Text
-    cc                Int
-    fixed_param_count Int
-    param_tys         List[Int]
-    param_attrs       List[Int]
-    ret_tys           List[Int]
-}
-
-record KbcDataBlob {
-    name      Text
-    kind      Int
-    align     Int
-    bss_size  Int
-    bytes     Bytes
-    sym_flags Int
-    relocs    List[mir.MirDataReloc]
-}
-
-record KbcFuncEnc {
-    name              Text
-    cc                Int
-    is_extern         Bool
-    sym_flags         Int
-    fixed_param_count Int
-    personality_sym   Text
-    param_tys         List[Int]
-    param_attrs       List[Int]
-    ret_tys           List[Int]
-    consts            List[Int]
-    const_map         collections.Map[Int, Int]
-    arg_pool          List[Int32]
-    blocks            List[KbcBlockWord]
-    insts             List[KbcInstWord]
-    dbg_vars          List[KbcDbgVar] = []
-}
-
-pure fn kbc_pack_u16(lo Int, hi Int) Int32 {
-    (((hi & 65535) << 16) | (lo & 65535)).wrapping_as(Int32)
-}
-
-pure fn kbc_ty_for_w(w Int) Int {
-    match w {
-        0 => KTY_VOID
-        1 => KTY_I8
-        2 => KTY_I16
-        4 | 14 => KTY_I32
-        9 => KTY_PTR_AS0
-        10 => KTY_F32
-        11 => KTY_F64
-        _ => KTY_I64
-    }
-}
-
-@deny(wildcard_match)
-pure fn kbc_cc_for(cc layout.CallConv, spec layout.TargetSpec) Int {
-    match cc {
-        layout.CallConv.Stdcall => if spec.word_size == 4 { KCC_STDCALL } else { KCC_WIN64 }
-        layout.CallConv.C => if spec.is_windows && spec.word_size == 8 { KCC_WIN64 } else { KCC_C }
-        layout.CallConv.Go | layout.CallConv.Intrinsic => KCC_C
-    }
-}
-
-pure fn kbc_push_text_lp(inout buf Bytes, s Text) {
-    let raw = s.to_bytes()
-    buf.push_u32_le(raw.len())
-    buf.append(raw)
-}
-
-impl KbcFuncEnc {
-    pure fn new_extern(sig KbcFnSig) KbcFuncEnc {
-        KbcFuncEnc {
-            name = sig.name,
-            cc = sig.cc,
-            is_extern = true,
-            sym_flags = sig.sym_flags,
-            fixed_param_count = sig.fixed_param_count,
-            personality_sym = "",
-            param_tys = sig.param_tys,
-            param_attrs = sig.param_attrs,
-            ret_tys = sig.ret_tys,
-            consts = [],
-            const_map = collections.Map[Int, Int].new(),
-            arg_pool = [],
-            blocks = [],
-            insts = [],
-        }
-    }
-
-    pure fn new_defined(
-        name Text,
-        cc Int,
-        param_tys List[Int],
-        ret_tys List[Int],
-        sym_flags Int
-    ) KbcFuncEnc {
-        KbcFuncEnc {
-            name,
-            cc,
-            is_extern = false,
-            sym_flags,
-            fixed_param_count = -1,
-            personality_sym = "",
-            param_tys,
-            param_attrs = [],
-            ret_tys,
-            consts = [],
-            const_map = collections.Map[Int, Int].new(),
-            arg_pool = [],
-            blocks = [],
-            insts = [],
-        }
-    }
-
-    pure fn emit(inout self, op Int, flags Int, ty Int, extra Int, a0 Int, a1 Int) Int {
-        let vid = len(self.insts)
-        self.insts.push(KbcInstWord {
-                op_flags = kbc_pack_u16(op, flags),
-                ty_extra = kbc_pack_u16(ty, extra),
-                arg0 = a0.wrapping_as(Int32),
-                arg1 = a1.wrapping_as(Int32),
-        })
-        vid
-    }
-
-    pure fn intern_const(inout self, val Int) Int {
-        match self.const_map.get(val) {
-            Some(ci) => ci
-            None => {
-                let ci = len(self.consts)
-                self.consts.push(val)
-                self.const_map.set(val, ci)
-                ci
-            }
-        }
-    }
-
-    pure fn emit_const(inout self, ty Int, val Int) Int {
-        let ci = self.intern_const(val)
-        self.emit(KOP_CONST_INT, KFLAG_NONE, ty, 0, ci, 0)
-    }
-
-    pure fn push_pool(inout self, vals List[Int]) Int {
-        let st = len(self.arg_pool)
-        var i = 0
-        while i < len(vals) {
-            self.arg_pool.push(vals[i].wrapping_as(Int32))
-            i += 1
-        }
-        st
-    }
-
-    pure fn push_br(inout self, cond_i1 Int, t_bb Int, f_bb Int) {
-        let st = len(self.arg_pool)
-        self.arg_pool.push(t_bb.wrapping_as(Int32))
-        self.arg_pool.push(0i32)
-        self.arg_pool.push(0i32)
-        self.arg_pool.push(f_bb.wrapping_as(Int32))
-        self.arg_pool.push(0i32)
-        self.arg_pool.push(0i32)
-        discard self.emit(KOP_BR, KFLAG_NONE, KTY_VOID, 0, cond_i1, st)
-    }
-
-    pure fn finish_block(inout self, inst_start Int, param_count Int) {
-        let ic = len(self.insts) - inst_start
-        self.blocks.push(KbcBlockWord {
-                inst_start = inst_start.wrapping_as(Int32),
-                inst_count = ic.wrapping_as(Int32),
-                param_count = param_count.wrapping_as(Int32),
-                flags = 0i32,
-        })
-    }
-
-    pure fn encode_to(self, inout buf Bytes) {
-        kbc_push_text_lp(buf, self.name)
-        let cc_word = (self.cc & 65535) | (if self.is_extern { 65536 } else { 0 })
-        buf.push_u32_le(cc_word)
-
-        buf.push_u32_le(len(self.param_tys))
-        var i = 0
-        while i < len(self.param_tys) {
-            buf.push_u16_le(self.param_tys[i])
-            i += 1
-        }
-
-        buf.push_u32_le(len(self.ret_tys))
-        i = 0
-        while i < len(self.ret_tys) {
-            buf.push_u16_le(self.ret_tys[i])
-            i += 1
-        }
-
-        buf.push_u32_le(len(self.consts))
-        i = 0
-        while i < len(self.consts) {
-            buf.push_u64_le(self.consts[i])
-            i += 1
-        }
-
-        buf.push_u32_le(len(self.arg_pool))
-        i = 0
-        while i < len(self.arg_pool) {
-            buf.push_u32_le(self.arg_pool[i].as(Int))
-            i += 1
-        }
-
-        buf.push_u32_le(len(self.blocks))
-        i = 0
-        while i < len(self.blocks) {
-            let blk = self.blocks[i]
-            buf.push_u32_le(blk.inst_start.as(Int))
-            buf.push_u32_le(blk.inst_count.as(Int))
-            buf.push_u32_le(blk.param_count.as(Int))
-            buf.push_u32_le(blk.flags.as(Int))
-            i += 1
-        }
-
-        buf.push_u32_le(len(self.insts))
-        i = 0
-        while i < len(self.insts) {
-            let ins = self.insts[i]
-            buf.push_u32_le(ins.op_flags.as(Int))
-            buf.push_u32_le(ins.ty_extra.as(Int))
-            buf.push_u32_le(ins.arg0.as(Int))
-            buf.push_u32_le(ins.arg1.as(Int))
-            i += 1
-        }
-    }
-}
-
-pure fn encode_kbc_module_bytes(
-    mod_name Text,
-    funcs List[KbcFuncEnc],
-    blobs List[KbcDataBlob],
-    cabi_structs List[layout.CabiStructDecl],
-    cabi_sigs List[KbcCabiSig]
-) Bytes {
-    var has_ext = false
-    var fi = 0
-    while fi < len(funcs) {
-        let f = funcs[fi]
-        if f.sym_flags != 0 || f.fixed_param_count >= 0 || len(f.param_attrs) > 0 {
-            has_ext = true
-            break
-        }
-        fi += 1
-    }
-    var has_dsf = false
-    var di = 0
-    while di < len(blobs) {
-        let db = blobs[di]
-        if len(db.relocs) > 0 { has_ext = true }
-        if db.sym_flags != 0 { has_dsf = true }
-        di += 1
-    }
-    var has_ehp = false
-    var has_w7 = false
-    fi = 0
-    while fi < len(funcs) {
-        if !funcs[fi].personality_sym.is_empty() {
-            has_ehp = true
-        }
-        if len(funcs[fi].dbg_vars) > 0 {
-            has_w7 = true
-        }
-        fi += 1
-    }
-    let has_cabi = len(cabi_structs) > 0 || len(cabi_sigs) > 0
-    let f_ext = if has_ext { KBC_FLAG_HAS_EXT_META } else { 0 }
-    let f_dsf = if has_dsf { KBC_FLAG_HAS_DATA_SYM_FLAGS } else { 0 }
-    let f_ehp = if has_ehp { KBC_FLAG_HAS_EH_PERSONALITY } else { 0 }
-    let f_w7 = if has_w7 { KBC_FLAG_HAS_WAVE7_META } else { 0 }
-    let f_cabi = if has_cabi { KBC_FLAG_HAS_CABI } else { 0 }
-    let flags = f_ext | f_dsf | f_ehp | f_w7 | f_cabi
-    var buf = Bytes.with_capacity(65536)
-    buf.push_u32_le(KBC_MAGIC)
-    buf.push_u32_le(KBC_VERSION)
-    buf.push_u32_le(flags)
-    buf.push_u32_le(len(funcs))
-    kbc_push_text_lp(buf, mod_name)
-
-    fi = 0
-    while fi < len(funcs) {
-        funcs[fi].encode_to(buf)
-        fi += 1
-    }
-
-    if len(blobs) > 0 || has_ext || has_dsf || has_ehp || has_w7 || has_cabi {
-        buf.push_u32_le(len(blobs))
-        di = 0
-        while di < len(blobs) {
-            let db = blobs[di]
-            kbc_push_text_lp(buf, db.name)
-            let kind_align = ((db.kind & 255) << 16) | (db.align & 65535)
-            buf.push_u32_le(kind_align)
-            if db.kind == KDK_BSS {
-                buf.push_u32_le(db.bss_size)
-            } else {
-                buf.push_u32_le(db.bytes.len())
-                buf.append(db.bytes)
-            }
-            di += 1
-        }
-    }
-
-    if has_ext {
-        buf.push_u32_le(0) // pinned_reg_count
-        fi = 0
-        while fi < len(funcs) {
-            let f = funcs[fi]
-            buf.push_u32_le(f.sym_flags)
-            buf.push_u32_le(f.fixed_param_count)
-            buf.push_u32_le(len(f.param_attrs))
-            var pai = 0
-            while pai < len(f.param_attrs) {
-                buf.push_u32_le(f.param_attrs[pai])
-                pai += 1
-            }
-            buf.push_u32_le(0) // ret_attrs
-            fi += 1
-        }
-        di = 0
-        while di < len(blobs) {
-            let rels = blobs[di].relocs
-            buf.push_u32_le(len(rels))
-            var rj = 0
-            while rj < len(rels) {
-                let dr = rels[rj]
-                buf.push_u32_le(dr.byte_off)
-                kbc_push_text_lp(buf, dr.target_sym)
-                buf.push_u64_le(0)
-                rj += 1
-            }
-            di += 1
-        }
-        buf.push_u32_le(0) // target_op_names
-    }
-
-    if has_dsf {
-        di = 0
-        while di < len(blobs) {
-            buf.push_u32_le(blobs[di].sym_flags)
-            di += 1
-        }
-    }
-
-    if has_ehp {
-        fi = 0
-        while fi < len(funcs) {
-            kbc_push_text_lp(buf, funcs[fi].personality_sym)
-            fi += 1
-        }
-    }
-
-    if has_w7 {
-        fi = 0
-        while fi < len(funcs) {
-            let f = funcs[fi]
-            kbc_push_text_lp(buf, "") // section_name
-            buf.push_u32_le(len(f.dbg_vars))
-            var dvi = 0
-            while dvi < len(f.dbg_vars) {
-                let dv = f.dbg_vars[dvi]
-                kbc_push_text_lp(buf, dv.name)
-                buf.push_u32_le(dv.ty)
-                buf.push_u32_le(dv.val_id)
-                buf.push(if dv.is_param { 1u8 } else { 0u8 })
-                buf.push_u32_le(dv.line)
-                dvi += 1
-            }
-            fi += 1
-        }
-        di = 0
-        while di < len(blobs) {
-            kbc_push_text_lp(buf, "") // data blob section_name
-            di += 1
-        }
-    }
-
-    if has_cabi {
-        buf.push_u32_le(len(cabi_structs))
-        var csi = 0
-        while csi < len(cabi_structs) {
-            let cs = cabi_structs[csi]
-            kbc_push_text_lp(buf, cs.name)
-            buf.push_u32_le(len(cs.fields))
-            var cfi = 0
-            while cfi < len(cs.fields) {
-                let fl = cs.fields[cfi]
-                buf.push((fl.kind.as(Int)).as!(UInt8))
-                buf.push_u32_le(fl.struct_id)
-                cfi += 1
-            }
-            csi += 1
-        }
-        buf.push_u32_le(len(cabi_sigs))
-        var csg = 0
-        while csg < len(cabi_sigs) {
-            let sig = cabi_sigs[csg]
-            kbc_push_text_lp(buf, sig.name)
-            buf.push_u32_le(sig.cc)
-            buf.push_u32_le(sig.fixed_param_count)
-            buf.push_u32_le(len(sig.param_tys))
-            var spi = 0
-            while spi < len(sig.param_tys) {
-                buf.push_u16_le(sig.param_tys[spi])
-                spi += 1
-            }
-            buf.push_u32_le(len(sig.param_attrs))
-            spi = 0
-            while spi < len(sig.param_attrs) {
-                buf.push_u32_le(sig.param_attrs[spi])
-                spi += 1
-            }
-            buf.push_u32_le(len(sig.ret_tys))
-            var sri = 0
-            while sri < len(sig.ret_tys) {
-                buf.push_u16_le(sig.ret_tys[sri])
-                sri += 1
-            }
-            buf.push_u32_le(0) // ret_attrs
-            csg += 1
-        }
-    }
-    buf
-}
 
 // =========================================================================
 // Core MirFunc -> KbcFuncEnc Lowering (Exact Parity with `kir_emit.taut`)
@@ -629,7 +52,7 @@ pure fn encode_mir_func_to_kbc(
         rtys.push(kbc_ty_for_w(f.ret_w))
     }
 
-    var kf = KbcFuncEnc.new_defined(f.name, kbc_cc_for(f.cc, spec), ptys, rtys, KSYM_NONE)
+    var kf = KbcFuncEnc.new_defined(f.name, kbc_cc_for(f.cc, spec), ptys, rtys, ksdk.K_SYM_NONE)
     kf.param_attrs = f.param_attrs
     kf.personality_sym = f.eh_personality
     kf.dbg_vars = kbc_coro_dbg_vars(f)
@@ -698,7 +121,7 @@ pure fn encode_mir_func_to_kbc(
             blk_pcount = f.param_count
             pi = 0
             while pi < f.param_count {
-                discard kf.emit(KOP_PARAM, 0, ptys[pi], 0, pi, 0)
+                discard kf.emit(ksdk.K_OP_PARAM, 0, ptys[pi], 0, pi, 0)
                 pi += 1
             }
             var hi = 0
@@ -706,11 +129,11 @@ pure fn encode_mir_func_to_kbc(
                 let ins = f.insts[hoisted_allocas[hi].idx()]
                 let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
                 let al = if ins.aux > 0 { ins.aux } else { 8 }
-                let ss = kf.emit(KOP_STACK_SLOT, 0, KTY_PTR_AS0, 0, sz, al)
+                let ss = kf.emit(ksdk.K_OP_STACK_SLOT, 0, ksdk.K_TY_PTR_AS0, 0, sz, al)
                 if direct_ptr_slots.contains(ins.id) {
                     vmap[ins.id.idx()] = ss
                 } else {
-                    vmap[ins.id.idx()] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, ss, 0)
+                    vmap[ins.id.idx()] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, ss, 0)
                 }
                 hi += 1
             }
@@ -753,22 +176,22 @@ pure fn encode_mir_func_to_kbc(
         }
         if !terminated {
             if len(rtys) == 0 {
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, 0, 0)
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, 0, 0)
             } else {
                 var zvals List[Int] = []
                 var rzi = 0
                 while rzi < len(rtys) {
                     let rty = rtys[rzi]
-                    if rty == KTY_PTR_AS0 {
-                        let z0 = kf.emit_const(KTY_I64, 0)
-                        zvals.push(kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, z0, 0))
+                    if rty == ksdk.K_TY_PTR_AS0 {
+                        let z0 = kf.emit_const(ksdk.K_TY_I64, 0)
+                        zvals.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, z0, 0))
                     } else {
                         zvals.push(kf.emit_const(rty, 0))
                     }
                     rzi += 1
                 }
                 let zp = kf.push_pool(zvals)
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, zp, len(zvals))
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, zp, len(zvals))
             }
         }
         kf.finish_block(blk_start, blk_pcount)
@@ -790,11 +213,11 @@ pure fn kbc_get_i32(
             return Ok(cached)
         }
         if vr.idx() < len(f.insts) && f.insts[vr.idx()].op == mir.MirOp.ConstInt {
-            return Ok(kf.emit_const(KTY_I32, f.insts[vr.idx()].int_val & 4294967295))
+            return Ok(kf.emit_const(ksdk.K_TY_I32, f.insts[vr.idx()].int_val & 4294967295))
         }
     }
     let v64 = kbc_vreg_lookup(vmap, vr, f.name)?
-    Ok(kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v64, 0))
+    Ok(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v64, 0))
 }
 
 pure fn emit_kbc_wrap_binop(
@@ -809,13 +232,13 @@ pure fn emit_kbc_wrap_binop(
     if ins.aux == 4 {
         let a32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a0)?
         let b32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a1)?
-        let r32 = kf.emit(kop, KFLAG_WRAP, KTY_I32, 0, a32, b32)
+        let r32 = kf.emit(kop, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, 0, a32, b32)
         vmap32[vidx] = r32
-        vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+        vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
     } else {
         let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
         let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-        vmap[vidx] = kf.emit(kop, KFLAG_WRAP, KTY_I64, 0, v0, v1)
+        vmap[vidx] = kf.emit(kop, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, 0, v0, v1)
     }
     Ok(true)
 }
@@ -838,18 +261,18 @@ pure fn emit_kbc_int_binop(
         if is_noop_mask32 {
             let a32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a0)?
             vmap32[vidx] = a32
-            vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, a32, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, a32, 0)
         } else {
             let a32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a0)?
             let b32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a1)?
-            let r32 = kf.emit(kop, KFLAG_NONE, KTY_I32, 0, a32, b32)
+            let r32 = kf.emit(kop, ksdk.K_FLAG_NONE, ksdk.K_TY_I32, 0, a32, b32)
             vmap32[vidx] = r32
-            vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
         }
     } else {
         let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
         let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-        vmap[vidx] = kf.emit(kop, KFLAG_NONE, KTY_I64, 0, v0, v1)
+        vmap[vidx] = kf.emit(kop, ksdk.K_FLAG_NONE, ksdk.K_TY_I64, 0, v0, v1)
     }
     Ok(true)
 }
@@ -865,18 +288,18 @@ pure fn emit_kbc_fbinop(
     let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
     let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
     if ins.aux == 4 {
-        let a32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v0, 0)
-        let fa = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, a32, 0)
-        let b32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v1, 0)
-        let fb = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, b32, 0)
-        let fr = kf.emit(kop, 0, KTY_F32, 0, fa, fb)
-        let r32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, fr, 0)
-        vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+        let a32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v0, 0)
+        let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, a32, 0)
+        let b32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v1, 0)
+        let fb = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, b32, 0)
+        let fr = kf.emit(kop, 0, ksdk.K_TY_F32, 0, fa, fb)
+        let r32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, fr, 0)
+        vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
     } else {
-        let fa = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v0, 0)
-        let fb = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v1, 0)
-        let fr = kf.emit(kop, 0, KTY_F64, 0, fa, fb)
-        vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, fr, 0)
+        let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v0, 0)
+        let fb = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v1, 0)
+        let fr = kf.emit(kop, 0, ksdk.K_TY_F64, 0, fa, fb)
+        vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, fr, 0)
     }
     Ok(true)
 }
@@ -898,24 +321,24 @@ pure fn emit_kbc_fcmp(
     var fa = 0
     var fb = 0
     if ins.aux == 4 {
-        let a32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v0, 0)
-        fa = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, a32, 0)
-        let b32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v1, 0)
-        fb = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, b32, 0)
+        let a32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v0, 0)
+        fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, a32, 0)
+        let b32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v1, 0)
+        fb = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, b32, 0)
     } else {
-        fa = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v0, 0)
-        fb = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v1, 0)
+        fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v0, 0)
+        fb = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v1, 0)
     }
-    let c = kf.emit(KOP_FCMP, 0, KTY_I1, pred, fa, fb)
+    let c = kf.emit(ksdk.K_OP_FCMP, 0, ksdk.K_TY_I1, pred, fa, fb)
     if invert {
-        let eq64 = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, c, 0)
-        let z = kf.emit_const(KTY_I64, 0)
-        let ne1 = kf.emit(KOP_ICMP, 0, KTY_I1, KICMP_EQ, eq64, z)
-        vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, ne1, 0)
+        let eq64 = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, c, 0)
+        let z = kf.emit_const(ksdk.K_TY_I64, 0)
+        let ne1 = kf.emit(ksdk.K_OP_ICMP, 0, ksdk.K_TY_I1, ksdk.K_ICMP_EQ, eq64, z)
+        vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, ne1, 0)
         cmp_i1_vid[vidx] = ne1
         cmp_i1_blk[vidx] = cur_bi
     } else {
-        vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, c, 0)
+        vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, c, 0)
         cmp_i1_vid[vidx] = c
         cmp_i1_blk[vidx] = cur_bi
     }
@@ -935,8 +358,8 @@ pure fn emit_kbc_icmp(
 ) Result[Bool, Text] {
     let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
     let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-    let c = kf.emit(KOP_ICMP, 0, KTY_I1, pred, v0, v1)
-    vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, c, 0)
+    let c = kf.emit(ksdk.K_OP_ICMP, 0, ksdk.K_TY_I1, pred, v0, v1)
+    vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, c, 0)
     cmp_i1_vid[vidx] = c
     cmp_i1_blk[vidx] = cur_bi
     Ok(true)
@@ -968,149 +391,181 @@ pure fn encode_mir_inst_kbc(
     let vidx = vid.idx()
     match ins.op {
         mir.MirOp.ConstInt => {
-            vmap[vidx] = kf.emit_const(KTY_I64, ins.int_val)
+            vmap[vidx] = kf.emit_const(ksdk.K_TY_I64, ins.int_val)
         }
         mir.MirOp.ConstStr | mir.MirOp.SymAddr => {
             let sa = match str_sym_to_blob.get(ins.sym_name) {
-                Some(bidx) => kf.emit(KOP_SYM_ADDR, 0, KTY_PTR_AS0, bidx, 0, 0)
+                Some(bidx) => kf.emit(ksdk.K_OP_SYM_ADDR, 0, ksdk.K_TY_PTR_AS0, bidx, 0, 0)
                 None => match blob_idx_map.get(ins.sym_name) {
-                    Some(bidx) => kf.emit(KOP_SYM_ADDR, 0, KTY_PTR_AS0, bidx, 0, 0)
+                    Some(bidx) => kf.emit(ksdk.K_OP_SYM_ADDR, 0, ksdk.K_TY_PTR_AS0, bidx, 0, 0)
                     None => match fn_idx_map.get(ins.sym_name) {
-                        Some(fidx) => kf.emit(KOP_SYM_ADDR, 0, KTY_PTR_AS0, fidx, 1, 0)
+                        Some(fidx) => kf.emit(ksdk.K_OP_SYM_ADDR, 0, ksdk.K_TY_PTR_AS0, fidx, 1, 0)
                         None => {
                             return Err(f"kbc_emit @{f.name}: unresolved symbol @{ins.sym_name}")
                         }
                     }
                 }
             }
-            vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, sa, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, sa, 0)
         }
         mir.MirOp.Param => {
             let p_idx = ins.int_val
             let pw = if p_idx >= 0 && p_idx < len(f.param_w) { f.param_w[p_idx] } else { 8 }
             if pw == 9 {
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, p_idx, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, p_idx, 0)
             } else if pw.match(1 | 2 | 4) {
-                vmap[vidx] = kf.emit(KOP_SEXT, 0, KTY_I64, 0, p_idx, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_SEXT, 0, ksdk.K_TY_I64, 0, p_idx, 0)
             } else if pw == 10 {
-                let t32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, p_idx, 0)
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, t32, 0)
+                let t32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, p_idx, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, t32, 0)
             } else if pw == 11 {
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, p_idx, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, p_idx, 0)
             } else {
                 vmap[vidx] = p_idx
             }
         }
-        mir.MirOp.Add => { discard emit_kbc_wrap_binop(KOP_ADD, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.Sub => { discard emit_kbc_wrap_binop(KOP_SUB, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.Mul => { discard emit_kbc_wrap_binop(KOP_MUL, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.SDiv => { discard emit_kbc_int_binop(KOP_SDIV, false, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.UDiv => { discard emit_kbc_int_binop(KOP_UDIV, false, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.SRem => { discard emit_kbc_int_binop(KOP_SREM, false, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.URem => { discard emit_kbc_int_binop(KOP_UREM, false, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.BitAnd => { discard emit_kbc_int_binop(KOP_AND, true, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.BitOr => { discard emit_kbc_int_binop(KOP_OR, true, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.BitXor => { discard emit_kbc_int_binop(KOP_XOR, true, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.Shl => { discard emit_kbc_int_binop(KOP_SHL, true, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.AShr => { discard emit_kbc_int_binop(KOP_ASHR, false, f, ins, vidx, kf, vmap, vmap32)? }
-        mir.MirOp.LShr => { discard emit_kbc_int_binop(KOP_LSHR, true, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.Add => { discard emit_kbc_wrap_binop(ksdk.K_OP_ADD, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.Sub => { discard emit_kbc_wrap_binop(ksdk.K_OP_SUB, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.Mul => { discard emit_kbc_wrap_binop(ksdk.K_OP_MUL, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.SDiv => { discard emit_kbc_int_binop(ksdk.K_OP_SDIV, false, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.UDiv => { discard emit_kbc_int_binop(ksdk.K_OP_UDIV, false, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.SRem => { discard emit_kbc_int_binop(ksdk.K_OP_SREM, false, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.URem => { discard emit_kbc_int_binop(ksdk.K_OP_UREM, false, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.BitAnd => { discard emit_kbc_int_binop(ksdk.K_OP_AND, true, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.BitOr => { discard emit_kbc_int_binop(ksdk.K_OP_OR, true, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.BitXor => { discard emit_kbc_int_binop(ksdk.K_OP_XOR, true, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.Shl => { discard emit_kbc_int_binop(ksdk.K_OP_SHL, true, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.AShr => { discard emit_kbc_int_binop(ksdk.K_OP_ASHR, false, f, ins, vidx, kf, vmap, vmap32)? }
+        mir.MirOp.LShr => { discard emit_kbc_int_binop(ksdk.K_OP_LSHR, true, f, ins, vidx, kf, vmap, vmap32)? }
         mir.MirOp.Neg => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            vmap[vidx] = kf.emit(KOP_NEG, KFLAG_WRAP, KTY_I64, 0, v0, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_NEG, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, 0, v0, 0)
         }
         mir.MirOp.BitNot => {
             if ins.aux == 4 {
                 let a32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a0)?
-                let m1 = kf.emit_const(KTY_I32, 4294967295)
-                let r32 = kf.emit(KOP_XOR, 0, KTY_I32, 0, a32, m1)
+                let m1 = kf.emit_const(ksdk.K_TY_I32, 4294967295)
+                let r32 = kf.emit(ksdk.K_OP_XOR, 0, ksdk.K_TY_I32, 0, a32, m1)
                 vmap32[vidx] = r32
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
             } else {
                 let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-                let m1 = kf.emit_const(KTY_I64, -1)
-                vmap[vidx] = kf.emit(KOP_XOR, 0, KTY_I64, 0, v0, m1)
+                let m1 = kf.emit_const(ksdk.K_TY_I64, -1)
+                vmap[vidx] = kf.emit(ksdk.K_OP_XOR, 0, ksdk.K_TY_I64, 0, v0, m1)
             }
         }
-        mir.MirOp.FAdd => { discard emit_kbc_fbinop(KOP_FADD, f, ins, vidx, kf, vmap)? }
-        mir.MirOp.FSub => { discard emit_kbc_fbinop(KOP_FSUB, f, ins, vidx, kf, vmap)? }
-        mir.MirOp.FMul => { discard emit_kbc_fbinop(KOP_FMUL, f, ins, vidx, kf, vmap)? }
-        mir.MirOp.FDiv => { discard emit_kbc_fbinop(KOP_FDIV, f, ins, vidx, kf, vmap)? }
+        mir.MirOp.FAdd => { discard emit_kbc_fbinop(ksdk.K_OP_FADD, f, ins, vidx, kf, vmap)? }
+        mir.MirOp.FSub => { discard emit_kbc_fbinop(ksdk.K_OP_FSUB, f, ins, vidx, kf, vmap)? }
+        mir.MirOp.FMul => { discard emit_kbc_fbinop(ksdk.K_OP_FMUL, f, ins, vidx, kf, vmap)? }
+        mir.MirOp.FDiv => { discard emit_kbc_fbinop(ksdk.K_OP_FDIV, f, ins, vidx, kf, vmap)? }
         mir.MirOp.FNeg => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
             if ins.aux == 4 {
-                let a32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v0, 0)
-                let fa = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, a32, 0)
-                let fr = kf.emit(KOP_FNEG, 0, KTY_F32, 0, fa, 0)
-                let r32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, fr, 0)
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+                let a32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v0, 0)
+                let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, a32, 0)
+                let fr = kf.emit(ksdk.K_OP_FNEG, 0, ksdk.K_TY_F32, 0, fa, 0)
+                let r32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, fr, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
             } else {
-                let fa = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v0, 0)
-                let fr = kf.emit(KOP_FNEG, 0, KTY_F64, 0, fa, 0)
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, fr, 0)
+                let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v0, 0)
+                let fr = kf.emit(ksdk.K_OP_FNEG, 0, ksdk.K_TY_F64, 0, fa, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, fr, 0)
             }
         }
-        mir.MirOp.FCmpEq => { discard emit_kbc_fcmp(KFCMP_OEQ, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.FCmpNe => { discard emit_kbc_fcmp(KFCMP_OEQ, true, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.FCmpLt => { discard emit_kbc_fcmp(KFCMP_OLT, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.FCmpLe => { discard emit_kbc_fcmp(KFCMP_OLE, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.FCmpGt => { discard emit_kbc_fcmp(KFCMP_OGT, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.FCmpGe => { discard emit_kbc_fcmp(KFCMP_OGE, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
+        mir.MirOp.FCmpEq => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OEQ, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.FCmpNe => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OEQ, true, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.FCmpLt => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OLT, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.FCmpLe => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OLE, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.FCmpGt => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OGT, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.FCmpGe => {
+            discard emit_kbc_fcmp(ksdk.K_FCMP_OGE, false, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
         mir.MirOp.SIToFP | mir.MirOp.UIToFP => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let kop = if ins.op == mir.MirOp.SIToFP { KOP_SITOFP } else { KOP_UITOFP }
+            let kop = if ins.op == mir.MirOp.SIToFP { ksdk.K_OP_SITOFP } else { ksdk.K_OP_UITOFP }
             if ins.aux == 4 {
-                let fr = kf.emit(kop, 0, KTY_F32, 0, v0, 0)
-                let r32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, fr, 0)
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+                let fr = kf.emit(kop, 0, ksdk.K_TY_F32, 0, v0, 0)
+                let r32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, fr, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
             } else {
-                let fr = kf.emit(kop, 0, KTY_F64, 0, v0, 0)
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, fr, 0)
+                let fr = kf.emit(kop, 0, ksdk.K_TY_F64, 0, v0, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, fr, 0)
             }
         }
         mir.MirOp.FPToSI | mir.MirOp.FPToUI => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let kop = if ins.op == mir.MirOp.FPToSI { KOP_FPTOSI } else { KOP_FPTOUI }
+            let kop = if ins.op == mir.MirOp.FPToSI { ksdk.K_OP_FPTOSI } else { ksdk.K_OP_FPTOUI }
             if ins.aux == 4 {
-                let a32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v0, 0)
-                let fa = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, a32, 0)
-                vmap[vidx] = kf.emit(kop, 0, KTY_I64, 0, fa, 0)
+                let a32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v0, 0)
+                let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, a32, 0)
+                vmap[vidx] = kf.emit(kop, 0, ksdk.K_TY_I64, 0, fa, 0)
             } else {
-                let fa = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v0, 0)
-                vmap[vidx] = kf.emit(kop, 0, KTY_I64, 0, fa, 0)
+                let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v0, 0)
+                vmap[vidx] = kf.emit(kop, 0, ksdk.K_TY_I64, 0, fa, 0)
             }
         }
         mir.MirOp.FExt => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let a32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v0, 0)
-            let fa = kf.emit(KOP_BITCAST, 0, KTY_F32, 0, a32, 0)
-            let fd = kf.emit(KOP_FEXT, 0, KTY_F64, 0, fa, 0)
-            vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, fd, 0)
+            let a32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v0, 0)
+            let fa = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, a32, 0)
+            let fd = kf.emit(ksdk.K_OP_FEXT, 0, ksdk.K_TY_F64, 0, fa, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, fd, 0)
         }
         mir.MirOp.FTrunc => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let fd = kf.emit(KOP_BITCAST, 0, KTY_F64, 0, v0, 0)
-            let fs = kf.emit(KOP_FTRUNC, 0, KTY_F32, 0, fd, 0)
-            let r32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, fs, 0)
-            vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+            let fd = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, v0, 0)
+            let fs = kf.emit(ksdk.K_OP_FTRUNC, 0, ksdk.K_TY_F32, 0, fd, 0)
+            let r32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, fs, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
         }
         mir.MirOp.LogicNot => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let z = kf.emit_const(KTY_I64, 0)
-            let c = kf.emit(KOP_ICMP, 0, KTY_I1, KICMP_EQ, v0, z)
-            vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, c, 0)
+            let z = kf.emit_const(ksdk.K_TY_I64, 0)
+            let c = kf.emit(ksdk.K_OP_ICMP, 0, ksdk.K_TY_I1, ksdk.K_ICMP_EQ, v0, z)
+            vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, c, 0)
             cmp_i1_vid[vidx] = c
             cmp_i1_blk[vidx] = cur_bi
         }
-        mir.MirOp.CmpEq => { discard emit_kbc_icmp(KICMP_EQ, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpNe => { discard emit_kbc_icmp(KICMP_NE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpSlt => { discard emit_kbc_icmp(KICMP_SLT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpSle => { discard emit_kbc_icmp(KICMP_SLE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpSgt => { discard emit_kbc_icmp(KICMP_SGT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpSge => { discard emit_kbc_icmp(KICMP_SGE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpUlt => { discard emit_kbc_icmp(KICMP_ULT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpUle => { discard emit_kbc_icmp(KICMP_ULE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpUgt => { discard emit_kbc_icmp(KICMP_UGT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
-        mir.MirOp.CmpUge => { discard emit_kbc_icmp(KICMP_UGE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)? }
+        mir.MirOp.CmpEq => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_EQ, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpNe => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_NE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpSlt => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_SLT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpSle => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_SLE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpSgt => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_SGT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpSge => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_SGE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpUlt => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_ULT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpUle => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_ULE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpUgt => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_UGT, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
+        mir.MirOp.CmpUge => {
+            discard emit_kbc_icmp(ksdk.K_ICMP_UGE, f, ins, vidx, cur_bi, kf, vmap, cmp_i1_vid, cmp_i1_blk)?
+        }
         mir.MirOp.PtrAdd => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
             let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
@@ -1118,75 +573,75 @@ pure fn encode_mir_inst_kbc(
                 let bp = if direct_ptr_slots.contains(ins.a0) {
                     v0
                 } else {
-                    kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+                    kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
                 }
-                vmap[vidx] = kf.emit(KOP_PTR_ADD, 0, KTY_PTR_AS0, 0, bp, v1)
+                vmap[vidx] = kf.emit(ksdk.K_OP_PTR_ADD, 0, ksdk.K_TY_PTR_AS0, 0, bp, v1)
             } else {
-                vmap[vidx] = kf.emit(KOP_ADD, KFLAG_WRAP, KTY_I64, 0, v0, v1)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, 0, v0, v1)
             }
         }
         mir.MirOp.PtrAddImm => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let off_v = kf.emit_const(KTY_I64, ins.int_val)
+            let off_v = kf.emit_const(ksdk.K_TY_I64, ins.int_val)
             if direct_ptr_slots.contains(vid) {
-                vmap[vidx] = kf.emit(KOP_PTR_ADD, 0, KTY_PTR_AS0, 0, v0, off_v)
+                vmap[vidx] = kf.emit(ksdk.K_OP_PTR_ADD, 0, ksdk.K_TY_PTR_AS0, 0, v0, off_v)
             } else {
-                vmap[vidx] = kf.emit(KOP_ADD, KFLAG_WRAP, KTY_I64, 0, v0, off_v)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, 0, v0, off_v)
             }
         }
         mir.MirOp.AtomicLoad => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let pt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+            let pt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             if ins.aux == 4 {
-                let raw = kf.emit(KOP_ATOMIC_LOAD, 0, KTY_I32, KORD_SEQ_CST, pt, 0)
-                let eop = if ins.int_val != 0 { KOP_SEXT } else { KOP_ZEXT }
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                let raw = kf.emit(ksdk.K_OP_ATOMIC_LOAD, 0, ksdk.K_TY_I32, ksdk.K_ORD_SEQ_CST, pt, 0)
+                let eop = if ins.int_val != 0 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else {
-                vmap[vidx] = kf.emit(KOP_ATOMIC_LOAD, 0, KTY_I64, KORD_SEQ_CST, pt, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ATOMIC_LOAD, 0, ksdk.K_TY_I64, ksdk.K_ORD_SEQ_CST, pt, 0)
             }
         }
         mir.MirOp.AtomicStore => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
             let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-            let pt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+            let pt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             if ins.aux == 4 {
-                let tv = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v1, 0)
-                discard kf.emit(KOP_ATOMIC_STORE, 0, KTY_VOID, KORD_SEQ_CST, pt, tv)
+                let tv = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v1, 0)
+                discard kf.emit(ksdk.K_OP_ATOMIC_STORE, 0, ksdk.K_TY_VOID, ksdk.K_ORD_SEQ_CST, pt, tv)
             } else {
-                discard kf.emit(KOP_ATOMIC_STORE, 0, KTY_VOID, KORD_SEQ_CST, pt, v1)
+                discard kf.emit(ksdk.K_OP_ATOMIC_STORE, 0, ksdk.K_TY_VOID, ksdk.K_ORD_SEQ_CST, pt, v1)
             }
         }
         mir.MirOp.AtomicAdd | mir.MirOp.AtomicXchg => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
             let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-            let kop = if ins.op == mir.MirOp.AtomicAdd { KOP_ATOMIC_ADD } else { KOP_ATOMIC_XCHG }
-            let pt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+            let kop = if ins.op == mir.MirOp.AtomicAdd { ksdk.K_OP_ATOMIC_ADD } else { ksdk.K_OP_ATOMIC_XCHG }
+            let pt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             if ins.aux == 4 {
-                let tv = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, v1, 0)
-                let raw = kf.emit(kop, 0, KTY_I32, KORD_SEQ_CST, pt, tv)
-                let eop = if ins.int_val != 0 { KOP_SEXT } else { KOP_ZEXT }
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                let tv = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, v1, 0)
+                let raw = kf.emit(kop, 0, ksdk.K_TY_I32, ksdk.K_ORD_SEQ_CST, pt, tv)
+                let eop = if ins.int_val != 0 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else {
-                vmap[vidx] = kf.emit(kop, 0, KTY_I64, KORD_SEQ_CST, pt, v1)
+                vmap[vidx] = kf.emit(kop, 0, ksdk.K_TY_I64, ksdk.K_ORD_SEQ_CST, pt, v1)
             }
         }
         mir.MirOp.AtomicCas => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let pt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+            let pt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             let exp_mr = if len(ins.args) >= 1 { ins.args[0] } else { ins.a1 }
             let des_mr = if len(ins.args) >= 2 { ins.args[1] } else { ins.a1 }
             let ve = kbc_vreg_lookup(vmap, exp_mr, f.name)?
             let vd = kbc_vreg_lookup(vmap, des_mr, f.name)?
             if ins.aux == 4 {
-                let te = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, ve, 0)
-                let td = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, vd, 0)
+                let te = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, ve, 0)
+                let td = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, vd, 0)
                 let cp = kf.push_pool([te, td])
-                let raw = kf.emit(KOP_ATOMIC_CAS, 0, KTY_I32, KORD_SEQ_CST, pt, cp)
-                let eop = if ins.int_val != 0 { KOP_SEXT } else { KOP_ZEXT }
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                let raw = kf.emit(ksdk.K_OP_ATOMIC_CAS, 0, ksdk.K_TY_I32, ksdk.K_ORD_SEQ_CST, pt, cp)
+                let eop = if ins.int_val != 0 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else {
                 let cp = kf.push_pool([ve, vd])
-                vmap[vidx] = kf.emit(KOP_ATOMIC_CAS, 0, KTY_I64, KORD_SEQ_CST, pt, cp)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ATOMIC_CAS, 0, ksdk.K_TY_I64, ksdk.K_ORD_SEQ_CST, pt, cp)
             }
         }
         mir.MirOp.Load => {
@@ -1194,24 +649,24 @@ pure fn encode_mir_inst_kbc(
             let pt = if direct_ptr_slots.contains(ins.a0) {
                 v0
             } else {
-                kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+                kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             }
             let w = ins.aux
-            let eop = if ins.int_val != 0 { KOP_SEXT } else { KOP_ZEXT }
+            let eop = if ins.int_val != 0 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
             if w == 1 {
-                let raw = kf.emit(KOP_LOAD, 0, KTY_I8, 1, pt, 0)
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                let raw = kf.emit(ksdk.K_OP_LOAD, 0, ksdk.K_TY_I8, 1, pt, 0)
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else if w == 2 {
-                let raw = kf.emit(KOP_LOAD, 0, KTY_I16, 2, pt, 0)
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                let raw = kf.emit(ksdk.K_OP_LOAD, 0, ksdk.K_TY_I16, 2, pt, 0)
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else if w == 4 {
-                let raw = kf.emit(KOP_LOAD, 0, KTY_I32, 4, pt, 0)
+                let raw = kf.emit(ksdk.K_OP_LOAD, 0, ksdk.K_TY_I32, 4, pt, 0)
                 if ins.int_val == 0 {
                     vmap32[vidx] = raw
                 }
-                vmap[vidx] = kf.emit(eop, 0, KTY_I64, 0, raw, 0)
+                vmap[vidx] = kf.emit(eop, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else {
-                vmap[vidx] = kf.emit(KOP_LOAD, 0, KTY_I64, 8, pt, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_LOAD, 0, ksdk.K_TY_I64, 8, pt, 0)
             }
         }
         mir.MirOp.Store => {
@@ -1219,28 +674,28 @@ pure fn encode_mir_inst_kbc(
             let pt = if direct_ptr_slots.contains(ins.a0) {
                 v0
             } else {
-                kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+                kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             }
             let w = ins.aux
             if w == 1 {
                 let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-                let tv = kf.emit(KOP_TRUNC, 0, KTY_I8, 0, v1, 0)
-                discard kf.emit(KOP_STORE, 0, KTY_VOID, 1, pt, tv)
+                let tv = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I8, 0, v1, 0)
+                discard kf.emit(ksdk.K_OP_STORE, 0, ksdk.K_TY_VOID, 1, pt, tv)
             } else if w == 2 {
                 let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-                let tv = kf.emit(KOP_TRUNC, 0, KTY_I16, 0, v1, 0)
-                discard kf.emit(KOP_STORE, 0, KTY_VOID, 2, pt, tv)
+                let tv = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I16, 0, v1, 0)
+                discard kf.emit(ksdk.K_OP_STORE, 0, ksdk.K_TY_VOID, 2, pt, tv)
             } else if w == 4 {
                 let tv = kbc_get_i32(f, kf, vmap, vmap32, ins.a1)?
-                discard kf.emit(KOP_STORE, 0, KTY_VOID, 4, pt, tv)
+                discard kf.emit(ksdk.K_OP_STORE, 0, ksdk.K_TY_VOID, 4, pt, tv)
             } else {
                 let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
-                discard kf.emit(KOP_STORE, 0, KTY_VOID, 8, pt, v1)
+                discard kf.emit(ksdk.K_OP_STORE, 0, ksdk.K_TY_VOID, 8, pt, v1)
             }
         }
         mir.MirOp.LandingPad => {
-            let lp = kf.emit(KOP_LANDINGPAD, 0, KTY_PTR_AS0, 0, 0, 0)
-            vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, lp, 0)
+            let lp = kf.emit(ksdk.K_OP_LANDINGPAD, 0, ksdk.K_TY_PTR_AS0, 0, 0, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, lp, 0)
         }
         mir.MirOp.SetJmp => {
             let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
@@ -1248,17 +703,17 @@ pure fn encode_mir_inst_kbc(
                 Some(i) => i
                 None => { return Err(f"kbc_emit @{f.name}: missing extern @_setjmp") }
             }
-            let pt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, v0, 0)
+            let pt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, v0, 0)
             let cp = if is_windows {
-                let z0 = kf.emit_const(KTY_I64, 0)
-                let fp = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, z0, 0)
+                let z0 = kf.emit_const(ksdk.K_TY_I64, 0)
+                let fp = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, z0, 0)
                 kf.push_pool([pt, fp])
             } else {
                 kf.push_pool([pt])
             }
             let argc = if is_windows { 2 } else { 1 }
-            let jr = kf.emit(KOP_CALL, 0, KTY_I32, sj_idx, cp, argc)
-            vmap[vidx] = kf.emit(KOP_SEXT, 0, KTY_I64, 0, jr, 0)
+            let jr = kf.emit(ksdk.K_OP_CALL, 0, ksdk.K_TY_I32, sj_idx, cp, argc)
+            vmap[vidx] = kf.emit(ksdk.K_OP_SEXT, 0, ksdk.K_TY_I64, 0, jr, 0)
         }
         mir.MirOp.Call => {
             let call_sym = if ins.sym_name == "gantry_rt_call_enter" && len(ins.args) == 1 && ins.aux == 8 {
@@ -1292,18 +747,18 @@ pure fn encode_mir_inst_kbc(
                 let av = kbc_vreg_lookup(vmap, ins.args[ai], f.name)?
                 let aw = if ai < len(ins.arg_w) { ins.arg_w[ai] } else { 8 }
                 if aw == 9 {
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, av, 0))
                 } else if aw == 1 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I8, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I8, 0, av, 0))
                 } else if aw == 2 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I16, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I16, 0, av, 0))
                 } else if aw == 4 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I32, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, av, 0))
                 } else if aw == 10 {
-                    let t32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, av, 0)
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_F32, 0, t32, 0))
+                    let t32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, av, 0)
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, t32, 0))
                 } else if aw == 11 {
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_F64, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, av, 0))
                 } else {
                     cargs.push(av)
                 }
@@ -1321,24 +776,24 @@ pure fn encode_mir_inst_kbc(
                 kf.arg_pool.push(0i32)
                 kf.arg_pool.push(0i32)
             }
-            let call_op = if use_inv { KOP_INVOKE } else { KOP_CALL }
+            let call_op = if use_inv { ksdk.K_OP_INVOKE } else { ksdk.K_OP_CALL }
             let rw = ins.aux
             let ret_kty = if rw == 0 {
-                KTY_VOID
+                ksdk.K_TY_VOID
             } else if rw == 1 {
-                KTY_I8
+                ksdk.K_TY_I8
             } else if rw == 2 {
-                KTY_I16
+                ksdk.K_TY_I16
             } else if rw == 4 || rw == 14 {
-                KTY_I32
+                ksdk.K_TY_I32
             } else if rw == 9 {
-                KTY_PTR_AS0
+                ksdk.K_TY_PTR_AS0
             } else if rw == 10 {
-                KTY_F32
+                ksdk.K_TY_F32
             } else if rw == 11 {
-                KTY_F64
+                ksdk.K_TY_F64
             } else {
-                KTY_I64
+                ksdk.K_TY_I64
             }
             let cv = kf.emit(call_op, 0, ret_kty, callee_idx, cp, len(cargs))
             call_map[vidx] = cv
@@ -1349,50 +804,50 @@ pure fn encode_mir_inst_kbc(
                 cur_bi += 1
             }
             if rw.match(1 | 2 | 14) {
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, cv, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, cv, 0)
             } else if rw == 4 {
-                vmap[vidx] = kf.emit(KOP_SEXT, 0, KTY_I64, 0, cv, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_SEXT, 0, ksdk.K_TY_I64, 0, cv, 0)
             } else if rw == 9 || rw == 11 {
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, cv, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, cv, 0)
             } else if rw == 10 {
-                let t32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, cv, 0)
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, t32, 0)
+                let t32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, cv, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, t32, 0)
             } else if rw != 0 {
                 vmap[vidx] = cv
             }
         }
         mir.MirOp.CallIndirect => {
             let vfp = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-            let fpt = kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, vfp, 0)
+            let fpt = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, vfp, 0)
             var cargs List[Int] = []
             var ai = 0
             while ai < len(ins.args) {
                 let av = kbc_vreg_lookup(vmap, ins.args[ai], f.name)?
                 let aw = if ai < len(ins.arg_w) { ins.arg_w[ai] } else { 8 }
                 if aw == 9 {
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, av, 0))
                 } else if aw == 1 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I8, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I8, 0, av, 0))
                 } else if aw == 2 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I16, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I16, 0, av, 0))
                 } else if aw == 4 {
-                    cargs.push(kf.emit(KOP_TRUNC, 0, KTY_I32, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, av, 0))
                 } else if aw == 10 {
-                    let t32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, av, 0)
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_F32, 0, t32, 0))
+                    let t32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, av, 0)
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, t32, 0))
                 } else if aw == 11 {
-                    cargs.push(kf.emit(KOP_BITCAST, 0, KTY_F64, 0, av, 0))
+                    cargs.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, av, 0))
                 } else {
                     cargs.push(av)
                 }
                 ai += 1
             }
             let n_orig_args = len(cargs)
-            var call_flags = KFLAG_NONE
+            var call_flags = ksdk.K_FLAG_NONE
             if !ins.sym_name.is_empty() {
                 match cabi_sig_idx_map.get(ins.sym_name) {
                     Some(sig_id) => {
-                        call_flags = KFLAG_CALL_CABI
+                        call_flags = ksdk.K_FLAG_CALL_CABI
                         cargs.push(sig_id)
                     }
                     None => {
@@ -1412,24 +867,24 @@ pure fn encode_mir_inst_kbc(
                 kf.arg_pool.push(0i32)
                 kf.arg_pool.push(0i32)
             }
-            let ind_op = if use_inv { KOP_INVOKE_INDIRECT } else { KOP_CALL_INDIRECT }
+            let ind_op = if use_inv { ksdk.K_OP_INVOKE_INDIRECT } else { ksdk.K_OP_CALL_INDIRECT }
             let rw = ins.aux
             let ret_kty = if rw == 0 {
-                KTY_VOID
+                ksdk.K_TY_VOID
             } else if rw == 1 {
-                KTY_I8
+                ksdk.K_TY_I8
             } else if rw == 2 {
-                KTY_I16
+                ksdk.K_TY_I16
             } else if rw == 4 {
-                KTY_I32
+                ksdk.K_TY_I32
             } else if rw == 9 {
-                KTY_PTR_AS0
+                ksdk.K_TY_PTR_AS0
             } else if rw == 10 {
-                KTY_F32
+                ksdk.K_TY_F32
             } else if rw == 11 {
-                KTY_F64
+                ksdk.K_TY_F64
             } else {
-                KTY_I64
+                ksdk.K_TY_I64
             }
             let raw = kf.emit(ind_op, call_flags, ret_kty, n_orig_args, fpt, cp)
             call_map[vidx] = raw
@@ -1440,14 +895,14 @@ pure fn encode_mir_inst_kbc(
                 cur_bi += 1
             }
             if rw == 1 || rw == 2 {
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, raw, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else if rw == 4 {
-                vmap[vidx] = kf.emit(KOP_SEXT, 0, KTY_I64, 0, raw, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_SEXT, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else if rw == 9 || rw == 11 {
-                vmap[vidx] = kf.emit(KOP_BITCAST, 0, KTY_I64, 0, raw, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I64, 0, raw, 0)
             } else if rw == 10 {
-                let t32 = kf.emit(KOP_BITCAST, 0, KTY_I32, 0, raw, 0)
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, t32, 0)
+                let t32 = kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_I32, 0, raw, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, t32, 0)
             } else if rw != 0 {
                 vmap[vidx] = raw
             }
@@ -1459,10 +914,18 @@ pure fn encode_mir_inst_kbc(
                 kbc_vreg_lookup(vmap, ins.a0, f.name)?
             }
             let rty = kbc_ty_for_w(if ins.aux > 0 { ins.aux } else { 8 })
-            vmap[vidx] = kf.emit(KOP_RET_VAL, 0, rty, ins.int_val, c_vid, 0)
+            vmap[vidx] = kf.emit(ksdk.K_OP_RET_VAL, 0, rty, ins.int_val, c_vid, 0)
         }
         mir.MirOp.BitIntrin => {
-            if !ins.aux.match(10 | 11 | 12 | 14 | 15 | 16) {
+            let valid_intrin = ins.aux.match(
+                ksdk.K_INTRIN_CLZ
+                | ksdk.K_INTRIN_CTZ
+                | ksdk.K_INTRIN_POPCNT
+                | ksdk.K_INTRIN_BSWAP
+                | ksdk.K_INTRIN_ROTL
+                | ksdk.K_INTRIN_ROTR
+            )
+            if !valid_intrin {
                 return Err(
                     f"E_KBC_BAD_BIT_INTRIN: unsupported BitIntrin id {ins.aux} in @{f.name}"
                 )
@@ -1472,28 +935,28 @@ pure fn encode_mir_inst_kbc(
                     f"E_KBC_BAD_BIT_INTRIN: unsupported BitIntrin bit width {ins.int_val} in @{f.name}"
                 )
             }
-            let is_bin = ins.aux == 15 || ins.aux == 16
+            let is_bin = ins.aux == ksdk.K_INTRIN_ROTL || ins.aux == ksdk.K_INTRIN_ROTR
             if ins.int_val == 32 {
                 let x32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a0)?
                 let r32 = if is_bin {
                     let s32 = kbc_get_i32(f, kf, vmap, vmap32, ins.a1)?
                     let cp = kf.push_pool([x32, s32])
-                    kf.emit(KOP_INTRIN, 0, KTY_I32, ins.aux, cp, 2)
+                    kf.emit(ksdk.K_OP_INTRIN, 0, ksdk.K_TY_I32, ins.aux, cp, 2)
                 } else {
                     let cp = kf.push_pool([x32])
-                    kf.emit(KOP_INTRIN, 0, KTY_I32, ins.aux, cp, 1)
+                    kf.emit(ksdk.K_OP_INTRIN, 0, ksdk.K_TY_I32, ins.aux, cp, 1)
                 }
                 vmap32[vidx] = r32
-                vmap[vidx] = kf.emit(KOP_ZEXT, 0, KTY_I64, 0, r32, 0)
+                vmap[vidx] = kf.emit(ksdk.K_OP_ZEXT, 0, ksdk.K_TY_I64, 0, r32, 0)
             } else {
                 let v0 = kbc_vreg_lookup(vmap, ins.a0, f.name)?
                 vmap[vidx] = if is_bin {
                     let v1 = kbc_vreg_lookup(vmap, ins.a1, f.name)?
                     let cp = kf.push_pool([v0, v1])
-                    kf.emit(KOP_INTRIN, 0, KTY_I64, ins.aux, cp, 2)
+                    kf.emit(ksdk.K_OP_INTRIN, 0, ksdk.K_TY_I64, ins.aux, cp, 2)
                 } else {
                     let cp = kf.push_pool([v0])
-                    kf.emit(KOP_INTRIN, 0, KTY_I64, ins.aux, cp, 1)
+                    kf.emit(ksdk.K_OP_INTRIN, 0, ksdk.K_TY_I64, ins.aux, cp, 1)
                 }
             }
         }
@@ -1503,7 +966,7 @@ pure fn encode_mir_inst_kbc(
             } else {
                 0
             }
-            discard kf.emit(KOP_JMP, 0, KTY_VOID, tbb, 0, 0)
+            discard kf.emit(ksdk.K_OP_JMP, 0, ksdk.K_TY_VOID, tbb, 0, 0)
         }
         mir.MirOp.Branch => {
             let tbb = if ins.target_bb.is_valid() && ins.target_bb.idx() < len(bb_map) {
@@ -1524,8 +987,8 @@ pure fn encode_mir_inst_kbc(
                 cmp_i1_vid[ins.a0.idx()]
             } else {
                 let cv = kbc_vreg_lookup(vmap, ins.a0, f.name)?
-                let z = kf.emit_const(KTY_I64, 0)
-                kf.emit(KOP_ICMP, 0, KTY_I1, KICMP_NE, cv, z)
+                let z = kf.emit_const(ksdk.K_TY_I64, 0)
+                kf.emit(ksdk.K_OP_ICMP, 0, ksdk.K_TY_I1, ksdk.K_ICMP_NE, cv, z)
             }
             kf.push_br(c_i1, tbb, fbb)
         }
@@ -1548,7 +1011,7 @@ pure fn encode_mir_inst_kbc(
                 kf.arg_pool.push(cbb.wrapping_as(Int32))
                 sk += 2
             }
-            discard kf.emit(KOP_SWITCH, 0, KTY_VOID, n_cases, sv, st)
+            discard kf.emit(ksdk.K_OP_SWITCH, 0, ksdk.K_TY_VOID, n_cases, sv, st)
         }
         mir.MirOp.Ret => {
             if len(f.ret_ws) >= 2 {
@@ -1559,17 +1022,17 @@ pure fn encode_mir_inst_kbc(
                     if rwi < len(ins.args) && ins.args[rwi].is_valid() {
                         let rv = kbc_vreg_lookup(vmap, ins.args[rwi], f.name)?
                         if rw == 4 {
-                            rvals.push(kf.emit(KOP_TRUNC, 0, KTY_I32, 0, rv, 0))
+                            rvals.push(kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, rv, 0))
                         } else if rw == 9 {
-                            rvals.push(kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, rv, 0))
+                            rvals.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, rv, 0))
                         } else {
                             rvals.push(rv)
                         }
                     } else {
                         let rty = kbc_ty_for_w(rw)
-                        if rty == KTY_PTR_AS0 {
-                            let z0 = kf.emit_const(KTY_I64, 0)
-                            rvals.push(kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, z0, 0))
+                        if rty == ksdk.K_TY_PTR_AS0 {
+                            let z0 = kf.emit_const(ksdk.K_TY_I64, 0)
+                            rvals.push(kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, z0, 0))
                         } else {
                             rvals.push(kf.emit_const(rty, 0))
                         }
@@ -1577,43 +1040,43 @@ pure fn encode_mir_inst_kbc(
                     rwi += 1
                 }
                 let rp = kf.push_pool(rvals)
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, rp, len(rvals))
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, rp, len(rvals))
             } else if f.ret_w == 0 {
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, 0, 0)
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, 0, 0)
             } else if ins.a0.is_none() {
                 let rty = kbc_ty_for_w(f.ret_w)
-                let zv = if rty == KTY_PTR_AS0 {
-                    let z0 = kf.emit_const(KTY_I64, 0)
-                    kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, z0, 0)
+                let zv = if rty == ksdk.K_TY_PTR_AS0 {
+                    let z0 = kf.emit_const(ksdk.K_TY_I64, 0)
+                    kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, z0, 0)
                 } else {
                     kf.emit_const(rty, 0)
                 }
                 let rp = kf.push_pool([zv])
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, rp, 1)
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, rp, 1)
             } else {
                 let rv = kbc_vreg_lookup(vmap, ins.a0, f.name)?
                 let out_v = if f.ret_w == 1 {
-                    kf.emit(KOP_TRUNC, 0, KTY_I8, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I8, 0, rv, 0)
                 } else if f.ret_w == 2 {
-                    kf.emit(KOP_TRUNC, 0, KTY_I16, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I16, 0, rv, 0)
                 } else if f.ret_w == 4 {
-                    kf.emit(KOP_TRUNC, 0, KTY_I32, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, rv, 0)
                 } else if f.ret_w == 9 {
-                    kf.emit(KOP_BITCAST, 0, KTY_PTR_AS0, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_PTR_AS0, 0, rv, 0)
                 } else if f.ret_w == 10 {
-                    let t32 = kf.emit(KOP_TRUNC, 0, KTY_I32, 0, rv, 0)
-                    kf.emit(KOP_BITCAST, 0, KTY_F32, 0, t32, 0)
+                    let t32 = kf.emit(ksdk.K_OP_TRUNC, 0, ksdk.K_TY_I32, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F32, 0, t32, 0)
                 } else if f.ret_w == 11 {
-                    kf.emit(KOP_BITCAST, 0, KTY_F64, 0, rv, 0)
+                    kf.emit(ksdk.K_OP_BITCAST, 0, ksdk.K_TY_F64, 0, rv, 0)
                 } else {
                     rv
                 }
                 let rp = kf.push_pool([out_v])
-                discard kf.emit(KOP_RET, 0, KTY_VOID, 0, rp, 1)
+                discard kf.emit(ksdk.K_OP_RET, 0, ksdk.K_TY_VOID, 0, rp, 1)
             }
         }
         mir.MirOp.Unreachable => {
-            discard kf.emit(KOP_UNREACHABLE, 0, KTY_VOID, 0, 0, 0)
+            discard kf.emit(ksdk.K_OP_UNREACHABLE, 0, ksdk.K_TY_VOID, 0, 0, 0)
         }
         mir.MirOp.Nop | mir.MirOp.Alloca => {}
         mir.MirOp.MemCopy => {
