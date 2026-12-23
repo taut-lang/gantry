@@ -117,8 +117,8 @@ impl RtStateHandle {
     pub fn gc_inhibit_push(self) {
         if self.is_null() { return }
         let gc = self.gc_init()
-        let cur = gc.read_i64(GCS_OFF_NO_GC)
-        gc.write_i64(GCS_OFF_NO_GC, cur.wrapping_add(1))
+        let addr = gc.raw().wrapping_add(GCS_OFF_NO_GC)
+        discard unsafe { gantry_hw_atomic_add_i64(addr, 1) }
     }
 }
 
@@ -128,9 +128,14 @@ impl RtStateHandle {
         if self.is_null() { return }
         let gc = GcStateHandle.from(self.read_i64(RT_OFF_GC_STATE_PTR))
         if gc.is_null() { return }
-        let cur = gc.read_i64(GCS_OFF_NO_GC)
-        if cur > 0 {
-            gc.write_i64(GCS_OFF_NO_GC, cur.wrapping_sub(1))
+        let addr = gc.raw().wrapping_add(GCS_OFF_NO_GC)
+        var cur = unsafe { gantry_hw_atomic_load_i64(addr) }
+        while cur > 0 {
+            let prev = unsafe { gantry_hw_atomic_cas_i64(addr, cur, cur.wrapping_sub(1)) }
+            if prev == cur {
+                break
+            }
+            cur = prev
         }
     }
 }
@@ -150,7 +155,7 @@ impl RtStateHandle {
         let target = gc.read_i64(GCS_OFF_NEXT_GC)
         let eff_trig = if target <= GC_MIN_THRESHOLD { GC_AUTO_MIN_TRIG } else { target }
         if since < eff_trig { return }
-        if gc.read_i64(GCS_OFF_NO_GC) > 0 { return }
+        if unsafe { gantry_hw_atomic_load_i64(gc.raw().wrapping_add(GCS_OFF_NO_GC)) } > 0 { return }
         if self.read_i64(RT_OFF_MT_EVER) != 0 && self.read_i64(RT_OFF_CONC_INIT) != 0 {
             let stw_rc = self.gc_stw_begin_auto(gc.raw(), eff_trig)
             if stw_rc == 0 {
@@ -446,18 +451,65 @@ impl RtStateHandle {
     }
 }
 
-/// Zero-allocation 32-slot rotating return ring for single-threaded aggregate & multi-return
-/// Go functions (callers materialize into stack `Alloca` before any aliasing, and the 32-slot
-/// ring prevents overlap across nested call arguments). Falls back to `rt_gc_alloc_nogc` under
-/// multi-threading (`RT_OFF_MT_EVER != 0`) or `size > 512`.
+/// Zero-allocation 32-slot rotating return ring for aggregate & multi-return Go functions
+/// (callers materialize into stack `Alloca` before any aliasing, and the 32-slot ring prevents
+/// overlap across nested call arguments). Uses the inline ring on single-threaded / main OS
+/// thread and a lazily-allocated thread-private 16 KiB ring per worker OS thread under
+/// multi-threading (`RT_OFF_MT_EVER != 0`), falling back to `gc_alloc_nogc` only if `size > 512`
+/// or OOM.
 impl RtStateHandle {
     pub fn ret_buf(self, size Int) Int {
-        if !self.is_null() && self.read_i64(RT_OFF_MT_EVER) == 0 && size > 0 && size <= 512 {
-            let slot = RetRingSlot.from(self.read_i64(RT_OFF_RET_RING_IDX) & 31)
-            self.write_i64(RT_OFF_RET_RING_IDX, slot.next().raw())
-            let soff = slot.scratch_off()
-            return self.raw().wrapping_add(RT_OFF_RET_SCRATCH + soff)
+        if !self.is_null() && size > 0 && size <= 512 {
+            let ctx = rt_panic_ctx_for_cur_thread(self, true)
+            if ctx == 0 {
+                let slot = RetRingSlot.from(self.read_i64(RT_OFF_RET_RING_IDX) & 31)
+                self.write_i64(RT_OFF_RET_RING_IDX, slot.next().raw())
+                let soff = slot.scratch_off()
+                return self.raw().wrapping_add(RT_OFF_RET_SCRATCH + soff)
+            }
+            if ctx > 0 {
+                var ring = unsafe { gantry_hw_atomic_load_i64(ctx.wrapping_add(PTX_OFF_RET_RING_PTR)) }
+                if ring == 0 {
+                    ring = rt_alloc_zero(16384)
+                    if ring != 0 {
+                        unsafe { gantry_hw_atomic_store_i64(ctx.wrapping_add(PTX_OFF_RET_RING_PTR), ring) }
+                    }
+                }
+                if ring != 0 {
+                    let slot = RetRingSlot.from(rt_read_i64(ctx, PTX_OFF_RET_RING_IDX) & 31)
+                    rt_write_i64(ctx, PTX_OFF_RET_RING_IDX, slot.next().raw())
+                    let soff = slot.scratch_off()
+                    return ring.wrapping_add(soff)
+                }
+            }
         }
         self.gc_alloc_nogc(size, -1, 0)
+    }
+
+    pub fn gc_read_memstats(self, out_ms Int) {
+        if out_ms == 0 { return }
+        rt_zero_bytes(out_ms, 64)
+        if self.is_null() { return }
+        let gc = self.gc_init()
+        let mt = self.read_i64(RT_OFF_MT_EVER) != 0
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        if mt { mtx.lock() }
+        let total = gc.read_i64(GCS_OFF_TOTAL)
+        let swept_b = gc.read_i64(GCS_OFF_ALLOC)
+        let alloc = if total > swept_b { total.wrapping_sub(swept_b) } else { 0 }
+        let mallocs = gc.read_i64(GCS_OFF_MALLOCS)
+        let frees = gc.read_i64(GCS_OFF_FREES)
+        let objs = if mallocs > frees { mallocs.wrapping_sub(frees) } else { 0 }
+        let num_gc = gc.read_i64(GCS_OFF_NUM_GC)
+        if mt { mtx.unlock() }
+
+        rt_write_i64(out_ms, 0, alloc)   // Alloc
+        rt_write_i64(out_ms, 8, total)   // TotalAlloc
+        rt_write_i64(out_ms, 16, alloc.wrapping_add(objs.wrapping_mul(GC_HDR_SIZE))) // Sys
+        rt_write_i64(out_ms, 24, mallocs) // Mallocs
+        rt_write_i64(out_ms, 32, frees)   // Frees
+        rt_write_i64(out_ms, 40, alloc)   // HeapAlloc
+        rt_write_i64(out_ms, 48, objs)    // HeapObjects
+        rt_write_i64(out_ms, 56, num_gc)  // NumGC
     }
 }
