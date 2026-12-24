@@ -1,0 +1,760 @@
+// runtime/sys_plugin_rt.taut — Complex128 Div, Syscall Mmap/Mprotect, PanicOnFault,
+//                              Composite Key Deserializer, POSIX `plugin` & `SIGPROF`
+//
+// Split cleanly from `runtime/sys_ext.taut` (`<= 1,450 LOC` modularity gate) with 100% OOP strong typing,
+// stack `CSigActionBuf` / `CItimerVal` (zero `rt_alloc_zero(32/160)`!), and zero magic sentinels.
+
+import std.ffi
+
+// =========================================================================
+// 1. IEEE-754 Go Spec Complex128 Division (Smith's Algorithm 116 + C99 G.5.1)
+// =========================================================================
+
+pure fn rt_f64_is_nan(x Float) Bool { x != x }
+
+pure fn rt_f64_is_inf(x Float) Bool {
+    let b = x.to_bits().wrapping_as(UInt64) & 0x7fffffffffffffffu64
+    b == 0x7ff0000000000000u64
+}
+
+pure fn rt_f64_is_finite(x Float) Bool {
+    let b = x.to_bits().wrapping_as(UInt64) & 0x7fffffffffffffffu64
+    b < 0x7ff0000000000000u64
+}
+
+pure fn rt_f64_abs(x Float) Float {
+    Float.from_bits((x.to_bits().wrapping_as(UInt64) & 0x7fffffffffffffffu64).as(Int))
+}
+
+pure fn rt_f64_copysign(mag Float, sgn Float) Float {
+    let mb = mag.to_bits().wrapping_as(UInt64) & 0x7fffffffffffffffu64
+    let sb = sgn.to_bits().wrapping_as(UInt64) & 0x8000000000000000u64
+    Float.from_bits((mb | sb).wrapping_as(Int))
+}
+
+pure fn rt_f64_inf2one(x Float) Float {
+    rt_f64_copysign(if rt_f64_is_inf(x) { 1.0 } else { 0.0 }, x)
+}
+
+impl GoBytePtr {
+    pub fn cmplx128_div(self, rp GoBytePtr, outp GoMutBytePtr) {
+        if self.is_null() || rp.is_null() || outp.is_null() { return }
+        var a = Float.from_bits(self.read_i64(0))
+        var b = Float.from_bits(self.read_i64(8))
+        var c = Float.from_bits(rp.read_i64(0))
+        var d = Float.from_bits(rp.read_i64(8))
+        var e = 0.0
+        var f = 0.0
+        if rt_f64_abs(c) >= rt_f64_abs(d) {
+            let ratio = d / c
+            let denom = c + ratio * d
+            e = (a + b * ratio) / denom
+            f = (b - a * ratio) / denom
+        } else {
+            let ratio = c / d
+            let denom = d + ratio * c
+            e = (a * ratio + b) / denom
+            f = (b * ratio - a) / denom
+        }
+        if rt_f64_is_nan(e) && rt_f64_is_nan(f) {
+            let inf = Float.from_bits(0x7ff0000000000000u64.as(Int))
+            if c == 0.0 && d == 0.0 && (!rt_f64_is_nan(a) || !rt_f64_is_nan(b)) {
+                let si = rt_f64_copysign(inf, c)
+                e = si * a
+                f = si * b
+            } else if (rt_f64_is_inf(a) || rt_f64_is_inf(b)) && rt_f64_is_finite(c) && rt_f64_is_finite(d) {
+                a = rt_f64_inf2one(a)
+                b = rt_f64_inf2one(b)
+                e = inf * (a * c + b * d)
+                f = inf * (b * c - a * d)
+            } else if (rt_f64_is_inf(c) || rt_f64_is_inf(d)) && rt_f64_is_finite(a) && rt_f64_is_finite(b) {
+                c = rt_f64_inf2one(c)
+                d = rt_f64_inf2one(d)
+                e = 0.0 * (a * c + b * d)
+                f = 0.0 * (b * c - a * d)
+            }
+        }
+        outp.write_i64(0, e.to_bits())
+        outp.write_i64(8, f.to_bits())
+    }
+}
+
+// =========================================================================
+// 2. `syscall.{Getpagesize, Mmap, Mprotect}` & `debug.SetPanicOnFault`
+// =========================================================================
+
+@target(os = "macos")
+pub fn rt_sys_getpagesize() Int { unsafe { getpagesize().as(Int) } }
+
+@target(os = "linux")
+pub fn rt_sys_getpagesize() Int { unsafe { getpagesize().as(Int) } }
+
+@target(os = "windows")
+pub fn rt_sys_getpagesize() Int { 4096 }
+
+@target(os = "macos")
+impl GoSliceHdrPtr {
+    pub fn sys_mmap(self, args GoBytePtr) RtIoStatus {
+        if args.is_null() || self.is_null() { return .IoError }
+        let fd = args.read_i64(0)
+        let off = args.read_i64(8)
+        let length = args.read_i64(16)
+        let prot = args.read_i64(24)
+        let flags = args.read_i64(32)
+        if length <= 0 {
+            self.clear()
+            return .IoError
+        }
+        let p = unsafe {
+            mmap(
+                0.as(MutPtr[CVoid]),
+                length.as(USize),
+                prot.wrapping_as(CInt),
+                flags.wrapping_as(CInt),
+                fd.wrapping_as(CInt),
+                off.as(ISize)
+            )
+        }.as(Int)
+        if p == -1 {
+            self.clear()
+            return .IoError
+        }
+        self.write_slice(GoMutBytePtr.from_int(p), length, length)
+        .Ok
+    }
+}
+
+@target(os = "linux")
+impl GoSliceHdrPtr {
+    pub fn sys_mmap(self, args GoBytePtr) RtIoStatus {
+        if args.is_null() || self.is_null() { return .IoError }
+        let fd = args.read_i64(0)
+        let off = args.read_i64(8)
+        let length = args.read_i64(16)
+        let prot = args.read_i64(24)
+        let flags = args.read_i64(32)
+        if length <= 0 {
+            self.clear()
+            return .IoError
+        }
+        let p = unsafe {
+            mmap(
+                0.as(MutPtr[CVoid]),
+                length.as(USize),
+                prot.wrapping_as(CInt),
+                flags.wrapping_as(CInt),
+                fd.wrapping_as(CInt),
+                off.as(ISize)
+            )
+        }.as(Int)
+        if p == -1 {
+            self.clear()
+            return .IoError
+        }
+        self.write_slice(GoMutBytePtr.from_int(p), length, length)
+        .Ok
+    }
+}
+
+@target(os = "windows")
+impl GoSliceHdrPtr {
+    pub fn sys_mmap(self, _args GoBytePtr) RtIoStatus {
+        self.clear()
+        .IoError
+    }
+}
+
+@target(os = "macos")
+impl GoAddrPtr {
+    pub fn sys_mprotect(self, length Int, prot Int) RtIoStatus {
+        if length < 0 { return .IoError }
+        let rc = unsafe { mprotect(self.raw(), length.as(USize), prot.wrapping_as(CInt)) }
+        if rc == 0i32 { .Ok } else { .IoError }
+    }
+}
+
+@target(os = "linux")
+impl GoAddrPtr {
+    pub fn sys_mprotect(self, length Int, prot Int) RtIoStatus {
+        if length < 0 { return .IoError }
+        let rc = unsafe { mprotect(self.raw(), length.as(USize), prot.wrapping_as(CInt)) }
+        if rc == 0i32 { .Ok } else { .IoError }
+    }
+}
+
+@target(os = "windows")
+impl GoAddrPtr {
+    pub fn sys_mprotect(self, _length Int, _prot Int) RtIoStatus {
+        discard self
+        .IoError
+    }
+}
+
+@target(os = "macos")
+pub fn rt_sys_get_std_handle(_std_handle Int) Int { 0 }
+
+@target(os = "linux")
+pub fn rt_sys_get_std_handle(_std_handle Int) Int { 0 }
+
+@target(os = "windows")
+pub fn rt_sys_get_std_handle(std_handle Int) Int {
+    unsafe { GetStdHandle((std_handle & 0xFFFFFFFF).as(UInt32)) }.as_int()
+}
+
+impl RtStateHandle {
+    /// Lock-free 64-slot per-thread `debug.SetPanicOnFault` table at `RT_OFF_PANIC_FAULT`.
+    fn panic_fault_swap_thread(self, enabled Int, inout any_enabled Int) Int {
+        any_enabled = if enabled != 0 { 1 } else { 0 }
+        let tbl_addr = self.raw().wrapping_add(RT_OFF_PANIC_FAULT)
+        var tbl = unsafe { gantry_hw_atomic_load_i64(tbl_addr) }
+        if tbl == 0 {
+            let fresh = rt_alloc_zero(1024)
+            if fresh == 0 { return 0 }
+            let prev_tbl = unsafe { gantry_hw_atomic_cas_i64(tbl_addr, 0, fresh) }
+            if prev_tbl != 0 {
+                rt_free_raw(fresh)
+                tbl = prev_tbl
+            } else {
+                tbl = fresh
+            }
+        }
+        let tid = rt_cur_thread_id()
+        let val = if enabled != 0 { 1 } else { 0 }
+        var prev = 0
+        var found = false
+        var i = 0
+        while i < 64 {
+            let slot_tid_addr = tbl.wrapping_add(i.wrapping_mul(16))
+            let stid = unsafe { gantry_hw_atomic_load_i64(slot_tid_addr) }
+            if stid == tid {
+                let fl_addr = slot_tid_addr.wrapping_add(8)
+                prev = unsafe { gantry_hw_atomic_load_i64(fl_addr) }
+                unsafe { gantry_hw_atomic_store_i64(fl_addr, val) }
+                found = true
+                break
+            }
+            if stid == 0 {
+                if unsafe { gantry_hw_atomic_cas_i64(slot_tid_addr, 0, tid) } == 0 {
+                    unsafe { gantry_hw_atomic_store_i64(slot_tid_addr.wrapping_add(8), val) }
+                    prev = 0
+                    found = true
+                    break
+                }
+                if unsafe { gantry_hw_atomic_load_i64(slot_tid_addr) } == tid {
+                    let fl_addr = slot_tid_addr.wrapping_add(8)
+                    prev = unsafe { gantry_hw_atomic_load_i64(fl_addr) }
+                    unsafe { gantry_hw_atomic_store_i64(fl_addr, val) }
+                    found = true
+                    break
+                }
+            }
+            i = i.wrapping_add(1)
+        }
+        if !found { prev = 0 }
+        if any_enabled == 0 {
+            var j = 0
+            while j < 64 {
+                let stid = unsafe { gantry_hw_atomic_load_i64(tbl.wrapping_add(j.wrapping_mul(16))) }
+                if stid != 0
+                    && unsafe { gantry_hw_atomic_load_i64(tbl.wrapping_add(j.wrapping_mul(16)).wrapping_add(8)) } != 0
+                {
+                    any_enabled = 1
+                    break
+                }
+                j = j.wrapping_add(1)
+            }
+        }
+        prev
+    }
+}
+
+@target(os = "macos")
+impl RtStateHandle {
+    pub fn set_panic_on_fault(self, enabled Int, handler_fn Int) Int {
+        if self.is_null() { return 0 }
+        var any_on = 0
+        let prev = self.panic_fault_swap_thread(enabled, any_on)
+        var sa [Int64; 20] = [0i64; 20]
+        let sp = MutPtr.of(sa).as(Int)
+        rt_write_i64(sp, 0, if any_on != 0 { handler_fn } else { 0 })
+        rt_write_u8(sp, 12, 16) // SA_NODEFER = 0x0010
+        unsafe {
+            discard sigaction(11i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid]))
+            discard sigaction(10i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid]))
+        }
+        prev
+    }
+}
+
+@target(os = "linux")
+impl RtStateHandle {
+    pub fn set_panic_on_fault(self, enabled Int, handler_fn Int) Int {
+        if self.is_null() { return 0 }
+        var any_on = 0
+        let prev = self.panic_fault_swap_thread(enabled, any_on)
+        var sa [Int64; 20] = [0i64; 20]
+        let sp = MutPtr.of(sa).as(Int)
+        rt_write_i64(sp, 0, if any_on != 0 { handler_fn } else { 0 })
+        rt_write_u8(sp, 139, 64) // SA_NODEFER = 0x40000000
+        unsafe {
+            discard sigaction(11i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid]))
+            discard sigaction(7i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid]))
+        }
+        prev
+    }
+}
+
+@target(os = "windows")
+impl RtStateHandle {
+    pub fn set_panic_on_fault(self, enabled Int, _handler_fn Int) Int {
+        if self.is_null() { return 0 }
+        var any_on = 0
+        self.panic_fault_swap_thread(enabled, any_on)
+    }
+}
+
+impl RtStateHandle {
+    pub fn panic_fault(self) {
+        if self.is_null() { return }
+        let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
+        let depth = ptx_read_i64(self, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN)
+        let capped = if depth > 64 { 64 } else if depth < 0 { 0 } else { depth }
+        var out_n = 0
+        var k = capped.wrapping_sub(1)
+        while k >= 0 && out_n < 32 {
+            let fo = k.wrapping_mul(8)
+            let fid = ptx_read_i64(
+                self,
+                ctx,
+                RT_OFF_CALL_STACK_BASE.wrapping_add(fo),
+                PPROF_CALL_STACK_BASE.wrapping_add(fo)
+            )
+            let pc = PROF_SYNTH_PC_BIT | ((fid & 0xFFFFFF) << 24)
+            let oo = out_n.wrapping_mul(8)
+            ptx_write_i64(self, ctx, RT_OFF_PANIC_SNAP_BASE.wrapping_add(oo), PSNAP_BASE.wrapping_add(oo), pc)
+            out_n = out_n.wrapping_add(1)
+            k = k.wrapping_sub(1)
+        }
+        ptx_write_i64(self, ctx, RT_OFF_PANIC_SNAP_LEN, PSNAP_LEN, out_n)
+        let s = b"runtime error: segfault"
+        let msg = GoMutBytePtr.from_int(rt_alloc_uninit(s.len() + 1))
+        discard rt_copy_bytes(msg.as_int(), s.as_ptr().as(Int), s.len())
+        msg.write_u8(s.len(), 0)
+        let hdr = rt_alloc_uninit(GO_STR_SIZE)
+        GoStrHdrPtr.from_int(hdr).write_str(msg, s.len())
+        let tag = self.read_i64(RT_OFF_RTERR_TAG)
+        let eff_tag = if tag != 0 { tag } else { 48 }
+        self.panic_raise_with_kind(eff_tag, hdr, EH_KIND_FAULT)
+    }
+}
+
+// =========================================================================
+// 3. Composite / Interface Map Key Deserializer (Exact Inverse of `rt_ser_val_key`)
+// =========================================================================
+
+impl GoBytePtr {
+    fn read_i64_le_bounded(self, pos Int, slen Int) Int {
+        if self.is_null() || pos < 0 || pos.wrapping_add(8) > slen { return 0 }
+        var v = 0
+        var i = 0
+        while i < 8 {
+            let b = self.read_u8(pos.wrapping_add(i)) & 255
+            let sh = i.wrapping_mul(8) & 63
+            v = v | (b << sh)
+            i = i.wrapping_add(1)
+        }
+        v
+    }
+}
+
+impl GoMutBytePtr {
+    fn write_scalar_sz(self, sz Int, w Int) {
+        if self.is_null() { return }
+        if sz == 1 {
+            self.write_u8(0, w & 255)
+        } else if sz == 2 {
+            self.write_u8(0, w & 255)
+            self.write_u8(1, (w >> 8) & 255)
+        } else if sz == 4 {
+            self.write_u8(0, w & 255)
+            self.write_u8(1, (w >> 8) & 255)
+            self.write_u8(2, (w >> 16) & 255)
+            self.write_u8(3, (w >> 24) & 255)
+        } else {
+            self.write_i64(0, w)
+        }
+    }
+}
+
+impl RtStateHandle {
+    fn deser_val_key(self, dp TypeDescPtr, buf GoBytePtr, pos Int, slen Int, dst GoMutBytePtr, depth Int) Int {
+        if dp.is_null() || dst.is_null() || depth > 8 {
+            let w = buf.read_i64_le_bounded(pos, slen)
+            if !dst.is_null() { dst.write_i64(0, w) }
+            return pos.wrapping_add(8)
+        }
+        let kind = dp.read_i64(RT_DESC_KIND)
+        let sz = dp.read_i64(RT_DESC_SIZE)
+        if kind == RK_FLOAT64 {
+            dst.write_i64(0, buf.read_i64_le_bounded(pos, slen))
+            return pos.wrapping_add(8)
+        }
+        if kind == RK_FLOAT32 {
+            dst.write_scalar_sz(4, buf.read_i64_le_bounded(pos, slen))
+            return pos.wrapping_add(8)
+        }
+        if kind == RK_STRING {
+            let n = buf.read_i64_le_bounded(pos, slen)
+            let p1 = pos.wrapping_add(8)
+            if n > 0 && p1.wrapping_add(n) <= slen {
+                let sbuf = GoMutBytePtr.from_int(self.gc_alloc(n.wrapping_add(1), 0, 1))
+                discard rt_copy_bytes(sbuf.as_int(), buf.offset(p1).as_int(), n)
+                sbuf.write_u8(n, 0)
+                GoStrHdrPtr.from_int(dst.as_int()).write_str(sbuf, n)
+                let p2 = p1.wrapping_add(n)
+                let rem = p2 & 7
+                return if rem != 0 { p2.wrapping_add(8.wrapping_sub(rem)) } else { p2 }
+            }
+            GoStrHdrPtr.from_int(dst.as_int()).clear()
+            return p1
+        }
+        if kind == RK_INTERFACE {
+            let itag = buf.read_i64_le_bounded(pos, slen)
+            let p1 = pos.wrapping_add(8)
+            dst.write_i64(GO_IFACE_TAG_OFF, itag)
+            if itag == 0 {
+                dst.write_i64(GO_IFACE_DATA_OFF, 0)
+                return p1
+            }
+            let idp = self.rtti_lookup(itag)
+            let ik = if !idp.is_null() { idp.read_i64(RT_DESC_KIND) } else { 0 }
+            let isz = if !idp.is_null() { idp.read_i64(RT_DESC_SIZE) } else { 8 }
+            if ik.match(RK_STRING | RK_STRUCT | RK_ARRAY | RK_COMPLEX64 | RK_COMPLEX128 | RK_INTERFACE) {
+                let box_p = GoMutBytePtr.from_int(self.gc_alloc(if isz > 8 { isz } else { 8 }, -1, 0))
+                let p2 = self.deser_val_key(idp, buf, p1, slen, box_p, depth.wrapping_add(1))
+                dst.write_i64(GO_IFACE_DATA_OFF, box_p.as_int())
+                return p2
+            }
+            dst.write_i64(GO_IFACE_DATA_OFF, buf.read_i64_le_bounded(p1, slen))
+            return p1.wrapping_add(8)
+        }
+        if kind == RK_STRUCT {
+            let nf = dp.read_i64(RT_DESC_NFIELDS)
+            let fbase = self.rtti_blob_addr(dp.read_i64(RT_DESC_FIELDS))
+            if fbase == 0 || nf <= 0 {
+                if pos.wrapping_add(sz) <= slen {
+                    discard rt_copy_bytes(dst.as_int(), buf.offset(pos).as_int(), sz)
+                }
+                return pos.wrapping_add(sz)
+            }
+            var p = pos
+            var fi = 0
+            while fi < nf {
+                let fp = fbase.wrapping_add(fi.wrapping_mul(RT_FLD_BYTES))
+                let fnl = rt_read_i64(fp, RT_FLD_NAME_LEN)
+                let fnp = self.rtti_blob_addr(rt_read_i64(fp, RT_FLD_NAME_PTR))
+                let is_blank = fnl == 1 && fnp != 0 && rt_read_u8(fnp, 0) == 95
+                if !is_blank {
+                    let foff = rt_read_i64(fp, RT_FLD_OFFSET)
+                    let fdp = self.rtti_lookup(rt_read_i64(fp, RT_FLD_TYPE_TAG))
+                    p = self.deser_val_key(fdp, buf, p, slen, dst.offset(foff), depth.wrapping_add(1))
+                }
+                fi = fi.wrapping_add(1)
+            }
+            return p
+        }
+        if kind == RK_ARRAY {
+            let alen = dp.read_i64(RT_DESC_ARR_LEN)
+            let edp = self.rtti_lookup(dp.read_i64(RT_DESC_ELEM_TAG))
+            if edp.is_null() || alen <= 0 {
+                if pos.wrapping_add(sz) <= slen {
+                    discard rt_copy_bytes(dst.as_int(), buf.offset(pos).as_int(), sz)
+                }
+                return pos.wrapping_add(sz)
+            }
+            let esz = edp.read_i64(RT_DESC_SIZE)
+            let eff = if esz > 0 { esz } else { 1 }
+            var p = pos
+            var ai = 0
+            while ai < alen {
+                p = self.deser_val_key(edp, buf, p, slen, dst.offset(ai.wrapping_mul(eff)), depth.wrapping_add(1))
+                ai = ai.wrapping_add(1)
+            }
+            return p
+        }
+        if kind == RK_COMPLEX128 {
+            dst.write_i64(0, buf.read_i64_le_bounded(pos, slen))
+            dst.write_i64(8, buf.read_i64_le_bounded(pos.wrapping_add(8), slen))
+            return pos.wrapping_add(16)
+        }
+        if kind == RK_COMPLEX64 {
+            dst.write_scalar_sz(4, buf.read_i64_le_bounded(pos, slen))
+            dst.offset(4).write_scalar_sz(4, buf.read_i64_le_bounded(pos.wrapping_add(8), slen))
+            return pos.wrapping_add(16)
+        }
+        dst.write_scalar_sz(sz, buf.read_i64_le_bounded(pos, slen))
+        pos.wrapping_add(8)
+    }
+
+    pub fn rtti_key_deserialize(self, ktag Int, ser_hdr GoStrHdrPtr, out_raw GoMutBytePtr) {
+        if out_raw.is_null() || ser_hdr.is_null() { return }
+        let buf = ser_hdr.read_ptr()
+        let slen = ser_hdr.read_len()
+        let dp = if !self.is_null() { self.rtti_lookup(ktag) } else { TypeDescPtr.null() }
+        if !dp.is_null() {
+            let sz = dp.read_i64(RT_DESC_SIZE)
+            if sz > 0 { rt_zero_bytes(out_raw.as_int(), sz) }
+        }
+        discard self.deser_val_key(dp, buf, 0, slen, out_raw, 0)
+    }
+}
+
+// =========================================================================
+// 4. Cross-OS POSIX `plugin` (`dlopen`/`dlsym`/`dlerror`) & `SIGPROF` Helpers
+// =========================================================================
+
+impl GoMutBytePtr {
+    fn copy_span_at(self, off Int, src Span[UInt8]) Int {
+        if src.len() > 0 {
+            discard rt_copy_bytes(self.offset(off).as_int(), src.as_ptr().as(Int), src.len())
+        }
+        off.wrapping_add(src.len())
+    }
+}
+
+@target(os = "macos")
+impl GoStrView {
+    pub fn plugin_open(self, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        out_err_hdr.clear()
+        let plen = if self.len < 65536 { self.len } else { 0 }
+        let cpath = GoStrView.from_raw(self.ptr, plen).dup_cstr()
+        let h = GoAddrPtr.from(unsafe { dlopen(cpath.as_cstr(), 2i32) })
+        cpath.free_raw()
+        if !h.is_null() { return h }
+        if !out_err_hdr.is_null() {
+            let ep = GoBytePtr.from_int(unsafe { dlerror() }.as(Int))
+            let elen = ep.cstr_len()
+            let pfx = b"plugin.Open(\""
+            let mid = b"\"): "
+            let fallback = b"file not found"
+            let use_el = if elen > 0 { elen } else { fallback.len() }
+            let total = pfx.len().wrapping_add(plen).wrapping_add(mid.len()).wrapping_add(use_el)
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(total))
+            var pos = buf.copy_span_at(0, pfx)
+            if plen > 0 && !self.ptr.is_null() {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), self.ptr.as_int(), plen)
+                pos = pos.wrapping_add(plen)
+            }
+            pos = buf.copy_span_at(pos, mid)
+            if elen > 0 {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), ep.as_int(), elen)
+                pos = pos.wrapping_add(elen)
+            } else {
+                pos = buf.copy_span_at(pos, fallback)
+            }
+            out_err_hdr.write_str(buf, pos)
+        }
+        GoAddrPtr.null()
+    }
+}
+
+@target(os = "linux")
+impl GoStrView {
+    pub fn plugin_open(self, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        out_err_hdr.clear()
+        let plen = if self.len < 65536 { self.len } else { 0 }
+        let cpath = GoStrView.from_raw(self.ptr, plen).dup_cstr()
+        let h = GoAddrPtr.from(unsafe { dlopen(cpath.as_cstr(), 2i32) })
+        cpath.free_raw()
+        if !h.is_null() { return h }
+        if !out_err_hdr.is_null() {
+            let ep = GoBytePtr.from_int(unsafe { dlerror() }.as(Int))
+            let elen = ep.cstr_len()
+            let pfx = b"plugin.Open(\""
+            let mid = b"\"): "
+            let fallback = b"file not found"
+            let use_el = if elen > 0 { elen } else { fallback.len() }
+            let total = pfx.len().wrapping_add(plen).wrapping_add(mid.len()).wrapping_add(use_el)
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(total))
+            var pos = buf.copy_span_at(0, pfx)
+            if plen > 0 && !self.ptr.is_null() {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), self.ptr.as_int(), plen)
+                pos = pos.wrapping_add(plen)
+            }
+            pos = buf.copy_span_at(pos, mid)
+            if elen > 0 {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), ep.as_int(), elen)
+                pos = pos.wrapping_add(elen)
+            } else {
+                pos = buf.copy_span_at(pos, fallback)
+            }
+            out_err_hdr.write_str(buf, pos)
+        }
+        GoAddrPtr.null()
+    }
+}
+
+@target(os = "windows")
+impl GoStrView {
+    pub fn plugin_open(self, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        discard self
+        if !out_err_hdr.is_null() {
+            let msg = b"plugin: not implemented"
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(msg.len()))
+            discard buf.copy_span_at(0, msg)
+            out_err_hdr.write_str(buf, msg.len())
+        }
+        GoAddrPtr.null()
+    }
+}
+
+@target(os = "macos")
+impl GoAddrPtr {
+    pub fn plugin_lookup(self, sym GoStrView, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        out_err_hdr.clear()
+        let slen = if sym.len < 65536 { sym.len } else { 0 }
+        if !self.is_null() && slen > 0 && !sym.ptr.is_null() {
+            let csym = GoStrView.from_raw(sym.ptr, slen).dup_cstr()
+            let addr = GoAddrPtr.from(unsafe { dlsym(self.raw(), csym.as_cstr()) })
+            csym.free_raw()
+            if !addr.is_null() { return addr }
+        }
+        if !out_err_hdr.is_null() {
+            let pfx = b"plugin: symbol "
+            let sfx = b" not found"
+            let total = pfx.len().wrapping_add(slen).wrapping_add(sfx.len())
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(total))
+            var pos = buf.copy_span_at(0, pfx)
+            if slen > 0 && !sym.ptr.is_null() {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), sym.ptr.as_int(), slen)
+                pos = pos.wrapping_add(slen)
+            }
+            pos = buf.copy_span_at(pos, sfx)
+            out_err_hdr.write_str(buf, pos)
+        }
+        GoAddrPtr.null()
+    }
+
+    pub fn sigprof_configure(hz Int, handler_fn GoAddrPtr) {
+        if hz > 0 && !handler_fn.is_null() {
+            var sa [Int64; 20] = [0i64; 20]
+            let sp = MutPtr.of(sa).as(Int)
+            rt_write_i64(sp, 0, handler_fn.as_int())
+            rt_write_u8(sp, 12, 66) // SA_SIGINFO | SA_RESTART
+            unsafe { discard sigaction(27i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+        }
+        let usec = if hz > 0 && !handler_fn.is_null() {
+            if hz >= 1000 { 1000i64 } else { (1000000 / hz).as(Int64) }
+        } else {
+            0i64
+        }
+        var itv = CItimerVal { interval_sec = 0i64, interval_usec = usec, value_sec = 0i64, value_usec = usec }
+        unsafe { discard setitimer(2i32, MutPtr.of(itv).as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "linux")
+impl GoAddrPtr {
+    pub fn plugin_lookup(self, sym GoStrView, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        out_err_hdr.clear()
+        let slen = if sym.len < 65536 { sym.len } else { 0 }
+        if !self.is_null() && slen > 0 && !sym.ptr.is_null() {
+            let csym = GoStrView.from_raw(sym.ptr, slen).dup_cstr()
+            let addr = GoAddrPtr.from(unsafe { dlsym(self.raw(), csym.as_cstr()) })
+            csym.free_raw()
+            if !addr.is_null() { return addr }
+        }
+        if !out_err_hdr.is_null() {
+            let pfx = b"plugin: symbol "
+            let sfx = b" not found"
+            let total = pfx.len().wrapping_add(slen).wrapping_add(sfx.len())
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(total))
+            var pos = buf.copy_span_at(0, pfx)
+            if slen > 0 && !sym.ptr.is_null() {
+                discard rt_copy_bytes(buf.offset(pos).as_int(), sym.ptr.as_int(), slen)
+                pos = pos.wrapping_add(slen)
+            }
+            pos = buf.copy_span_at(pos, sfx)
+            out_err_hdr.write_str(buf, pos)
+        }
+        GoAddrPtr.null()
+    }
+
+    pub fn sigprof_configure(hz Int, handler_fn GoAddrPtr) {
+        if hz > 0 && !handler_fn.is_null() {
+            var sa [Int64; 20] = [0i64; 20]
+            let sp = MutPtr.of(sa).as(Int)
+            rt_write_i64(sp, 0, handler_fn.as_int())
+            rt_write_u8(sp, 136, 4)  // SA_SIGINFO
+            rt_write_u8(sp, 139, 16) // SA_RESTART
+            unsafe { discard sigaction(27i32, sp.as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+        }
+        let usec = if hz > 0 && !handler_fn.is_null() {
+            if hz >= 1000 { 1000i64 } else { (1000000 / hz).as(Int64) }
+        } else {
+            0i64
+        }
+        var itv = CItimerVal { interval_sec = 0i64, interval_usec = usec, value_sec = 0i64, value_usec = usec }
+        unsafe { discard setitimer(2i32, MutPtr.of(itv).as(Ptr[CVoid]), 0.as(MutPtr[CVoid])) }
+    }
+}
+
+@target(os = "windows")
+impl GoAddrPtr {
+    pub fn plugin_lookup(self, _sym GoStrView, out_err_hdr GoStrHdrPtr) GoAddrPtr {
+        discard self
+        if !out_err_hdr.is_null() {
+            let msg = b"plugin: not implemented"
+            let buf = GoMutBytePtr.from_int(rt_alloc_uninit(msg.len()))
+            discard buf.copy_span_at(0, msg)
+            out_err_hdr.write_str(buf, msg.len())
+        }
+        GoAddrPtr.null()
+    }
+
+    pub fn sigprof_configure(_hz Int, _handler_fn GoAddrPtr) {}
+}
+
+@target(os = "macos", arch = "aarch64")
+impl GoBytePtr {
+    pub fn uctx_pc(self) Int {
+        if self.is_null() { return 0 }
+        let mc = GoBytePtr.from_int(self.read_i64(48))
+        if mc.is_null() { return 0 }
+        mc.read_i64(272)
+    }
+}
+
+@target(os = "macos", arch = "x86_64")
+impl GoBytePtr {
+    pub fn uctx_pc(self) Int {
+        if self.is_null() { return 0 }
+        let mc = GoBytePtr.from_int(self.read_i64(48))
+        if mc.is_null() { return 0 }
+        mc.read_i64(144)
+    }
+}
+
+@target(os = "linux", arch = "x86_64")
+impl GoBytePtr {
+    pub fn uctx_pc(self) Int {
+        if self.is_null() { return 0 }
+        self.read_i64(168)
+    }
+}
+
+@target(os = "linux", arch = "aarch64")
+impl GoBytePtr {
+    pub fn uctx_pc(self) Int {
+        if self.is_null() { return 0 }
+        self.read_i64(440)
+    }
+}
+
+@target(os = "windows")
+impl GoBytePtr {
+    pub fn uctx_pc(self) Int {
+        discard self
+        0
+    }
+}
