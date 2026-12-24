@@ -1,0 +1,263 @@
+// mir/builder_globals.taut — Cross-Package Linkname, Global Symbol, Plan 9 Asm Seeding & Global Var Type Resolution
+//
+// Sibling file of `mir/builder.taut` (package `mir`).
+
+import std.collections
+import layout
+import front
+import front.{ExprKind, TokKind}
+
+impl MirBuilder {
+    /// Resolves cross-package Go `//go:linkname local pkg/path.Sym` variable aliases.
+    pub pure fn resolve_linkname_go_var(self, name Text) Option[Text] {
+        match self.prog.linknames.get(name) {
+            Some(ln) if ln.cc == layout.CallConv.Go && ln.target_sym.contains(".") => {
+                let tsym = ln.target_sym
+                var last_dot = -1
+                var di = 0
+                while di < tsym.len() {
+                    if (tsym.byte_at(di).as(Int)) == 46 {
+                        last_dot = di
+                    }
+                    di += 1
+                }
+                if last_dot > 0 && last_dot + 1 < tsym.len() {
+                    let pkg_p = tsym[..last_dot]
+                    let sym_n = tsym[last_dot + 1..]
+                    let mangled = if pkg_p == "main" {
+                        sym_n
+                    } else {
+                        f"{front.canonical_pkg_prefix(pkg_p)}{sym_n}"
+                    }
+                    if mangled != name {
+                        return Some(mangled)
+                    }
+                }
+                None
+            }
+            _ => None
+        }
+    }
+
+    pub pure fn global_sym_name(self, name Text) Text {
+        match self.resolve_linkname_go_var(name) {
+            Some(target) if self.globals_map.has(target) => f"g_{target}"
+            _ => f"g_{name}"
+        }
+    }
+
+    pure fn seed_p9_asm_callees(
+        self,
+        fn_decl_map collections.Map[Text, front.DeclId],
+        inout fn_queued collections.Set[Text],
+        inout fn_worklist List[Text]
+    ) {
+        var afi = 0
+        while afi < len(self.prog.file.asm_files) {
+            let af = self.prog.file.asm_files[afi]
+            var dfi = 0
+            while dfi < len(self.prog.file.func_decls) {
+                let dfd = self.prog.file.func_decls[dfi]
+                if dfd.has_body && dfd.recv.is_none() && len(dfd.type_params) == 0 {
+                    if af.go_prefix.is_empty() && !dfd.name.starts_with("p_") {
+                        if af.source.contains(f"·{dfd.name}(SB)") {
+                            enqueue_if_decl(go_fn_symbol(dfd.name), fn_decl_map, fn_queued, fn_worklist)
+                        }
+                    } else if !af.go_prefix.is_empty() && dfd.name.starts_with(af.go_prefix) {
+                        let bare = dfd.name[af.go_prefix.len()..]
+                        if af.source.contains(f"·{bare}(SB)") {
+                            enqueue_if_decl(go_fn_symbol(dfd.name), fn_decl_map, fn_queued, fn_worklist)
+                        }
+                    }
+                }
+                dfi += 1
+            }
+            afi += 1
+        }
+    }
+
+    pub pure fn record_static_gc_root(inout self, sym Text, ty front.GoTypeId, eff_sz Int) {
+        if sem_type_has_gc_ptrs(self.prog, ty) {
+            self.static_gc_roots.push((sym, eff_sz))
+        }
+    }
+
+    /// Substitutes concrete type arguments into a generic function declaration's `ni`-th result type.
+    pure fn resolve_generic_fn_result_ni(
+        inout self,
+        g_idx front.DeclId,
+        targ_tids List[front.GoTypeId],
+        ni Int
+    ) Option[front.GoTypeId] {
+        let fd = self.prog.file.func_decls[g_idx.idx()]
+        if ni < 0 || ni >= len(fd.results) {
+            return None
+        }
+        let saved_env = self.tparam_env
+        var tmap = collections.Map[Text, front.GoTypeId].new()
+        var i = 0
+        while i < len(fd.type_params) && i < len(targ_tids) {
+            tmap.set(fd.type_params[i].name, targ_tids[i])
+            i += 1
+        }
+        self.tparam_env = tmap
+        let out_ty = self.resolve_ast_type(fd.results[ni].type_id)
+        self.tparam_env = saved_env
+        Some(out_ty)
+    }
+
+    /// Resolves the exact semantic type for the `ni`-th variable in a top-level `var` declaration,
+    /// handling explicit types, 1:1 initializers, comma-ok forms, non-generic & generic
+    /// (inferred or explicit) multi-result calls identically in BOTH full and `.gdep` main-only builds!
+    pure fn resolve_global_var_decl_type(inout self, vd front.ValueSpecItem, ni Int) front.GoTypeId {
+        if vd.type_id.is_valid() {
+            return self.resolve_ast_type(vd.type_id)
+        }
+        if len(vd.values) == 1 && len(vd.names) >= 2 {
+            let v0 = vd.values[0]
+            if v0.is_valid() && v0.idx() < len(self.prog.file.exprs) {
+                let rv0 = self.prog.file.exprs[v0.idx()]
+                if rv0.kind == ExprKind.TypeAssert || rv0.kind == ExprKind.Index
+                    || (rv0.kind == ExprKind.Unary && rv0.op == TokKind.Arrow)
+                {
+                    return if ni == 1 { front.TY_BOOL } else { self.infer_expr_sem_type_no_emit(v0) }
+                }
+                if rv0.kind == ExprKind.Call && rv0.lhs.is_valid() && rv0.lhs.idx() < len(self.prog.file.exprs) {
+                    let cn = self.prog.file.exprs[rv0.lhs.idx()]
+                    if cn.kind == ExprKind.Index && cn.lhs.is_valid() && cn.lhs.idx() < len(self.prog.file.exprs) {
+                        // Explicit generic multi-result call: `var a, b = pair[int](42)`
+                        let base_e = self.prog.file.exprs[cn.lhs.idx()]
+                        if base_e.kind == ExprKind.Ident {
+                            match self.find_generic_func_decl(base_e.text) {
+                                Some(g_idx) => {
+                                    let targs = self.extract_index_type_args(cn)
+                                    match self.resolve_generic_fn_result_ni(g_idx, targs, ni) {
+                                        Some(rt) => { return rt }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    } else if cn.kind == ExprKind.Ident {
+                        // Inferred generic multi-result call: `var a, b = pair(m)` (uses full structural unification!)
+                        match self.find_generic_func_decl(cn.text) {
+                            Some(g_idx) => {
+                                match self.infer_generic_args_full(g_idx, rv0.args, rv0.has_dots) {
+                                    Ok(targs) => {
+                                        match self.resolve_generic_fn_result_ni(g_idx, targs, ni) {
+                                            Some(rt) => { return rt }
+                                            None => {}
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            None => {}
+                        }
+                        match self.prog.fn_sigs.get(cn.text) {
+                            Some(sig_tid) if ni < len(self.prog.sem_types[sig_tid.idx()].result_tys) => {
+                                return self.prog.sem_types[sig_tid.idx()].result_tys[ni]
+                            }
+                            _ => {}
+                        }
+                    } else if cn.kind == ExprKind.Selector && cn.lhs.is_valid() {
+                        let bty = self.infer_expr_sem_type_no_emit(cn.lhs)
+                        if bty.is_valid() && bty.idx() < len(self.prog.sem_types) {
+                            let bst = self.prog.sem_types[bty.idx()]
+                            let s_ty = if bst.kind == layout.GoKind.Pointer && bst.elem_ty.is_valid() {
+                                bst.elem_ty
+                            } else {
+                                bty
+                            }
+                            match self.prog.find_method_on_tid(s_ty, cn.text) {
+                                Some(m) => {
+                                    let mfd = self.prog.file.func_decls[m.fn_idx.idx()]
+                                    let (_, m_rtys, _) = self.resolve_func_decl_sig(mfd)
+                                    if ni < len(m_rtys) {
+                                        return m_rtys[ni]
+                                    }
+                                }
+                                None => {
+                                    let sname = self.prog.sem_types[s_ty.idx()].name
+                                    match self.find_generic_method_decl(sname, cn.text) {
+                                        Some((g_fi, bg)) => {
+                                            let saved_env = self.tparam_env
+                                            let mfd = self.prog.file.func_decls[g_fi.idx()]
+                                            var tmap = self.extract_generic_struct_tmap(bg, s_ty)
+                                            // Also bind renamed receiver type params (e.g. `func (b Box[U]) M()`)
+                                            match mfd.recv {
+                                                Some(rv) => {
+                                                    var r_tn_id = rv.type_id
+                                                    if r_tn_id.is_valid() && r_tn_id.idx() < len(self.prog.file.types)
+                                                        && self.prog.file.types[r_tn_id.idx()].kind == front.TypeNodeKind.Pointer
+                                                    {
+                                                        r_tn_id = self.prog.file.types[r_tn_id.idx()].elem_ty
+                                                    }
+                                                    if r_tn_id.is_valid() && r_tn_id.idx() < len(self.prog.file.types) {
+                                                        let rtn = self.prog.file.types[r_tn_id.idx()]
+                                                        let concrete = self.prog.sem_types[s_ty.idx()]
+                                                        var rti = 0
+                                                        while rti < len(rtn.type_args)
+                                                            && rti < len(concrete.type_arg_tids) {
+                                                            let atn = self.prog.file.types[rtn.type_args[rti].idx()]
+                                                            if atn.kind == front.TypeNodeKind.Ident
+                                                                && !atn.name.is_empty() {
+                                                                tmap.set(atn.name, concrete.type_arg_tids[rti])
+                                                            }
+                                                            rti += 1
+                                                        }
+                                                        if len(rtn.type_args) == 1 && len(concrete.type_arg_tids) == 0
+                                                            && concrete.elem_ty.is_valid()
+                                                        {
+                                                            let atn = self.prog.file.types[rtn.type_args[0].idx()]
+                                                            if atn.kind == front.TypeNodeKind.Ident
+                                                                && !atn.name.is_empty() {
+                                                                tmap.set(atn.name, concrete.elem_ty)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                            if len(mfd.type_params) > 0 {
+                                                match self.infer_generic_args_full(g_fi, rv0.args, rv0.has_dots) {
+                                                    Ok(mtargs) => {
+                                                        var mti = 0
+                                                        while mti < len(mfd.type_params) && mti < len(mtargs) {
+                                                            tmap.set(mfd.type_params[mti].name, mtargs[mti])
+                                                            mti += 1
+                                                        }
+                                                    }
+                                                    Err(_) => {}
+                                                }
+                                            }
+                                            self.tparam_env = tmap
+                                            let (_, m_rtys, _) = self.resolve_func_decl_sig(mfd)
+                                            self.tparam_env = saved_env
+                                            if ni < len(m_rtys) {
+                                                return m_rtys[ni]
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let cty = self.infer_expr_sem_type_no_emit(rv0.lhs)
+                    if cty.is_valid() && cty.idx() < len(self.prog.sem_types) {
+                        let cst = self.prog.sem_types[cty.idx()]
+                        if cst.kind == layout.GoKind.Func && ni < len(cst.result_tys) {
+                            return cst.result_tys[ni]
+                        }
+                    }
+                }
+            }
+        }
+        if ni < len(vd.values) {
+            return self.infer_expr_sem_type_no_emit(vd.values[ni])
+        }
+        front.TY_INT
+    }
+}
