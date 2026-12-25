@@ -1,0 +1,354 @@
+// mir/builder_call_ext.taut — Generic Function Monomorphization & Type Conversion Lowering
+//
+// Sibling file of `mir/builder_call.taut` (package `mir`).
+
+import std.collections
+import layout
+import front
+
+impl MirBuilder {
+    // =========================================================================
+    // Generic Function Monomorphization (`Sum[int](xs)` or inferred `Sum(xs)`)
+    // =========================================================================
+    pure fn find_generic_func_decl(self, name Text) Option[front.DeclId] {
+        var i = 0
+        while i < len(self.prog.file.func_decls) {
+            let fd = self.prog.file.func_decls[i]
+            if fd.name == name && len(fd.type_params) > 0 {
+                return Some(front.DeclId.from(i))
+            }
+            i += 1
+        }
+        None
+    }
+
+    pure fn infer_generic_args(
+        inout self,
+        fn_idx front.DeclId,
+        arg_exprs List[front.ExprId]
+    ) Result[List[front.GoTypeId], Text] {
+        let fd = self.prog.file.func_decls[fn_idx.idx()]
+        var out List[front.GoTypeId] = []
+        var pi = 0
+        while pi < len(fd.type_params) {
+            let tp_name = fd.type_params[pi].name
+            var found = front.TY_INT
+            var ai = 0
+            while ai < len(fd.params) && ai < len(arg_exprs) {
+                let (_, aty) = self.peek_expr_type_rough(arg_exprs[ai])
+                match self.unify_generic_param_type(fd.params[ai].type_id, aty, tp_name) {
+                    Some(t) => {
+                        found = t
+                        break
+                    }
+                    None => {}
+                }
+                ai += 1
+            }
+            out.push(found)
+            pi += 1
+        }
+        Ok(out)
+    }
+
+    pure fn peek_expr_type_rough(inout self, eid front.ExprId) (Bool, front.GoTypeId) {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) { return (false, front.TY_INT) }
+        let e = self.prog.file.exprs[eid.idx()]
+        if e.kind == front.ExprKind.Ident {
+            match self.locals.get(e.text) {
+                Some(lv) => { return (true, lv.sem_ty) }
+                None => {}
+            }
+            match self.globals_map.get(e.text) {
+                Some(gt) => { return (true, gt) }
+                None => {}
+            }
+        }
+        if e.kind == front.ExprKind.Unary && e.op == front.TokKind.Amp {
+            let (ok, inner) = self.peek_expr_type_rough(e.lhs)
+            if ok {
+                return (true, self.make_ptr_sem_ty(inner))
+            }
+        }
+        if e.kind == front.ExprKind.StringLit { return (true, front.TY_STRING) }
+        if e.kind == front.ExprKind.FloatLit { return (true, front.TY_FLOAT64) }
+        if e.kind == front.ExprKind.RuneLit { return (true, front.TY_INT32) }
+        if e.kind == front.ExprKind.IntLit { return (true, front.TY_INT) }
+        let inf = self.infer_expr_sem_type_no_emit(eid)
+        if inf.is_valid() && inf != front.TY_INT {
+            return (true, inf)
+        }
+        (false, front.TY_INT)
+    }
+
+    pure fn lower_generic_fn_call(
+        inout self,
+        fn_idx front.DeclId,
+        targ_tids List[front.GoTypeId],
+        arg_exprs List[front.ExprId],
+        has_dots Bool
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        let fd = self.prog.file.func_decls[fn_idx.idx()]
+        if fd.is_dep_stub {
+            return Err(f"INC_FALLBACK_GENERIC_FN:{fd.name}")
+        }
+        let eff_targs = self.complete_generic_args_with_constraints(fn_idx, targ_tids, arg_exprs, has_dots)
+        var tmap = collections.Map[Text, front.GoTypeId].new()
+        var i = 0
+        while i < len(fd.type_params) && i < len(eff_targs) {
+            tmap.set(fd.type_params[i].name, eff_targs[i])
+            i += 1
+        }
+        let mangled = go_fn_symbol(front.mangle_generic_name(fd.name, eff_targs, self.prog.sem_types))
+        if !self.generic_seen.contains(mangled) {
+            self.generic_seen.insert(mangled)
+            self.generic_queue.push(GenericSpecWork {
+                    fn_idx,
+                    mangled_name = mangled,
+                    recv_ty_name = "",
+                    tparam_map = tmap,
+            })
+        }
+        let saved_tm = self.tparam_env
+        self.tparam_env = tmap
+        var ptys List[front.GoTypeId] = []
+        var is_var = false
+        i = 0
+        while i < len(fd.params) {
+            let ptid = fd.params[i].type_id
+            if ptid.is_valid() && ptid.idx() < len(self.prog.file.types)
+                && self.prog.file.types[ptid.idx()].kind == front.TypeNodeKind.Ellipsis {
+                is_var = true
+            }
+            ptys.push(self.resolve_ast_type(ptid))
+            i += 1
+        }
+        var rlist List[front.GoTypeId] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rlist.push(self.resolve_ast_type(fd.results[ri].type_id))
+            ri += 1
+        }
+        // Restore caller's lexical type environment BEFORE lowering argument expressions
+        // so caller-local `type` declarations and outer type parameters remain visible!
+        self.tparam_env = saved_tm
+        let (cargs, cw) = self.lower_go_call_args_variadic(ptys, is_var, arg_exprs, has_dots)?
+        self.last_call_res_tys = rlist
+        let rw = if len(rlist) > 0 { 8 } else { 0 }
+        let rty = if len(rlist) > 0 { rlist[0] } else { front.TY_VOID }
+        var ci = MirInst.new(MirOp.Call, VNONE, VNONE, rw, 0, mangled)
+        ci.args = cargs
+        ci.arg_w = cw
+        let raw_rv = self.emit(ci)
+        Ok((self.materialize_call_return(raw_rv, rlist), rty))
+    }
+
+    /// Builds the instantiated `GoKind.Func` `SemType` for a generic function `Fn[T1, T2]`.
+    pub pure fn resolve_generic_fn_inst_sig(
+        inout self,
+        fn_idx front.DeclId,
+        targ_tids List[front.GoTypeId]
+    ) front.GoTypeId {
+        let fd = self.prog.file.func_decls[fn_idx.idx()]
+        let eff_targs = self.complete_generic_args_with_constraints(fn_idx, targ_tids, [], false)
+        var tmap = collections.Map[Text, front.GoTypeId].new()
+        var i = 0
+        while i < len(fd.type_params) && i < len(eff_targs) {
+            tmap.set(fd.type_params[i].name, eff_targs[i])
+            i += 1
+        }
+        let mangled_base = front.mangle_generic_name(fd.name, eff_targs, self.prog.sem_types)
+        let saved_tm = self.tparam_env
+        self.tparam_env = tmap
+        var ptys List[front.GoTypeId] = []
+        i = 0
+        while i < len(fd.params) {
+            ptys.push(self.resolve_ast_type(fd.params[i].type_id))
+            i += 1
+        }
+        var rlist List[front.GoTypeId] = []
+        var ri = 0
+        while ri < len(fd.results) {
+            rlist.push(self.resolve_ast_type(fd.results[ri].type_id))
+            ri += 1
+        }
+        let is_var = len(fd.params) > 0
+            && self.prog.file.types[fd.params[len(fd.params) - 1].type_id.idx()].kind == front.TypeNodeKind.Ellipsis
+        self.tparam_env = saved_tm
+        self.prog.intern_func_type(ptys, rlist, layout.CallConv.Go, is_var)
+    }
+
+    /// Lowers an instantiated generic function value `Fn[T1, T2]` (without immediate call) into a
+    /// standard 2-word Go closure `{__gantry_closwrap_<mangled>, env=0}` with its concrete `Func` signature!
+    pub pure fn lower_generic_fn_value(
+        inout self,
+        fn_idx front.DeclId,
+        targ_tids List[front.GoTypeId]
+    ) (MirVReg, front.GoTypeId) {
+        let fd = self.prog.file.func_decls[fn_idx.idx()]
+        if fd.is_dep_stub {
+            self.inc_fallback_reason = f"INC_FALLBACK_GENERIC_FN_VAL:{fd.name}"
+        }
+        let eff_targs = self.complete_generic_args_with_constraints(fn_idx, targ_tids, [], false)
+        var tmap = collections.Map[Text, front.GoTypeId].new()
+        var i = 0
+        while i < len(fd.type_params) && i < len(eff_targs) {
+            tmap.set(fd.type_params[i].name, eff_targs[i])
+            i += 1
+        }
+        let mangled_base = front.mangle_generic_name(fd.name, eff_targs, self.prog.sem_types)
+        let mangled = go_fn_symbol(mangled_base)
+        if !self.generic_seen.contains(mangled) {
+            self.generic_seen.insert(mangled)
+            self.generic_queue.push(GenericSpecWork {
+                    fn_idx,
+                    mangled_name = mangled,
+                    recv_ty_name = "",
+                    tparam_map = tmap,
+            })
+        }
+        let sig_tid = self.resolve_generic_fn_inst_sig(fn_idx, targ_tids)
+        let wrap_sym = self.ensure_go_fn_closure_wrapper(mangled_base, sig_tid)
+        let cptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, wrap_sym))
+        let z = self.emit_const(0)
+        let clos = self.emit_alloca(16, 8)
+        self.emit_store_w(clos, cptr, 8)
+        self.emit_store_off_w(clos, 8, z, 8)
+        (clos, sig_tid)
+    }
+
+    // =========================================================================
+    // Go Builtins & `unsafe.*` / `fmt.*` Lowering
+    // =========================================================================
+    pure fn lower_type_conversion(
+        inout self,
+        val MirVReg,
+        src_ty front.GoTypeId,
+        dst_ty front.GoTypeId
+    ) Result[(MirVReg, front.GoTypeId), Text] {
+        // Type conversions are always single-valued; never leak a nested argument call's `last_call_res_tys`!
+        self.last_call_res_tys = []
+        let dst = self.prog.sem_types[dst_ty.idx()]
+        let src = self.prog.sem_types[src_ty.idx()]
+        // Interface conversion `Type(x)` / `any(x)` / `error(x)` -> box concrete value into 16B `{tag, data}`!
+        if dst.kind == layout.GoKind.Interface && src.kind != layout.GoKind.Interface {
+            let ibox = self.emit_alloca(16, 8)
+            self.store_value_coerced(ibox, dst_ty, val, src_ty)
+            return Ok((ibox, dst_ty))
+        }
+        // Go 1.17/1.20 Slice -> Array / Array-Pointer conversion (`(*[N]T)(s)`, `[N]T(s)`)
+        if src.kind == layout.GoKind.Slice {
+            match self.emit_slice_to_array_conv(val, dst_ty) {
+                Some(pair) => { return Ok(pair) }
+                None => {}
+            }
+        }
+        // `string([]rune)` and `string([]byte)`
+        if dst.kind == layout.GoKind.String && src.kind == layout.GoKind.Slice {
+            let sp = self.emit_load_w(val, 8, 0)
+            let sl = self.emit_load_off_w(val, 8, 8, 1)
+            let out_s = self.emit_alloca(16, 8)
+            if src.elem_ty == front.TY_INT32 {
+                discard self.emit_rt_call("gantry_rt_runes_to_str", [sp, sl, out_s], 8)
+            } else {
+                let empty_hdr = self.emit_alloca(16, 8)
+                self.emit_zero_slot(empty_hdr, 16)
+                discard self.emit_gc_str_concat(val, empty_hdr, out_s)
+            }
+            return Ok((out_s, dst_ty))
+        }
+        // `string(rune)` / `string(int)` -> 1..4-byte UTF-8 string!
+        if dst.kind == layout.GoKind.String && !is_agg_type(self.prog, src_ty) {
+            let out_s = self.emit_alloca(16, 8)
+            discard self.emit_rt_call("gantry_rt_str_from_rune", [val, out_s], 8)
+            return Ok((out_s, dst_ty))
+        }
+        // `[]rune(string)` and `[]byte(string)`: Go spec requires non-nil empty slice for `""`!
+        if dst.kind == layout.GoKind.Slice && src.kind == layout.GoKind.String {
+            let sp = self.emit_load_w(val, 8, 0)
+            let sl = self.emit_load_off_w(val, 8, 8, 1)
+            let out_sl = self.emit_alloca(24, 8)
+            let is_empty = self.emit_bin_imm(MirOp.CmpEq, sl, 0)
+            let empty_bb = self.cur_fn.add_block("s2sl_empty")
+            let non_bb = self.cur_fn.add_block("s2sl_non")
+            let done_bb = self.cur_fn.add_block("s2sl_done")
+            discard self.emit(MirInst.branch(is_empty, empty_bb, non_bb))
+            self.cur_bb = empty_bb
+            let zb = self.ensure_zerobase_global()
+            self.emit_store_w(out_sl, zb, 8)
+            self.emit_store_off_const_w(out_sl, 8, 0, 8)
+            self.emit_store_off_const_w(out_sl, 16, 0, 8)
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = non_bb
+            if dst.elem_ty == front.TY_INT32 {
+                discard self.emit_rt_call("gantry_rt_str_to_runes", [sp, sl, out_sl], 8)
+            } else {
+                let buf = self.emit_gc_alloc_raw(sl, 0, 1)
+                discard self.emit_rt_call("gantry_rt_copy_bytes", [buf, sp, sl], 8)
+                self.emit_store_w(out_sl, buf, 8)
+                self.emit_store_off_w(out_sl, 8, sl, 8)
+                self.emit_store_off_w(out_sl, 16, sl, 8)
+            }
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = done_bb
+            return Ok((out_sl, dst_ty))
+        }
+        // Float / Complex conversions (`float64(i)`, `int(f)`, `float32(f64)`, `complex128(c64)`)
+        match self.lower_float_conv(val, src_ty, dst_ty) {
+            Some(pair) => { return Ok(pair) }
+            None => {}
+        }
+        // Scalar mask/sign-extension for narrow integer conversions (`uint8`, `int32`, etc.)
+        match dst.kind {
+            layout.GoKind.Uint8 => {
+                let m = self.emit_const(255)
+                Ok((self.emit(MirInst.new(MirOp.BitAnd, val, m, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Uint16 => {
+                let m = self.emit_const(65535)
+                Ok((self.emit(MirInst.new(MirOp.BitAnd, val, m, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Uint32 => {
+                let m = self.emit_const(4294967295)
+                Ok((self.emit(MirInst.new(MirOp.BitAnd, val, m, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Int8 => {
+                let sh = self.emit_const(56)
+                let t = self.emit(MirInst.new(MirOp.Shl, val, sh, 0, 0, ""))
+                Ok((self.emit(MirInst.new(MirOp.AShr, t, sh, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Int16 => {
+                let sh = self.emit_const(48)
+                let t = self.emit(MirInst.new(MirOp.Shl, val, sh, 0, 0, ""))
+                Ok((self.emit(MirInst.new(MirOp.AShr, t, sh, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Int32 => {
+                let sh = self.emit_const(32)
+                let t = self.emit(MirInst.new(MirOp.Shl, val, sh, 0, 0, ""))
+                Ok((self.emit(MirInst.new(MirOp.AShr, t, sh, 0, 0, "")), dst_ty))
+            }
+            layout.GoKind.Invalid
+                | layout.GoKind.Bool
+                | layout.GoKind.Int
+                | layout.GoKind.Int64
+                | layout.GoKind.Uint
+                | layout.GoKind.Uint64
+                | layout.GoKind.Uintptr
+                | layout.GoKind.Float32
+                | layout.GoKind.Float64
+                | layout.GoKind.Complex64
+                | layout.GoKind.Complex128
+                | layout.GoKind.Array
+                | layout.GoKind.Chan
+                | layout.GoKind.Func
+                | layout.GoKind.Interface
+                | layout.GoKind.Map
+                | layout.GoKind.Pointer
+                | layout.GoKind.Slice
+                | layout.GoKind.String
+                | layout.GoKind.Struct
+                | layout.GoKind.UnsafePointer => Ok((val, dst_ty))
+        }
+    }
+
+}
