@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -605,83 +606,112 @@ func ResolveUnixAddr(network, address string) (*UnixAddr, error) {
 }
 
 type TCPConn struct {
-	fd        int
-	laddr     *TCPAddr
-	raddr     *TCPAddr
-	closed    bool
-	mu        sync.Mutex
-	rdeadline time.Time
-	wdeadline time.Time
+	fdAtom        atomic.Int64
+	rdeadlineNano atomic.Int64
+	wdeadlineNano atomic.Int64
+	laddr         *TCPAddr
+	raddr         *TCPAddr
 }
-func (c *TCPConn) Read(b []byte) (int, error) {
-	if c == nil { return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed} }
+func newTCPConn(fd int, la, ra *TCPAddr) *TCPConn {
+	c := &TCPConn{laddr: la, raddr: ra}
+	c.fdAtom.Store(int64(fd))
+	return c
+}
+func deadlineToNano(t time.Time) int64 {
+	if t.IsZero() { return 0 }
+	ns := t.UnixNano()
+	if ns == 0 { return 1 }
+	return ns
+}
+//go:noinline
+func (c *TCPConn) readErrClosed() (int, error) {
+	return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
+}
+//go:noinline
+func (c *TCPConn) readSlow(b []byte) (int, error) {
 	for {
-		c.mu.Lock()
-		closed := c.closed
-		dl := c.rdeadline
-		fd := c.fd
-		c.mu.Unlock()
-		if closed || fd < 0 {
+		fd := int(c.fdAtom.Load())
+		if fd < 0 {
 			return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
 		}
-		if !dl.IsZero() && !time.Now().Before(dl) {
+		dl := c.rdeadlineNano.Load()
+		if dl != 0 && time.Now().UnixNano() >= dl {
 			return 0, &OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
 		}
 		if len(b) == 0 {
 			return 0, nil
 		}
-		n := gantryNetRt.ReadNB(fd, b)
+		waitMs := 10
+		if dl != 0 {
+			rem := dl - time.Now().UnixNano()
+			if rem <= 0 {
+				return 0, &OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+			}
+			ms := int(rem / int64(time.Millisecond))
+			if ms < 1 { ms = 1 }
+			if ms < waitMs { waitMs = ms }
+		}
+		n := gantryNetRt.ReadWait(fd, b, waitMs)
+		if n > 0 { return n, nil }
+		if n == 0 {
+			if c.fdAtom.Load() < 0 {
+				return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
+			}
+			return 0, io.EOF
+		}
+		if n == -2 { continue }
+		return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
+	}
+}
+func (c *TCPConn) Read(b []byte) (int, error) {
+	if c == nil { return c.readErrClosed() }
+	for {
+		fd := int(c.fdAtom.Load())
+		dl := c.rdeadlineNano.Load()
+		if fd < 0 || dl != 0 {
+			return c.readSlow(b)
+		}
+		if len(b) == 0 {
+			return 0, nil
+		}
+		n := gantryNetRt.ReadWait(fd, b, 10)
 		if n > 0 {
 			return n, nil
 		}
 		if n == 0 {
+			if c.fdAtom.Load() < 0 {
+				return c.readErrClosed()
+			}
 			return 0, io.EOF
 		}
 		if n == -2 {
-			waitMs := 10
-			if !dl.IsZero() {
-				rem := time.Until(dl)
-				if rem <= 0 {
-					return 0, &OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
-				}
-				ms := int(rem / time.Millisecond)
-				if ms < 1 { ms = 1 }
-				if ms < waitMs { waitMs = ms }
-			}
-			pr := gantryNetRt.Poll(fd, 0, waitMs)
-			if pr == -2 {
-				return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
-			}
 			continue
 		}
-		return 0, &OpError{Op: "read", Net: "tcp", Err: ErrClosed}
+		return c.readErrClosed()
 	}
 }
-func (c *TCPConn) Write(b []byte) (int, error) {
-	if c == nil { return 0, &OpError{Op: "write", Net: "tcp", Err: ErrClosed} }
+//go:noinline
+func (c *TCPConn) writeErrClosed(total int) (int, error) {
+	return total, &OpError{Op: "write", Net: "tcp", Err: ErrClosed}
+}
+//go:noinline
+func (c *TCPConn) writeSlow(b []byte, total int) (int, error) {
 	if len(b) == 0 {
-		c.mu.Lock()
-		closed := c.closed
-		dl := c.wdeadline
-		fd := c.fd
-		c.mu.Unlock()
-		if closed || fd < 0 { return 0, &OpError{Op: "write", Net: "tcp", Err: ErrClosed} }
-		if !dl.IsZero() && !time.Now().Before(dl) {
+		fd := int(c.fdAtom.Load())
+		if fd < 0 { return 0, &OpError{Op: "write", Net: "tcp", Err: ErrClosed} }
+		dl := c.wdeadlineNano.Load()
+		if dl != 0 && time.Now().UnixNano() >= dl {
 			return 0, &OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
 		}
 		return 0, nil
 	}
-	total := 0
 	for total < len(b) {
-		c.mu.Lock()
-		closed := c.closed
-		dl := c.wdeadline
-		fd := c.fd
-		c.mu.Unlock()
-		if closed || fd < 0 {
+		fd := int(c.fdAtom.Load())
+		if fd < 0 {
 			return total, &OpError{Op: "write", Net: "tcp", Err: ErrClosed}
 		}
-		if !dl.IsZero() && !time.Now().Before(dl) {
+		dl := c.wdeadlineNano.Load()
+		if dl != 0 && time.Now().UnixNano() >= dl {
 			return total, &OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
 		}
 		n := gantryNetRt.WriteNB(fd, b[total:])
@@ -691,12 +721,12 @@ func (c *TCPConn) Write(b []byte) (int, error) {
 		}
 		if n == -2 {
 			waitMs := 10
-			if !dl.IsZero() {
-				rem := time.Until(dl)
+			if dl != 0 {
+				rem := dl - time.Now().UnixNano()
 				if rem <= 0 {
 					return total, &OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
 				}
-				ms := int(rem / time.Millisecond)
+				ms := int(rem / int64(time.Millisecond))
 				if ms < 1 { ms = 1 }
 				if ms < waitMs { waitMs = ms }
 			}
@@ -710,75 +740,77 @@ func (c *TCPConn) Write(b []byte) (int, error) {
 	}
 	return total, nil
 }
+func (c *TCPConn) Write(b []byte) (int, error) {
+	if c == nil { return c.writeErrClosed(0) }
+	fd := int(c.fdAtom.Load())
+	dl := c.wdeadlineNano.Load()
+	if fd < 0 || dl != 0 {
+		return c.writeSlow(b, 0)
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	n := gantryNetRt.WriteNB(fd, b)
+	if n == len(b) {
+		return n, nil
+	}
+	if n > 0 {
+		return c.writeSlow(b, n)
+	}
+	if n == -2 {
+		return c.writeSlow(b, 0)
+	}
+	return c.writeErrClosed(0)
+}
 func (c *TCPConn) Close() error {
 	if c == nil { return &OpError{Op: "close", Net: "tcp", Err: ErrClosed} }
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	fd := int(c.fdAtom.Swap(-1))
+	if fd < 0 {
 		return &OpError{Op: "close", Net: "tcp", Err: ErrClosed}
 	}
-	c.closed = true
-	fd := c.fd
-	c.fd = -1
-	c.mu.Unlock()
-	if fd >= 0 {
-		gantryNetRt.Close(fd)
-	}
+	gantryNetRt.Shutdown(fd, 2)
+	gantryNetRt.Close(fd)
 	return nil
 }
 func (c *TCPConn) LocalAddr() Addr { if c != nil && c.laddr != nil { return c.laddr }; return &TCPAddr{IP: IPv4(127, 0, 0, 1)} }
 func (c *TCPConn) RemoteAddr() Addr { if c != nil && c.raddr != nil { return c.raddr }; return &TCPAddr{IP: IPv4(127, 0, 0, 1)} }
 func (c *TCPConn) SetDeadline(t time.Time) error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	if c.closed || c.fd < 0 {
-		c.mu.Unlock()
+	if c.fdAtom.Load() < 0 {
 		return &OpError{Op: "set", Net: "tcp", Err: ErrClosed}
 	}
-	c.rdeadline = t
-	c.wdeadline = t
-	c.mu.Unlock()
+	ns := deadlineToNano(t)
+	c.rdeadlineNano.Store(ns)
+	c.wdeadlineNano.Store(ns)
 	return nil
 }
 func (c *TCPConn) SetReadDeadline(t time.Time) error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	if c.closed || c.fd < 0 {
-		c.mu.Unlock()
+	if c.fdAtom.Load() < 0 {
 		return &OpError{Op: "set", Net: "tcp", Err: ErrClosed}
 	}
-	c.rdeadline = t
-	c.mu.Unlock()
+	c.rdeadlineNano.Store(deadlineToNano(t))
 	return nil
 }
 func (c *TCPConn) SetWriteDeadline(t time.Time) error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	if c.closed || c.fd < 0 {
-		c.mu.Unlock()
+	if c.fdAtom.Load() < 0 {
 		return &OpError{Op: "set", Net: "tcp", Err: ErrClosed}
 	}
-	c.wdeadline = t
-	c.mu.Unlock()
+	c.wdeadlineNano.Store(deadlineToNano(t))
 	return nil
 }
 func (c *TCPConn) CloseRead() error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	closed := c.closed
-	fd := c.fd
-	c.mu.Unlock()
-	if closed || fd < 0 { return &OpError{Op: "close", Net: "tcp", Err: ErrClosed} }
+	fd := int(c.fdAtom.Load())
+	if fd < 0 { return &OpError{Op: "close", Net: "tcp", Err: ErrClosed} }
 	gantryNetRt.Shutdown(fd, 0)
 	return nil
 }
 func (c *TCPConn) CloseWrite() error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	closed := c.closed
-	fd := c.fd
-	c.mu.Unlock()
-	if closed || fd < 0 { return &OpError{Op: "close", Net: "tcp", Err: ErrClosed} }
+	fd := int(c.fdAtom.Load())
+	if fd < 0 { return &OpError{Op: "close", Net: "tcp", Err: ErrClosed} }
 	gantryNetRt.Shutdown(fd, 1)
 	return nil
 }
@@ -789,21 +821,15 @@ func (c *TCPConn) SetKeepAliveConfig(config KeepAliveConfig) error { return nil 
 func (c *TCPConn) SetLinger(sec int) error { return nil }
 func (c *TCPConn) SetReadBuffer(bytes int) error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	closed := c.closed
-	fd := c.fd
-	c.mu.Unlock()
-	if closed || fd < 0 { return &OpError{Op: "set", Net: "tcp", Err: ErrClosed} }
+	fd := int(c.fdAtom.Load())
+	if fd < 0 { return &OpError{Op: "set", Net: "tcp", Err: ErrClosed} }
 	gantryNetRt.SetBuf(fd, 0, bytes)
 	return nil
 }
 func (c *TCPConn) SetWriteBuffer(bytes int) error {
 	if c == nil { return syscall.EINVAL }
-	c.mu.Lock()
-	closed := c.closed
-	fd := c.fd
-	c.mu.Unlock()
-	if closed || fd < 0 { return &OpError{Op: "set", Net: "tcp", Err: ErrClosed} }
+	fd := int(c.fdAtom.Load())
+	if fd < 0 { return &OpError{Op: "set", Net: "tcp", Err: ErrClosed} }
 	gantryNetRt.SetBuf(fd, 1, bytes)
 	return nil
 }
@@ -913,7 +939,7 @@ func (l *TCPListener) AcceptTCP() (*TCPConn, error) {
 			return nil, &OpError{Op: "accept", Net: "tcp", Err: ErrClosed}
 		}
 		la := parseTCPAddrStr(gantryNetRt.AddrStr(cfd))
-		return &TCPConn{fd: cfd, laddr: la, raddr: la}, nil
+		return newTCPConn(cfd, la, la), nil
 	}
 }
 func (l *TCPListener) Accept() (Conn, error) { return l.AcceptTCP() }
@@ -1191,7 +1217,7 @@ func Dial(network, address string) (Conn, error) {
 	if fd < 0 { return nil, &OpError{Op: "dial", Net: network, Err: errors.New("dial failed")} }
 	la := parseTCPAddrStr(gantryNetRt.AddrStr(fd))
 	ra := parseTCPAddrStr(address)
-	return &TCPConn{fd: fd, laddr: la, raddr: ra}, nil
+	return newTCPConn(fd, la, ra), nil
 }
 func DialTimeout(network, address string, timeout time.Duration) (Conn, error) {
 	d := Dialer{Timeout: timeout}
