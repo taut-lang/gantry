@@ -1,6 +1,7 @@
 package sync_test
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -263,5 +264,119 @@ func TestConcurrentMapAccess(t *testing.T) {
 	// Wait for all reads to complete
 	for i := 0; i < len(keys); i++ {
 		<-done
+	}
+}
+
+func assertPanicsSyncMap(t *testing.T, name string, fn func()) {
+	t.Helper()
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		fn()
+	}()
+	if !panicked {
+		t.Fatalf("%s: expected panic on uncomparable type, but did not panic", name)
+	}
+}
+
+func TestMapUncomparablePanicNoDeadlock(t *testing.T) {
+	var m sync.Map
+	m.Store("ok", 1)
+	m.Store("sliceVal", []int{1, 2})
+
+	type box struct{ X any }
+	badSlice := []int{1, 2}
+	badBox := box{X: []int{3, 4}}
+
+	// Every sync.Map entry point must panic on uncomparable keys/values WITHOUT leaking stripe mutex!
+	assertPanicsSyncMap(t, "Load([]int)", func() { m.Load(badSlice) })
+	assertPanicsSyncMap(t, "Store([]int)", func() { m.Store(badSlice, 1) })
+	assertPanicsSyncMap(t, "Delete([]int)", func() { m.Delete(badSlice) })
+	assertPanicsSyncMap(t, "LoadOrStore([]int)", func() { m.LoadOrStore(badSlice, 1) })
+	assertPanicsSyncMap(t, "LoadAndDelete([]int)", func() { m.LoadAndDelete(badSlice) })
+	assertPanicsSyncMap(t, "Swap([]int)", func() { m.Swap(badSlice, 1) })
+	assertPanicsSyncMap(t, "CompareAndSwap(key=[]int)", func() { m.CompareAndSwap(badSlice, 1, 2) })
+	assertPanicsSyncMap(t, "CompareAndDelete(key=[]int)", func() { m.CompareAndDelete(badSlice, 1) })
+	assertPanicsSyncMap(t, "Load(box{[]int})", func() { m.Load(badBox) })
+	assertPanicsSyncMap(t, "Store(box{[]int})", func() { m.Store(badBox, 1) })
+	assertPanicsSyncMap(t, "CompareAndSwap(old=[]int)", func() { m.CompareAndSwap("sliceVal", []int{1, 2}, 99) })
+	assertPanicsSyncMap(t, "CompareAndDelete(old=[]int)", func() { m.CompareAndDelete("sliceVal", []int{1, 2}) })
+
+	// Immediately reuse the SAME sync.Map (same stripe mutex!): would permanently deadlock if leaked!
+	m.Store("after_panic", 42)
+	if v, ok := m.Load("after_panic"); !ok || v != 42 {
+		t.Fatalf("after recovered panics: Load(after_panic) = (%v, %v), want (42, true)", v, ok)
+	}
+	if v, ok := m.Load("ok"); !ok || v != 1 {
+		t.Fatalf("after recovered panics: Load(ok) = (%v, %v), want (1, true)", v, ok)
+	}
+	count := 0
+	m.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count != 3 {
+		t.Fatalf("after recovered panics: Range count = %d, want 3", count)
+	}
+}
+
+func TestMapConcurrentRangeAndGCStress(t *testing.T) {
+	var m sync.Map
+	var pool sync.Pool
+	var wg sync.WaitGroup
+	const workers = 6
+	const iters = 64
+
+	// Concurrent sync.Map Store/Swap/Range (snapshot) + sync.Pool Put/Get + STW runtime.GC()!
+	// Would deadlock if sync_map_snapshot / sync_pool_put / smap_rehash held stripe.lock() across GC!
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				k := id*1000 + i
+				m.Store(k, i)
+				if i%4 == 0 {
+					m.Swap(k, i+1)
+				}
+				if i%8 == 0 {
+					n := 0
+					m.Range(func(_, _ any) bool {
+						n++
+						return true
+					})
+					if n == 0 {
+						t.Errorf("worker %d iter %d: empty Range after Store", id, i)
+						return
+					}
+				}
+				pool.Put(k)
+				if i%3 == 0 {
+					_ = pool.Get()
+				}
+				if id == 0 && i%8 == 0 {
+					runtime.GC()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	for w := 0; w < workers; w++ {
+		for i := 0; i < iters; i++ {
+			k := w*1000 + i
+			want := i
+			if i%4 == 0 {
+				want = i + 1
+			}
+			got, ok := m.Load(k)
+			if !ok || got != want {
+				t.Fatalf("key %d = (%v, %v), want (%d, true)", k, got, ok, want)
+			}
+		}
 	}
 }
