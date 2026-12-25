@@ -18,6 +18,7 @@ pub enum DevirtKind {
     ItabSlotConst = 0
     ItabDominatedEq = 1
     DirectSymAddr = 2
+    ClosedWorldUnboxedTypeAssert = 3
 }
 
 pub record DevirtCert {
@@ -52,19 +53,247 @@ pub pure fn target_max_ret_regs(target layout.TargetSpec) Int {
 // 2. Independent Fail-Closed `DevirtCert` Auditor
 // =========================================================================
 
+/// Returns `Some(target_sym)` iff `blob_sym` names an immutable (`!is_mut`) static `.rodata`
+/// blob in `self.rodata` with a unique 8-byte relocation at offset `0` targeting `target_sym`.
+impl MirModule {
+    pub pure fn rodata_immutable_reloc_at_zero(self, blob_sym Text) Option[Text] {
+        if blob_sym.is_empty() {
+            return None
+        }
+        var bi = 0
+        while bi < len(self.rodata) {
+            let b = self.rodata[bi]
+            if b.sym_name == blob_sym {
+                if b.is_mut || b.bytes.len() < 8 {
+                    return None
+                }
+                var found = ""
+                var ri = 0
+                while ri < len(b.relocs) {
+                    let r = b.relocs[ri]
+                    if r.byte_off >= 0 && r.byte_off < 8 {
+                        if r.byte_off != 0 || r.target_sym.is_empty() || !found.is_empty() {
+                            return None
+                        }
+                        found = r.target_sym
+                    }
+                    ri += 1
+                }
+                return if !found.is_empty() { Some(found) } else { None }
+            }
+            bi += 1
+        }
+        None
+    }
+}
+
+pure fn vreg_matches_direct_sym(m MirModule, f MirFunc, cfg GcShadowCfg, v MirVReg, target_sym Text) Bool {
+    if v.is_none() || v.idx() >= cfg.ni {
+        return false
+    }
+    let ins = f.insts[v.idx()]
+    if ins.op == MirOp.SymAddr && ins.sym_name == target_sym {
+        return true
+    }
+    if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+        let base = f.insts[ins.a0.idx()]
+        if base.op == MirOp.SymAddr {
+            return m.rodata_immutable_reloc_at_zero(base.sym_name) == Some(target_sym)
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `sym` is a runtime helper capable of dynamically synthesizing
+/// concrete interface values or runtime types not statically boxed in Go source (fail closed!).
+pure fn is_dynamic_iface_synth_helper(sym Text) Bool {
+    sym.match(
+        "gantry_rt_rval_interface"
+        | "gantry_rt_rtype_array_of"
+        | "gantry_rt_rtype_slice_of"
+        | "gantry_rt_rtype_map_of"
+        | "gantry_rt_rtype_pointer_to"
+        | "gantry_rt_reflect_new"
+        | "gantry_rt_reflect_zero"
+        | "gantry_rt_reflect_make_slice"
+        | "gantry_rt_reflect_make_map"
+        | "gantry_rt_json_unmarshal"
+        | "gantry_rt_json_unmarshal_ex"
+        | "gantry_rt_abi_type_for_tag"
+        | "gantry_rt_plugin_lookup"
+        | "gantry_rt_plugin_open"
+    )
+}
+
+/// Independently computes the exact closed-world set of concrete type tags ever boxed into
+/// an interface across `self.funcs`. Fails closed (`(false, empty)`) whenever the module is
+/// open-world, dep-split, invokes dynamic `reflect`/`json`/`plugin` interface synthesis, or
+/// contains an unanalyzable interface tag write.
+impl MirModule {
+    pub pure fn compute_closed_world_boxed_tags(self) (Bool, collections.Set[Int]) {
+        var empty = collections.Set[Int].new()
+        let cw = compute_closed_world_info(self)
+        if !cw.closed_world {
+            return (false, empty)
+        }
+        var boxed = collections.Set[Int].new()
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            let ni = len(f.insts)
+            var i = 0
+            while i < ni {
+                let ins = f.insts[i]
+                if ins.op == MirOp.Store && ins.int_val == MIR_STORE_IFACE_TAG {
+                    if ins.a1.is_none() || ins.a1.idx() >= ni {
+                        return (false, empty)
+                    }
+                    let tv = f.insts[ins.a1.idx()]
+                    if tv.op == MirOp.ConstInt {
+                        if tv.int_val != 0 {
+                            boxed.insert(tv.int_val)
+                        }
+                    } else if tv.op == MirOp.Load || tv.op == MirOp.RetVal
+                        || (tv.op == MirOp.Call && tv.int_val >= 2) {
+                        // Forwarding an already-boxed interface tag does not create a new concrete type
+                    } else {
+                        return (false, empty)
+                    }
+                } else if ins.op == MirOp.Ret && ins.int_val == MIR_STORE_IFACE_TAG && len(ins.args) >= 1 {
+                    let ta = ins.args[0]
+                    if ta.is_none() || ta.idx() >= ni {
+                        return (false, empty)
+                    }
+                    let tv = f.insts[ta.idx()]
+                    if tv.op == MirOp.ConstInt {
+                        if tv.int_val != 0 {
+                            boxed.insert(tv.int_val)
+                        }
+                    } else if tv.op == MirOp.Load || tv.op == MirOp.RetVal
+                        || (tv.op == MirOp.Call && tv.int_val >= 2) {
+                    } else {
+                        return (false, empty)
+                    }
+                } else if ins.op == MirOp.Call {
+                    if is_dynamic_iface_synth_helper(ins.sym_name) {
+                        return (false, empty)
+                    }
+                    if ins.sym_name == "gantry_rt_panic_raise" && len(ins.args) >= 2 {
+                        let ta = ins.args[1]
+                        if ta.is_none() || ta.idx() >= ni {
+                            return (false, empty)
+                        }
+                        let tv = f.insts[ta.idx()]
+                        if tv.op == MirOp.ConstInt {
+                            if tv.int_val != 0 {
+                                boxed.insert(tv.int_val)
+                            }
+                        } else if tv.op == MirOp.Load {
+                        } else {
+                            return (false, empty)
+                        }
+                    } else if ins.sym_name == "gantry_rt_set_rterr_tag" && len(ins.args) >= 2 {
+                        let ta = ins.args[1]
+                        if ta.is_none() || ta.idx() >= ni {
+                            return (false, empty)
+                        }
+                        let tv = f.insts[ta.idx()]
+                        if tv.op == MirOp.ConstInt {
+                            if tv.int_val != 0 {
+                                boxed.insert(tv.int_val)
+                            }
+                        } else {
+                            return (false, empty)
+                        }
+                    } else if ins.sym_name == "gantry_rt_sync_pool_put" && len(ins.args) >= 3 {
+                        let ta = ins.args[2]
+                        if ta.is_none() || ta.idx() >= ni {
+                            return (false, empty)
+                        }
+                        let tv = f.insts[ta.idx()]
+                        if tv.op == MirOp.ConstInt {
+                            if tv.int_val != 0 {
+                                boxed.insert(tv.int_val)
+                            }
+                        } else if tv.op == MirOp.Load {
+                        } else {
+                            return (false, empty)
+                        }
+                    } else if ins.sym_name.match(
+                        "gantry_rt_panic_rterr"
+                        | "gantry_rt_panic_fault"
+                        | "gantry_rt_panic_slice_bounds"
+                        | "gantry_rt_panic_type_assert"
+                    ) {
+                        boxed.insert(16)
+                    }
+                }
+                i += 1
+            }
+            fi += 1
+        }
+        (true, boxed)
+    }
+}
+
 pure fn verify_single_devirt_cert(
     m MirModule,
     f MirFunc,
     cfg GcShadowCfg,
     cert DevirtCert,
     itab_map collections.Map[Text, Text],
-    fn_map collections.Map[Text, Int]
+    fn_map collections.Map[Text, Int],
+    cw_boxed_closed Bool,
+    cw_boxed_tags collections.Set[Int]
 ) Result[Bool, Text] {
     if cert.call_inst_id.is_none() || cert.call_inst_id.idx() >= cfg.ni {
         return Err(f"E_CERT_DEVIRT: invalid call_inst_id {cert.call_inst_id.raw()} in @{f.name}")
     }
     let call_ins = f.insts[cert.call_inst_id.idx()]
     let call_bb = cfg.inst_bb[cert.call_inst_id.idx()]
+    if cert.kind == DevirtKind.ClosedWorldUnboxedTypeAssert {
+        if !cw_boxed_closed {
+            return Err(
+                f"E_CERT_DEVIRT: ClosedWorldUnboxedTypeAssert in @{f.name} requires closed-world unboxed invariant"
+            )
+        }
+        if m.dep_split_enabled {
+            var di = 0
+            while di < len(m.dep_fn_syms) {
+                if m.dep_fn_syms[di] == f.name {
+                    return Err(
+                        f"E_CERT_DEVIRT: ClosedWorldUnboxedTypeAssert forbidden inside cached dep fn @{f.name}"
+                    )
+                }
+                di += 1
+            }
+        }
+        if cert.concrete_tag <= 0 || cw_boxed_tags.contains(cert.concrete_tag) {
+            return Err(
+                f"E_CERT_DEVIRT: concrete_tag {cert.concrete_tag} IS boxed (or invalid) in @{f.name}"
+            )
+        }
+        if !cert.target_sym.is_empty() || cert.method_hash != 0 {
+            return Err(
+                f"E_CERT_DEVIRT: ClosedWorldUnboxedTypeAssert has non-empty target/hash in @{f.name}"
+            )
+        }
+        if call_ins.op != MirOp.Nop && call_bb >= 0 {
+            if call_ins.op != MirOp.ConstInt || call_ins.int_val != 0 || call_ins.aux != MIR_CMPEQ_TYPE_ASSERT {
+                return Err(
+                    f"E_CERT_DEVIRT: inst %v{cert.call_inst_id.raw()} is not folded TypeAssert ConstInt(0) in @{f.name}"
+                )
+            }
+            if cert.tag_vreg.is_valid() && cert.tag_vreg.idx() < cfg.ni
+                && f.insts[cert.tag_vreg.idx()].op == MirOp.ConstInt
+                && f.insts[cert.tag_vreg.idx()].int_val == cert.concrete_tag {
+                return Err(
+                    f"E_CERT_DEVIRT: tag_vreg %v{cert.tag_vreg.raw()} equals folded tag {cert.concrete_tag} in @{f.name}"
+                )
+            }
+        }
+        return Ok(true)
+    }
     if call_ins.op == MirOp.Nop || call_bb < 0 {
         return Ok(true)
     }
@@ -203,10 +432,10 @@ pure fn verify_single_devirt_cert(
             )
         }
         DevirtKind.DirectSymAddr => {
-            let tins = f.insts[cert.tag_vreg.idx()]
-            if tins.op == MirOp.SymAddr && tins.sym_name == cert.target_sym {
+            if vreg_matches_direct_sym(m, f, cfg, cert.tag_vreg, cert.target_sym) {
                 return Ok(true)
             }
+            let tins = f.insts[cert.tag_vreg.idx()]
             if tins.op == MirOp.Load && tins.aux == 8 {
                 let (slot_i, off) = prove_resolve_alloca_off(f, tins.a0)
                 if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
@@ -225,8 +454,7 @@ pure fn verify_single_devirt_cert(
                                     all_match = false
                                     break
                                 }
-                                let sval = f.insts[ins.a1.idx()]
-                                if sval.op != MirOp.SymAddr || sval.sym_name != cert.target_sym {
+                                if !vreg_matches_direct_sym(m, f, cfg, ins.a1, cert.target_sym) {
                                     all_match = false
                                     break
                                 }
@@ -249,6 +477,7 @@ pure fn verify_single_devirt_cert(
                 f"E_CERT_DEVIRT: fn ptr %v{cert.tag_vreg.raw()} lacks DirectSymAddr @{cert.target_sym} provenance in @{f.name}"
             )
         }
+        DevirtKind.ClosedWorldUnboxedTypeAssert => Ok(true)
     }
 }
 
@@ -314,6 +543,7 @@ impl MirModule {
             return Ok(0)
         }
         let itab_map = self.build_itab_map()
+        let (cw_boxed_closed, cw_boxed_tags) = self.compute_closed_world_boxed_tags()
         var fn_map = collections.Map[Text, Int].new()
         fi = 0
         while fi < len(self.funcs) {
@@ -327,7 +557,16 @@ impl MirModule {
                 let cfg = build_gc_shadow_cfg(f)
                 var ci = 0
                 while ci < len(f.devirt_certs) {
-                    discard verify_single_devirt_cert(self, f, cfg, f.devirt_certs[ci], itab_map, fn_map)?
+                    discard verify_single_devirt_cert(
+                        self,
+                        f,
+                        cfg,
+                        f.devirt_certs[ci],
+                        itab_map,
+                        fn_map,
+                        cw_boxed_closed,
+                        cw_boxed_tags,
+                    )?
                     total += 1
                     ci += 1
                 }

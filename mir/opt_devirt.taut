@@ -18,9 +18,10 @@
 import layout
 import std.collections
 
-/// Returns `Some(sym)` iff `v` resolves directly to `MirOp.SymAddr(@sym)` or via a non-escaping
-/// local `Alloca` whose every overlapping store in `f` writes `MirOp.SymAddr(@sym)` (with >= 1 dominating store).
-pure fn resolve_unique_symaddr(f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Text] {
+/// Returns `Some(sym)` iff `v` resolves directly to `MirOp.SymAddr(@sym)`, an immutable `.rodata`
+/// offset-0 relocation load (`Load(SymAddr(@sclos))`), or via a non-escaping local `Alloca` whose
+/// every overlapping store in `f` writes that exact symbol (with >= 1 dominating store).
+pure fn resolve_direct_sym_val(m MirModule, f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Text] {
     if v.is_none() || v.idx() >= cfg.ni {
         return None
     }
@@ -28,6 +29,24 @@ pure fn resolve_unique_symaddr(f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Tex
     if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
         return Some(ins.sym_name)
     }
+    if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+        let base = f.insts[ins.a0.idx()]
+        if base.op == MirOp.SymAddr {
+            return m.rodata_immutable_reloc_at_zero(base.sym_name)
+        }
+    }
+    None
+}
+
+pure fn resolve_unique_symaddr(m MirModule, f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Text] {
+    match resolve_direct_sym_val(m, f, cfg, v) {
+        Some(s) => { return Some(s) }
+        None => {}
+    }
+    if v.is_none() || v.idx() >= cfg.ni {
+        return None
+    }
+    let ins = f.insts[v.idx()]
     if ins.op == MirOp.Load && ins.aux == 8 {
         let (slot_i, off) = prove_resolve_alloca_off(f, ins.a0)
         if slot_i >= 0 && prove_alloca_is_non_escaping(f, cfg, slot_i) {
@@ -46,13 +65,13 @@ pure fn resolve_unique_symaddr(f MirFunc, cfg GcShadowCfg, v MirVReg) Option[Tex
                         if so != off || sw != 8 || sins.a1.is_none() || sins.a1.idx() >= cfg.ni {
                             return None
                         }
-                        let sv = f.insts[sins.a1.idx()]
-                        if sv.op != MirOp.SymAddr || sv.sym_name.is_empty() {
-                            return None
+                        let sv_sym = match resolve_direct_sym_val(m, f, cfg, sins.a1) {
+                            Some(s) => s
+                            None => { return None }
                         }
                         if sym.is_empty() {
-                            sym = sv.sym_name
-                        } else if sym != sv.sym_name {
+                            sym = sv_sym
+                        } else if sym != sv_sym {
                             return None
                         }
                         let sb = cfg.inst_bb[k]
@@ -642,16 +661,24 @@ pure fn specialize_monomorphic_closure_params(inout m MirModule) Int {
                                     }
                                 }
                                 if !is_self_pass {
-                                    match closure_slot_unique_fnptr_store(
-                                        caller, cfg, av, ins.sym_name, p, cfg.inst_bb[i], cfg.inst_pos[i]
-                                    ) {
-                                        Some(sv) if sv.is_valid() && sv.idx() < ni => {
-                                            let sym_i = caller.insts[sv.idx()]
-                                            if sym_i.op == MirOp.SymAddr && !sym_i.sym_name.is_empty() {
-                                                resolved_sym = sym_i.sym_name
-                                            }
+                                    if av.is_valid() && av.idx() < ni && caller.insts[av.idx()].op == MirOp.SymAddr {
+                                        match m.rodata_immutable_reloc_at_zero(caller.insts[av.idx()].sym_name) {
+                                            Some(s) => { resolved_sym = s }
+                                            None => {}
                                         }
-                                        _ => {}
+                                    }
+                                    if resolved_sym.is_empty() {
+                                        match closure_slot_unique_fnptr_store(
+                                            caller, cfg, av, ins.sym_name, p, cfg.inst_bb[i], cfg.inst_pos[i]
+                                        ) {
+                                            Some(sv) if sv.is_valid() && sv.idx() < ni => {
+                                                match resolve_direct_sym_val(m, caller, cfg, sv) {
+                                                    Some(s) => { resolved_sym = s }
+                                                    None => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                     if resolved_sym.is_empty() {
                                         mono_state[cidx][p] = 2
@@ -763,8 +790,179 @@ pure fn specialize_monomorphic_closure_params(inout m MirModule) Int {
     specialized
 }
 
-/// Runs proof-carrying devirtualization over all functions in `self`.
+/// Folds 8-byte loads from immutable (`.rodata`, `!is_mut`) blobs at constant offsets with no
+/// overlapping relocation directly to `MirOp.ConstInt`, enabling dead `fnret_heap` branch pruning
+/// for static zero-env closures (`__gantry_sclos_*` offset 8 == `0`) and constant table lookups.
 impl MirModule {
+    pub pure fn fold_immutable_rodata_loads(self, inout f MirFunc) Int {
+        if len(self.rodata) == 0 {
+            return 0
+        }
+        var ro_map = collections.Map[Text, Int].new()
+        var bi = 0
+        while bi < len(self.rodata) {
+            if !self.rodata[bi].is_mut {
+                ro_map.set(self.rodata[bi].sym_name, bi)
+            }
+            bi += 1
+        }
+        if ro_map.len() == 0 {
+            return 0
+        }
+        let ni = len(f.insts)
+        var folded = 0
+        var i = 0
+        while i < ni {
+            let ins = f.insts[i]
+            if ins.op == MirOp.Load && ins.aux == 8 && ins.a0.is_valid() && ins.a0.idx() < ni {
+                let addr_ins = f.insts[ins.a0.idx()]
+                var bsym = ""
+                var off = 0
+                if addr_ins.op == MirOp.SymAddr {
+                    bsym = addr_ins.sym_name
+                } else if addr_ins.op == MirOp.PtrAddImm
+                    && addr_ins.a0.is_valid() && addr_ins.a0.idx() < ni
+                    && f.insts[addr_ins.a0.idx()].op == MirOp.SymAddr {
+                    bsym = f.insts[addr_ins.a0.idx()].sym_name
+                    off = addr_ins.int_val
+                }
+                if !bsym.is_empty() && off >= 0 {
+                    match ro_map.get(bsym) {
+                        Some(bidx) => {
+                            let blob = self.rodata[bidx]
+                            if off + 8 <= blob.bytes.len() {
+                                var has_reloc = false
+                                var ri = 0
+                                while ri < len(blob.relocs) {
+                                    let ro = blob.relocs[ri].byte_off
+                                    if ro < off + 8 && ro + 8 > off {
+                                        has_reloc = true
+                                        break
+                                    }
+                                    ri += 1
+                                }
+                                if !has_reloc {
+                                    var v = 0
+                                    var k = 0
+                                    while k < 8 {
+                                        v = v | ((blob.bytes[off + k].as(Int)) << (k * 8))
+                                        k += 1
+                                    }
+                                    var ci = ins
+                                    ci.op = MirOp.ConstInt
+                                    ci.a0 = VNONE
+                                    ci.a1 = VNONE
+                                    ci.aux = 0
+                                    ci.int_val = v
+                                    ci.sym_name = ""
+                                    f.insts[i] = ci
+                                    folded += 1
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        folded
+    }
+}
+
+/// Closed-world negative `TypeAssert` / `type switch` folding:
+/// Whenever the compiled module is closed-world (no C exports, no dynamic `reflect`/`json`/`plugin`
+/// interface synthesis), any concrete type assertion `x.(T)` whose concrete tag `T` is NEVER boxed
+/// into an interface anywhere in the closed world statically folds to `ConstInt(0)` (`false`),
+/// emitting a `DevirtCert(ClosedWorldUnboxedTypeAssert)` audited fail-closed by `mir/cert_abi.taut`.
+/// MUST run once BEFORE `opt_ssa_cfg` / `A5 multi-ret` / `inlining` can eliminate any `Store(MIR_STORE_IFACE_TAG)`.
+impl MirModule {
+    pub pure fn fold_closed_world_unboxed_type_asserts(inout self) Int {
+        let (is_closed, boxed_tags) = self.compute_closed_world_boxed_tags()
+        if !is_closed {
+            return 0
+        }
+        var dep_fn_set = collections.Set[Text].new()
+        if self.dep_split_enabled {
+            var dsi = 0
+            while dsi < len(self.dep_fn_syms) {
+                dep_fn_set.insert(self.dep_fn_syms[dsi])
+                dsi += 1
+            }
+        }
+        var total_folded = 0
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f_scan = self.funcs[fi]
+            if self.dep_split_enabled && dep_fn_set.contains(f_scan.name) {
+                fi += 1
+                continue
+            }
+            var has_ta = false
+            var si = 0
+            while si < len(f_scan.insts) {
+                let sins = f_scan.insts[si]
+                if sins.op == MirOp.CmpEq && sins.aux == MIR_CMPEQ_TYPE_ASSERT && sins.int_val > 0 {
+                    has_ta = true
+                    break
+                }
+                si += 1
+            }
+            if !has_ta {
+                fi += 1
+                continue
+            }
+            var f = self.funcs[fi]
+            let cfg = build_gc_shadow_cfg(f)
+            let ni = cfg.ni
+            var fn_folded = 0
+            var i = 0
+            while i < ni {
+                let ins = f.insts[i]
+                if cfg.inst_bb[i] >= 0
+                    && ins.op == MirOp.CmpEq
+                    && ins.aux == MIR_CMPEQ_TYPE_ASSERT
+                    && ins.int_val > 0
+                    && !boxed_tags.contains(ins.int_val)
+                    && ins.a0.is_valid() && ins.a0.idx() < ni
+                    && ins.a1.is_valid() && ins.a1.idx() < ni {
+                    let lhs_i = f.insts[ins.a0.idx()]
+                    let rhs_i = f.insts[ins.a1.idx()]
+                    if lhs_i.op != MirOp.ConstInt
+                        && rhs_i.op == MirOp.ConstInt
+                        && rhs_i.int_val == ins.int_val {
+                        let target_tag = ins.int_val
+                        var folded_ins = ins
+                        folded_ins.op = MirOp.ConstInt
+                        folded_ins.a0 = VNONE
+                        folded_ins.a1 = VNONE
+                        folded_ins.aux = MIR_CMPEQ_TYPE_ASSERT
+                        folded_ins.int_val = 0
+                        folded_ins.sym_name = ""
+                        f.insts[i] = folded_ins
+                        f.devirt_certs.push(DevirtCert {
+                                call_inst_id = ins.id,
+                                tag_vreg = ins.a0,
+                                concrete_tag = target_tag,
+                                method_hash = 0,
+                                target_sym = "",
+                                kind = DevirtKind.ClosedWorldUnboxedTypeAssert,
+                        })
+                        fn_folded += 1
+                    }
+                }
+                i += 1
+            }
+            if fn_folded > 0 {
+                self.funcs[fi] = f
+                total_folded += fn_folded
+            }
+            fi += 1
+        }
+        total_folded
+    }
+
+    /// Runs proof-carrying call devirtualization & monomorphic closure specialization over `self`.
     pub pure fn devirtualize_calls(inout self) Int {
         if len(self.funcs) == 0 {
             return 0
@@ -825,7 +1023,7 @@ impl MirModule {
                 }
 
                 // Path 1: Direct `SymAddr` provenance (closures / function variables / constants)
-                match resolve_unique_symaddr(f, cfg, fn_ptr) {
+                match resolve_unique_symaddr(self, f, cfg, fn_ptr) {
                     Some(target_sym) => {
                         let cross_dep_main = self.dep_split_enabled
                             && dep_set.contains(f.name)

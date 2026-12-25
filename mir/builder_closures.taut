@@ -13,6 +13,40 @@ impl MirBuilder {
     // 7. Closure Literal (`func(...) { ... }`) Lowering (incl. Generic-Fn Captures!)
     // =========================================================================
     pub pure fn lower_func_lit(inout self, eid front.ExprId, e front.ExprNode) Result[(MirVReg, front.GoTypeId), Text] {
+        self.lower_func_lit_impl(eid, e, true)
+    }
+
+    /// Lowers a package-level zero-capture `func(...) { ... }` literal directly into a synthesized
+    /// closure body function without emitting any instructions into `self.cur_fn`, returning its
+    /// symbol name for static `.rodata`/`.data` global `funcval` relocations.
+    pub pure fn lower_static_zero_cap_func_lit(inout self, eid front.ExprId) Result[Option[Text], Text] {
+        if eid.is_none() || eid.idx() >= len(self.prog.file.exprs) {
+            return Ok(None)
+        }
+        let e = self.prog.file.exprs[eid.idx()]
+        if e.kind != ExprKind.FuncLit {
+            return Ok(None)
+        }
+        match self.prog.find_closure(eid) {
+            Some(c) if len(c.captures) == 0 => {
+                discard self.lower_func_lit_impl(eid, e, false)?
+                Ok(Some(self.last_closure_sym))
+            }
+            // Package-level `val_decls` have zero enclosing locals (`self.locals.len() == 0`)
+            None if self.locals.len() == 0 => {
+                discard self.lower_func_lit_impl(eid, e, false)?
+                Ok(Some(self.last_closure_sym))
+            }
+            _ => Ok(None)
+        }
+    }
+
+    pure fn lower_func_lit_impl(
+        inout self,
+        eid front.ExprId,
+        e front.ExprNode,
+        emit_ref Bool
+    ) Result[(MirVReg, front.GoTypeId), Text] {
         var is_dyn_generic = false
         var synth_name = ""
         var captures List[Text] = []
@@ -57,20 +91,45 @@ impl MirBuilder {
             }
         }
 
-        // Build closure environment `{ptr_to_cell_0, ptr_to_cell_1, ...}` on heap
-        let n_cap = len(captures)
-        var cap_tys List[front.GoTypeId] = []
-        let env_ptr = if n_cap > 0 {
+        // Partition captures into non-zero-sized (`eff_caps`) vs zero-sized (`zero_caps`, e.g. `struct{}`, `[0]T`).
+        // Closures capturing exclusively zero-sized variables reuse static `.rodata` zero-env closures (`0` heap allocs!).
+        var eff_caps List[Text] = []
+        var eff_cap_tys List[front.GoTypeId] = []
+        var zero_caps List[Text] = []
+        var zero_cap_tys List[front.GoTypeId] = []
+        var cpi = 0
+        while cpi < len(captures) {
+            let cname = captures[cpi]
+            match self.locals.get(cname) {
+                Some(lv) if is_zero_sized_agg(self.prog, lv.sem_ty) => {
+                    zero_caps.push(cname)
+                    zero_cap_tys.push(lv.sem_ty)
+                }
+                Some(lv) => {
+                    eff_caps.push(cname)
+                    eff_cap_tys.push(lv.sem_ty)
+                }
+                None => {
+                    eff_caps.push(cname)
+                    eff_cap_tys.push(front.TY_INT)
+                }
+            }
+            cpi += 1
+        }
+
+        // Build closure environment `{ptr_to_cell_0, ptr_to_cell_1, ...}` ONLY for non-zero-sized captures!
+        let n_eff_cap = len(eff_caps)
+        let env_ptr = if n_eff_cap > 0 {
             let ep = if self.stack_alloc_clos {
-                self.emit_alloca(n_cap * 8, 8)
+                self.emit_alloca(n_eff_cap * 8, 8)
             } else {
-                let h = self.emit_heap_alloc(n_cap * 8)
+                let h = self.emit_heap_alloc(n_eff_cap * 8)
                 self.register_gc_root_slot(h, front.TY_UNSAFE_PTR, true, self.cur_scope_depth)
                 h
             }
             var ci = 0
-            while ci < n_cap {
-                let cname = captures[ci]
+            while ci < n_eff_cap {
+                let cname = eff_caps[ci]
                 match self.locals.get(cname) {
                     Some(lv) => {
                         let cell_ptr = if !self.stack_alloc_clos && is_dyn_generic && !lv.is_boxed {
@@ -89,19 +148,19 @@ impl MirBuilder {
                             lv.slot_val
                         }
                         self.emit_store_off_w(ep, ci * 8, cell_ptr, 8)
-                        cap_tys.push(lv.sem_ty)
                     }
                     None => {
                         let z = self.emit_const(0)
                         self.emit_store_off_w(ep, ci * 8, z, 8)
-                        cap_tys.push(front.TY_INT)
                     }
                 }
                 ci += 1
             }
             ep
-        } else {
+        } else if emit_ref {
             self.emit_const(0)
+        } else {
+            VNONE
         }
 
         // Synthesize closure body function `(env_ptr, params...) -> result`!
@@ -194,7 +253,7 @@ impl MirBuilder {
         self.gc_frame_slot = VNONE
         self.gc_frame_next_idx = 0
         self.gc_scope_slots = []
-        if self.closure_needs_gc_frame(e, n_cap) {
+        if self.closure_needs_gc_frame(e, n_eff_cap) {
             self.setup_gc_frame_prologue()
         }
         self.open_defers = []
@@ -206,21 +265,34 @@ impl MirBuilder {
 
         // Param 0: `env_ptr` -> root in shadow frame and unpack captured outer variable cell pointers!
         let env_param = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
-        if n_cap > 0 {
+        if n_eff_cap > 0 {
             self.register_gc_root_slot(env_param, front.TY_UNSAFE_PTR, true, ScopeId.from(0))
         }
         var ci = 0
-        while ci < n_cap {
+        while ci < n_eff_cap {
             let cell_ptr = self.emit_load_off_w(env_param, ci * 8, 8, 0)
-            self.locals.set(captures[ci], LocalVar {
-                    name = captures[ci],
+            self.locals.set(eff_caps[ci], LocalVar {
+                    name = eff_caps[ci],
                     slot_val = cell_ptr,
-                    sem_ty = cap_tys[ci],
+                    sem_ty = eff_cap_tys[ci],
                     is_boxed = true,
                     scope_depth = ScopeId.from(0),
             })
-            self.record_local_debug(captures[ci], cell_ptr, cap_tys[ci], true, true)
+            self.record_local_debug(eff_caps[ci], cell_ptr, eff_cap_tys[ci], true, true)
             ci += 1
+        }
+        var zci = 0
+        while zci < len(zero_caps) {
+            let zb_ptr = self.ensure_zerobase_global()
+            self.locals.set(zero_caps[zci], LocalVar {
+                    name = zero_caps[zci],
+                    slot_val = zb_ptr,
+                    sem_ty = zero_cap_tys[zci],
+                    is_boxed = true,
+                    scope_depth = ScopeId.from(0),
+            })
+            self.record_local_debug(zero_caps[zci], zb_ptr, zero_cap_tys[zci], true, true)
+            zci += 1
         }
         // User parameters 1..=pcnt
         var ptys List[front.GoTypeId] = []
@@ -326,8 +398,14 @@ impl MirBuilder {
         self.gc_frame_next_idx = saved_gci
         self.gc_scope_slots = saved_gcs
 
-        // Construct 2-word closure value `{code_ptr, env_ptr}` (zero-alloc static box when `n_cap == 0`!)
-        let clos_slot = if n_cap == 0 {
+        let fty_id = self.prog.intern_func_type(ptys, rtys, layout.CallConv.Go, is_var)
+        self.last_closure_sym = synth_name
+        if !emit_ref {
+            return Ok((VNONE, fty_id))
+        }
+
+        // Construct 2-word closure value `{code_ptr, env_ptr}` (zero-alloc static `.rodata` box when `n_eff_cap == 0`!)
+        let clos_slot = if n_eff_cap == 0 {
             self.emit_static_zero_env_closure(synth_name)
         } else {
             let code_ptr = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, synth_name))
@@ -337,8 +415,6 @@ impl MirBuilder {
             cs
         }
 
-        let fty_id = self.prog.intern_func_type(ptys, rtys, layout.CallConv.Go, is_var)
-        self.last_closure_sym = synth_name
         Ok((clos_slot, fty_id))
     }
 

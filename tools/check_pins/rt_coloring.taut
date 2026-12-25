@@ -1,0 +1,715 @@
+// tools/check_pins/rt_coloring.taut — A-09 Two-Sided Runtime 5-Color Effect Gate & Cold-Bloat Auditor
+//
+// Machine-verifies Gantry's 5-tier runtime effect lattice directly on compiled Kova KIR
+// (both pre-`-O2` and post-`-O2` optimized KIR) with two-sided upper + lower bounds:
+//   - Color 0 (`PureLeaf`):       0 GC collect, 0 GC alloc, 0 coro switch, 0 mutex lock, 0 blocking syscall, 0 call_indirect
+//   - Color 1 (`LeafLock`):       0 GC collect, 0 GC alloc, 0 coro switch, 0 blocking wait, 0 call_indirect; MUST retain lock/atomic sync
+//   - Color 2 (`Engine/Switch`):  `gc_collect` retains STW safepoint + atomic fences (0 `gc_alloc`); `coro_drive` retains coro step + STW safepoint + atomic fences (0 `gc_collect`)
+//   - Color 3 (`Blocking`):       LOWER-BOUND: MUST retain blocking/suspend/yield effect after `-O2`; UPPER-BOUND: 0 direct `gc_collect`
+//   - Color 4 (`Alloc/Safepoint`): TWO-SIDED: MUST NEVER suspend a coroutine (`0 coro_switch`, `0 call_indirect`) AND MUST retain `gc_stw_safepoint` + `pthread_mutex_lock` (plus `gc_collect` for GC-allocating roots)
+//   - Cold-Path Bloat Gate:       guards `rt_key_size_overflow_fail` (<= 64 insts) and verifies hot `gc_push_frame` keeps `gc_init_slow` out-of-line (0 inlined `calloc` / `pthread_mutex_init`)
+
+import std.collections
+import std.ffi
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum RtColorTier {
+    PureLeaf = 0
+    LeafLock = 1
+    EngineSwitch = 2
+    BlockingSuspend = 3
+    AllocSafepoint = 4
+}
+
+pub record RtColorSummary {
+    pub total_roots      Int
+    pub color0           Int
+    pub color1           Int
+    pub color2           Int
+    pub color3           Int
+    pub color4           Int
+    pub lock_fns_audited Int
+}
+
+record KirCallGraph {
+    fn_names        List[Text]
+    fn_id           collections.Map[Text, Int]
+    adj             List[List[Int]]
+    ext_callees     List[List[Text]]
+    has_indirect    List[Bool]
+    has_atomic      List[Bool]
+    inst_counts     List[Int]
+    direct_in_calls List[Int]
+}
+
+record ReachEffects {
+    reaches_gc_collect Bool
+    reaches_gc_alloc   Bool
+    reaches_stw_sp     Bool
+    reaches_coro_sw    Bool
+    reaches_mutex_lock Bool
+    reaches_blocking   Bool
+    reaches_atomic     Bool
+    reaches_indirect   Bool
+    gc_chain           Text
+    alloc_chain        Text
+    coro_chain         Text
+    lock_chain         Text
+    block_chain        Text
+    indirect_chain     Text
+}
+
+pure fn parse_kir_call_graph(kir_text Text) Result[KirCallGraph, Text] {
+    var fn_names List[Text] = []
+    var fn_id = collections.Map[Text, Int].new()
+    var raw_callees List[List[Text]] = []
+    var has_indirect List[Bool] = []
+    var has_atomic List[Bool] = []
+    var inst_counts List[Int] = []
+
+    var cur_idx = -1
+    let lines = kir_text.split("\n")
+    for _, raw_ln in lines {
+        if raw_ln.starts_with("fn @") {
+            var e = 4
+            while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                e += 1
+            }
+            if e > 4 {
+                let nm = raw_ln[4..e]
+                cur_idx = len(fn_names)
+                fn_names.push(nm)
+                fn_id.set(nm, cur_idx)
+                raw_callees.push([])
+                has_indirect.push(false)
+                has_atomic.push(false)
+                inst_counts.push(0)
+            }
+            continue
+        }
+        if raw_ln == "}" {
+            cur_idx = -1
+            continue
+        }
+        if cur_idx < 0 { continue }
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with(";") || ln.ends_with(":") {
+            continue
+        }
+        inst_counts[cur_idx] = inst_counts[cur_idx] + 1
+        if ln.contains("call_indirect") {
+            has_indirect[cur_idx] = true
+        }
+        if ln.contains("atomic_load") || ln.contains("atomic_store")
+            || ln.contains("atomic_cas") || ln.contains("atomic_add")
+            || ln.contains("atomic_xchg") || ln.contains("gantry_hw_atomic_")
+        {
+            has_atomic[cur_idx] = true
+        }
+        if ln.contains("call") && ln.contains("@") {
+            var i = 0
+            while i < ln.len() {
+                if ln.byte_at(i).as(Int) == 64 {
+                    var e = i + 1
+                    while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                        e += 1
+                    }
+                    if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                        let callee = ln[i + 1..e]
+                        var cs = raw_callees[cur_idx]
+                        cs.push(callee)
+                        raw_callees[cur_idx] = cs
+                    }
+                    i = e
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
+
+    let nf = len(fn_names)
+    if nf == 0 {
+        return Err("E_RT_COLORING: parsed 0 functions from runtime KIR")
+    }
+    var adj List[List[Int]] = []
+    var ext_callees List[List[Text]] = []
+    var direct_in_calls = List.filled(nf, 0)
+    var fi = 0
+    while fi < nf {
+        var es List[Int] = []
+        var exts List[Text] = []
+        let cs = raw_callees[fi]
+        for _, cname in cs {
+            match fn_id.get(cname) {
+                Some(cid) => {
+                    es.push(cid)
+                    direct_in_calls[cid] = direct_in_calls[cid] + 1
+                }
+                None => {
+                    exts.push(cname)
+                }
+            }
+        }
+        adj.push(es)
+        ext_callees.push(exts)
+        fi += 1
+    }
+
+    Ok(KirCallGraph {
+            fn_names = fn_names,
+            fn_id = fn_id,
+            adj = adj,
+            ext_callees = ext_callees,
+            has_indirect = has_indirect,
+            has_atomic = has_atomic,
+            inst_counts = inst_counts,
+            direct_in_calls = direct_in_calls,
+    })
+}
+
+pure fn format_chain(fn_names List[Text], parent List[Int], leaf Int, tail Text) Text {
+    var chain = if tail.is_empty() { fn_names[leaf] } else { f"{fn_names[leaf]} -> {tail}" }
+    var cur = parent[leaf]
+    while cur >= 0 {
+        chain = f"{fn_names[cur]} -> {chain}"
+        cur = parent[cur]
+    }
+    chain
+}
+
+pure fn is_blocking_ext_callee(sym Text) Bool {
+    sym.match(
+        "pthread_cond_wait"
+        | "pthread_cond_timedwait"
+        | "nanosleep"
+        | "usleep"
+        | "sched_yield"
+        | "poll"
+        | "recv"
+        | "kevent"
+        | "epoll_wait"
+        | "Sleep"
+        | "SleepConditionVariableCS"
+        | "SleepConditionVariableSRW"
+    )
+}
+
+pure fn is_mutex_lock_ext_callee(sym Text) Bool {
+    sym.match("pthread_mutex_lock" | "EnterCriticalSection" | "AcquireSRWLockExclusive")
+}
+
+pure fn is_coro_switch_sym(nm Text) Bool {
+    nm.contains("coro_drive") || nm.contains("coro_park") || nm.contains("coro_exec")
+        || nm.contains("coro_suspend") || nm.contains("coro_yield")
+}
+
+pure fn is_stw_safepoint_sym(nm Text) Bool {
+    nm.contains("gc_stw_safepoint") || nm.contains("gc_stw_park")
+}
+
+pure fn is_gc_collect_sym(nm Text) Bool {
+    nm.contains("gc_collect") || nm.contains("gc_maybe_collect")
+}
+
+pure fn is_gc_alloc_sym(nm Text) Bool {
+    (nm.contains("gc_alloc") && !nm.contains("nogc"))
+}
+
+pure fn compute_reach_effects(g KirCallGraph, root Int) ReachEffects {
+    let nf = len(g.fn_names)
+    var visited = List.filled(nf, false)
+    var parent = List.filled(nf, -1)
+    visited[root] = true
+    var q List[Int] = [root]
+    var head = 0
+
+    var eff = ReachEffects {
+        reaches_gc_collect = false,
+        reaches_gc_alloc = false,
+        reaches_stw_sp = false,
+        reaches_coro_sw = false,
+        reaches_mutex_lock = false,
+        reaches_blocking = false,
+        reaches_atomic = false,
+        reaches_indirect = false,
+        gc_chain = "",
+        alloc_chain = "",
+        coro_chain = "",
+        lock_chain = "",
+        block_chain = "",
+        indirect_chain = "",
+    }
+
+    while head < len(q) {
+        let u = q[head]
+        head += 1
+        let nm = g.fn_names[u]
+        if g.has_atomic[u] {
+            eff.reaches_atomic = true
+        }
+        if g.has_indirect[u] && !eff.reaches_indirect {
+            eff.reaches_indirect = true
+            eff.indirect_chain = format_chain(g.fn_names, parent, u, "call_indirect")
+        }
+        if is_gc_collect_sym(nm) && !eff.reaches_gc_collect {
+            eff.reaches_gc_collect = true
+            eff.gc_chain = format_chain(g.fn_names, parent, u, "")
+        }
+        if u != root && is_gc_alloc_sym(nm) && !eff.reaches_gc_alloc {
+            eff.reaches_gc_alloc = true
+            eff.alloc_chain = format_chain(g.fn_names, parent, u, "")
+        }
+        if is_stw_safepoint_sym(nm) {
+            eff.reaches_stw_sp = true
+        }
+        if is_coro_switch_sym(nm) && !eff.reaches_coro_sw {
+            eff.reaches_coro_sw = true
+            eff.coro_chain = format_chain(g.fn_names, parent, u, "")
+        }
+        if nm.contains("mutex_lock") && !eff.reaches_mutex_lock {
+            eff.reaches_mutex_lock = true
+            eff.lock_chain = format_chain(g.fn_names, parent, u, "")
+        }
+        let exts = g.ext_callees[u]
+        for _, ext in exts {
+            if is_mutex_lock_ext_callee(ext) && !eff.reaches_mutex_lock {
+                eff.reaches_mutex_lock = true
+                eff.lock_chain = format_chain(g.fn_names, parent, u, ext)
+            }
+            if is_blocking_ext_callee(ext) && !eff.reaches_blocking {
+                eff.reaches_blocking = true
+                eff.block_chain = format_chain(g.fn_names, parent, u, ext)
+            }
+            if ext.starts_with("gantry_hw_atomic_") {
+                eff.reaches_atomic = true
+            }
+        }
+        let es = g.adj[u]
+        var ei = 0
+        while ei < len(es) {
+            let v = es[ei]
+            if !visited[v] {
+                visited[v] = true
+                parent[v] = u
+                q.push(v)
+            }
+            ei += 1
+        }
+    }
+    eff
+}
+
+pure fn check_single_color(
+    g KirCallGraph,
+    sym Text,
+    tier RtColorTier,
+    require_gc_collect Bool
+) Result[Bool, Text] {
+    let root = match g.fn_id.get(sym) {
+        Some(id) => id
+        None => { return Err(f"E_RT_COLORING: required runtime export @{sym} missing from KIR") }
+    }
+    let eff = compute_reach_effects(g, root)
+    match tier {
+        RtColorTier.PureLeaf => {
+            if eff.reaches_gc_collect {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches GC collect: {eff.gc_chain}")
+            }
+            if eff.reaches_gc_alloc {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches GC alloc: {eff.alloc_chain}")
+            }
+            if eff.reaches_coro_sw {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches coro switch: {eff.coro_chain}")
+            }
+            if eff.reaches_mutex_lock {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches mutex lock: {eff.lock_chain}")
+            }
+            if eff.reaches_blocking {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches blocking syscall: {eff.block_chain}")
+            }
+            if eff.reaches_indirect {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches call_indirect: {eff.indirect_chain}")
+            }
+        }
+        RtColorTier.LeafLock => {
+            if eff.reaches_gc_collect {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches GC collect: {eff.gc_chain}")
+            }
+            if eff.reaches_gc_alloc {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches GC alloc: {eff.alloc_chain}")
+            }
+            if eff.reaches_coro_sw {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches coro switch: {eff.coro_chain}")
+            }
+            if eff.reaches_blocking {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches blocking wait inside leaf lock: {eff.block_chain}")
+            }
+            if eff.reaches_indirect {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches call_indirect: {eff.indirect_chain}")
+            }
+            if !eff.reaches_mutex_lock && !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR1_LEAFLOCK_LOWER: @{sym} lost its lock/atomic synchronization effect")
+            }
+        }
+        RtColorTier.EngineSwitch => {
+            if !eff.reaches_stw_sp {
+                return Err(f"E_RT_COLOR2_ENGINE_LOWER: @{sym} lost STW safepoint/live-frame capture invariant")
+            }
+            if !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR2_ENGINE_LOWER: @{sym} lost hardware atomic fence/synchronization")
+            }
+            if sym == "gantry_rt_gc_collect" {
+                if !eff.reaches_gc_collect {
+                    return Err(f"E_RT_COLOR2_ENGINE_LOWER: @{sym} lost GC collection effect")
+                }
+                if eff.reaches_gc_alloc {
+                    return Err(f"E_RT_COLOR2_ENGINE_UPPER: @{sym} re-enters GC allocator: {eff.alloc_chain}")
+                }
+            } else if sym == "gantry_rt_coro_drive" {
+                if !eff.reaches_coro_sw {
+                    return Err(f"E_RT_COLOR2_ENGINE_LOWER: @{sym} lost coroutine switch/step effect")
+                }
+                if eff.reaches_gc_collect {
+                    return Err(f"E_RT_COLOR2_ENGINE_UPPER: @{sym} directly invokes GC collect: {eff.gc_chain}")
+                }
+            }
+        }
+        RtColorTier.BlockingSuspend => {
+            if eff.reaches_gc_collect {
+                return Err(f"E_RT_COLOR3_BLOCKING_UPPER: @{sym} directly invokes GC collect: {eff.gc_chain}")
+            }
+            if !eff.reaches_blocking && !eff.reaches_coro_sw {
+                return Err(f"E_RT_COLOR3_BLOCKING_LOWER: @{sym} lost its blocking/suspend/yield effect")
+            }
+        }
+        RtColorTier.AllocSafepoint => {
+            if eff.reaches_coro_sw {
+                return Err(f"E_RT_COLOR4_ALLOC_UPPER: @{sym} suspends coroutine: {eff.coro_chain}")
+            }
+            if eff.reaches_indirect {
+                return Err(f"E_RT_COLOR4_ALLOC_UPPER: @{sym} reaches call_indirect: {eff.indirect_chain}")
+            }
+            if !eff.reaches_stw_sp {
+                return Err(f"E_RT_COLOR4_ALLOC_LOWER: @{sym} lost GC STW safepoint protection")
+            }
+            if !eff.reaches_mutex_lock {
+                return Err(f"E_RT_COLOR4_ALLOC_LOWER: @{sym} lost GC mutex lock protection")
+            }
+            if require_gc_collect && !eff.reaches_gc_collect {
+                return Err(f"E_RT_COLOR4_ALLOC_LOWER: @{sym} lost GC collection safepoint trigger")
+            }
+        }
+    }
+    Ok(true)
+}
+
+pure fn audit_cold_bloat_gates(g KirCallGraph) Result[Bool, Text] {
+    // 1. Cold `rt_key_size_overflow_fail` must stay compact (`<= 64` insts; guards against 320-inst `rt_buf_put4` bloat).
+    match g.fn_id.get("taut_fn_rt_key_size_overflow_fail") {
+        Some(id) => {
+            if g.inst_counts[id] > 64 {
+                return Err(
+                    f"E_RT_COLD_BLOAT: @taut_fn_rt_key_size_overflow_fail bloated to {g.inst_counts[id]} insts (limit 64)"
+                )
+            }
+        }
+        None => {}
+    }
+    // 2. Hot `gc_push_frame` must NEVER inline cold `gc_init_slow` (`calloc` / `pthread_mutex_init`)!
+    match g.fn_id.get("taut_fn___m__RtStateHandle__gc_push_frame") {
+        Some(id) => {
+            let exts = g.ext_callees[id]
+            for _, ext in exts {
+                if ext == "calloc" || ext == "pthread_mutex_init" {
+                    return Err(
+                        f"E_RT_COLD_BLOAT: hot @gc_push_frame inlined cold init callee @{ext} (split into gc_init_slow!)"
+                    )
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(true)
+}
+
+pub pure fn audit_rt_5color_and_bloat(kir_text Text) Result[RtColorSummary, Text] {
+    audit_rt_5color_and_bloat_ex(kir_text, true)
+}
+
+pub pure fn audit_rt_5color_and_bloat_ex(
+    kir_text Text,
+    run_universal_lock_cfg Bool
+) Result[RtColorSummary, Text] {
+    let g = parse_kir_call_graph(kir_text)?
+
+    let color0 = [
+        "gantry_rt_chan_len",
+        "gantry_rt_chan_cap",
+        "gantry_rt_memhash",
+        "gantry_rt_alloc",
+        "gantry_rt_alloc_uninit",
+        "gantry_rt_free",
+        "gantry_rt_copy_bytes",
+        "gantry_rt_zero_bytes",
+        "gantry_rt_memmove_atomic",
+        "gantry_rt_memclr_atomic",
+        "gantry_rt_str_eq",
+        "gantry_rt_str_cmp",
+        "gantry_rt_map_len",
+        "gantry_rt_gc_has_ready_finalizer",
+        "gantry_rt_ksm0_safepoint_count",
+        "gantry_rt_frame_depth",
+        "gantry_rt_cfence_pop",
+    ]
+    let color1 = [
+        "gantry_rt_sync_mutex_trylock",
+        "gantry_rt_sync_mutex_unlock",
+        "gantry_rt_sync_rw_trylock",
+        "gantry_rt_sync_rw_tryrlock",
+        "gantry_rt_sync_rw_unlock",
+        "gantry_rt_sync_rw_runlock",
+        "gantry_rt_sync_once_end",
+        "gantry_rt_sync_wg_add",
+        "gantry_rt_sync_cond_signal",
+        "gantry_rt_sync_cond_broadcast",
+        "gantry_rt_eh_lpad_enter",
+        "gantry_rt_cfence_push",
+        "gantry_rt_coro_spawn",
+    ]
+    let color2 = [
+        "gantry_rt_gc_collect",
+        "gantry_rt_coro_drive",
+    ]
+    let color3 = [
+        "gantry_rt_chan_send",
+        "gantry_rt_chan_recv",
+        "gantry_rt_chan_send_i64",
+        "gantry_rt_chan_recv_i64",
+        "gantry_rt_select_run",
+        "gantry_rt_time_sleep_ns",
+        "gantry_rt_sync_mutex_lock",
+        "gantry_rt_sync_rw_lock",
+        "gantry_rt_sync_wg_wait",
+        "gantry_rt_sync_once_begin",
+        "gantry_rt_tcp_poll",
+        "gantry_rt_tcp_read_wait",
+    ]
+    let color4_gc = [
+        "gantry_rt_gc_alloc",
+        "gantry_rt_gc_slice_grow",
+        "gantry_rt_map_new_gc",
+        "gantry_rt_map_set",
+    ]
+    let color4_sp = [
+        "gantry_rt_gc_set_finalizer",
+        "gantry_rt_gc_push_frame",
+        "gantry_rt_gc_pop_frame",
+        "gantry_rt_gc_read_memstats",
+    ]
+
+    for _, sym in color0 {
+        discard check_single_color(g, sym, RtColorTier.PureLeaf, false)?
+    }
+    for _, sym in color1 {
+        discard check_single_color(g, sym, RtColorTier.LeafLock, false)?
+    }
+    for _, sym in color2 {
+        discard check_single_color(g, sym, RtColorTier.EngineSwitch, false)?
+    }
+    for _, sym in color3 {
+        discard check_single_color(g, sym, RtColorTier.BlockingSuspend, false)?
+    }
+    for _, sym in color4_gc {
+        discard check_single_color(g, sym, RtColorTier.AllocSafepoint, true)?
+    }
+    for _, sym in color4_sp {
+        discard check_single_color(g, sym, RtColorTier.AllocSafepoint, false)?
+    }
+    discard audit_cold_bloat_gates(g)?
+    let lock_fns_audited = if run_universal_lock_cfg {
+        audit_universal_lock_held_nonreentrancy(kir_text, g)?
+    } else {
+        0
+    }
+
+    let c4 = len(color4_gc) + len(color4_sp)
+    Ok(RtColorSummary {
+            total_roots = len(color0) + len(color1) + len(color2) + len(color3) + c4,
+            color0 = len(color0),
+            color1 = len(color1),
+            color2 = len(color2),
+            color3 = len(color3),
+            color4 = c4,
+            lock_fns_audited = lock_fns_audited,
+    })
+}
+
+pub pure fn run_rt_5color_self_test() Result[Bool, Text] {
+    // 1. Negative Control (Color 0 upper): PureLeaf taking `pthread_mutex_lock` MUST fail closed!
+    let bad_c0 = "fn @gantry_rt_chan_len(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  ret %v0\n}\n"
+    let g0 = parse_kir_call_graph(bad_c0)?
+    match check_single_color(g0, "gantry_rt_chan_len", RtColorTier.PureLeaf, false) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 0 failed to reject mutex lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR0_PURELEAF") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 0 error: {msg}")
+            }
+        }
+    }
+
+    // 2. Negative Control (Color 1 upper): LeafLock calling `gc_alloc` MUST fail closed!
+    let bad_c1 = "fn @gantry_rt_sync_mutex_unlock(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  call.void @taut_fn___m__RtStateHandle__gc_alloc(%v0)\n  ret\n}\nfn @taut_fn___m__RtStateHandle__gc_alloc(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let g1 = parse_kir_call_graph(bad_c1)?
+    match check_single_color(g1, "gantry_rt_sync_mutex_unlock", RtColorTier.LeafLock, false) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 1 failed to reject GC alloc inside lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR1_LEAFLOCK") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 1 error: {msg}")
+            }
+        }
+    }
+
+    // 3. Negative Control (Color 2 lower): `gc_collect` missing STW safepoint MUST fail closed!
+    let bad_c2 = "fn @gantry_rt_gc_collect(i64) -> () cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @gantry_hw_atomic_load_i64(%v0)\n  ret\n}\n"
+    let g2 = parse_kir_call_graph(bad_c2)?
+    match check_single_color(g2, "gantry_rt_gc_collect", RtColorTier.EngineSwitch, false) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 2 failed to reject missing STW safepoint") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR2_ENGINE_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 2 error: {msg}")
+            }
+        }
+    }
+
+    // 4. Negative Control (Color 3 lower): blocking `chan_recv` mis-optimized to non-blocking MUST fail closed!
+    let bad_c3 = "fn @gantry_rt_chan_recv(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  ret\n}\n"
+    let g3 = parse_kir_call_graph(bad_c3)?
+    match check_single_color(g3, "gantry_rt_chan_recv", RtColorTier.BlockingSuspend, false) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 3 failed to reject lost blocking effect") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR3_BLOCKING_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 3 error: {msg}")
+            }
+        }
+    }
+
+    // 5. Negative Control (Color 4 upper): `gc_alloc` calling `coro_park` MUST fail closed!
+    let bad_c4_up = "fn @gantry_rt_gc_alloc(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  call.void @taut_fn_gc_stw_safepoint(%v0)\n  call.void @taut_fn_gc_maybe_collect(%v0)\n  call.void @taut_fn_coro_park(%v0)\n  ret\n}\nfn @taut_fn_gc_stw_safepoint(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\nfn @taut_fn_gc_maybe_collect(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\nfn @taut_fn_coro_park(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let g4u = parse_kir_call_graph(bad_c4_up)?
+    match check_single_color(g4u, "gantry_rt_gc_alloc", RtColorTier.AllocSafepoint, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 4 upper failed to reject coro suspend") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR4_ALLOC_UPPER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 4 upper error: {msg}")
+            }
+        }
+    }
+
+    // 6. Negative Control (Color 4 lower): `gc_set_finalizer` missing STW safepoint MUST fail closed!
+    let bad_c4_lo = "fn @gantry_rt_gc_set_finalizer(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  ret\n}\n"
+    let g4l = parse_kir_call_graph(bad_c4_lo)?
+    match check_single_color(g4l, "gantry_rt_gc_set_finalizer", RtColorTier.AllocSafepoint, false) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 4 lower failed to reject missing STW safepoint") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR4_ALLOC_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 4 lower error: {msg}")
+            }
+        }
+    }
+
+    // 7. Negative Control (Cold-Path Bloat): hot `gc_push_frame` inlining `calloc` MUST fail closed!
+    let bad_bloat = "fn @taut_fn___m__RtStateHandle__gc_push_frame(i64) -> () cc(c) {\nbb0(i64 %v0):\n  %p = call.i64 @calloc(%v0, %v0)\n  ret\n}\n"
+    let gb = parse_kir_call_graph(bad_bloat)?
+    match audit_cold_bloat_gates(gb) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Cold-bloat gate failed to reject inlined calloc in gc_push_frame") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLD_BLOAT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong cold-bloat error: {msg}")
+            }
+        }
+    }
+
+    // 8. Negative Control (Universal CFG Lock Audit): non-allowlisted fn calling `gc_alloc` under lock MUST fail closed!
+    let bad_lock_gc = "fn @taut_fn_unlisted_helper(i64, i64) -> () cc(c) {\nentry(i64 %v0, i64 %v1):\n  call.void @taut_fn___m__MutexPtr__lock(%v1)\n  %p = call.i64 @taut_fn___m__RtStateHandle__gc_alloc(%v0)\n  call.void @taut_fn___m__MutexPtr__unlock(%v1)\n  ret\n}\nfn @taut_fn___m__RtStateHandle__gc_alloc(i64) -> (i64) cc(c) {\nentry(i64 %v0):\n  ret %v0\n}\n"
+    let gl1 = parse_kir_call_graph(bad_lock_gc)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_gc, gl1) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject gc_alloc under lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_GC_ALLOC") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-gc error: {msg}")
+            }
+        }
+    }
+
+    // 9. Negative Control (Universal CFG Lock Audit): transitive `panic_raise` under lock MUST fail closed!
+    let bad_lock_panic = "fn @taut_fn_unlisted_panic_under_lock(i64, i64) -> () cc(c) {\nentry(i64 %v0, i64 %v1):\n  call.void @taut_fn___m__MutexPtr__lock(%v1)\n  call.void @taut_fn_helper_panics(%v0)\n  call.void @taut_fn___m__MutexPtr__unlock(%v1)\n  ret\n}\nfn @taut_fn_helper_panics(i64) -> () cc(c) {\nentry(i64 %v0):\n  call.void @taut_fn___m__RtStateHandle__panic_raise_rterr(%v0)\n  ret\n}\nfn @taut_fn___m__RtStateHandle__panic_raise_rterr(i64) -> () cc(c) {\nentry(i64 %v0):\n  ret\n}\n"
+    let gl2 = parse_kir_call_graph(bad_lock_panic)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_panic, gl2) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject transitive panic under lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_PANIC") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-panic error: {msg}")
+            }
+        }
+    }
+
+    // 10. Negative Control (Universal CFG Lock Audit): `coro_park` / suspend under lock MUST fail closed!
+    let bad_lock_susp = "fn @taut_fn_unlisted_park_under_lock(i64, i64) -> () cc(c) {\nentry(i64 %v0, i64 %v1):\n  call.void @taut_fn___m__MutexPtr__lock(%v1)\n  call.void @taut_fn___m__RtStateHandle__coro_park(%v0)\n  call.void @taut_fn___m__MutexPtr__unlock(%v1)\n  ret\n}\nfn @taut_fn___m__RtStateHandle__coro_park(i64) -> () cc(c) {\nentry(i64 %v0):\n  ret\n}\n"
+    let gl3 = parse_kir_call_graph(bad_lock_susp)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_susp, gl3) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject coro_park under lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_SUSPEND") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-suspend error: {msg}")
+            }
+        }
+    }
+
+    // 11. Negative Control (Universal CFG Lock Audit): `call_indirect` under lock MUST fail closed!
+    let bad_lock_ind = "fn @taut_fn_unlisted_cb_under_lock(i64, i64) -> () cc(c) {\nentry(i64 %v0, i64 %v1):\n  call.void @taut_fn___m__MutexPtr__lock(%v1)\n  call_indirect.void %v0()\n  call.void @taut_fn___m__MutexPtr__unlock(%v1)\n  ret\n}\n"
+    let gl4 = parse_kir_call_graph(bad_lock_ind)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_ind, gl4) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject call_indirect under lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_INDIRECT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-indirect error: {msg}")
+            }
+        }
+    }
+
+    // 12. Negative Control (Universal CFG Lock Audit): direct nested lock re-acquisition MUST fail closed!
+    let bad_lock_nest = "fn @taut_fn_unlisted_nested_lock(i64) -> () cc(c) {\nentry(i64 %v0):\n  call.void @taut_fn___m__MutexPtr__lock(%v0)\n  call.void @taut_fn___m__MutexPtr__lock(%v0)\n  call.void @taut_fn___m__MutexPtr__unlock(%v0)\n  ret\n}\n"
+    let gl5 = parse_kir_call_graph(bad_lock_nest)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_nest, gl5) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject direct nested lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_NESTED") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-nested error: {msg}")
+            }
+        }
+    }
+
+    // 13. Negative Control (Universal CFG Lock Audit): transitive mutual lock-reentrancy cycle MUST fail closed!
+    let bad_lock_cyc = "fn @taut_fn_lock_a(i64) -> () cc(c) {\nentry(i64 %v0):\n  call.void @taut_fn___m__MutexPtr__lock(%v0)\n  call.void @taut_fn_lock_b(%v0)\n  call.void @taut_fn___m__MutexPtr__unlock(%v0)\n  ret\n}\nfn @taut_fn_lock_b(i64) -> () cc(c) {\nentry(i64 %v0):\n  call.void @taut_fn_lock_a(%v0)\n  ret\n}\n"
+    let gl6 = parse_kir_call_graph(bad_lock_cyc)?
+    match audit_universal_lock_held_nonreentrancy(bad_lock_cyc, gl6) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject transitive re-entrancy cycle") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_CFG_REENTRANT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong lock-cycle error: {msg}")
+            }
+        }
+    }
+
+    // 14. Positive Control (Universal CFG Lock Audit): unlock-alloc-relock + cond_wait + diamond `if use_lock` MUST PASS!
+    let good_lock_cfg = "fn @taut_fn_clean_unlock_alloc(i64, i64, i1) -> () cc(c) {\nentry(i64 %v0, i64 %v1, i1 %use):\n  br %use, bb1(), bb2()\nbb1():\n  call.void @taut_fn___m__MutexPtr__lock(%v1)\n  jmp bb2()\nbb2():\n  call.void @taut_fn___m__CondPtr__wait(%v0, %v1)\n  br %use, bb3(), bb4()\nbb3():\n  call.void @taut_fn___m__MutexPtr__unlock(%v1)\n  jmp bb4()\nbb4():\n  %p = call.i64 @taut_fn___m__RtStateHandle__gc_alloc(%v0)\n  ret\n}\nfn @taut_fn___m__RtStateHandle__gc_alloc(i64) -> (i64) cc(c) {\nentry(i64 %v0):\n  ret %v0\n}\n"
+    let gl_ok = parse_kir_call_graph(good_lock_cfg)?
+    let n_ok = audit_universal_lock_held_nonreentrancy(good_lock_cfg, gl_ok)?
+    if n_ok != 1 {
+        return Err(f"E_RT_5COLOR_SELFTEST: expected 1 audited lock fn in positive control, got {n_ok}")
+    }
+
+    Ok(true)
+}

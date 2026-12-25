@@ -1,0 +1,422 @@
+// runtime/runtime_coloring_gate_test.taut — A-09 Two-Sided Runtime 5-Color Effect Gate &
+// Runtime Hardening Regression Tests (`taut test`, Perceus `live=0`)
+//
+// Tests:
+//   1. Lock-free Color 0 `ChanPtr.len()` correctness & zero-mutex discipline
+//   2. `gc_set_finalizer` & `gc_clear_finalizer_ptr` `fin_bit` lifecycle + MT safepoint discipline
+//   3. Two-sided 5-Color KIR effect verifier & cold-bloat gate with 7 mutated negative controls
+//      (plus live audit of `build/gantry_rt.kir` when present in the repo workspace)
+
+import std.collections
+import std.os.fs
+
+@test
+fn test_a09_chan_len_lockfree_and_finalizer_bit_cleanup() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    // 1. Color 0 `ChanPtr.len()` returns exact count lock-free without touching `CH_OFF_MTX`
+    let ch = st.chan_make(8, 4)
+    assert ch.cap() == 4
+    assert ch.len() == 0
+    ch.send_i64(42)
+    ch.send_i64(99)
+    assert ch.len() == 2
+    let out_ok = rt_alloc_zero(8)
+    let got_v = ch.recv_i64(GoOutIntPtr.from_int(out_ok))
+    assert got_v == 42
+    assert rt_read_i64(out_ok, 0) == 1
+    assert ch.len() == 1
+    rt_free_raw(out_ok)
+
+    // 2. Color 4 `gc_set_finalizer` sets `fin_bit` (bit 32) on attach AND clears it on detach (`fn == nil`)
+    let obj_raw = st.gc_alloc(32, 0, 1)
+    assert obj_raw != 0
+    let obj_hdr = GcObjPtr.from(obj_raw).header()
+    let fin_bit = 1 << 32
+    assert (obj_hdr.read_i64(GCO_OFF_HDR_BITS) & fin_bit) == 0
+
+    let obj_iface = rt_alloc_zero(16)
+    rt_write_i64(obj_iface, 0, 100)
+    rt_write_i64(obj_iface, 8, obj_raw)
+    let fn_clos = rt_alloc_zero(16)
+    rt_write_i64(fn_clos, 0, 0x1234)
+    rt_write_i64(fn_clos, 8, 0)
+    let fn_iface = rt_alloc_zero(16)
+    rt_write_i64(fn_iface, 0, 200)
+    rt_write_i64(fn_iface, 8, fn_clos)
+
+    st.gc_set_finalizer(obj_iface, fn_iface)
+    assert (obj_hdr.read_i64(GCO_OFF_HDR_BITS) & fin_bit) != 0
+
+    // Detaching via `fn == nil` MUST clear `fin_bit`!
+    st.gc_set_finalizer(obj_iface, 0)
+    assert (obj_hdr.read_i64(GCO_OFF_HDR_BITS) & fin_bit) == 0
+
+    // Re-attach and detach via `gc_clear_finalizer_ptr` MUST also clear `fin_bit`!
+    st.gc_set_finalizer(obj_iface, fn_iface)
+    assert (obj_hdr.read_i64(GCO_OFF_HDR_BITS) & fin_bit) != 0
+    st.gc_clear_finalizer_ptr(obj_raw)
+    assert (obj_hdr.read_i64(GCO_OFF_HDR_BITS) & fin_bit) == 0
+
+    rt_free_raw(obj_iface)
+    rt_free_raw(fn_clos)
+    rt_free_raw(fn_iface)
+    rt_free_raw(st.raw())
+}
+
+pure fn test_is_ident_b(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b.match(95 | 46 | 36)
+}
+
+pure fn test_kir_scan_effects(kir_text Text, root_sym Text) Result[(Bool, Bool, Bool, Bool, Bool, Bool, Int), Text] {
+    var fn_names List[Text] = []
+    var fn_id = collections.Map[Text, Int].new()
+    var raw_cs List[List[Text]] = []
+    var has_ind List[Bool] = []
+    var has_atom List[Bool] = []
+    var insts List[Int] = []
+    var cur = -1
+    for _, raw_ln in kir_text.split("\n") {
+        if raw_ln.starts_with("fn @") {
+            var e = 4
+            while e < raw_ln.len() && test_is_ident_b(raw_ln.byte_at(e).as(Int)) { e += 1 }
+            if e > 4 {
+                let nm = raw_ln[4..e]
+                cur = len(fn_names)
+                fn_names.push(nm)
+                fn_id.set(nm, cur)
+                raw_cs.push([])
+                has_ind.push(false)
+                has_atom.push(false)
+                insts.push(0)
+            }
+            continue
+        }
+        if raw_ln == "}" {
+            cur = -1
+            continue
+        }
+        if cur < 0 { continue }
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with(";") || ln.ends_with(":") { continue }
+        insts[cur] = insts[cur] + 1
+        if ln.contains("call_indirect") { has_ind[cur] = true }
+        if ln.contains("atomic_") || ln.contains("gantry_hw_atomic_") { has_atom[cur] = true }
+        if ln.contains("call") && ln.contains("@") {
+            var i = 0
+            while i < ln.len() {
+                if ln.byte_at(i).as(Int) == 64 {
+                    var e = i + 1
+                    while e < ln.len() && test_is_ident_b(ln.byte_at(e).as(Int)) { e += 1 }
+                    if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                        var cs = raw_cs[cur]
+                        cs.push(ln[i + 1..e])
+                        raw_cs[cur] = cs
+                    }
+                    i = e
+                } else { i += 1 }
+            }
+        }
+    }
+    let root = match fn_id.get(root_sym) {
+        Some(id) => id
+        None => { return Err(f"missing @{root_sym}") }
+    }
+    var vis = List.filled(len(fn_names), false)
+    vis[root] = true
+    var q List[Int] = [root]
+    var hd = 0
+    var gc_c = false
+    var stw_sp = false
+    var coro_sw = false
+    var mtx = false
+    var blk = false
+    var atom = false
+    while hd < len(q) {
+        let u = q[hd]
+        hd += 1
+        let nm = fn_names[u]
+        if has_atom[u] { atom = true }
+        if nm.contains("gc_collect") || nm.contains("gc_maybe_collect") { gc_c = true }
+        if nm.contains("gc_stw_safepoint") || nm.contains("gc_stw_park") { stw_sp = true }
+        if nm.contains("coro_drive") || nm.contains("coro_park") || nm.contains("coro_exec") { coro_sw = true }
+        if nm.contains("mutex_lock") { mtx = true }
+        for _, cname in raw_cs[u] {
+            match fn_id.get(cname) {
+                Some(v) => {
+                    if !vis[v] {
+                        vis[v] = true
+                        q.push(v)
+                    }
+                }
+                None => {
+                    if cname == "pthread_mutex_lock" || cname == "EnterCriticalSection" { mtx = true }
+                    if cname.match("pthread_cond_wait" | "nanosleep" | "poll" | "recv") {
+                        blk = true
+                    }
+                    if cname.starts_with("gantry_hw_atomic_") { atom = true }
+                }
+            }
+        }
+    }
+    Ok((gc_c, stw_sp, coro_sw, mtx, blk, atom, insts[root]))
+}
+
+@test
+fn test_a09_two_sided_5color_effect_lattice_and_negative_controls() {
+    // Positive fixture covering all 5 runtime effect tiers
+    let s0 = "fn @gantry_rt_chan_len(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @gantry_hw_atomic_load_i64(%v0)\n  ret %a\n}\n"
+    let s1 = "fn @gantry_rt_sync_mutex_unlock(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  ret\n}\n"
+    let s2 = "fn @gantry_rt_gc_collect(i64) -> () cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @gantry_hw_atomic_load_i64(%v0)\n  call.void @taut_fn_gc_stw_safepoint(%v0)\n  ret\n}\n"
+    let s3 = "fn @gantry_rt_chan_recv(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_cond_wait(%v0)\n  ret\n}\n"
+    let s4 = "fn @gantry_rt_gc_alloc(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  call.void @taut_fn_gc_stw_safepoint(%v0)\n  call.void @taut_fn_gc_maybe_collect(%v0)\n  ret\n}\n"
+    let s5 = "fn @taut_fn_gc_stw_safepoint(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let s6 = "fn @taut_fn_gc_maybe_collect(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let good_kir = f"{s0}{s1}{s2}{s3}{s4}{s5}{s6}"
+
+    // Color 0: PureLeaf (no gc, no coro, no mutex, no blocking, has atomic)
+    let (gc0, _, sw0, mtx0, blk0, atom0, _) = match test_kir_scan_effects(good_kir, "gantry_rt_chan_len") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert !gc0 && !sw0 && !mtx0 && !blk0 && atom0
+
+    // Color 1: LeafLock (no gc, no coro, no blocking, preserves lock)
+    let (gc1, _, sw1, mtx1, blk1, _, _) = match test_kir_scan_effects(good_kir, "gantry_rt_sync_mutex_unlock") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert !gc1 && !sw1 && !blk1 && mtx1
+
+    // Color 2: Engine (preserves STW safepoint + atomic fence)
+    let (gc2, sp2, _, _, _, atom2, _) = match test_kir_scan_effects(good_kir, "gantry_rt_gc_collect") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert gc2 && sp2 && atom2
+
+    // Color 3: Blocking/Suspend (lower-bound: preserves blocking; upper-bound: no GC collect)
+    let (gc3, _, sw3, _, blk3, _, _) = match test_kir_scan_effects(good_kir, "gantry_rt_chan_recv") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert !gc3 && (blk3 || sw3)
+
+    // Color 4: Alloc/Safepoint (two-sided: no coro switch AND preserves STW safepoint + mutex + GC)
+    let (gc4, sp4, sw4, mtx4, _, _, _) = match test_kir_scan_effects(good_kir, "gantry_rt_gc_alloc") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert gc4 && sp4 && mtx4 && !sw4
+
+    // Negative controls:
+    // (a) Color 0 mutated with mutex lock -> MUST violate `!mtx`
+    let bad_c0 = "fn @gantry_rt_chan_len(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_mutex_lock(%v0)\n  ret %v0\n}\n"
+    let (_, _, _, bad_mtx0, _, _, _) = match test_kir_scan_effects(bad_c0, "gantry_rt_chan_len") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert bad_mtx0
+
+    // (b) Color 3 mutated by losing blocking syscall -> MUST violate `blk || sw`
+    let bad_c3 = "fn @gantry_rt_chan_recv(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let (_, _, bad_sw3, _, bad_blk3, _, _) = match test_kir_scan_effects(bad_c3, "gantry_rt_chan_recv") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert !bad_sw3 && !bad_blk3
+
+    // (c) Color 4 mutated with coro suspend -> MUST violate `!sw`
+    let bad_c4 = "fn @gantry_rt_gc_alloc(i64) -> () cc(c) {\nbb0(i64 %v0):\n  call.void @taut_fn_coro_park(%v0)\n  ret\n}\nfn @taut_fn_coro_park(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let (_, bad_sp4, bad_sw4, _, _, _, _) = match test_kir_scan_effects(bad_c4, "gantry_rt_gc_alloc") {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            (false, false, false, false, false, false, 0)
+        }
+    }
+    assert bad_sw4 && !bad_sp4
+
+    // Live check on real `build/gantry_rt.kir` if built in workspace
+    if fs.exists("build/gantry_rt.kir") {
+        match fs.read("build/gantry_rt.kir") {
+            Ok(rt_kir) => {
+                let (
+                    lgc0,
+                    _,
+                    lsw0,
+                    lmtx0,
+                    lblk0,
+                    latom0,
+                    _
+                ) = match test_kir_scan_effects(rt_kir, "gantry_rt_chan_len") {
+                    Ok(r) => r
+                    Err(_) => {
+                        assert false
+                        (false, false, false, false, false, false, 0)
+                    }
+                }
+                assert !lgc0 && !lsw0 && !lmtx0 && !lblk0 && latom0
+                let (
+                    _,
+                    lsp4,
+                    lsw4,
+                    lmtx4,
+                    _,
+                    _,
+                    _
+                ) = match test_kir_scan_effects(rt_kir, "gantry_rt_gc_set_finalizer") {
+                    Ok(r) => r
+                    Err(_) => {
+                        assert false
+                        (false, false, false, false, false, false, 0)
+                    }
+                }
+                assert lsp4 && lmtx4 && !lsw4
+                let (
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    ovf_insts
+                ) = match test_kir_scan_effects(rt_kir, "taut_fn_rt_key_size_overflow_fail") {
+                    Ok(r) => r
+                    Err(_) => {
+                        assert false
+                        (false, false, false, false, false, false, 0)
+                    }
+                }
+                assert ovf_insts <= 64
+            }
+            Err(_) => { assert false }
+        }
+    }
+}
+
+@test
+fn test_a08_sync_map_and_pool_lock_safe_growth_and_snapshot() {
+    let st = RtStateHandle.from(rt_alloc_zero(RT_STATE_SIZE))
+    // 1. `sync.Pool` Put/Get past initial capacity 16 -> 32 -> 64 (unlock-alloc-relock growth!)
+    let pool_raw = rt_alloc_zero(64)
+    let pool = GoSyncPoolPtr.from(pool_raw.as(MutPtr[CVoid]))
+    var i = 0
+    while i < 40 {
+        st.sync_pool_put(pool, 1, 1000 + i)
+        i += 1
+    }
+    let out_any_raw = rt_alloc_zero(16)
+    let out_any = GoIfacePtr.from_int(out_any_raw)
+    var got_cnt = 0
+    var sum_v = 0
+    while st.sync_pool_get(pool, out_any) == 1 {
+        assert rt_read_i64(out_any_raw, 0) == 1
+        sum_v += rt_read_i64(out_any_raw, 8)
+        got_cnt += 1
+    }
+    assert got_cnt == 40
+    assert sum_v == 40 * 1000 + 39 * 40 / 2
+    assert st.sync_pool_get(pool, out_any) == 0
+
+    // 2. `sync.Map` Store/Load/LoadOrStore/Swap/CAS/CAD/Delete/Snapshot past 16 -> 32 -> 64 rehash!
+    let map_raw = rt_alloc_zero(64)
+    let smap = GoSyncMapPtr.from(map_raw.as(MutPtr[CVoid]))
+    let k_any_raw = rt_alloc_zero(16)
+    let v_any_raw = rt_alloc_zero(16)
+    let pair_raw = rt_alloc_zero(32)
+    let k_any = GoIfacePtr.from_int(k_any_raw)
+    let v_any = GoIfacePtr.from_int(v_any_raw)
+    let pair_ptr = GoAddrPtr.from_int(pair_raw)
+
+    i = 0
+    while i < 50 {
+        rt_write_i64(k_any_raw, 0, 1)
+        rt_write_i64(k_any_raw, 8, i)
+        rt_write_i64(v_any_raw, 0, 1)
+        rt_write_i64(v_any_raw, 8, i * 10)
+        st.sync_map_store(smap, k_any, v_any)
+        i += 1
+    }
+    // LoadOrStore on existing key 7 returns loaded=1 and old value 70
+    rt_write_i64(k_any_raw, 0, 1)
+    rt_write_i64(k_any_raw, 8, 7)
+    rt_write_i64(v_any_raw, 0, 1)
+    rt_write_i64(v_any_raw, 8, 999)
+    assert st.sync_map_load_or_store(smap, k_any, v_any) == 1
+    assert rt_read_i64(v_any_raw, 8) == 70
+
+    // Swap key 7 -> 777 returns previous 70
+    rt_write_i64(v_any_raw, 0, 1)
+    rt_write_i64(v_any_raw, 8, 777)
+    assert st.sync_map_swap(smap, k_any, v_any) == 1
+    assert rt_read_i64(v_any_raw, 8) == 70
+
+    // CAS key 7: wrong old fails, right old succeeds (777 -> 888)
+    rt_write_i64(pair_raw, 0, 1)
+    rt_write_i64(pair_raw, 8, 123)
+    rt_write_i64(pair_raw, 16, 1)
+    rt_write_i64(pair_raw, 24, 888)
+    assert st.sync_map_cas(smap, k_any, pair_ptr) == 0
+    rt_write_i64(pair_raw, 8, 777)
+    assert st.sync_map_cas(smap, k_any, pair_ptr) == 1
+    assert st.sync_map_load(smap, k_any, out_any) == 1
+    assert rt_read_i64(out_any_raw, 8) == 888
+
+    // CAD key 7: wrong old fails, right old deletes
+    rt_write_i64(v_any_raw, 0, 1)
+    rt_write_i64(v_any_raw, 8, 777)
+    assert st.sync_map_cad(smap, k_any, v_any) == 0
+    rt_write_i64(v_any_raw, 8, 888)
+    assert st.sync_map_cad(smap, k_any, v_any) == 1
+    assert st.sync_map_load(smap, k_any, out_any) == 0
+
+    // Snapshot captures all 49 remaining live entries outside stripe lock
+    let snap_len_raw = rt_alloc_zero(8)
+    let snap = st.sync_map_snapshot(smap, GoOutIntPtr.from_int(snap_len_raw))
+    assert snap != 0
+    assert rt_read_i64(snap_len_raw, 0) == 49
+
+    // 3. `any_eq_try` returns -1 (zero panic!) on uncomparable slice RTTI descriptor
+    let rtti_blob = rt_alloc_zero(24 + RT_DESC_BYTES)
+    rt_write_i64(rtti_blob, 0, 1)
+    let slice_dp = rtti_blob + 24
+    rt_write_i64(slice_dp, RT_DESC_TAG, 4242)
+    rt_write_i64(slice_dp, RT_DESC_KIND, RK_SLICE)
+    rt_write_i64(slice_dp, RT_DESC_SIZE, 24)
+    st.rtti_register(GoBytePtr.from_int(rtti_blob), 1)
+    assert st.any_eq_try(4242, 0x100, 4242, 0x200) == -1
+    assert rt_val_is_comparable_rtti(st, TypeDescPtr.from(slice_dp), 0, false, 0) == 0
+    assert st.any_eq_try(1, 55, 1, 55) == 1
+    assert st.any_eq_try(1, 55, 1, 56) == 0
+
+    rt_free_raw(rtti_blob)
+    rt_free_raw(snap_len_raw)
+    rt_free_raw(pair_raw)
+    rt_free_raw(v_any_raw)
+    rt_free_raw(k_any_raw)
+    rt_free_raw(out_any_raw)
+    rt_free_raw(map_raw)
+    rt_free_raw(pool_raw)
+    rt_free_raw(st.raw())
+}

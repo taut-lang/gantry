@@ -554,12 +554,469 @@ pub pure fn collect_mutated_globals(file front.GoFile) collections.Set[Text] {
     var ei = 0
     while ei < len(file.exprs) {
         let e = file.exprs[ei]
-        if e.kind == ExprKind.Unary && e.op == TokKind.Amp {
+        if (e.kind == ExprKind.Unary && e.op == TokKind.Amp) || e.kind == ExprKind.Slice {
             mark_root_ident(file, e.lhs, mut_set)
         }
         ei += 1
     }
     mut_set
+}
+
+/// Returns `true` iff `tid` is composed exclusively of POD scalars, Go `func` values (`16B`
+/// `{code_ptr, env=0}`), fixed arrays, and structs of those types (safe for static `.rodata`/`.data`).
+pub pure fn is_const_pod_or_func_type(prog front.CheckedProgram, tid front.GoTypeId) Bool {
+    is_const_pod_or_func_depth(prog, tid, 0)
+}
+
+pure fn is_const_pod_or_func_depth(prog front.CheckedProgram, tid front.GoTypeId, depth Int) Bool {
+    if depth > 16 || tid.is_none() || tid.idx() >= len(prog.sem_types) {
+        return false
+    }
+    let st = prog.sem_types[tid.idx()]
+    if is_const_scalar_int_kind(st.kind)
+        || st.kind == layout.GoKind.Float32
+        || st.kind == layout.GoKind.Float64 {
+        return true
+    }
+    match st.kind {
+        layout.GoKind.Func => st.cc == layout.CallConv.Go
+        layout.GoKind.Array => st.array_len >= 0 && is_const_pod_or_func_depth(prog, st.elem_ty, depth + 1)
+        layout.GoKind.Struct => {
+            var i = 0
+            while i < len(st.fields) {
+                if !is_const_pod_or_func_depth(prog, st.fields[i].type_id, depth + 1) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        layout.GoKind.Invalid
+            | layout.GoKind.Bool
+            | layout.GoKind.Int
+            | layout.GoKind.Int8
+            | layout.GoKind.Int16
+            | layout.GoKind.Int32
+            | layout.GoKind.Int64
+            | layout.GoKind.Uint
+            | layout.GoKind.Uint8
+            | layout.GoKind.Uint16
+            | layout.GoKind.Uint32
+            | layout.GoKind.Uint64
+            | layout.GoKind.Uintptr
+            | layout.GoKind.Float32
+            | layout.GoKind.Float64
+            | layout.GoKind.Complex64
+            | layout.GoKind.Complex128
+            | layout.GoKind.Chan
+            | layout.GoKind.Interface
+            | layout.GoKind.Map
+            | layout.GoKind.Pointer
+            | layout.GoKind.Slice
+            | layout.GoKind.String
+            | layout.GoKind.UnsafePointer => false
+    }
+}
+
+/// Checks (without mutating builder state!) whether `eid` is a statically packable POD / Go `func`
+/// initializer expression of type `tid` (top-level Go functions, zero-capture `FuncLit`, `nil`,
+/// POD scalars, and composite literals thereof).
+pure fn can_pack_const_func_expr_depth(
+    prog front.CheckedProgram,
+    eid front.ExprId,
+    tid front.GoTypeId,
+    depth Int
+) Bool {
+    if depth > 16 || eid.is_none() || eid.idx() >= len(prog.file.exprs) || tid.is_none()
+        || tid.idx() >= len(prog.sem_types) {
+        return false
+    }
+    let e = prog.file.exprs[eid.idx()]
+    if e.kind == ExprKind.Paren {
+        return can_pack_const_func_expr_depth(prog, e.lhs, tid, depth + 1)
+    }
+    let st = prog.sem_types[tid.idx()]
+    if is_const_scalar_int_kind(st.kind) {
+        return eval_const_int_expr(prog, eid).is_some() || eval_const_float_expr(prog, eid).is_some()
+    }
+    if st.kind == layout.GoKind.Float32 || st.kind == layout.GoKind.Float64 {
+        return eval_const_float_expr(prog, eid).is_some()
+    }
+    if st.kind == layout.GoKind.Func {
+        if st.cc != layout.CallConv.Go { return false }
+        if e.kind == ExprKind.Ident {
+            if e.text == "nil" { return true }
+            if prog.linknames.has(e.text) { return false }
+            match prog.fn_sigs.get(e.text) {
+                Some(sig_tid) => {
+                    let sst = prog.sem_types[sig_tid.idx()]
+                    return sst.kind == layout.GoKind.Func && sst.cc == layout.CallConv.Go
+                }
+                None => { return false }
+            }
+        }
+        if e.kind == ExprKind.FuncLit {
+            match prog.find_closure(eid) {
+                Some(c) => { return len(c.captures) == 0 }
+                // Package-level `val_decls` are outside all functions so zero locals can be captured
+                None => { return true }
+            }
+        }
+        return false
+    }
+    if e.kind != ExprKind.CompositeLit {
+        return false
+    }
+    match st.kind {
+        layout.GoKind.Struct => {
+            var i = 0
+            while i < len(e.args) {
+                var f_ty = front.GoTypeId.none()
+                var is_blank = false
+                if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                    let ke = prog.file.exprs[e.kv_keys[i].idx()]
+                    if ke.text == "_" {
+                        is_blank = true
+                    } else {
+                        match prog.find_field_path(tid, ke.text) {
+                            Some((_, ft)) => { f_ty = ft }
+                            None => { return false }
+                        }
+                    }
+                } else if i < len(st.fields) {
+                    if st.fields[i].name == "_" {
+                        is_blank = true
+                    } else {
+                        f_ty = st.fields[i].type_id
+                    }
+                } else {
+                    return false
+                }
+                if !is_blank && !can_pack_const_func_expr_depth(prog, e.args[i], f_ty, depth + 1) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        layout.GoKind.Array => {
+            let ety = st.elem_ty
+            if prog.sem_types[ety.idx()].type_layout.size <= 0 { return false }
+            var cur_idx = 0
+            var i = 0
+            while i < len(e.args) {
+                if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                    match eval_const_int_expr(prog, e.kv_keys[i]) {
+                        Some(kidx) => { cur_idx = kidx }
+                        None => { return false }
+                    }
+                }
+                if cur_idx < 0 || cur_idx >= st.array_len { return false }
+                if !can_pack_const_func_expr_depth(prog, e.args[i], ety, depth + 1) {
+                    return false
+                }
+                cur_idx += 1
+                i += 1
+            }
+            true
+        }
+        layout.GoKind.Invalid
+            | layout.GoKind.Bool
+            | layout.GoKind.Int
+            | layout.GoKind.Int8
+            | layout.GoKind.Int16
+            | layout.GoKind.Int32
+            | layout.GoKind.Int64
+            | layout.GoKind.Uint
+            | layout.GoKind.Uint8
+            | layout.GoKind.Uint16
+            | layout.GoKind.Uint32
+            | layout.GoKind.Uint64
+            | layout.GoKind.Uintptr
+            | layout.GoKind.Float32
+            | layout.GoKind.Float64
+            | layout.GoKind.Complex64
+            | layout.GoKind.Complex128
+            | layout.GoKind.Chan
+            | layout.GoKind.Func
+            | layout.GoKind.Interface
+            | layout.GoKind.Map
+            | layout.GoKind.Pointer
+            | layout.GoKind.Slice
+            | layout.GoKind.String
+            | layout.GoKind.UnsafePointer => false
+    }
+}
+
+impl MirBuilder {
+    pure fn pack_const_func_expr_into(
+        inout self,
+        eid front.ExprId,
+        tid front.GoTypeId,
+        inout buf Bytes,
+        base_off Int,
+        inout relocs List[MirDataReloc],
+        depth Int
+    ) Result[Bool, Text] {
+        if depth > 16 || eid.is_none() || eid.idx() >= len(self.prog.file.exprs) || tid.is_none()
+            || tid.idx() >= len(self.prog.sem_types) {
+            return Ok(false)
+        }
+        let e = self.prog.file.exprs[eid.idx()]
+        if e.kind == ExprKind.Paren {
+            return self.pack_const_func_expr_into(e.lhs, tid, buf, base_off, relocs, depth + 1)
+        }
+        let st = self.prog.sem_types[tid.idx()]
+        if is_const_scalar_int_kind(st.kind)
+            || st.kind == layout.GoKind.Float32
+            || st.kind == layout.GoKind.Float64 {
+            return Ok(pack_const_pod_expr_into(self.prog, eid, tid, buf, base_off))
+        }
+        if st.kind == layout.GoKind.Func {
+            if !rodata_reloc_in_bounds(base_off, buf.len()) {
+                return Ok(false)
+            }
+            if e.kind == ExprKind.Ident {
+                if e.text == "nil" {
+                    return Ok(true)
+                }
+                match self.prog.fn_sigs.get(e.text) {
+                    Some(sig_tid) => {
+                        let wsym = self.ensure_go_fn_closure_wrapper(e.text, sig_tid)
+                        relocs.push(MirDataReloc { byte_off = base_off, target_sym = wsym })
+                        return Ok(true)
+                    }
+                    None => { return Ok(false) }
+                }
+            }
+            if e.kind == ExprKind.FuncLit {
+                match self.lower_static_zero_cap_func_lit(eid)? {
+                    Some(csym) => {
+                        relocs.push(MirDataReloc { byte_off = base_off, target_sym = csym })
+                        return Ok(true)
+                    }
+                    None => { return Ok(false) }
+                }
+            }
+            return Ok(false)
+        }
+        if e.kind != ExprKind.CompositeLit {
+            return Ok(false)
+        }
+        match st.kind {
+            layout.GoKind.Struct => {
+                var i = 0
+                while i < len(e.args) {
+                    var f_off = 0
+                    var f_ty = front.GoTypeId.none()
+                    var is_blank = false
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        let ke = self.prog.file.exprs[e.kv_keys[i].idx()]
+                        if ke.text == "_" {
+                            is_blank = true
+                        } else {
+                            match self.prog.find_field_path(tid, ke.text) {
+                                Some((off, ft)) => {
+                                    f_off = off.raw()
+                                    f_ty = ft
+                                }
+                                None => { return Ok(false) }
+                            }
+                        }
+                    } else if i < len(st.fields) {
+                        if st.fields[i].name == "_" {
+                            is_blank = true
+                        } else {
+                            f_off = st.fields[i].offset.raw()
+                            f_ty = st.fields[i].type_id
+                        }
+                    } else {
+                        return Ok(false)
+                    }
+                    if !is_blank {
+                        let ok = self.pack_const_func_expr_into(
+                            e.args[i], f_ty, buf, base_off + f_off, relocs, depth + 1
+                        )?
+                        if !ok { return Ok(false) }
+                    }
+                    i += 1
+                }
+                Ok(true)
+            }
+            layout.GoKind.Array => {
+                let ety = st.elem_ty
+                let esz = self.prog.sem_types[ety.idx()].type_layout.size
+                if esz <= 0 { return Ok(false) }
+                var cur_idx = 0
+                var i = 0
+                while i < len(e.args) {
+                    if i < len(e.kv_keys) && e.kv_keys[i].is_valid() {
+                        match eval_const_int_expr(self.prog, e.kv_keys[i]) {
+                            Some(kidx) => { cur_idx = kidx }
+                            None => { return Ok(false) }
+                        }
+                    }
+                    if cur_idx < 0 || cur_idx >= st.array_len { return Ok(false) }
+                    let ok = self.pack_const_func_expr_into(
+                        e.args[i], ety, buf, base_off + cur_idx * esz, relocs, depth + 1
+                    )?
+                    if !ok { return Ok(false) }
+                    cur_idx += 1
+                    i += 1
+                }
+                Ok(true)
+            }
+            layout.GoKind.Invalid
+                | layout.GoKind.Bool
+                | layout.GoKind.Int
+                | layout.GoKind.Int8
+                | layout.GoKind.Int16
+                | layout.GoKind.Int32
+                | layout.GoKind.Int64
+                | layout.GoKind.Uint
+                | layout.GoKind.Uint8
+                | layout.GoKind.Uint16
+                | layout.GoKind.Uint32
+                | layout.GoKind.Uint64
+                | layout.GoKind.Uintptr
+                | layout.GoKind.Float32
+                | layout.GoKind.Float64
+                | layout.GoKind.Complex64
+                | layout.GoKind.Complex128
+                | layout.GoKind.Chan
+                | layout.GoKind.Func
+                | layout.GoKind.Interface
+                | layout.GoKind.Map
+                | layout.GoKind.Pointer
+                | layout.GoKind.Slice
+                | layout.GoKind.String
+                | layout.GoKind.UnsafePointer => Ok(false)
+        }
+    }
+
+    /// Attempts to pack a package-level global initializer (`POD` array/struct, single `func` var,
+    /// `[N]func` / `struct` with `func`+POD fields, or `[]func` / `[]POD` slice literal) directly
+    /// into static `.rodata`/`.data` blobs with relocations (`0` `pkg$init` stores!).
+    /// Returns `Ok((packed, extra_data_sym))`.
+    pub pure fn try_pack_static_global_blob(
+        inout self,
+        gname Text,
+        veid front.ExprId,
+        vt front.GoTypeId,
+        is_mut Bool
+    ) Result[(Bool, Text), Text] {
+        // Fast path 1: existing zero-reloc POD array or struct
+        match try_pack_const_array_or_struct(self.prog, veid, vt) {
+            Some((blob_bytes, blob_al)) => {
+                discard self.mod.add_rodata_blob(f"g_{gname}", blob_bytes, blob_al, is_mut, [])
+                return Ok((true, ""))
+            }
+            None => {}
+        }
+        if vt.is_none() || vt.idx() >= len(self.prog.sem_types)
+            || veid.is_none() || veid.idx() >= len(self.prog.file.exprs) {
+            return Ok((false, ""))
+        }
+        let st = self.prog.sem_types[vt.idx()]
+
+        // Path 2: Static global `func` variable, `[N]func` dispatch array, or struct containing `func`+POD fields
+        if st.kind.match(layout.GoKind.Func | layout.GoKind.Array | layout.GoKind.Struct)
+            && is_const_pod_or_func_type(self.prog, vt)
+            && can_pack_const_func_expr_depth(self.prog, veid, vt, 0) {
+            let sz = st.type_layout.size
+            let al = st.type_layout.align
+            if sz > 0 && sz <= RODATA_MAX_BLOB_BYTES {
+                var buf = alloc_zero_bytes(sz)
+                var relocs List[MirDataReloc] = []
+                if self.pack_const_func_expr_into(veid, vt, buf, 0, relocs, 0)? {
+                    discard self.mod.add_rodata_blob(f"g_{gname}", buf, if al < 8 { 8 } else { al }, is_mut, relocs)
+                    return Ok((true, ""))
+                }
+            }
+        }
+
+        // Path 3: Static package-level slice literal `[]func(...)` / `[]FuncStruct` -> static backing + 24B header!
+        if st.kind == layout.GoKind.Slice && is_const_pod_or_func_type(self.prog, st.elem_ty) {
+            let ve = self.prog.file.exprs[veid.idx()]
+            if ve.kind == ExprKind.CompositeLit && len(ve.args) > 0 {
+                let ety = st.elem_ty
+                let elay = self.prog.sem_types[ety.idx()].type_layout
+                let esz = elay.size
+                let eal = elay.align
+                if esz > 0 {
+                    var max_len = 0
+                    var cur_idx = 0
+                    var ok_all = true
+                    var i = 0
+                    while i < len(ve.args) {
+                        if i < len(ve.kv_keys) && ve.kv_keys[i].is_valid() {
+                            match eval_const_int_expr(self.prog, ve.kv_keys[i]) {
+                                Some(kidx) => { cur_idx = kidx }
+                                None => {
+                                    ok_all = false
+                                    break
+                                }
+                            }
+                        }
+                        if cur_idx < 0 || cur_idx > 1048576
+                            || !can_pack_const_func_expr_depth(self.prog, ve.args[i], ety, 0) {
+                            ok_all = false
+                            break
+                        }
+                        if cur_idx + 1 > max_len { max_len = cur_idx + 1 }
+                        cur_idx += 1
+                        i += 1
+                    }
+                    if ok_all && max_len > 0 && rodata_table_size_safe(max_len, esz) {
+                        var dbuf = alloc_zero_bytes(max_len * esz)
+                        var drelocs List[MirDataReloc] = []
+                        cur_idx = 0
+                        i = 0
+                        while i < len(ve.args) && ok_all {
+                            if i < len(ve.kv_keys) && ve.kv_keys[i].is_valid() {
+                                match eval_const_int_expr(self.prog, ve.kv_keys[i]) {
+                                    Some(kidx) => { cur_idx = kidx }
+                                    None => {
+                                        ok_all = false
+                                        break
+                                    }
+                                }
+                            }
+                            if !self.pack_const_func_expr_into(ve.args[i], ety, dbuf, cur_idx * esz, drelocs, 0)? {
+                                ok_all = false
+                                break
+                            }
+                            cur_idx += 1
+                            i += 1
+                        }
+                        if ok_all {
+                            let dsym = f"g_{gname}__data"
+                            // Backing slice data stays writable `.data` so slice copies can safely index-assign.
+                            discard self.mod.add_rodata_blob(
+                                dsym,
+                                dbuf,
+                                if eal < 8 { 8 } else { eal },
+                                true,
+                                drelocs,
+                            )
+                            var hbuf = alloc_zero_bytes(24)
+                            discard rodata_write_le(hbuf, 8, max_len, 8)
+                            discard rodata_write_le(hbuf, 16, max_len, 8)
+                            discard self.mod.add_rodata_blob(
+                                f"g_{gname}",
+                                hbuf,
+                                8,
+                                is_mut,
+                                [MirDataReloc { byte_off = 0, target_sym = dsym }],
+                            )
+                            return Ok((true, dsym))
+                        }
+                    }
+                }
+            }
+        }
+        Ok((false, ""))
+    }
 }
 
 @deny(wildcard_match)

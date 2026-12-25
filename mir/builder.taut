@@ -67,6 +67,7 @@ pub record MirBuilder {
     used_iface_mhashes collections.Set[layout.MethodHash]
     tramp_seen     collections.Set[Text]
     pending_funcs  List[MirFunc] // closures, defer thunks, itab wrappers, C-ABI trampolines
+    deferred_global_fns collections.Map[Text, MirFunc] // lazy static-global funcval wrappers/closures
     next_id        Int
 
     // Per-function defer / panic / return state
@@ -285,15 +286,62 @@ pure fn scan_func_calls_for_worklist(
     f MirFunc,
     fn_decl_map collections.Map[Text, front.DeclId],
     inout fn_queued collections.Set[Text],
-    inout fn_worklist List[Text]
+    inout fn_worklist List[Text],
+    rodata List[MirDataBlob],
+    inout rodata_seen collections.Set[Text],
+    inout deferred_global_fns collections.Map[Text, MirFunc],
+    inout pending_funcs List[MirFunc]
 ) {
+    var blob_q List[Text] = []
     var i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
-        if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && !ins.sym_name.is_empty() {
+        if ins.op.match(MirOp.Call | MirOp.SymAddr | MirOp.ConstStr) && !ins.sym_name.is_empty() {
             enqueue_if_decl(ins.sym_name, fn_decl_map, fn_queued, fn_worklist)
+            match deferred_global_fns.get(ins.sym_name) {
+                Some(df) => {
+                    discard deferred_global_fns.remove(ins.sym_name)
+                    pending_funcs.push(df)
+                }
+                None => {}
+            }
+            if !rodata_seen.contains(ins.sym_name) {
+                blob_q.push(ins.sym_name)
+            }
         }
         i += 1
+    }
+    var bq_i = 0
+    while bq_i < len(blob_q) {
+        let bsym = blob_q[bq_i]
+        bq_i += 1
+        if rodata_seen.contains(bsym) { continue }
+        var bi = 0
+        while bi < len(rodata) {
+            if rodata[bi].sym_name == bsym {
+                rodata_seen.insert(bsym)
+                var ri = 0
+                while ri < len(rodata[bi].relocs) {
+                    let tsym = rodata[bi].relocs[ri].target_sym
+                    if !tsym.is_empty() {
+                        enqueue_if_decl(tsym, fn_decl_map, fn_queued, fn_worklist)
+                        match deferred_global_fns.get(tsym) {
+                            Some(df) => {
+                                discard deferred_global_fns.remove(tsym)
+                                pending_funcs.push(df)
+                            }
+                            None => {}
+                        }
+                        if !rodata_seen.contains(tsym) {
+                            blob_q.push(tsym)
+                        }
+                    }
+                    ri += 1
+                }
+                break
+            }
+            bi += 1
+        }
     }
 }
 
@@ -341,6 +389,7 @@ impl MirBuilder {
             used_iface_mhashes = collections.Set[layout.MethodHash].new(),
             tramp_seen = collections.Set[Text].new(),
             pending_funcs = [],
+            deferred_global_fns = collections.Map[Text, MirFunc].new(),
             next_id = 0,
             ret_slots = [],
             ret_tys = [],
@@ -498,6 +547,24 @@ impl MirBuilder {
         self.emit_store_w(dst, sa, 8)
     }
 
+    /// Records `tag` in `self.boxed_iface_tags` and emits a tagged interface-tag store
+    /// (`MirOp.Store` with `int_val = MIR_STORE_IFACE_TAG`) for closed-world `TypeAssert` auditing.
+    pub pure fn emit_store_iface_tag_const(inout self, dst MirVReg, tag Int) {
+        if tag != 0 {
+            self.boxed_iface_tags.insert(tag)
+        }
+        let c_tag = self.emit_const(tag)
+        discard self.emit(MirInst.new(MirOp.Store, dst, c_tag, 8, MIR_STORE_IFACE_TAG, ""))
+    }
+
+    /// Emits a tagged interface-tag store for a dynamic or known tag vreg.
+    pub pure fn emit_store_iface_tag_vreg(inout self, dst MirVReg, tag_v MirVReg, known_tag Int) {
+        if known_tag != 0 {
+            self.boxed_iface_tags.insert(known_tag)
+        }
+        discard self.emit(MirInst.new(MirOp.Store, dst, tag_v, 8, MIR_STORE_IFACE_TAG, ""))
+    }
+
     pure fn record_local_debug(
         inout self,
         name Text,
@@ -594,6 +661,26 @@ impl MirBuilder {
         }
     }
 
+    pure fn scan_fn_worklist(
+        inout self,
+        f MirFunc,
+        fn_decl_map collections.Map[Text, front.DeclId],
+        inout fn_queued collections.Set[Text],
+        inout fn_worklist List[Text],
+        inout rodata_seen collections.Set[Text]
+    ) {
+        scan_func_calls_for_worklist(
+            f,
+            fn_decl_map,
+            fn_queued,
+            fn_worklist,
+            self.mod.rodata,
+            rodata_seen,
+            self.deferred_global_fns,
+            self.pending_funcs,
+        )
+    }
+
     // =========================================================================
     // Module Lowering Entrypoint
     // =========================================================================
@@ -617,7 +704,8 @@ impl MirBuilder {
         var dep_static_gc_roots_acc List[(Text, Int)] = []
         var dep_ksm0_acc List[(Int, List[Int])] = []
 
-        // 2. Register package-level global variables in `.rodata`/`.data` (static POD tables) or BSS!
+        // 2a. Pre-populate `globals_map` for all top-level package globals so static zero-capture
+        //     `FuncLit` global initializers in Pass 2b can freely reference sibling globals!
         self.mutated_globals = collect_mutated_globals(self.prog.file)
         let dep_val_end = if self.dep_split_mode { self.prog.file.dep_val_count } else { 0 }
         var vi = 0
@@ -629,6 +717,30 @@ impl MirBuilder {
                 while ni < len(vd.names) {
                     let gname = vd.names[ni]
                     let vt = self.resolve_global_var_decl_type(vd, ni)
+                    self.globals_map.set(gname, vt)
+                    if is_dep_val {
+                        dep_globals_map.set(gname, vt)
+                        if self.mutated_globals.contains(gname) {
+                            dep_mutated_acc.push(gname)
+                        }
+                    }
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+
+        // 2b. Register package-level global variables in `.rodata`/`.data` (static POD/funcval tables) or BSS!
+        var seen_glob_syms = collections.Set[Text].new()
+        vi = 0
+        while vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            let is_dep_val = self.dep_split_mode && vi < dep_val_end
+            if !vd.is_const && vd.is_top_level {
+                var ni = 0
+                while ni < len(vd.names) {
+                    let gname = vd.names[ni]
+                    let vt = self.globals_map.get(gname).unwrap_or(front.TY_INT)
                     let sz = type_byte_size(self.prog, vt)
                     var is_ext = false
                     match self.prog.linknames.get(gname) {
@@ -637,40 +749,67 @@ impl MirBuilder {
                     }
                     if !is_ext {
                         match self.resolve_linkname_go_var(gname) {
-                            Some(target) if self.globals_map.has(target) => { is_ext = true }
+                            Some(target) if seen_glob_syms.contains(target) => { is_ext = true }
                             _ => {}
                         }
                     }
                     if !is_ext && gname != "_" {
                         var packed_static = false
+                        var extra_dsym = ""
                         if ni < len(vd.values) {
-                            match try_pack_const_array_or_struct(self.prog, vd.values[ni], vt) {
-                                Some((blob_bytes, blob_al)) => {
-                                    let is_m = self.mutated_globals.contains(gname)
-                                    discard self.mod.add_rodata_blob(f"g_{gname}", blob_bytes, blob_al, is_m, [])
-                                    self.static_inited_globals.insert(gname)
-                                    if is_dep_val {
-                                        dep_static_inited_acc.push(gname)
+                            let is_m = self.mutated_globals.contains(gname)
+                            let pf_before = len(self.pending_funcs)
+                            let (ok_p, dsym) = self.try_pack_static_global_blob(gname, vd.values[ni], vt, is_m)?
+                            if ok_p {
+                                packed_static = true
+                                extra_dsym = dsym
+                                self.static_inited_globals.insert(gname)
+                                if is_dep_val {
+                                    dep_static_inited_acc.push(gname)
+                                    var pfi = pf_before
+                                    while pfi < len(self.pending_funcs) {
+                                        dep_fn_syms_acc.push(self.pending_funcs[pfi].name)
+                                        pfi += 1
                                     }
-                                    packed_static = true
+                                } else {
+                                    // Defer ONLY synthesized global funcval closures until `g_<name>` is reached;
+                                    // shared helpers (e.g. `gom_runtime_*` / panic / itab stubs registered in
+                                    // `itab_regs`) MUST remain in `pending_funcs` so `_main` never gets dangling refs!
+                                    var kept_pf List[MirFunc] = []
+                                    var pfi = pf_before
+                                    while pfi < len(self.pending_funcs) {
+                                        let df = self.pending_funcs[pfi]
+                                        if df.name.starts_with("__gantry_clos_") {
+                                            if self.dep_split_mode {
+                                                main_fn_syms_acc.push(df.name)
+                                            }
+                                            self.deferred_global_fns.set(df.name, df)
+                                        } else {
+                                            kept_pf.push(df)
+                                        }
+                                        pfi += 1
+                                    }
+                                    while len(self.pending_funcs) > pf_before {
+                                        discard self.pending_funcs.pop()
+                                    }
+                                    var kpi = 0
+                                    while kpi < len(kept_pf) {
+                                        self.pending_funcs.push(kept_pf[kpi])
+                                        kpi += 1
+                                    }
                                 }
-                                None => {}
                             }
                         }
                         if !packed_static {
                             self.mod.add_global(f"g_{gname}", if sz < 8 { 8 } else { sz }, 8)
                         }
+                        seen_glob_syms.insert(gname)
                         if is_dep_val {
                             dep_data_syms_acc.push(f"g_{gname}")
+                            if !extra_dsym.is_empty() { dep_data_syms_acc.push(extra_dsym) }
                         } else if self.dep_split_mode {
                             main_data_syms_acc.push(f"g_{gname}")
-                        }
-                    }
-                    self.globals_map.set(gname, vt)
-                    if is_dep_val {
-                        dep_globals_map.set(gname, vt)
-                        if self.mutated_globals.contains(gname) {
-                            dep_mutated_acc.push(gname)
+                            if !extra_dsym.is_empty() { main_data_syms_acc.push(extra_dsym) }
                         }
                     }
                     ni += 1
@@ -789,6 +928,7 @@ impl MirBuilder {
         // 6. Seed reachable worklist (`main`, `init`s, C-exports, global initializers; or all fns for library check)
         var fn_worklist List[Text] = []
         var fn_queued = collections.Set[Text].new()
+        var rodata_seen = collections.Set[Text].new()
         if is_exe_prog {
             enqueue_if_decl("__gantry_go_main", fn_decl_map, fn_queued, fn_worklist)
             var ifi = 0
@@ -807,10 +947,21 @@ impl MirBuilder {
                 enqueue_if_decl(all_syms[asi], fn_decl_map, fn_queued, fn_worklist)
                 asi += 1
             }
+            let dkeys = self.deferred_global_fns.keys()
+            var dki = 0
+            while dki < len(dkeys) {
+                match self.deferred_global_fns.get(dkeys[dki]) {
+                    Some(df) => { self.pending_funcs.push(df) }
+                    None => {}
+                }
+                dki += 1
+            }
+            self.deferred_global_fns = collections.Map[Text, MirFunc].new()
         }
         var mfi = 0
         while mfi < len(self.mod.funcs) {
-            scan_func_calls_for_worklist(self.mod.funcs[mfi], fn_decl_map, fn_queued, fn_worklist)
+            let mf = self.mod.funcs[mfi]
+            self.scan_fn_worklist(mf, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
             mfi += 1
         }
 
@@ -842,7 +993,7 @@ impl MirBuilder {
                             self.lower_bodyless_go_decl(fd)
                         }
                         self.cur_lowering_is_dep = false
-                        scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                        self.scan_fn_worklist(lowered, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                         self.mod.funcs.push(lowered)
                         if is_dep_fn {
                             var mj = prev_mf
@@ -907,7 +1058,7 @@ impl MirBuilder {
                 let prev_sgr = len(self.static_gc_roots)
                 let lowered = self.lower_func_decl(fd, item.mangled_name, item.recv_ty_name, item.tparam_map)?
                 self.cur_lowering_is_dep = false
-                scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                self.scan_fn_worklist(lowered, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                 self.mod.funcs.push(lowered)
                 if is_dep_gen {
                     var mj = prev_mf
@@ -958,7 +1109,7 @@ impl MirBuilder {
             while pi < len(self.pending_funcs) {
                 let pf = self.pending_funcs[pi]
                 pi += 1
-                scan_func_calls_for_worklist(pf, fn_decl_map, fn_queued, fn_worklist)
+                self.scan_fn_worklist(pf, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                 self.mod.funcs.push(pf)
                 progress = true
             }
@@ -972,6 +1123,10 @@ impl MirBuilder {
 
         // 8. Emit C-ABI `@main() -> (i64)` entrypoint (itabs -> globals -> `init()`s -> `main()`)!
         self.emit_program_entry()?
+        while pi < len(self.pending_funcs) {
+            self.mod.funcs.push(self.pending_funcs[pi])
+            pi += 1
+        }
 
         // 9. Attach Split-Link Dependency Snapshot metadata for `.gdep` incremental caching!
         if self.dep_split_mode && !self.prof.uses_func_table {
@@ -1090,7 +1245,7 @@ impl MirBuilder {
             mmi += 1
         }
 
-        // 1. Register root package globals (all `val_decls` in `prog.file` are root-only!)
+        // 1a. Pre-populate `globals_map` for root package globals
         var vi = 0
         while vi < len(self.prog.file.val_decls) {
             let vd = self.prog.file.val_decls[vi]
@@ -1099,25 +1254,42 @@ impl MirBuilder {
                 while ni < len(vd.names) {
                     let gname = vd.names[ni]
                     let vt = self.resolve_global_var_decl_type(vd, ni)
+                    self.globals_map.set(gname, vt)
+                    ni += 1
+                }
+            }
+            vi += 1
+        }
+        // 1b. Register root package globals (all `val_decls` in `prog.file` are root-only!)
+        vi = 0
+        while vi < len(self.prog.file.val_decls) {
+            let vd = self.prog.file.val_decls[vi]
+            if !vd.is_const && vd.is_top_level {
+                var ni = 0
+                while ni < len(vd.names) {
+                    let gname = vd.names[ni]
+                    let vt = self.globals_map.get(gname).unwrap_or(front.TY_INT)
                     let sz = type_byte_size(self.prog, vt)
                     if gname != "_" {
                         var packed_static = false
                         if ni < len(vd.values) {
-                            match try_pack_const_array_or_struct(self.prog, vd.values[ni], vt) {
-                                Some((blob_bytes, blob_al)) => {
-                                    let is_m = self.mutated_globals.contains(gname)
-                                    discard self.mod.add_rodata_blob(f"g_{gname}", blob_bytes, blob_al, is_m, [])
-                                    self.static_inited_globals.insert(gname)
-                                    packed_static = true
+                            let is_m = self.mutated_globals.contains(gname)
+                            let pf_before = len(self.pending_funcs)
+                            let (ok_p, _) = self.try_pack_static_global_blob(gname, vd.values[ni], vt, is_m)?
+                            if ok_p {
+                                self.static_inited_globals.insert(gname)
+                                packed_static = true
+                                while len(self.pending_funcs) > pf_before {
+                                    let df = self.pending_funcs[len(self.pending_funcs) - 1]
+                                    discard self.pending_funcs.pop()
+                                    self.deferred_global_fns.set(df.name, df)
                                 }
-                                None => {}
                             }
                         }
                         if !packed_static {
                             self.mod.add_global(f"g_{gname}", if sz < 8 { 8 } else { sz }, 8)
                         }
                     }
-                    self.globals_map.set(gname, vt)
                     ni += 1
                 }
             }
@@ -1147,6 +1319,7 @@ impl MirBuilder {
         // 4. Seed root worklist
         var fn_worklist List[Text] = []
         var fn_queued = collections.Set[Text].new()
+        var rodata_seen = collections.Set[Text].new()
         enqueue_if_decl("__gantry_go_main", fn_decl_map, fn_queued, fn_worklist)
         var ifi = 0
         while ifi < len(self.prog.file.init_fns) {
@@ -1159,7 +1332,8 @@ impl MirBuilder {
         self.seed_p9_asm_callees(fn_decl_map, fn_queued, fn_worklist)
         var mfi = 0
         while mfi < len(self.mod.funcs) {
-            scan_func_calls_for_worklist(self.mod.funcs[mfi], fn_decl_map, fn_queued, fn_worklist)
+            let mf = self.mod.funcs[mfi]
+            self.scan_fn_worklist(mf, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
             mfi += 1
         }
 
@@ -1177,7 +1351,7 @@ impl MirBuilder {
                     Some(fidx) => {
                         let fd = self.prog.file.func_decls[fidx.idx()]
                         let lowered = self.lower_func_decl(fd, "", "", collections.Map[Text, front.GoTypeId].new())?
-                        scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                        self.scan_fn_worklist(lowered, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                         self.mod.funcs.push(lowered)
                         progress = true
                     }
@@ -1192,14 +1366,14 @@ impl MirBuilder {
                     return Err(f"INC_FALLBACK_GENERIC_QUEUE:{fd.name}")
                 }
                 let lowered = self.lower_func_decl(fd, item.mangled_name, item.recv_ty_name, item.tparam_map)?
-                scan_func_calls_for_worklist(lowered, fn_decl_map, fn_queued, fn_worklist)
+                self.scan_fn_worklist(lowered, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                 self.mod.funcs.push(lowered)
                 progress = true
             }
             while pi < len(self.pending_funcs) {
                 let pf = self.pending_funcs[pi]
                 pi += 1
-                scan_func_calls_for_worklist(pf, fn_decl_map, fn_queued, fn_worklist)
+                self.scan_fn_worklist(pf, fn_decl_map, fn_queued, fn_worklist, rodata_seen)
                 self.mod.funcs.push(pf)
                 progress = true
             }
