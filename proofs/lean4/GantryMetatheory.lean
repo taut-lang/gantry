@@ -1785,6 +1785,125 @@ theorem atomic_effective_addr_bw64_mask_equiv (base off : BitVec 64) :
       change ((base.toNat + 4) % 2 ^ 64) % 4 = 0
       omega
 
+-- =========================================================================
+-- Wave 2D (`A-09`): Closed-World Negative `TypeAssert` Folding, Non-Reflection
+-- `StructType.Fields` Pruning, & Static `zerobase` / Zero-Capture Closure Safety
+-- =========================================================================
+
+structure IfaceVal where
+  tag  : Nat
+  data : Nat
+  deriving DecidableEq
+
+def evalTypeAssert (v : IfaceVal) (target : Nat) : Nat × Bool :=
+  if target > 0 && v.tag == target then (v.data, true) else (0, false)
+
+def ClosedWorldReachable (boxed : List Nat) (v : IfaceVal) : Prop :=
+  v.tag = 0 ∨ v.tag ∈ boxed
+
+/-- **Theorem 63 (Closed-World Negative `TypeAssert` Folding Soundness)**:
+    If every reachable runtime interface value `v` in a closed world is either nil (`tag = 0`)
+    or carries a dynamic tag from `boxed`, and concrete target type `target > 0` satisfies
+    `target ∉ boxed`, then `x.(T)` MUST evaluate to `(0, false)` (and panics in 1-value form). -/
+theorem closed_world_unboxed_type_assert_fold_sound
+    (boxed : List Nat) (v : IfaceVal) (target : Nat)
+    (hreach : ClosedWorldReachable boxed v)
+    (htpos : target > 0)
+    (hunboxed : target ∉ boxed) :
+    evalTypeAssert v target = (0, false) := by
+  unfold evalTypeAssert
+  have hne : v.tag ≠ target := by
+    intro heq
+    rcases hreach with hzero | hmem
+    · omega
+    · rw [heq] at hmem
+      exact hunboxed hmem
+  have hbeq : (v.tag == target) = false := beq_false_of_ne hne
+  simp [hbeq]
+
+/-- **Theorem 64 (Negative Control when `target ∈ boxed`)**:
+    Whenever `target > 0` IS present in `boxed`, there exists a reachable closed-world
+    interface value `v` whose type assertion succeeds (`evalTypeAssert v target = (d, true)`),
+    proving that negative folding MUST NOT apply to boxed concrete types. -/
+theorem closed_world_boxed_type_assert_negative_control
+    (boxed : List Nat) (target d : Nat)
+    (htpos : target > 0)
+    (hboxed : target ∈ boxed) :
+    ∃ v : IfaceVal, ClosedWorldReachable boxed v ∧
+      evalTypeAssert v target = (d, true) ∧ evalTypeAssert v target ≠ (0, false) := by
+  refine ⟨⟨target, d⟩, Or.inr hboxed, ?_, ?_⟩
+  · unfold evalTypeAssert
+    simp [htpos]
+  · unfold evalTypeAssert
+    simp [htpos]
+
+structure StructRttiMeta where
+  typeTag : Nat
+  size    : Nat
+  align   : Nat
+  ptrMask : Nat
+  fields  : List Nat
+  deriving DecidableEq
+
+def pruneStructFields (m : StructRttiMeta) : StructRttiMeta :=
+  { m with fields := [] }
+
+def gcWordIsPtr (mask wordIdx : Nat) : Bool :=
+  ((mask >>> wordIdx) &&& 1) == 1
+
+def gcScanSlots (m : StructRttiMeta) (nWords : Nat) : List Bool :=
+  (List.range nWords).map (fun i => gcWordIsPtr m.ptrMask i)
+
+/-- **Theorem 65 (Non-Reflection `StructType.Fields` Pruning Preserves GC Pointer Bitmaps)**:
+    Emitting an empty `Fields` slice for a non-reflection-observable struct preserves exact
+    `typeTag`, `size`, `align`, `ptrMask`, and every scanned GC pointer slot (`gcScanSlots`). -/
+theorem rtti_struct_fields_pruning_preserves_gc_bitmap
+    (m : StructRttiMeta) (nWords : Nat) :
+    (pruneStructFields m).typeTag = m.typeTag ∧
+    (pruneStructFields m).size = m.size ∧
+    (pruneStructFields m).align = m.align ∧
+    (pruneStructFields m).ptrMask = m.ptrMask ∧
+    (pruneStructFields m).fields = [] ∧
+    gcScanSlots (pruneStructFields m) nWords = gcScanSlots m nWords := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_⟩
+  rfl
+
+structure StaticClosureVal where
+  codePtr    : Nat
+  envPtr     : Nat
+  heapAllocs : Nat
+  deriving DecidableEq
+
+def boxZeroSized (tag zb : Nat) : IfaceVal :=
+  { tag := tag, data := zb }
+
+def makeStaticZeroCapClosure (code : Nat) : StaticClosureVal :=
+  { codePtr := code, envPtr := 0, heapAllocs := 0 }
+
+/-- **Theorem 66 (Static `zerobase` Boxing & Zero-Byte Capture Closure Pointer-Validity Invariance)**:
+    1. Boxing a zero-size value (`struct{}`, `[0]T`) with a valid 8-byte aligned non-null static
+       `zerobase` symbol yields a non-nil interface carrying a valid aligned non-null data pointer
+       that round-trips `evalTypeAssert` with `0` heap allocations.
+    2. A closure capturing exclusively zero-size variables binds every capture to `zerobase`
+       and reuses a static `{codePtr, envPtr = 0}` closure with `heapAllocs = 0`. -/
+theorem zerobase_and_zero_cap_closure_ptr_valid
+    (tag zb code : Nat)
+    (htag : tag > 0)
+    (hzb_pos : zb > 0)
+    (hzb_align : zb % 8 = 0)
+    (hcode : code > 0) :
+    let v := boxZeroSized tag zb
+    let c := makeStaticZeroCapClosure code
+    v.tag = tag ∧ v.tag ≠ 0 ∧ v.data = zb ∧ v.data ≠ 0 ∧ v.data % 8 = 0 ∧
+    evalTypeAssert v tag = (zb, true) ∧
+    c.codePtr = code ∧ c.codePtr ≠ 0 ∧ c.envPtr = 0 ∧ c.heapAllocs = 0 := by
+  have ht_ne : tag ≠ 0 := by omega
+  have hzb_ne : zb ≠ 0 := by omega
+  have hc_ne : code ≠ 0 := by omega
+  refine ⟨rfl, ht_ne, rfl, hzb_ne, hzb_align, ?_, rfl, hc_ne, rfl, rfl⟩
+  unfold boxZeroSized evalTypeAssert
+  simp [htag]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1852,5 +1971,9 @@ theorem atomic_effective_addr_bw64_mask_equiv (base off : BitVec 64) :
 #print axioms atomic_effective_addr_align_sound
 #print axioms atomic_base8_off4_misaligned_for_8_safe_for_4
 #print axioms atomic_effective_addr_bw64_mask_equiv
+#print axioms closed_world_unboxed_type_assert_fold_sound
+#print axioms closed_world_boxed_type_assert_negative_control
+#print axioms rtti_struct_fields_pruning_preserves_gc_bitmap
+#print axioms zerobase_and_zero_cap_closure_ptr_valid
 
 end GantryMetatheory

@@ -1,0 +1,544 @@
+// mir/opt_rtti_prune.taut — Closed-World RTTI Reachability & Non-Reflection `StructType.Fields` Pruning
+//
+// Computes two exact, fail-closed metadata reachability sets over lowered `MirModule.funcs`:
+//   1. `live_tags`      : semantic types reachable via interface boxing, `itab_regs`, `rtti_lookup`,
+//                         `reflect`, `json`, `fmt`, `rtti_eq`, `panic`, or stdlib error checks.
+//                         Unreachable transitive stdlib types are pruned from `@__gantry_rtti_table`,
+//                         `register_all_itabs`, and `register_rtti_methods`!
+//   2. `field_obs_tags` : struct types whose `StructType.Fields` metadata (field names, tags, offsets,
+//                         child types) is provably observable at runtime via `reflect`, `encoding/json`,
+//                         `fmt` (`%v`/`%+v`/`%#v` / anon `%T`), `rtti_eq` / `sync.Map`, `internal/abi`,
+//                         or `os.IsNotExist`/`IsExist`/`IsPermission`.
+//                         Non-observable structs emit an empty `Fields` slice (`nf = 0, fields_off = 0`)
+//                         while preserving exact `type_id_tag`, `kind`, `size`, `align`, `name`, AND
+//                         exact compile-time GC pointer bitmaps (`GCO_OFF_PTR_MASK`, `KSM0`, `GcShadowFrame`)!
+
+import front
+import layout
+import std.collections
+
+pub record RttiReachability {
+    pub full_rtti                Bool
+    pub uses_reflect_iface_check Bool
+    pub uses_reflect_methods     Bool
+    pub uses_reflect_fields      Bool
+    pub uses_json                Bool
+    pub uses_fmt_any             Bool
+    pub uses_fmt_sprintf         Bool
+    pub uses_rtti_eq             Bool
+    pub uses_os_err_is           Bool
+    pub live_tags                collections.Set[Int]
+    pub field_obs_tags           collections.Set[Int]
+}
+
+pure fn is_reflect_iface_check_rt(sym Text) Bool {
+    sym.match(
+        "gantry_rt_rtype_implements"
+        | "gantry_rt_rtype_assignable_to"
+        | "gantry_rt_rtype_convertible_to"
+        | "gantry_rt_rval_set"
+        | "gantry_rt_rval_convert"
+        | "gantry_rt_rval_map_index"
+        | "gantry_rt_rval_set_map_index"
+    )
+}
+
+pure fn is_reflect_method_rt(sym Text) Bool {
+    sym.match(
+        "gantry_rt_rtype_num_method"
+        | "gantry_rt_rtype_method"
+        | "gantry_rt_rtype_method_by_name"
+        | "gantry_rt_rval_method"
+        | "gantry_rt_rval_method_by_name"
+    )
+}
+
+pure fn is_reflect_field_rt(sym Text) Bool {
+    sym.match(
+        "gantry_rt_rtype_num_field"
+        | "gantry_rt_rtype_field"
+        | "gantry_rt_rtype_field_by_name"
+        | "gantry_rt_rtype_field_by_index"
+        | "gantry_rt_rval_field"
+        | "gantry_rt_rval_field_by_name"
+        | "gantry_rt_rval_field_by_index"
+        | "gantry_rt_rval_is_zero"
+        | "gantry_rt_rval_set"
+        | "gantry_rt_rval_set_zero"
+        | "gantry_rt_rval_convert"
+        | "gantry_rt_rval_from_iface"
+        | "gantry_rt_rval_elem"
+        | "gantry_rt_rtype_comparable"
+        | "gantry_rt_rtype_assignable_to"
+        | "gantry_rt_rtype_convertible_to"
+        | "gantry_rt_rtype_string"
+        | "gantry_rt_reflect_new"
+        | "gantry_rt_reflect_zero"
+        | "gantry_rt_abi_type_for_tag"
+    )
+}
+
+pure fn is_json_rt(sym Text) Bool {
+    sym.match(
+        "gantry_rt_json_marshal"
+        | "gantry_rt_json_marshal_ex"
+        | "gantry_rt_json_unmarshal"
+        | "gantry_rt_json_unmarshal_ex"
+        | "gantry_rt_json_struct_has_custom"
+    )
+}
+
+pure fn is_rtti_eq_rt(sym Text) Bool {
+    sym.match(
+        "gantry_rt_any_eq"
+        | "gantry_rt_deep_equal"
+        | "gantry_rt_rtti_key_serialize"
+        | "gantry_rt_rtti_key_deserialize"
+        | "gantry_rt_iface_key_serialize"
+        | "gantry_rt_abi_hash_key"
+        | "gantry_rt_abi_equal_key"
+        | "gantry_rt_sync_map_load"
+        | "gantry_rt_sync_map_store"
+        | "gantry_rt_sync_map_delete"
+        | "gantry_rt_sync_map_load_or_store"
+        | "gantry_rt_sync_map_load_and_delete"
+        | "gantry_rt_sync_map_swap"
+        | "gantry_rt_sync_map_cas"
+        | "gantry_rt_sync_map_cad"
+    )
+}
+
+pure fn scan_rtti_usage_in_func(
+    f MirFunc,
+    inout uses_reflect_iface_check Bool,
+    inout uses_reflect_methods Bool,
+    inout uses_reflect_fields Bool,
+    inout uses_json Bool,
+    inout uses_fmt_any Bool,
+    inout uses_fmt_sprintf Bool,
+    inout uses_rtti_eq Bool,
+    inout uses_os_err_is Bool,
+    inout seed_tags collections.Set[Int],
+    inout field_seed_tags collections.Set[Int]
+) {
+    let ni = len(f.insts)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Store && ins.int_val == MIR_STORE_IFACE_TAG {
+            if ins.a1.is_valid() && ins.a1.idx() < ni {
+                let tv = f.insts[ins.a1.idx()]
+                if tv.op == MirOp.ConstInt && tv.int_val != 0 {
+                    seed_tags.insert(tv.int_val)
+                }
+            }
+        } else if ins.op == MirOp.CmpEq && ins.aux == MIR_CMPEQ_TYPE_ASSERT && ins.int_val > 0 {
+            seed_tags.insert(ins.int_val)
+        } else if ins.op == MirOp.Call {
+            let s = ins.sym_name
+            if is_reflect_iface_check_rt(s) { uses_reflect_iface_check = true }
+            if is_reflect_method_rt(s) { uses_reflect_methods = true }
+            if is_reflect_field_rt(s) { uses_reflect_fields = true }
+            if is_json_rt(s) { uses_json = true }
+            if s == "gantry_rt_fmt_sprint_any" || s == "gantry_rt_fmt_sprintf_any" {
+                uses_fmt_any = true
+            }
+            if s == "gantry_rt_fmt_sprintf" {
+                uses_fmt_sprintf = true
+            }
+            if is_rtti_eq_rt(s) { uses_rtti_eq = true }
+            if s == "gantry_rt_os_err_is" || s == "gantry_rt_os_err_is_target" {
+                uses_os_err_is = true
+            }
+            // Extract explicit constant type tags passed to runtime RTTI/panic/type-assert helpers
+            let tag_arg_idx = if s.match(
+                "gantry_rt_rtti_lookup"
+                | "gantry_rt_rtti_key_serialize"
+                | "gantry_rt_rtti_key_deserialize"
+                | "gantry_rt_abi_type_for_tag"
+                | "gantry_rt_set_rterr_tag"
+                | "gantry_rt_panic_raise"
+            ) {
+                1
+            } else if s == "gantry_rt_panic_type_assert" || s == "gantry_rt_sync_pool_put" {
+                2
+            } else {
+                -1
+            }
+            if tag_arg_idx >= 0 && tag_arg_idx < len(ins.args) {
+                let ta = ins.args[tag_arg_idx]
+                if ta.is_valid() && ta.idx() < ni && f.insts[ta.idx()].op == MirOp.ConstInt {
+                    let tv = f.insts[ta.idx()].int_val
+                    if tv != 0 {
+                        seed_tags.insert(tv)
+                        if s.match(
+                            "gantry_rt_rtti_lookup"
+                            | "gantry_rt_rtti_key_serialize"
+                            | "gantry_rt_rtti_key_deserialize"
+                            | "gantry_rt_abi_type_for_tag"
+                        ) {
+                            field_seed_tags.insert(tv)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+impl MirBuilder {
+    /// Computes closed-world RTTI type reachability (`live_tags`) and `StructType.Fields`
+    /// observability (`field_obs_tags`) over all lowered functions (`self.mod.funcs` + `self.pending_funcs`).
+    /// Falls back conservatively (`full_rtti = true`) ONLY in `inc_main_only` mode (where dep
+    /// function bodies are externs); whole-program builds (including `dep_split_mode`) have every
+    /// reachable dep & root function body present and prune RTTI/itabs/methods exactly!
+    pub pure fn compute_rtti_reachability(self) RttiReachability {
+        let full_rtti = self.inc_main_only
+        var uses_reflect_iface_check = false
+        var uses_reflect_methods = false
+        var uses_reflect_fields = false
+        var uses_json = false
+        var uses_fmt_any = false
+        var uses_fmt_sprintf = false
+        var uses_rtti_eq = false
+        var uses_os_err_is = false
+        var seed_tags = collections.Set[Int].new()
+        var field_seed_tags = collections.Set[Int].new()
+
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            scan_rtti_usage_in_func(
+                self.mod.funcs[fi],
+                uses_reflect_iface_check,
+                uses_reflect_methods,
+                uses_reflect_fields,
+                uses_json,
+                uses_fmt_any,
+                uses_fmt_sprintf,
+                uses_rtti_eq,
+                uses_os_err_is,
+                seed_tags,
+                field_seed_tags,
+            )
+            fi += 1
+        }
+        var pi = 0
+        while pi < len(self.pending_funcs) {
+            scan_rtti_usage_in_func(
+                self.pending_funcs[pi],
+                uses_reflect_iface_check,
+                uses_reflect_methods,
+                uses_reflect_fields,
+                uses_json,
+                uses_fmt_any,
+                uses_fmt_sprintf,
+                uses_rtti_eq,
+                uses_os_err_is,
+                seed_tags,
+                field_seed_tags,
+            )
+            pi += 1
+        }
+
+        // Include all builder-recorded boxed interface tags, itab tags, and rtti method tags
+        let btags = self.boxed_iface_tags.items()
+        var bi = 0
+        while bi < len(btags) {
+            seed_tags.insert(btags[bi])
+            bi += 1
+        }
+        var iti = 0
+        while iti < len(self.itab_regs) {
+            seed_tags.insert(self.itab_regs[iti].type_tag.raw())
+            iti += 1
+        }
+        var rmi = 0
+        while rmi < len(self.rtti_meth_regs) {
+            let rm = self.rtti_meth_regs[rmi]
+            seed_tags.insert(rm.recv_tag.raw())
+            seed_tags.insert(rm.expr_fn_tag.raw())
+            seed_tags.insert(rm.bound_fn_tag.raw())
+            rmi += 1
+        }
+
+        // Always keep primitive builtins & core runtime error tags (tiny fixed set, < 30 entries)
+        var tid = 0
+        while tid < 24 && tid < len(self.prog.sem_types) {
+            let t = self.prog.sem_types[tid].type_id_tag.raw()
+            if t != 0 { seed_tags.insert(t) }
+            tid += 1
+        }
+        seed_tags.insert(61)
+        seed_tags.insert(100061)
+        match self.prog.named_types.get("runtime.errorString") {
+            Some(rtid) if rtid.is_valid() && rtid.idx() < len(self.prog.sem_types) => {
+                seed_tags.insert(self.prog.sem_types[rtid.idx()].type_id_tag.raw())
+            }
+            _ => {}
+        }
+
+        // Map `type_id_tag -> sem_types idx` (first canonical occurrence) + `base_tag -> ptr_tag`
+        var tag_to_tid = collections.Map[Int, Int].new()
+        tid = 0
+        while tid < len(self.prog.sem_types) {
+            let st = self.prog.sem_types[tid]
+            let tv = st.type_id_tag.raw()
+            if tv != 0 && !tag_to_tid.has(tv) {
+                tag_to_tid.set(tv, tid)
+            }
+            // If `os.IsNotExist`/`IsExist`/`IsPermission` is reachable, preserve stdlib error struct fields!
+            if uses_os_err_is {
+                if st.name.match(
+                    "os.PathError" | "p_io_fs__PathError" | "p_os__PathError"
+                    | "os.LinkError" | "p_os__LinkError"
+                    | "os.SyscallError" | "p_os__SyscallError"
+                    | "p_syscall__Errno" | "syscall.Errno"
+                ) && tv != 0 {
+                    seed_tags.insert(tv)
+                    seed_tags.insert(100000 + tv)
+                    field_seed_tags.insert(tv)
+                    field_seed_tags.insert(100000 + tv)
+                }
+            }
+            tid += 1
+        }
+
+        // Determine field-observable seeds:
+        // If `reflect` / `json` / `fmt_any` / `rtti_eq` is reachable, any boxed or looked-up type can have its
+        // struct fields inspected; otherwise ONLY explicit `field_seed_tags` (e.g., `os.PathError` under `os_err_is`
+        // or anonymous structs under `%T`) need `StructType.Fields`!
+        let global_fields_obs = full_rtti || uses_reflect_fields || uses_json || uses_fmt_any || uses_rtti_eq
+        var field_obs = collections.Set[Int].new()
+        var field_work List[Int] = []
+        if global_fields_obs {
+            let sitems = seed_tags.items()
+            var si = 0
+            while si < len(sitems) {
+                let tv = sitems[si]
+                if !field_obs.contains(tv) {
+                    field_obs.insert(tv)
+                    field_work.push(tv)
+                }
+                si += 1
+            }
+        } else {
+            let fitems = field_seed_tags.items()
+            var fi2 = 0
+            while fi2 < len(fitems) {
+                let tv = fitems[fi2]
+                if !field_obs.contains(tv) {
+                    field_obs.insert(tv)
+                    field_work.push(tv)
+                }
+                fi2 += 1
+            }
+            if uses_fmt_sprintf {
+                // `fmt.Sprintf("%T", x)` formats anonymous structs (`st.name.is_empty()`) using field names
+                let sitems = seed_tags.items()
+                var si = 0
+                while si < len(sitems) {
+                    let tv = sitems[si]
+                    let base_tv = if tv > 100000 { tv - 100000 } else { tv }
+                    match tag_to_tid.get(base_tv) {
+                        Some(idx) if self.prog.sem_types[idx].kind == layout.GoKind.Struct
+                            && self.prog.sem_types[idx].name.is_empty() => {
+                            if !field_obs.contains(base_tv) {
+                                field_obs.insert(base_tv)
+                                field_work.push(base_tv)
+                            }
+                        }
+                        _ => {}
+                    }
+                    si += 1
+                }
+            }
+        }
+
+        // Transitive closure for `field_obs` (walking pointer base, elem, key, func params/results, AND struct fields!)
+        var fwi = 0
+        while fwi < len(field_work) {
+            let tv = field_work[fwi]
+            fwi += 1
+            if tv > 100000 {
+                let base_tv = tv - 100000
+                if base_tv > 0 && !field_obs.contains(base_tv) {
+                    field_obs.insert(base_tv)
+                    field_work.push(base_tv)
+                }
+            }
+            match tag_to_tid.get(tv) {
+                Some(idx) => {
+                    let st = self.prog.sem_types[idx]
+                    if st.elem_ty.is_valid() && st.elem_ty.idx() < len(self.prog.sem_types) {
+                        let et = self.prog.sem_types[st.elem_ty.idx()].type_id_tag.raw()
+                        if et != 0 && !field_obs.contains(et) {
+                            field_obs.insert(et)
+                            field_work.push(et)
+                        }
+                    }
+                    if st.key_ty.is_valid() && st.key_ty.idx() < len(self.prog.sem_types) {
+                        let kt = self.prog.sem_types[st.key_ty.idx()].type_id_tag.raw()
+                        if kt != 0 && !field_obs.contains(kt) {
+                            field_obs.insert(kt)
+                            field_work.push(kt)
+                        }
+                    }
+                    if st.kind == layout.GoKind.Struct {
+                        var j = 0
+                        while j < len(st.fields) {
+                            let ftid = st.fields[j].type_id
+                            if ftid.is_valid() && ftid.idx() < len(self.prog.sem_types) {
+                                let ft = self.prog.sem_types[ftid.idx()].type_id_tag.raw()
+                                if ft != 0 && !field_obs.contains(ft) {
+                                    field_obs.insert(ft)
+                                    field_work.push(ft)
+                                }
+                            }
+                            j += 1
+                        }
+                    } else if st.kind == layout.GoKind.Func {
+                        var j = 0
+                        while j < len(st.param_tys) {
+                            let ptid = st.param_tys[j]
+                            if ptid.is_valid() && ptid.idx() < len(self.prog.sem_types) {
+                                let pt = self.prog.sem_types[ptid.idx()].type_id_tag.raw()
+                                if pt != 0 && !field_obs.contains(pt) {
+                                    field_obs.insert(pt)
+                                    field_work.push(pt)
+                                }
+                            }
+                            j += 1
+                        }
+                        j = 0
+                        while j < len(st.result_tys) {
+                            let rtid = st.result_tys[j]
+                            if rtid.is_valid() && rtid.idx() < len(self.prog.sem_types) {
+                                let rt = self.prog.sem_types[rtid.idx()].type_id_tag.raw()
+                                if rt != 0 && !field_obs.contains(rt) {
+                                    field_obs.insert(rt)
+                                    field_work.push(rt)
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // Transitive closure for `live_tags` (only traverses struct fields when struct is in `field_obs`!)
+        var live = collections.Set[Int].new()
+        var lwork List[Int] = []
+        let all_seeds = seed_tags.items()
+        var si2 = 0
+        while si2 < len(all_seeds) {
+            let tv = all_seeds[si2]
+            if tv != 0 && !live.contains(tv) {
+                live.insert(tv)
+                lwork.push(tv)
+            }
+            si2 += 1
+        }
+        let all_fobs = field_obs.items()
+        si2 = 0
+        while si2 < len(all_fobs) {
+            let tv = all_fobs[si2]
+            if tv != 0 && !live.contains(tv) {
+                live.insert(tv)
+                lwork.push(tv)
+            }
+            si2 += 1
+        }
+        var lwi = 0
+        while lwi < len(lwork) {
+            let tv = lwork[lwi]
+            lwi += 1
+            if tv > 100000 {
+                let base_tv = tv - 100000
+                if base_tv > 0 && !live.contains(base_tv) {
+                    live.insert(base_tv)
+                    lwork.push(base_tv)
+                }
+            } else if tag_to_tid.has(100000 + tv) && !live.contains(100000 + tv) {
+                // Keep pointer descriptor paired with live base type if pointer type was interned
+                live.insert(100000 + tv)
+                lwork.push(100000 + tv)
+            }
+            match tag_to_tid.get(tv) {
+                Some(idx) => {
+                    let st = self.prog.sem_types[idx]
+                    if st.elem_ty.is_valid() && st.elem_ty.idx() < len(self.prog.sem_types) {
+                        let et = self.prog.sem_types[st.elem_ty.idx()].type_id_tag.raw()
+                        if et != 0 && !live.contains(et) {
+                            live.insert(et)
+                            lwork.push(et)
+                        }
+                    }
+                    if st.key_ty.is_valid() && st.key_ty.idx() < len(self.prog.sem_types) {
+                        let kt = self.prog.sem_types[st.key_ty.idx()].type_id_tag.raw()
+                        if kt != 0 && !live.contains(kt) {
+                            live.insert(kt)
+                            lwork.push(kt)
+                        }
+                    }
+                    if st.kind == layout.GoKind.Struct && field_obs.contains(tv) {
+                        var j = 0
+                        while j < len(st.fields) {
+                            let ftid = st.fields[j].type_id
+                            if ftid.is_valid() && ftid.idx() < len(self.prog.sem_types) {
+                                let ft = self.prog.sem_types[ftid.idx()].type_id_tag.raw()
+                                if ft != 0 && !live.contains(ft) {
+                                    live.insert(ft)
+                                    lwork.push(ft)
+                                }
+                            }
+                            j += 1
+                        }
+                    } else if st.kind == layout.GoKind.Func {
+                        var j = 0
+                        while j < len(st.param_tys) {
+                            let ptid = st.param_tys[j]
+                            if ptid.is_valid() && ptid.idx() < len(self.prog.sem_types) {
+                                let pt = self.prog.sem_types[ptid.idx()].type_id_tag.raw()
+                                if pt != 0 && !live.contains(pt) {
+                                    live.insert(pt)
+                                    lwork.push(pt)
+                                }
+                            }
+                            j += 1
+                        }
+                        j = 0
+                        while j < len(st.result_tys) {
+                            let rtid = st.result_tys[j]
+                            if rtid.is_valid() && rtid.idx() < len(self.prog.sem_types) {
+                                let rt = self.prog.sem_types[rtid.idx()].type_id_tag.raw()
+                                if rt != 0 && !live.contains(rt) {
+                                    live.insert(rt)
+                                    lwork.push(rt)
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        RttiReachability {
+            full_rtti,
+            uses_reflect_iface_check,
+            uses_reflect_methods,
+            uses_reflect_fields,
+            uses_json,
+            uses_fmt_any,
+            uses_fmt_sprintf,
+            uses_rtti_eq,
+            uses_os_err_is,
+            live_tags = live,
+            field_obs_tags = field_obs,
+        }
+    }
+}
