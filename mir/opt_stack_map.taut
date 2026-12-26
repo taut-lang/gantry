@@ -1,0 +1,598 @@
+// mir/opt_stack_map.taut — Non-Escaping Small `map` (`<= 8` Entries) Stack Allocation Pass
+//
+// Sibling file of `mir/opt_escape.taut` (D-26 package `mir`).
+//
+// Proves when a `gantry_rt_map_new_gc(st_ptr, c_vsz, c_kmode)` call:
+//   1. Has constant value size `<= 64B` and no `MAP_FLAG_NO_STACK` (`kmode & 32 == 0`),
+//   2. Lives in an EH/SetJmp/CoroSuspend-free function,
+//   3. Never escapes (only used by audited non-capturing `gantry_rt_map_*` arg 0,
+//      `__gantry_gc_keep_alive`, `NoCapture` callee parameters, `CmpEq`/`CmpNe` with 0,
+//      header `Load`s, or a single-store local `Alloca` container), AND
+//   4. Is never live-in to its own defining basic block `cand_bb` (proved by exact backward
+//      CFG reachability stopping at `cand_bb`), eliminating all cross-iteration loop aliasing!
+//
+// When all 4 invariants hold, allocates the 80B map header + 8B SwissTable ctrl + 8 inline
+// keys + 8 inline values on the stack (`Alloca` in `bb0`), rewrites `gantry_rt_map_new_gc`
+// in-place to `gantry_rt_map_init_stack(st_ptr, buf, c_vsz, c_kmode)`, and records the exact
+// minimal `MirGcRoot` prefix on `f.gc_roots` so GC tracks both inline entries AND seamlessly
+// heap-promoted backing arrays if the map later grows past 8 entries.
+
+import std.collections
+import layout
+
+const STACK_MAP_HDR_BYTES Int = 80
+const STACK_MAP_GROUP_SLOTS Int = 8
+const STACK_MAP_MAX_VAL_BYTES Int = 64
+const STACK_MAP_FLAG_NO_STACK Int = 32
+
+pure fn is_non_escaping_map_rt_call(sym Text, arg_idx Int) Bool {
+    if sym == "__gantry_gc_keep_alive" {
+        return true
+    }
+    if arg_idx != 0 {
+        return false
+    }
+    sym.match(
+        "gantry_rt_map_len"
+        | "gantry_rt_map_get"
+        | "gantry_rt_map_get_i64"
+        | "gantry_rt_map_get_i64_ok"
+        | "gantry_rt_map_set"
+        | "gantry_rt_map_set_i64"
+        | "gantry_rt_map_delete"
+        | "gantry_rt_map_delete_i64"
+        | "gantry_rt_map_clear"
+        | "gantry_rt_map_clone"
+        | "gantry_rt_map_iter_next"
+        | "gantry_rt_map_iter_next_hdr"
+    )
+}
+
+pure fn build_block_preds(f MirFunc) List[List[Int]] {
+    let nb = len(f.blocks)
+    var preds List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        preds.push([])
+        bi += 1
+    }
+    bi = 0
+    while bi < nb {
+        let bis = f.blocks[bi].insts
+        if len(bis) > 0 {
+            let term = f.insts[bis[len(bis) - 1].idx()]
+            if term.op == MirOp.Jump {
+                let t = term.target_bb.idx()
+                if t >= 0 && t < nb {
+                    var ps = preds[t]
+                    ps.push(bi)
+                    preds[t] = ps
+                }
+            } else if term.op == MirOp.Branch {
+                let t1 = term.target_bb.idx()
+                let t2 = term.false_bb.idx()
+                if t1 >= 0 && t1 < nb {
+                    var ps1 = preds[t1]
+                    ps1.push(bi)
+                    preds[t1] = ps1
+                }
+                if t2 >= 0 && t2 < nb && t2 != t1 {
+                    var ps2 = preds[t2]
+                    ps2.push(bi)
+                    preds[t2] = ps2
+                }
+            } else if term.op == MirOp.Switch {
+                let td = term.target_bb.idx()
+                if td >= 0 && td < nb {
+                    var psd = preds[td]
+                    psd.push(bi)
+                    preds[td] = psd
+                }
+                var sk = 1
+                while sk < len(term.arg_w) {
+                    let tb = term.arg_w[sk]
+                    if tb >= 0 && tb < nb {
+                        var pst = preds[tb]
+                        pst.push(bi)
+                        preds[tb] = pst
+                    }
+                    sk += 2
+                }
+            }
+        }
+        bi += 1
+    }
+    preds
+}
+
+/// Checks via exact backward CFG walk that candidate `cand_bb` dominates every use block
+/// and NO use can ever be reached from a predecessor of `cand_bb` without passing through
+/// `cand_bb` (killing cross-iteration aliasing & `old := m; if c { m = make(...) }` bugs!).
+pure fn stack_map_uses_strictly_fresh(
+    preds List[List[Int]],
+    cand_bb Int,
+    cand_pos Int,
+    use_bbs List[Int],
+    use_pos List[Int]
+) Bool {
+    let nb = len(preds)
+    var visited = List.filled(nb, false)
+    var work List[Int] = []
+    var ui = 0
+    while ui < len(use_bbs) {
+        let ub = use_bbs[ui]
+        let up = use_pos[ui]
+        if ub < 0 || ub >= nb {
+            return false
+        }
+        if ub == cand_bb {
+            if up < cand_pos {
+                return false
+            }
+        } else if !visited[ub] {
+            visited[ub] = true
+            work.push(ub)
+        }
+        ui += 1
+    }
+    while len(work) > 0 {
+        let cur = work[len(work) - 1]
+        discard work.pop()
+        if cur == 0 && cand_bb != 0 {
+            return false
+        }
+        let ps = preds[cur]
+        var pi = 0
+        while pi < len(ps) {
+            let p = ps[pi]
+            if p != cand_bb && !visited[p] {
+                visited[p] = true
+                work.push(p)
+            }
+            pi += 1
+        }
+    }
+    // If ANY predecessor of `cand_bb` can be reached from `bb0` without going through `cand_bb`,
+    // the backward walk above hits `cur == 0` and returns `false`. Thus `cand_bb` strictly
+    // dominates every use block (and every use inside `cand_bb` occurs after `cand_pos`), so by
+    // SSA dominator-tree antisymmetry no pointer from a prior iteration can survive across `cand_bb`.
+    true
+}
+
+pure fn promote_non_escaping_small_maps_in_func(
+    inout f MirFunc,
+    nocap_params collections.Map[Text, Int]
+) (Int, Bool) {
+    if len(f.blocks) == 0 || len(f.insts) == 0 || f.has_eh_unwind() {
+        return (0, false)
+    }
+    let ni = len(f.insts)
+    var ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.SetJmp || ins.op == MirOp.LandingPad {
+            return (0, false)
+        }
+        if ins.op == MirOp.Call && classify_rt_helper(ins.sym_name) == RtHelperClass.CoroSuspend {
+            return (0, false)
+        }
+        ii += 1
+    }
+
+    var inst_bb = List.filled(ni, -1)
+    var inst_pos = List.filled(ni, -1)
+    var bi = 0
+    while bi < len(f.blocks) {
+        let bis = f.blocks[bi].insts
+        var k = 0
+        while k < len(bis) {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < ni {
+                inst_bb[vid.idx()] = bi
+                inst_pos[vid.idx()] = k
+            }
+            k += 1
+        }
+        bi += 1
+    }
+
+    var cand_ids List[Int] = []
+    var cand_vszs List[Int] = []
+    var cand_kmodes List[Int] = []
+    var cand_bbs List[Int] = []
+    var cand_poss List[Int] = []
+    bi = 0
+    while bi < len(f.blocks) {
+        let bis = f.blocks[bi].insts
+        var k = 0
+        while k < len(bis) {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < ni {
+                let ins = f.insts[vid.idx()]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_map_new_gc" && len(ins.args) == 3 {
+                    let vsz_v = ins.args[1]
+                    let km_v = ins.args[2]
+                    if vsz_v.is_valid() && vsz_v.idx() < ni && km_v.is_valid() && km_v.idx() < ni {
+                        let vsz_ins = f.insts[vsz_v.idx()]
+                        let km_ins = f.insts[km_v.idx()]
+                        if vsz_ins.op == MirOp.ConstInt && km_ins.op == MirOp.ConstInt {
+                            let vsz = if vsz_ins.int_val <= 0 { 8 } else { vsz_ins.int_val }
+                            let km = km_ins.int_val
+                            if vsz <= STACK_MAP_MAX_VAL_BYTES && (km & STACK_MAP_FLAG_NO_STACK) == 0 {
+                                cand_ids.push(vid.idx())
+                                cand_vszs.push(vsz)
+                                cand_kmodes.push(km)
+                                cand_bbs.push(bi)
+                                cand_poss.push(k)
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    let nc = len(cand_ids)
+    if nc == 0 {
+        return (0, false)
+    }
+
+    var owner = List.filled(ni, -1)
+    var container_owner = List.filled(ni, -1)
+    var escaped = List.filled(nc, false)
+    var ci = 0
+    while ci < nc {
+        owner[cand_ids[ci]] = ci
+        ci += 1
+    }
+
+    // Track single-store local `Alloca` containers whose SOLE store in the entire function
+    // writes `cand_ids[ci]` in `cand_bbs[ci]` (after `cand_poss[ci]`).
+    var alloca_store_cnt = List.filled(ni, 0)
+    var alloca_only_cand = List.filled(ni, -1)
+    var alloca_store_pos = List.filled(ni, -1)
+    ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+            && f.insts[ins.a0.idx()].op == MirOp.Alloca
+        {
+            let dst = ins.a0.idx()
+            alloca_store_cnt[dst] += 1
+            if ins.a1.is_valid() && ins.a1.idx() < ni && owner[ins.a1.idx()] >= 0 {
+                let o = owner[ins.a1.idx()]
+                if inst_bb[ii] == cand_bbs[o] && inst_pos[ii] > cand_poss[o] {
+                    if alloca_only_cand[dst] == -1 {
+                        alloca_only_cand[dst] = o
+                        alloca_store_pos[dst] = inst_pos[ii]
+                    } else if alloca_only_cand[dst] != o {
+                        alloca_only_cand[dst] = -2
+                    }
+                } else {
+                    alloca_only_cand[dst] = -2
+                }
+            } else {
+                alloca_only_cand[dst] = -2
+            }
+        }
+        ii += 1
+    }
+    ii = 0
+    while ii < ni {
+        if f.insts[ii].op == MirOp.Alloca && alloca_store_cnt[ii] == 1 && alloca_only_cand[ii] >= 0 {
+            container_owner[ii] = alloca_only_cand[ii]
+        }
+        ii += 1
+    }
+
+    // Propagate `Load(container_owner)` -> `owner` (single round suffices since `Alloca` stores are direct)
+    ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+            let co = container_owner[ins.a0.idx()]
+            if co >= 0 {
+                owner[ii] = co
+            }
+        }
+        ii += 1
+    }
+
+    // Collect every use block/position per candidate and verify zero escaping uses.
+    var use_bbs List[List[Int]] = []
+    var use_poss List[List[Int]] = []
+    ci = 0
+    while ci < nc {
+        use_bbs.push([])
+        use_poss.push([])
+        ci += 1
+    }
+
+    ii = 0
+    while ii < ni {
+        let ins = f.insts[ii]
+        let cur_b = inst_bb[ii]
+        let cur_p = inst_pos[ii]
+        if cur_b < 0 || ins.op == MirOp.Nop || ins.op == MirOp.Alloca {
+            ii += 1
+            continue
+        }
+        // Check container `Alloca` uses: ONLY `Load(c)` (after sole store if in `cand_bb`) and sole `Store(c, mhdr)`!
+        if ins.a0.is_valid() && ins.a0.idx() < ni && container_owner[ins.a0.idx()] >= 0 {
+            let co = container_owner[ins.a0.idx()]
+            var ubs = use_bbs[co]
+            var ups = use_poss[co]
+            ubs.push(cur_b)
+            ups.push(cur_p)
+            use_bbs[co] = ubs
+            use_poss[co] = ups
+            if !ins.op.match(MirOp.Load | MirOp.Store) {
+                escaped[co] = true
+            } else if ins.op == MirOp.Load && cur_b == cand_bbs[co] && cur_p <= alloca_store_pos[ins.a0.idx()] {
+                escaped[co] = true
+            }
+        }
+        if ins.a1.is_valid() && ins.a1.idx() < ni && container_owner[ins.a1.idx()] >= 0 {
+            escaped[container_owner[ins.a1.idx()]] = true
+        }
+        var cai = 0
+        while cai < len(ins.args) {
+            let av = ins.args[cai]
+            if av.is_valid() && av.idx() < ni && container_owner[av.idx()] >= 0 {
+                escaped[container_owner[av.idx()]] = true
+            }
+            cai += 1
+        }
+
+        // Check `owner` (map header pointer) uses
+        let a0_o = if ins.a0.is_valid() && ins.a0.idx() < ni { owner[ins.a0.idx()] } else { -1 }
+        let a1_o = if ins.a1.is_valid() && ins.a1.idx() < ni { owner[ins.a1.idx()] } else { -1 }
+        if a0_o >= 0 {
+            var ubs0 = use_bbs[a0_o]
+            var ups0 = use_poss[a0_o]
+            ubs0.push(cur_b)
+            ups0.push(cur_p)
+            use_bbs[a0_o] = ubs0
+            use_poss[a0_o] = ups0
+        }
+        if a1_o >= 0 {
+            var ubs1 = use_bbs[a1_o]
+            var ups1 = use_poss[a1_o]
+            ubs1.push(cur_b)
+            ups1.push(cur_p)
+            use_bbs[a1_o] = ubs1
+            use_poss[a1_o] = ups1
+        }
+        match ins.op {
+            MirOp.Load => {
+                // Reading a header word (`len`, `flags`) does not escape `mhdr`
+                if a1_o >= 0 { escaped[a1_o] = true }
+            }
+            MirOp.Store => {
+                if a0_o >= 0 { escaped[a0_o] = true }
+                if a1_o >= 0 {
+                    let ok_cont = ins.a0.is_valid() && ins.a0.idx() < ni
+                        && f.insts[ins.a0.idx()].op == MirOp.Alloca
+                        && container_owner[ins.a0.idx()] == a1_o
+                    if !ok_cont {
+                        escaped[a1_o] = true
+                    }
+                }
+            }
+            MirOp.CmpEq | MirOp.CmpNe => {
+                // Allow `m == nil` / `m != nil` (comparison against `ConstInt(0)`)
+                if a0_o >= 0 {
+                    let ok_z = ins.a1.is_valid() && ins.a1.idx() < ni
+                        && f.insts[ins.a1.idx()].op == MirOp.ConstInt && f.insts[ins.a1.idx()].int_val == 0
+                    if !ok_z { escaped[a0_o] = true }
+                }
+                if a1_o >= 0 {
+                    let ok_z = ins.a0.is_valid() && ins.a0.idx() < ni
+                        && f.insts[ins.a0.idx()].op == MirOp.ConstInt && f.insts[ins.a0.idx()].int_val == 0
+                    if !ok_z { escaped[a1_o] = true }
+                }
+            }
+            MirOp.Call => {
+                if a0_o >= 0 { escaped[a0_o] = true }
+                if a1_o >= 0 { escaped[a1_o] = true }
+                let nc_mask = nocap_params.get(ins.sym_name).unwrap_or(0)
+                var ai = 0
+                while ai < len(ins.args) {
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && owner[av.idx()] >= 0 {
+                        let o = owner[av.idx()]
+                        var ubsa = use_bbs[o]
+                        var upsa = use_poss[o]
+                        ubsa.push(cur_b)
+                        upsa.push(cur_p)
+                        use_bbs[o] = ubsa
+                        use_poss[o] = upsa
+                        let ok_rt = is_non_escaping_map_rt_call(ins.sym_name, ai)
+                        let ok_nc = ai < 62 && (nc_mask & (1 << ai)) != 0
+                        if !ok_rt && !ok_nc {
+                            escaped[o] = true
+                        }
+                    }
+                    ai += 1
+                }
+            }
+            MirOp.Nop | MirOp.Alloca | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param
+                | MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem
+                | MirOp.Neg | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.Shl | MirOp.AShr
+                | MirOp.LShr | MirOp.BitNot | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv
+                | MirOp.FNeg | MirOp.CmpSlt | MirOp.CmpSle | MirOp.CmpSgt
+                | MirOp.CmpSge | MirOp.CmpUlt | MirOp.CmpUle | MirOp.CmpUgt | MirOp.CmpUge
+                | MirOp.LogicNot | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe
+                | MirOp.FCmpGt | MirOp.FCmpGe | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI
+                | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.MemCopy | MirOp.FPToUI | MirOp.FExt | MirOp.FTrunc
+                | MirOp.CallIndirect | MirOp.SetJmp | MirOp.AtomicLoad | MirOp.AtomicStore
+                | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas | MirOp.RetVal | MirOp.BitIntrin
+                | MirOp.Jump | MirOp.Branch | MirOp.Ret | MirOp.Switch | MirOp.LandingPad | MirOp.Unreachable => {
+                if a0_o >= 0 { escaped[a0_o] = true }
+                if a1_o >= 0 { escaped[a1_o] = true }
+                var ai = 0
+                while ai < len(ins.args) {
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && owner[av.idx()] >= 0 {
+                        escaped[owner[av.idx()]] = true
+                    }
+                    ai += 1
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // Verify exact backward CFG freshness for every non-escaping candidate.
+    let preds = build_block_preds(f)
+    // Check if bb0 has any Call/CallIndirect before position `k` so we know when `buf` needs entry zeroing.
+    var first_call_bb0 = len(f.blocks[0].insts)
+    var k0 = 0
+    while k0 < len(f.blocks[0].insts) {
+        let ins0 = f.insts[f.blocks[0].insts[k0].idx()]
+        if ins0.op == MirOp.Call || ins0.op == MirOp.CallIndirect {
+            first_call_bb0 = k0
+            break
+        }
+        k0 += 1
+    }
+
+    var promoted = 0
+    var used_zero = false
+    var bb0_prefix List[MirVReg] = []
+    ci = 0
+    while ci < nc {
+        if !escaped[ci]
+            && stack_map_uses_strictly_fresh(preds, cand_bbs[ci], cand_poss[ci], use_bbs[ci], use_poss[ci])
+        {
+            let id = cand_ids[ci]
+            let vsz = cand_vszs[ci]
+            let km = cand_kmodes[ci]
+            let kstride = if (km & 3) != 0 { 16 } else { 8 }
+            let raw_total = STACK_MAP_HDR_BYTES + STACK_MAP_GROUP_SLOTS
+            + kstride * STACK_MAP_GROUP_SLOTS + vsz * STACK_MAP_GROUP_SLOTS
+            let total_bytes = ((raw_total + 7) / 8) * 8
+            // Minimal exact GC-scanned prefix of `buf`:
+            // - scalar keys & scalar vals -> `[0..56)` (covers `ctrl_ptr`, `keys_ptr`, `vals_ptr` after heap promo)
+            // - pointer keys & scalar vals -> `[0..88 + kstride*8)` (header + inline keys)
+            // - pointer vals -> `[0..total_bytes)` (header + inline keys + inline vals)
+            let root_sz = if (km & 7) == 0 && (km & 8) != 0 {
+                56
+            } else if (km & 8) != 0 {
+                STACK_MAP_HDR_BYTES + STACK_MAP_GROUP_SLOTS + kstride * STACK_MAP_GROUP_SLOTS
+            } else {
+                total_bytes
+            }
+
+            // Emit stack `buf = Alloca(total_bytes, 8)` in `bb0`
+            let buf_v = MirVReg.from(len(f.insts))
+            var ai = MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, total_bytes, "")
+            ai.id = buf_v
+            f.insts.push(ai)
+            bb0_prefix.push(buf_v)
+
+            // If any safepoint could execute before `cand_id`, zero `[0..root_sz)` in `bb0`
+            // so GC never sees uninitialized stack bytes in the registered `RangeAlloca`!
+            if cand_bbs[ci] > 0 || cand_poss[ci] > first_call_bb0 {
+                let c_rsz = MirVReg.from(len(f.insts))
+                var ci_sz = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, root_sz, "")
+                ci_sz.id = c_rsz
+                f.insts.push(ci_sz)
+                bb0_prefix.push(c_rsz)
+                let zcall_v = MirVReg.from(len(f.insts))
+                var zc = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_zero_bytes")
+                zc.id = zcall_v
+                zc.args = [buf_v, c_rsz]
+                zc.arg_w = [8, 8]
+                f.insts.push(zc)
+                bb0_prefix.push(zcall_v)
+                used_zero = true
+            }
+
+            // Rewrite `gantry_rt_map_new_gc(st_ptr, c_vsz, c_km)` in-place ->
+            //         `gantry_rt_map_init_stack(st_ptr, buf_v, c_vsz, c_km)`
+            var call_ins = f.insts[id]
+            let old_args = call_ins.args
+            call_ins.sym_name = "gantry_rt_map_init_stack"
+            call_ins.args = [old_args[0], buf_v, old_args[1], old_args[2]]
+            call_ins.arg_w = [8, 8, 8, 8]
+            f.insts[id] = call_ins
+
+            // Record exact `RangeAlloca` root on `f.gc_roots` BEFORE `lower_gc_shadow_frames`!
+            f.gc_roots.push(MirGcRoot {
+                    vreg = buf_v,
+                    byte_size = root_sz,
+                    ptr_mask = -1,
+                    is_boxed = false,
+            })
+            promoted += 1
+        }
+        ci += 1
+    }
+
+    if promoted > 0 {
+        let old0 = f.blocks[0].insts
+        var new0 List[MirVReg] = []
+        var idx = 0
+        while idx < len(old0) && f.insts[old0[idx].idx()].op == MirOp.Param {
+            new0.push(old0[idx])
+            idx += 1
+        }
+        var pi = 0
+        while pi < len(bb0_prefix) {
+            new0.push(bb0_prefix[pi])
+            pi += 1
+        }
+        while idx < len(old0) {
+            new0.push(old0[idx])
+            idx += 1
+        }
+        var blk0 = f.blocks[0]
+        blk0.insts = new0
+        f.blocks[0] = blk0
+    }
+    (promoted, used_zero)
+}
+
+impl MirModule {
+    pub pure fn promote_non_escaping_small_maps(
+        inout self,
+        nocap_params collections.Map[Text, Int]
+    ) Int {
+        var total = 0
+        var need_zero = false
+        var fi = 0
+        while fi < len(self.funcs) {
+            var f = self.funcs[fi]
+            let (n, uz) = promote_non_escaping_small_maps_in_func(f, nocap_params)
+            if n > 0 {
+                total += n
+                if uz { need_zero = true }
+                self.funcs[fi] = f
+            }
+            fi += 1
+        }
+        if total > 0 {
+            self.ensure_extern(MirExternFn {
+                    name = "gantry_rt_map_init_stack",
+                    cc = layout.CallConv.C,
+                    param_w = [8, 8, 8, 8],
+                    ret_w = 8,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+            if need_zero {
+                self.ensure_extern(MirExternFn {
+                        name = "gantry_rt_zero_bytes",
+                        cc = layout.CallConv.C,
+                        param_w = [8, 8],
+                        ret_w = 0,
+                        ret_twice = false,
+                        fixed_param_count = -1,
+                })
+            }
+        }
+        total
+    }
+}

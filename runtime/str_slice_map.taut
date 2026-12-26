@@ -62,6 +62,8 @@ pub const MAP_OFF_TOMBSTONES Int = GoMapHeader.type.offset_of(tombstones)
 pub const MAP_OFF_GC_STATE   Int = GoMapHeader.type.offset_of(gc_state)
 pub const MAP_OFF_ITER_SEED  Int = GoMapHeader.type.offset_of(iter_seed)
 pub const MAP_HDR_SIZE       Int = GoMapHeader.type.size
+pub const MAP_FLAG_STACK_BUF Int = 16 // bit 4 of `is_str_key`: backing arrays live inline on stack
+pub const MAP_FLAG_NO_STACK  Int = 32 // bit 5 of `is_str_key`: caller hinted cap > 8 (never stack-promote)
 
 // =========================================================================
 // 1. Go String Primitives (`{ptr, len}`)
@@ -523,6 +525,7 @@ fn map_init_groups(hdr MapPtr, num_groups Int) {
     }
     hdr.write_i64(MAP_OFF_COUNT, 0)
     hdr.write_i64(MAP_OFF_NUM_GROUPS, ng)
+    hdr.write_i64(MAP_OFF_IS_STR_KEY, raw_km & ~MAP_FLAG_STACK_BUF)
     hdr.write_i64(MAP_OFF_CTRL_PTR, ctrl_ptr)
     hdr.write_i64(MAP_OFF_KEYS_PTR, keys_ptr)
     hdr.write_i64(MAP_OFF_VALS_PTR, vals_ptr)
@@ -552,7 +555,7 @@ impl RtStateHandle {
         let hdr = MapPtr.from(self.gc_alloc(MAP_HDR_SIZE, 112, 0))
         let vsz = if val_size <= 0 { 8 } else { val_size }
         let base_m = is_str_key & 3
-        let kmode = (if base_m == 2 { 2 } else if base_m != 0 { 1 } else { 0 }) | (is_str_key & 4)
+        let kmode = (if base_m == 2 { 2 } else if base_m != 0 { 1 } else { 0 }) | (is_str_key & 12)
         hdr.write_i64(MAP_OFF_VAL_SIZE, vsz)
         hdr.write_i64(MAP_OFF_IS_STR_KEY, kmode)
         hdr.write_i64(MAP_OFF_GC_STATE, self.raw())
@@ -567,11 +570,45 @@ impl RtStateHandle {
         let hdr = MapPtr.from(self.gc_alloc_nogc(MAP_HDR_SIZE, 112, 0))
         let vsz = if val_size <= 0 { 8 } else { val_size }
         let base_m = is_str_key & 3
-        let kmode = (if base_m == 2 { 2 } else if base_m != 0 { 1 } else { 0 }) | (is_str_key & 4)
+        let kmode = (if base_m == 2 { 2 } else if base_m != 0 { 1 } else { 0 }) | (is_str_key & 12)
         hdr.write_i64(MAP_OFF_VAL_SIZE, vsz)
         hdr.write_i64(MAP_OFF_IS_STR_KEY, kmode)
         hdr.write_i64(MAP_OFF_GC_STATE, self.raw())
         map_init_groups(hdr, 2)
+        hdr
+    }
+
+    /// Initializes a non-escaping 8-slot (1-group) small SwissTable map directly inside caller
+    /// stack storage `buf` (Color 0 PureLeaf: 0 heap allocations, 0 GC safepoints, 0 locks!).
+    /// Seamlessly promotes its backing arrays onto the GC heap on growth past 8 distinct entries.
+    pub fn map_init_stack(self, buf GoAddrPtr, val_size Int, is_str_key Int) MapPtr {
+        let base = buf.as_int()
+        let hdr = MapPtr.from(base)
+        let vsz = if val_size <= 0 { 8 } else { val_size }
+        let base_m = is_str_key & 3
+        let is_str = if base_m == 2 { 2 } else if base_m != 0 { 1 } else { 0 }
+        let kmode = is_str | (is_str_key & 12) | MAP_FLAG_STACK_BUF
+        let kstride = if is_str != 0 { GO_STR_SIZE } else { 8 }
+        let ctrl_ptr = base.wrapping_add(MAP_HDR_SIZE)
+        let keys_ptr = ctrl_ptr.wrapping_add(GROUP_SIZE)
+        let vals_ptr = keys_ptr.wrapping_add(kstride.wrapping_mul(GROUP_SIZE))
+        hdr.write_i64(MAP_OFF_COUNT, 0)
+        hdr.write_i64(MAP_OFF_NUM_GROUPS, 1)
+        hdr.write_i64(MAP_OFF_VAL_SIZE, vsz)
+        hdr.write_i64(MAP_OFF_IS_STR_KEY, kmode)
+        hdr.write_i64(MAP_OFF_CTRL_PTR, ctrl_ptr)
+        hdr.write_i64(MAP_OFF_KEYS_PTR, keys_ptr)
+        hdr.write_i64(MAP_OFF_VALS_PTR, vals_ptr)
+        hdr.write_i64(MAP_OFF_TOMBSTONES, 0)
+        hdr.write_i64(MAP_OFF_GC_STATE, self.raw())
+        hdr.write_i64(MAP_OFF_ITER_SEED, 0)
+        rt_write_i64(ctrl_ptr, 0, swar_broadcast(CTRL_EMPTY))
+        if is_str != 0 || (kmode & 4) != 0 || (kmode & 8) == 0 {
+            rt_zero_bytes(keys_ptr, kstride.wrapping_mul(GROUP_SIZE))
+        }
+        if (kmode & 8) == 0 {
+            rt_zero_bytes(vals_ptr, vsz.wrapping_mul(GROUP_SIZE))
+        }
         hdr
     }
 }
@@ -681,6 +718,8 @@ fn map_insert_no_grow(hdr MapPtr, key_a Int, key_b Int, val GoBytePtr) {
         map_write_key_slot(gc_state, keys, first_avail, is_str, key_a, key_b)
         if !val.is_null() {
             discard rt_copy_bytes(vals_ptr.wrapping_add(first_avail.wrapping_mul(val_sz)), val.as_int(), val_sz)
+        } else {
+            rt_zero_bytes(vals_ptr.wrapping_add(first_avail.wrapping_mul(val_sz)), val_sz)
         }
         let cnt = hdr.read_i64(0)
         hdr.write_i64(0, cnt.wrapping_add(1))
@@ -708,6 +747,7 @@ fn map_rehash(hdr MapPtr, new_ng Int) {
         gc_state.gc_inhibit_push()
     }
     let old_ng = hdr.read_i64(8)
+    let was_stack = (hdr.read_i64(MAP_OFF_IS_STR_KEY) & MAP_FLAG_STACK_BUF) != 0
     let old_ctrl = hdr.read_i64(32)
     let old_keys = hdr.read_i64(40)
     let old_vals = hdr.read_i64(48)
@@ -735,7 +775,7 @@ fn map_rehash(hdr MapPtr, new_ng Int) {
     }
     if !gc_state.is_null() {
         gc_state.gc_inhibit_pop()
-    } else {
+    } else if !was_stack {
         rt_free_raw(old_ctrl)
         rt_free_raw(old_keys)
         rt_free_raw(old_vals)
@@ -749,8 +789,35 @@ impl MapPtr {
         let tombs = self.read_i64(56)
         let ng = self.read_i64(8)
         let cap = ng.wrapping_mul(GROUP_SIZE)
-        // Load factor threshold: 7/8 of capacity (`(cnt + tombs + 1) * 8 > cap * 7`)
-        if (cnt.wrapping_add(tombs).wrapping_add(1)).wrapping_mul(8) > cap.wrapping_mul(7) {
+        if ng == 1 {
+            // 1-group (8-slot) stack map fits all 8 distinct entries with zero heap allocations!
+            if cnt >= GROUP_SIZE {
+                // Check if key already exists in group 0 before promoting to heap
+                let val_sz = self.read_i64(16)
+                let is_str = self.read_i64(24) & 3
+                let ctrl_word = rt_read_i64(self.read_i64(32), 0)
+                let keys = GoMutBytePtr.from_int(self.read_i64(40))
+                let vals_ptr = self.read_i64(48)
+                let h2 = hash_h2(map_hash_key(is_str, key_a, key_b))
+                var m = match_h2(ctrl_word, h2)
+                while m != 0 {
+                    let lane = bitset_first_lane_nz(m)
+                    if map_key_eq_slot(keys.as_const(), lane, is_str, key_a, key_b) {
+                        if !val.is_null() {
+                            discard rt_copy_bytes(
+                                vals_ptr.wrapping_add(lane.wrapping_mul(val_sz)),
+                                val.as_int(),
+                                val_sz
+                            )
+                        }
+                        return
+                    }
+                    m = m & m.wrapping_sub(1)
+                }
+                map_rehash(self, 2)
+            }
+        } else if (cnt.wrapping_add(tombs).wrapping_add(1)).wrapping_mul(8) > cap.wrapping_mul(7) {
+            // Load factor threshold: 7/8 of capacity (`(cnt + tombs + 1) * 8 > cap * 7`)
             map_rehash(self, ng.wrapping_mul(2))
         }
         map_insert_no_grow(self, key_a, key_b, val)
@@ -858,6 +925,7 @@ impl MapPtr {
 
 fn map_rehash_i64(hdr MapPtr, new_ng Int) {
     let old_ng = hdr.read_i64(8)
+    let was_stack = (hdr.read_i64(MAP_OFF_IS_STR_KEY) & MAP_FLAG_STACK_BUF) != 0
     let old_ctrl = hdr.read_i64(32)
     let old_keys = hdr.read_i64(40)
     let old_vals = hdr.read_i64(48)
@@ -903,7 +971,7 @@ fn map_rehash_i64(hdr MapPtr, new_ng Int) {
     }
     hdr.write_i64(0, moved)
     hdr.write_i64(72, 0)
-    if hdr.read_i64(64) == 0 {
+    if hdr.read_i64(64) == 0 && !was_stack {
         rt_free_raw(old_ctrl)
         rt_free_raw(old_keys)
         rt_free_raw(old_vals)
@@ -917,7 +985,25 @@ impl MapPtr {
         let tombs = self.read_i64(56)
         var ng = self.read_i64(8)
         let cap = ng << 3
-        if (cnt.wrapping_add(tombs).wrapping_add(1)).wrapping_mul(8) > cap.wrapping_mul(7) {
+        if ng == 1 {
+            if cnt >= GROUP_SIZE {
+                let ctrl_word = rt_read_i64(self.read_i64(32), 0)
+                let keys_ptr = self.read_i64(40)
+                let vals_ptr = self.read_i64(48)
+                let h2 = hash_h2(hash_int64(key))
+                var m0 = match_h2(ctrl_word, h2)
+                while m0 != 0 {
+                    let lane = bitset_first_lane_nz(m0)
+                    if rt_read_i64(keys_ptr, lane << 3) == key {
+                        rt_write_i64(vals_ptr, lane << 3, val)
+                        return
+                    }
+                    m0 = m0 & m0.wrapping_sub(1)
+                }
+                map_rehash_i64(self, 2)
+                ng = self.read_i64(8)
+            }
+        } else if (cnt.wrapping_add(tombs).wrapping_add(1)).wrapping_mul(8) > cap.wrapping_mul(7) {
             map_rehash_i64(self, ng << 1)
             ng = self.read_i64(8)
         }
