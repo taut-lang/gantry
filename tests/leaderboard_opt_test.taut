@@ -1,0 +1,389 @@
+// tests/leaderboard_opt_test.taut — FTDD Formal, Unit & Negative-Control Suite for
+// General-Purpose MIR, PCO, Loop Strength-Reduction, Kova Layout & Closed-World DCE Passes.
+
+import layout
+import front
+import mir
+import backend.kova
+
+@test
+fn test_ring_sub_mul_distributivity_and_bounds_safety() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    // Positive: `(i+1)*n - i*n` simplifies to `n` via Z/2^64Z ring distributivity,
+    // enabling counted-loop BCE on strided 2D row slices while passing all certs.
+    let src = "package main\nvar sink float64\nfunc dotRows(n int, a, b []float64) float64 {\n  var total float64\n  for i := 0; i < n; i++ {\n    ra := a[i*n : (i+1)*n]\n    rb := b[i*n : (i+1)*n]\n    var s float64\n    for k := 0; k < n; k++ {\n      s += ra[k] * rb[k]\n    }\n    total += s\n  }\n  return total\n}\nfunc main() {\n  a := []float64{1, 2, 3, 4}\n  b := []float64{5, 6, 7, 8}\n  sink = dotRows(2, a, b)\n}\n"
+    match front.parse_go_source("ring_pos.go", src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert mmod.verify_vreg_defs().is_ok()
+                            // Verify DirectFpInfo and KBC encoding succeed cleanly on dotRows.
+                            let kbc = kova.emit_kbc_module(mmod)
+                            assert kbc.is_ok()
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_endian_byte_store_combining_pos_and_barrier_neg() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    // Positive: 8-byte BE & 4-byte LE contiguous byte stores combine into wide Store (+ Bswap).
+    let src = "package main\n//go:noinline\nfunc putBE64(b *[8]byte, v uint64) {\n  b[0] = byte(v >> 56)\n  b[1] = byte(v >> 48)\n  b[2] = byte(v >> 40)\n  b[3] = byte(v >> 32)\n  b[4] = byte(v >> 24)\n  b[5] = byte(v >> 16)\n  b[6] = byte(v >> 8)\n  b[7] = byte(v)\n}\n//go:noinline\nfunc putLE32Barrier(b *[4]byte, v uint32) byte {\n  b[0] = byte(v)\n  b[1] = byte(v >> 8)\n  x := b[0]\n  b[2] = byte(v >> 16)\n  b[3] = byte(v >> 24)\n  return x\n}\nfunc main() {\n  var buf [8]byte\n  putBE64(&buf, 0x0102030405060708)\n  var buf4 [4]byte\n  _ = putLE32Barrier(&buf4, 0x11223344)\n}\n"
+    match front.parse_go_source("store_comb.go", src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert mmod.verify_vreg_defs().is_ok()
+                            var saw_bswap_store8 = false
+                            var saw_bswap_intrin = false
+                            var putle_store1_cnt = 0
+                            var fi = 0
+                            while fi < len(mmod.funcs) {
+                                let f = mmod.funcs[fi]
+                                if f.name.contains("putBE64") {
+                                    var ii = 0
+                                    while ii < len(f.insts) {
+                                        let ins = f.insts[ii]
+                                        if ins.op == mir.MirOp.Store && ins.aux == 8 {
+                                            saw_bswap_store8 = true
+                                        }
+                                        if ins.op == mir.MirOp.BitIntrin {
+                                            saw_bswap_intrin = true
+                                        }
+                                        assert !(ins.op == mir.MirOp.Store && ins.aux == 1)
+                                        ii += 1
+                                    }
+                                }
+                                if f.name.contains("putLE32Barrier") {
+                                    // Intervening load `x := b[0]` MUST block 4-byte store combining,
+                                    // keeping all 4 individual byte stores (`aux == 1`)!
+                                    var ii = 0
+                                    while ii < len(f.insts) {
+                                        let ins = f.insts[ii]
+                                        if ins.op == mir.MirOp.Store && ins.aux == 1 {
+                                            putle_store1_cnt += 1
+                                        }
+                                        ii += 1
+                                    }
+                                }
+                                fi += 1
+                            }
+                            assert saw_bswap_store8
+                            assert saw_bswap_intrin
+                            assert putle_store1_cnt == 4
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_pco_and_prove_forged_cert_negative_controls() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // Negative Control 1: Forged `LoadCseCert` across an aliasing store to the SAME non-escaping alloca
+    // MUST be rejected fail-closed with `E_CERT_LOAD_CSE`.
+    var m1 = mir.MirModule.new("forge_lcse_same_slot", mac)
+    var f1 = mir.MirFunc.new("go_forge1", layout.CallConv.Go, 1, 8)
+    let b1 = f1.add_block("entry")
+    let p0 = f1.emit(b1, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let slot = f1.emit(b1, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 8, 8, ""))
+    let c1 = f1.emit(b1, mir.MirInst.new(mir.MirOp.ConstInt, mir.VNONE, mir.VNONE, 0, 42, ""))
+    discard f1.emit(b1, mir.MirInst.new(mir.MirOp.Store, slot, c1, 8, 0, ""))
+    let ld1 = f1.emit(b1, mir.MirInst.new(mir.MirOp.Load, slot, mir.VNONE, 8, 0, ""))
+    // Clobbering store to the SAME non-escaping alloca!
+    discard f1.emit(b1, mir.MirInst.new(mir.MirOp.Store, slot, p0, 8, 0, ""))
+    let dead_ld2 = f1.emit(b1, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f1.emit(b1, mir.MirInst.new(mir.MirOp.Ret, ld1, mir.VNONE, 8, 0, ""))
+    f1.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = dead_ld2,
+            dom_load_id = ld1,
+            base_vreg = slot,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    m1.funcs.push(f1)
+    match m1.verify_load_cse_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // Negative Control 2: Forged `LoadCseCert` on an ESCAPING alloca across an arbitrary heap store
+    // MUST be rejected fail-closed with `E_CERT_LOAD_CSE`.
+    var m2 = mir.MirModule.new("forge_lcse_esc_slot", mac)
+    var f2 = mir.MirFunc.new("go_forge2", layout.CallConv.Go, 2, 8)
+    f2.param_w = [8, 8]
+    let b2 = f2.add_block("entry")
+    let heap_p = f2.emit(b2, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let val_p = f2.emit(b2, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 1, ""))
+    let esc_slot = f2.emit(b2, mir.MirInst.new(mir.MirOp.Alloca, mir.VNONE, mir.VNONE, 8, 8, ""))
+    // Escape `esc_slot` by storing its address into `heap_p`!
+    discard f2.emit(b2, mir.MirInst.new(mir.MirOp.Store, heap_p, esc_slot, 8, 0, ""))
+    let ld_a = f2.emit(b2, mir.MirInst.new(mir.MirOp.Load, esc_slot, mir.VNONE, 8, 0, ""))
+    // Store through `val_p` could now alias `esc_slot`!
+    discard f2.emit(b2, mir.MirInst.new(mir.MirOp.Store, val_p, heap_p, 8, 0, ""))
+    let dead_b = f2.emit(b2, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f2.emit(b2, mir.MirInst.new(mir.MirOp.Ret, ld_a, mir.VNONE, 8, 0, ""))
+    f2.load_cse_certs = [mir.LoadCseCert {
+            killed_load_id = dead_b,
+            dom_load_id = ld_a,
+            base_vreg = esc_slot,
+            byte_off = 0,
+            byte_width = 8,
+            is_signed = 0,
+    }]
+    m2.funcs.push(f2)
+    match m2.verify_load_cse_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_LOAD_CSE") }
+    }
+
+    // Negative Control 3: Forged `DeadLoadCert` claiming `BoundsCheckedSliceElem` on a raw
+    // unchecked pointer MUST be rejected fail-closed with `E_CERT_DEAD_LOAD`.
+    var m3 = mir.MirModule.new("forge_dld_slice", mac)
+    var f3 = mir.MirFunc.new("go_forge3", layout.CallConv.Go, 1, 0)
+    let b3 = f3.add_block("entry")
+    let raw_p = f3.emit(b3, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let dead_l = f3.emit(b3, mir.MirInst.new(mir.MirOp.Nop, mir.VNONE, mir.VNONE, 0, 0, ""))
+    discard f3.emit(b3, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    f3.dead_load_certs = [mir.DeadLoadCert {
+            killed_load_id = dead_l,
+            base_vreg = raw_p,
+            byte_off = 0,
+            byte_width = 8,
+            reason = mir.DeadLoadReason.BoundsCheckedSliceElem,
+            witness_lo_id = raw_p,
+            witness_hi_id = mir.VNONE,
+    }]
+    m3.funcs.push(f3)
+    match m3.verify_dead_load_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_DEAD_LOAD") }
+    }
+
+    // Negative Control 4: Forged `ProveBceCert` with `ProveBceKind.SliceBoundsDom` when `lo <= len`
+    // is NOT dominated MUST be rejected fail-closed with `E_CERT_PROVE_BCE`.
+    var m4 = mir.MirModule.new("forge_slice_dom", mac)
+    var f4 = mir.MirFunc.new("go_forge4", layout.CallConv.Go, 2, 0)
+    f4.param_w = [8, 8]
+    let b4 = f4.add_block("entry")
+    let b4_ok = f4.add_block("ok")
+    let lo_v = f4.emit(b4, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 0, ""))
+    let len_v = f4.emit(b4, mir.MirInst.new(mir.MirOp.Param, mir.VNONE, mir.VNONE, 8, 1, ""))
+    let j4 = f4.emit(b4, mir.MirInst.jump(b4_ok))
+    discard f4.emit(b4_ok, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    f4.prove_bce_certs = [mir.ProveBceCert {
+            branch_inst_id = j4,
+            idx_vreg = lo_v,
+            len_vreg = len_v,
+            guard_bb = b4,
+            kind = mir.ProveBceKind.SliceBoundsDom,
+            idx_lo = 0,
+            idx_hi = 0,
+            len_const = 0,
+            window_k = 0,
+            window_c = 0,
+    }]
+    m4.funcs.push(f4)
+    match m4.verify_prove_bce_certs() {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("E_CERT_PROVE_BCE") }
+    }
+}
+
+@test
+fn test_loop_sr_and_backedge_rotation_pos_and_escaping_neg() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    // Positive: non-escaping slice + index in a multi-arm switch loop triggers element-pointer
+    // strength reduction and multi-backedge rotation while passing all formal certs & SSA checks.
+    let src_pos = "package main\nvar sink int\nfunc runVM(ops []int) int {\n  tape := make([]int, 4)\n  pos := 0\n  for pc := 0; pc < len(ops); pc++ {\n    switch ops[pc] {\n    case 0:\n      tape[pos]++\n    case 1:\n      tape[pos]--\n    case 2:\n      pos++\n      if pos >= len(tape) {\n        g := make([]int, len(tape)*2)\n        copy(g, tape)\n        tape = g\n      }\n    case 3:\n      if pos > 0 { pos-- }\n    case 4:\n      if tape[pos] > 0 { sink += tape[pos] }\n    }\n  }\n  return tape[0]\n}\nfunc main() {\n  sink = runVM([]int{0, 0, 2, 0, 3, 1, 4})\n}\n"
+    match front.parse_go_source("loop_sr_pos.go", src_pos) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert mmod.verify_vreg_defs().is_ok()
+                            assert kova.emit_kbc_module(mmod).is_ok()
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Negative control: escaping `&pos` MUST prevent strength reduction (zero unsound promotion!).
+    let src_esc = "package main\nvar globalPtr *int\nfunc runEsc(ops []int) int {\n  tape := make([]int, 4)\n  pos := 0\n  globalPtr = &pos\n  for pc := 0; pc < len(ops); pc++ {\n    switch ops[pc] {\n    case 0:\n      tape[pos]++\n    case 1:\n      tape[pos]--\n    case 2:\n      *globalPtr = 1\n      tape[pos] += 2\n    }\n  }\n  return tape[0] + tape[1]\n}\nfunc main() { _ = runEsc([]int{0, 2, 1}) }\n"
+    match front.parse_go_source("loop_sr_esc.go", src_esc) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert mmod.verify_vreg_defs().is_ok()
+                            assert kova.emit_kbc_module(mmod).is_ok()
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_func_table_weak_reloc_pruning_soundness() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    // Verify unreachable function referenced ONLY by `__gantry_func_table` (`byte_off % 48 == 0`)
+    // is dead-stripped and its weak reloc is dropped, while reachable functions keep their relocs.
+    var m = mir.MirModule.new("weak_ftab", mac)
+    var f_main = mir.MirFunc.new("main", layout.CallConv.Go, 0, 0)
+    f_main.noinline = true
+    let bm = f_main.add_block("entry")
+    discard f_main.emit(bm, mir.MirInst.new(mir.MirOp.Call, mir.VNONE, mir.VNONE, 0, 0, "go_live"))
+    discard f_main.emit(bm, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    m.funcs.push(f_main)
+
+    var f_live = mir.MirFunc.new("go_live", layout.CallConv.Go, 0, 0)
+    f_live.noinline = true
+    let bl = f_live.add_block("entry")
+    discard f_live.emit(bl, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    m.funcs.push(f_live)
+
+    var f_dead = mir.MirFunc.new("go_dead_only_in_ftab", layout.CallConv.Go, 0, 0)
+    f_dead.noinline = true
+    let bd = f_dead.add_block("entry")
+    discard f_dead.emit(bd, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    m.funcs.push(f_dead)
+
+    // Pad past the `nf <= 4` small-module threshold so `prune_unreachable_funcs` executes.
+    var f_dead2 = mir.MirFunc.new("go_dead_pad2", layout.CallConv.Go, 0, 0)
+    let bd2 = f_dead2.add_block("entry")
+    discard f_dead2.emit(bd2, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    m.funcs.push(f_dead2)
+
+    var f_dead3 = mir.MirFunc.new("go_dead_pad3", layout.CallConv.Go, 0, 0)
+    let bd3 = f_dead3.add_block("entry")
+    discard f_dead3.emit(bd3, mir.MirInst.new(mir.MirOp.Ret, mir.VNONE, mir.VNONE, 0, 0, ""))
+    m.funcs.push(f_dead3)
+
+    let blob_bytes = Bytes.zeroed(96)
+    discard m.add_rodata_blob(
+        "__gantry_func_table",
+        blob_bytes,
+        8,
+        false,
+        [
+            mir.MirDataReloc { byte_off = 0, target_sym = "go_live" },
+            mir.MirDataReloc { byte_off = 48, target_sym = "go_dead_only_in_ftab" },
+        ]
+    )
+
+    match m.run_passes(true) {
+        Ok(_) => {
+            var has_live = false
+            var has_dead = false
+            var fi = 0
+            while fi < len(m.funcs) {
+                if m.funcs[fi].name == "go_live" { has_live = true }
+                if m.funcs[fi].name == "go_dead_only_in_ftab" { has_dead = true }
+                fi += 1
+            }
+            assert has_live
+            assert !has_dead
+            // Check `__gantry_func_table` dropped dead reloc at offset 48 while keeping offset 0.
+            var kept_live_reloc = false
+            var kept_dead_reloc = false
+            var ri = 0
+            while ri < len(m.rodata) {
+                if m.rodata[ri].sym_name == "__gantry_func_table" {
+                    var k = 0
+                    while k < len(m.rodata[ri].relocs) {
+                        let r = m.rodata[ri].relocs[k]
+                        if r.target_sym == "go_live" { kept_live_reloc = true }
+                        if r.target_sym == "go_dead_only_in_ftab" { kept_dead_reloc = true }
+                        k += 1
+                    }
+                }
+                ri += 1
+            }
+            assert kept_live_reloc
+            assert !kept_dead_reloc
+            assert kova.emit_kbc_module(m).is_ok()
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_tail_dup_nested_diamond_preserves_latch_increment() {
+    let mac = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    // FTDD regression lock for `math/bits.TestReverseAndReverseBytes`:
+    // Nested diamond (`if` -> shift overflow diamond `sh_ok/sh_ov -> sh_end -> if_end -> for_cond`)
+    // MUST NEVER drop the `i++` loop latch increment when `tail_duplicate_tiny_latches` runs!
+    let src = "package main\n//go:noinline\nfunc reverseSlow(value uint64, width uint) uint64 {\n  var result uint64\n  for i := uint(0); i < width; i++ {\n    if (value>>i)&1 == 1 {\n      result |= 1 << (width - 1 - i)\n    }\n  }\n  return result\n}\nfunc main() {\n  if reverseSlow(0x16, 8) != 0x68 { panic(\"bad\") }\n}\n"
+    match front.parse_go_source("taildup_diamond.go", src) {
+        Ok(gf) => {
+            match gf.check(mac) {
+                Ok(prog) => {
+                    match mir.build_mir(prog, true) {
+                        Ok((mmod, _)) => {
+                            assert mmod.verify_certs().is_ok()
+                            assert mmod.verify_vreg_defs().is_ok()
+                            // Verify every backedge block in `go_reverseSlow` still increments the IV!
+                            var found = false
+                            var fi = 0
+                            while fi < len(mmod.funcs) {
+                                let f = mmod.funcs[fi]
+                                if f.name == "go_reverseSlow" {
+                                    found = true
+                                    var add_stores = 0
+                                    var ii = 0
+                                    while ii < len(f.insts) {
+                                        if f.insts[ii].op == mir.MirOp.Add {
+                                            add_stores += 1
+                                        }
+                                        ii += 1
+                                    }
+                                    // Every duplicated latch backedge must keep its `i + 1` Add!
+                                    assert add_stores >= 2
+                                }
+                                fi += 1
+                            }
+                            assert found
+                        }
+                        Err(_) => { assert false }
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}

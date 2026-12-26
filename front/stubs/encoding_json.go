@@ -428,10 +428,23 @@ func (dec *Decoder) readMore() error {
 		dec.loaded = true
 		return {{IO_EOF}}
 	}
-	var tmp [512]byte
-	n, err := dec.r.Read(tmp[:])
+	cur := len(dec.buf)
+	chunk := 8192
+	if cur >= 32768 {
+		chunk = 65536
+	}
+	if cap(dec.buf)-cur < chunk {
+		ncap := cap(dec.buf) * 2
+		if ncap < cur+chunk {
+			ncap = cur + chunk
+		}
+		nb := make([]byte, cur, ncap)
+		copy(nb, dec.buf)
+		dec.buf = nb
+	}
+	n, err := dec.r.Read(dec.buf[cur:cap(dec.buf)])
 	if n > 0 {
-		dec.buf = append(dec.buf, tmp[:n]...)
+		dec.buf = dec.buf[:cur+n]
 	}
 	if err != nil {
 		dec.loaded = true
@@ -469,33 +482,127 @@ func (dec *Decoder) More() bool {
 	}
 }
 func (dec *Decoder) Decode(v any) error {
+	// Skip leading whitespace / delimiters until the first byte of the value arrives.
 	for {
 		dec.skipDelimWS()
 		if dec.pos < len(dec.buf) {
-			end := gantryJsonRt.ScanOne(dec.buf, dec.pos)
-			if end >= 0 {
-				c0 := dec.buf[dec.pos]
-				// If a bare number runs to the exact end of the currently buffered chunk and
-				// the reader has not hit EOF yet, read once more to avoid splitting digits.
-				if end == len(dec.buf) && !dec.loaded && (c0 == '-' || (c0 >= '0' && c0 <= '9')) {
-					_ = dec.readMore()
-					continue
+			break
+		}
+		if dec.loaded {
+			return {{IO_EOF}}
+		}
+		err := dec.readMore()
+		if err != nil && dec.pos >= len(dec.buf) {
+			if err == {{IO_EOF}} { return {{IO_EOF}} }
+			return err
+		}
+	}
+
+	flags := 0
+	if dec.disallowUnknown { flags |= 1 }
+	if dec.useNumber { flags |= 2 }
+
+	start := dec.pos
+	c0 := dec.buf[start]
+	// O(N) incremental streaming delimiter scanner for compound values (`{...}` / `[...]`)
+	// and strings (`"..."`): resumes from `scan` on each chunk so large JSON inputs never re-scan!
+	if c0 == '{' || c0 == '[' {
+		scan := start
+		depth := 0
+		inStr := false
+		esc := false
+		for {
+			buf := dec.buf
+			n := len(buf)
+			for scan < n {
+				c := buf[scan]
+				if inStr {
+					if esc {
+						esc = false
+					} else if c == '\\' {
+						esc = true
+					} else if c == '"' {
+						inStr = false
+					}
+				} else if c == '"' {
+					inStr = true
+				} else if c == '{' || c == '[' {
+					depth++
+				} else if c == '}' || c == ']' {
+					depth--
+					if depth == 0 {
+						end := scan + 1
+						chunk := buf[start:end]
+						dec.pos = end
+						return unmarshalWithOpts(chunk, v, flags)
+					}
 				}
-				chunk := dec.buf[dec.pos:end]
-				dec.pos = end
-				flags := 0
-				if dec.disallowUnknown { flags |= 1 }
-				if dec.useNumber { flags |= 2 }
-				return unmarshalWithOpts(chunk, v, flags)
+				scan++
 			}
 			if dec.loaded {
-				if end == -2 {
-					return {{IO_EOF}}
-				}
-				return &SyntaxError{msg: "invalid JSON", Offset: int64(dec.pos + 1)}
+				return &SyntaxError{msg: "invalid JSON", Offset: int64(start + 1)}
 			}
-		} else if dec.loaded {
-			return {{IO_EOF}}
+			err := dec.readMore()
+			if err != nil && len(dec.buf) == n {
+				if err == {{IO_EOF}} {
+					return &SyntaxError{msg: "invalid JSON", Offset: int64(start + 1)}
+				}
+				return err
+			}
+		}
+	}
+	if c0 == '"' {
+		scan := start + 1
+		esc := false
+		for {
+			buf := dec.buf
+			n := len(buf)
+			for scan < n {
+				c := buf[scan]
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					end := scan + 1
+					chunk := buf[start:end]
+					dec.pos = end
+					return unmarshalWithOpts(chunk, v, flags)
+				}
+				scan++
+			}
+			if dec.loaded {
+				return &SyntaxError{msg: "invalid JSON", Offset: int64(start + 1)}
+			}
+			err := dec.readMore()
+			if err != nil && len(dec.buf) == n {
+				if err == {{IO_EOF}} {
+					return &SyntaxError{msg: "invalid JSON", Offset: int64(start + 1)}
+				}
+				return err
+			}
+		}
+	}
+
+	// Small primitive values (numbers, true, false, null).
+	for {
+		end := gantryJsonRt.ScanOne(dec.buf, dec.pos)
+		if end >= 0 {
+			// If a bare number runs to the exact end of the currently buffered chunk and
+			// the reader has not hit EOF yet, read once more to avoid splitting digits.
+			if end == len(dec.buf) && !dec.loaded && (c0 == '-' || (c0 >= '0' && c0 <= '9')) {
+				_ = dec.readMore()
+				continue
+			}
+			chunk := dec.buf[dec.pos:end]
+			dec.pos = end
+			return unmarshalWithOpts(chunk, v, flags)
+		}
+		if dec.loaded {
+			if end == -2 {
+				return {{IO_EOF}}
+			}
+			return &SyntaxError{msg: "invalid JSON", Offset: int64(dec.pos + 1)}
 		}
 		err := dec.readMore()
 		if err != nil && dec.pos >= len(dec.buf) {

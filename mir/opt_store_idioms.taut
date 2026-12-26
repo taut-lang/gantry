@@ -1,0 +1,1303 @@
+// mir/opt_store_idioms.taut — Modular-Ring Distributivity Simplification & Endian Byte-Store Combining
+//
+// Strictly general Go-MIR optimization passes (zero benchmark-specific heuristics):
+//   1. `try_simplify_sub_mul_ring`: exact `Z / 2^64 Z` ring identity
+//      `Sub(Mul(Add(a, 1), b), Mul(a, b)) -> b` (all 8 commutations), collapsing
+//      strided sub-slice lengths `(i+1)*n - i*n` directly to `n` for counted-loop BCE!
+//   2. `combine_endian_byte_stores`: exact dual of `combine_endian_byte_loads`, merging
+//      contiguous same-block 4-byte / 8-byte BE & LE shifted byte stores into single
+//      `Store(4|8)` (+ `BitIntrin(Bswap)` for big-endian, e.g. `byteorder.BEPutUint64`).
+
+import std.collections
+
+/// Checks whether `m_ins` (`MirOp.Mul`) computes `(a + 1) * b` (in any commutation of `Mul`/`Add`)
+/// given `a` and `b` from the companion `Mul(a, b)`.
+pure fn ring_mul_matches_inc_factor(
+    f MirFunc,
+    ni Int,
+    rep List[MirVReg],
+    m_ins MirInst,
+    a MirVReg,
+    b MirVReg
+) Bool {
+    if m_ins.op != MirOp.Mul || m_ins.a0.is_none() || m_ins.a1.is_none()
+        || m_ins.a0.idx() >= ni || m_ins.a1.idx() >= ni
+    {
+        return false
+    }
+    let m0 = if rep[m_ins.a0.idx()].is_valid() {
+        resolve_ssa_rep_dense(rep, m_ins.a0)
+    } else {
+        m_ins.a0
+    }
+    let m1 = if rep[m_ins.a1.idx()].is_valid() {
+        resolve_ssa_rep_dense(rep, m_ins.a1)
+    } else {
+        m_ins.a1
+    }
+    let other = if m0 == b {
+        m1
+    } else if m1 == b {
+        m0
+    } else {
+        VNONE
+    }
+    if other.is_none() || other.idx() >= ni {
+        return false
+    }
+    let oins = f.insts[other.idx()]
+    if oins.op != MirOp.Add || oins.a0.is_none() || oins.a1.is_none()
+        || oins.a0.idx() >= ni || oins.a1.idx() >= ni
+    {
+        return false
+    }
+    let oa0 = if rep[oins.a0.idx()].is_valid() {
+        resolve_ssa_rep_dense(rep, oins.a0)
+    } else {
+        oins.a0
+    }
+    let oa1 = if rep[oins.a1.idx()].is_valid() {
+        resolve_ssa_rep_dense(rep, oins.a1)
+    } else {
+        oins.a1
+    }
+    (oa0 == a && f.insts[oa1.idx()].op == MirOp.ConstInt && f.insts[oa1.idx()].int_val == 1)
+        || (oa1 == a && f.insts[oa0.idx()].op == MirOp.ConstInt && f.insts[oa0.idx()].int_val == 1)
+}
+
+/// Exact modular `Z / 2^64 Z` ring distributivity cancellation:
+///   `Sub(Mul(Add(a, 1), b), Mul(a, b)) == b` (holds unconditionally for all 64-bit wrapping ints!).
+/// Returns `b` when matched, or `VNONE` otherwise.
+pure fn try_simplify_sub_mul_ring(
+    f MirFunc,
+    ni Int,
+    rep List[MirVReg],
+    a0 MirVReg,
+    a1 MirVReg
+) MirVReg
+    requires ni >= 0 && ni <= len(f.insts) && len(rep) >= ni
+{
+    if a0.is_none() || a1.is_none() || a0.idx() >= ni || a1.idx() >= ni {
+        return VNONE
+    }
+    let i0 = f.insts[a0.idx()]
+    let i1 = f.insts[a1.idx()]
+    if i0.op != MirOp.Mul || i1.op != MirOp.Mul {
+        return VNONE
+    }
+    if i1.a0.is_none() || i1.a1.is_none() || i1.a0.idx() >= ni || i1.a1.idx() >= ni {
+        return VNONE
+    }
+    let x = if rep[i1.a0.idx()].is_valid() { resolve_ssa_rep_dense(rep, i1.a0) } else { i1.a0 }
+    let y = if rep[i1.a1.idx()].is_valid() { resolve_ssa_rep_dense(rep, i1.a1) } else { i1.a1 }
+    if ring_mul_matches_inc_factor(f, ni, rep, i0, x, y) {
+        return y
+    }
+    if x != y && ring_mul_matches_inc_factor(f, ni, rep, i0, y, x) {
+        return x
+    }
+    VNONE
+}
+
+// =========================================================================
+// Contiguous 4-Byte / 8-Byte Big-Endian & Little-Endian Store Combining
+// =========================================================================
+
+record ByteStoreLeaf {
+    st_v     MirVReg
+    st_pos   Int
+    addr_v   MirVReg
+    base_ptr MirVReg
+    base_off MirVReg
+    delta    Int
+    src_v    MirVReg
+    shift    Int
+}
+
+/// Extracts `(src_v, shift_bits)` from a byte store payload `v` (`LShr(src, k)` or `src` with
+/// optional `& 0xff` / `& 0xffff` / `& 0xffffffff` masks). Shift must be a multiple of 8 in `0..=56`.
+pure fn idiom_extract_byte_store_src(f MirFunc, v MirVReg) (MirVReg, Int) {
+    let u = idiom_strip_byte_mask(f, v)
+    if u.is_none() || u.idx() >= len(f.insts) {
+        return (VNONE, -1)
+    }
+    let ins = f.insts[u.idx()]
+    if ins.op == MirOp.LShr {
+        match idiom_const_int(f, ins.a1) {
+            Some(sv) if sv >= 0 && sv <= 56 && (sv % 8) == 0 => {
+                let base_s = idiom_strip_byte_mask(f, ins.a0)
+                if base_s.is_valid() {
+                    return (base_s, sv)
+                }
+                return (VNONE, -1)
+            }
+            _ => {
+                return (VNONE, -1)
+            }
+        }
+    }
+    (u, 0)
+}
+
+pure fn idiom_is_store_barrier(op MirOp) Bool {
+    op.match(
+        MirOp.Load
+        | MirOp.Store
+        | MirOp.MemCopy
+        | MirOp.Call
+        | MirOp.CallIndirect
+        | MirOp.SetJmp
+        | MirOp.LandingPad
+        | MirOp.AtomicLoad
+        | MirOp.AtomicStore
+        | MirOp.AtomicAdd
+        | MirOp.AtomicXchg
+        | MirOp.AtomicCas
+    )
+}
+
+impl MirFunc {
+    /// Combines contiguous same-block 4-byte / 8-byte BE & LE byte stores of shifted slices of
+    /// the same SSA value `src_v` into a single `Store(4|8)` (+ `BitIntrin(Bswap)` for BE),
+    /// eliminating 8-instruction byte scatter sequences (e.g. `internal/byteorder.BEPutUint64`).
+    pub pure fn combine_endian_byte_stores(inout self) Int {
+        let nb = len(self.blocks)
+        let ni = len(self.insts)
+        if nb == 0 || ni < 12 {
+            return 0
+        }
+        var combined = 0
+        var b = 0
+        while b < nb {
+            var pos = 0
+            while pos < len(self.blocks[b].insts) {
+                let vid = self.blocks[b].insts[pos]
+                let vi = vid.idx()
+                if vi >= 0 && vi < len(self.insts) {
+                    let ins = self.insts[vi]
+                    if ins.op == MirOp.Store && ins.aux == 1 && ins.a0.is_valid() && ins.a1.is_valid() {
+                        let (src0, sh0) = idiom_extract_byte_store_src(self, ins.a1)
+                        if src0.is_valid() && sh0 >= 0 {
+                            let (bp0, bo0, dl0) = idiom_unwrap_addr(self, ins.a0)
+                            // Scan forward in block `b` across non-barrier ops collecting contiguous byte stores
+                            // sharing `(src0, bp0, bo0)` (up to 8 stores).
+                            var leaves List[ByteStoreLeaf] = [
+                                ByteStoreLeaf {
+                                    st_v = vid,
+                                    st_pos = pos,
+                                    addr_v = ins.a0,
+                                    base_ptr = bp0,
+                                    base_off = bo0,
+                                    delta = dl0,
+                                    src_v = src0,
+                                    shift = sh0,
+                                },
+                            ]
+                            var scan = pos + 1
+                            let blen = len(self.blocks[b].insts)
+                            while scan < blen && len(leaves) < 8 {
+                                let svid = self.blocks[b].insts[scan]
+                                let svi = svid.idx()
+                                if svi < 0 || svi >= len(self.insts) {
+                                    break
+                                }
+                                let sins = self.insts[svi]
+                                if sins.op == MirOp.Nop {
+                                    scan += 1
+                                    continue
+                                }
+                                if sins.op == MirOp.Store && sins.aux == 1 && sins.a0.is_valid()
+                                    && sins.a1.is_valid()
+                                {
+                                    let (srck, shk) = idiom_extract_byte_store_src(self, sins.a1)
+                                    let (bpk, bok, dlk) = idiom_unwrap_addr(self, sins.a0)
+                                    if srck == src0 && shk >= 0 && bpk == bp0 && bok == bo0 {
+                                        leaves.push(ByteStoreLeaf {
+                                                st_v = svid,
+                                                st_pos = scan,
+                                                addr_v = sins.a0,
+                                                base_ptr = bpk,
+                                                base_off = bok,
+                                                delta = dlk,
+                                                src_v = srck,
+                                                shift = shk,
+                                        })
+                                        scan += 1
+                                        continue
+                                    }
+                                    break
+                                }
+                                if idiom_is_store_barrier(sins.op) || sins.op.is_terminator() {
+                                    break
+                                }
+                                scan += 1
+                            }
+                            let width = len(leaves)
+                            if width == 4 || width == 8 {
+                                var min_d = leaves[0].delta
+                                var addr_min = leaves[0].addr_v
+                                var li = 1
+                                while li < width {
+                                    if leaves[li].delta < min_d {
+                                        min_d = leaves[li].delta
+                                        addr_min = leaves[li].addr_v
+                                    }
+                                    li += 1
+                                }
+                                var seen_le = List.filled(width, false)
+                                var seen_be = List.filled(width, false)
+                                var le_ok = true
+                                var be_ok = true
+                                li = 0
+                                while li < width {
+                                    let d = leaves[li].delta - min_d
+                                    if d < 0 || d >= width {
+                                        le_ok = false
+                                        be_ok = false
+                                        break
+                                    }
+                                    if leaves[li].shift == d * 8 {
+                                        seen_le[d] = true
+                                    } else {
+                                        le_ok = false
+                                    }
+                                    if leaves[li].shift == (width - 1 - d) * 8 {
+                                        seen_be[d] = true
+                                    } else {
+                                        be_ok = false
+                                    }
+                                    li += 1
+                                }
+                                var k = 0
+                                while k < width {
+                                    if !seen_le[k] { le_ok = false }
+                                    if !seen_be[k] { be_ok = false }
+                                    k += 1
+                                }
+                                if le_ok || be_ok {
+                                    // Emit the wide store at `last_pos` (where `src0` and `addr_min`
+                                    // are both already defined in block `b`), and NOP the first `width - 1` stores!
+                                    let last_leaf = leaves[width - 1]
+                                    let last_vi = last_leaf.st_v.idx()
+                                    let last_pos = last_leaf.st_pos
+                                    var ki = 0
+                                    while ki < width - 1 {
+                                        var d_st = self.insts[leaves[ki].st_v.idx()]
+                                        d_st.op = MirOp.Nop
+                                        d_st.a0 = VNONE
+                                        d_st.a1 = VNONE
+                                        self.insts[leaves[ki].st_v.idx()] = d_st
+                                        ki += 1
+                                    }
+                                    if le_ok {
+                                        var rep = self.insts[last_vi]
+                                        rep.op = MirOp.Store
+                                        rep.a0 = addr_min
+                                        rep.a1 = src0
+                                        rep.aux = width
+                                        rep.int_val = 0
+                                        self.insts[last_vi] = rep
+                                        pos = last_pos
+                                    } else {
+                                        let bsw_id = MirVReg.from(len(self.insts))
+                                        var bsw = MirInst.new(
+                                            MirOp.BitIntrin,
+                                            src0,
+                                            VNONE,
+                                            BSWAP_INTRIN_ID,
+                                            width * 8,
+                                            ""
+                                        )
+                                        bsw.id = bsw_id
+                                        self.insts.push(bsw)
+                                        var nbl List[MirVReg] = []
+                                        var bi2 = 0
+                                        while bi2 < len(self.blocks[b].insts) {
+                                            if bi2 == last_pos {
+                                                nbl.push(bsw_id)
+                                            }
+                                            nbl.push(self.blocks[b].insts[bi2])
+                                            bi2 += 1
+                                        }
+                                        self.blocks[b].insts = nbl
+                                        var rep = self.insts[last_vi]
+                                        rep.op = MirOp.Store
+                                        rep.a0 = addr_min
+                                        rep.a1 = bsw_id
+                                        rep.aux = width
+                                        rep.int_val = 0
+                                        self.insts[last_vi] = rep
+                                        pos = last_pos + 1
+                                    }
+                                    combined += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += 1
+            }
+            b += 1
+        }
+        combined
+    }
+
+    /// Threads CFG edges (`Jump`, `Branch`, `Switch`) directly past empty jump-only forwarding
+    /// blocks (`{ nop*, Jump(dst) }`, matching `eh_lpad`, non-entry, non-landingpad), eliminating
+    /// multi-predecessor trampoline hops (such as nested `if_end -> sw_end -> for_post` chains).
+    pub pure fn thread_empty_jump_blocks(inout self) Int {
+        let nb = len(self.blocks)
+        let ni = len(self.insts)
+        if nb <= 2 || ni == 0 {
+            return 0
+        }
+        var fwd = List.filled(nb, -1)
+        var b = 1
+        while b < nb {
+            let bis = self.blocks[b].insts
+            var first_live = -1
+            var k = 0
+            while k < len(bis) {
+                let id = bis[k]
+                if id.is_valid() && id.idx() < ni {
+                    let op = self.insts[id.idx()].op
+                    if op != MirOp.Nop {
+                        first_live = id.idx()
+                        break
+                    }
+                }
+                k += 1
+            }
+            if first_live >= 0 {
+                let ins = self.insts[first_live]
+                if ins.op == MirOp.Jump && ins.target_bb.is_valid() {
+                    let dst = ins.target_bb.idx()
+                    if dst >= 0 && dst < nb && dst != b
+                        && self.blocks[b].eh_lpad == self.blocks[dst].eh_lpad
+                    {
+                        fwd[b] = dst
+                    }
+                }
+            }
+            b += 1
+        }
+        // Resolve bounded chains (`b -> d1 -> d2`) avoiding cycles.
+        var resolved = List.filled(nb, -1)
+        b = 1
+        while b < nb {
+            if fwd[b] >= 0 {
+                var cur = fwd[b]
+                var hops = 0
+                while hops < 8 && cur > 0 && cur < nb && fwd[cur] >= 0 && fwd[cur] != cur && fwd[cur] != b {
+                    cur = fwd[cur]
+                    hops += 1
+                }
+                if cur != b {
+                    resolved[b] = cur
+                }
+            }
+            b += 1
+        }
+        var changed = 0
+        b = 0
+        while b < nb {
+            let bis = self.blocks[b].insts
+            let b_eh = self.blocks[b].eh_lpad
+            var k = 0
+            while k < len(bis) {
+                let id = bis[k]
+                if id.is_valid() && id.idx() < ni {
+                    var ins = self.insts[id.idx()]
+                    if ins.op == MirOp.Jump {
+                        if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                            let d = ins.target_bb.idx()
+                            let r = resolved[d]
+                            if r >= 0 && r != d && self.blocks[d].eh_lpad == b_eh {
+                                ins.target_bb = MirBlockId.from(r)
+                                self.insts[id.idx()] = ins
+                                changed += 1
+                            }
+                        }
+                        break
+                    } else if ins.op == MirOp.Branch {
+                        var mod_br = false
+                        if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                            let d = ins.target_bb.idx()
+                            let r = resolved[d]
+                            if r >= 0 && r != d && self.blocks[d].eh_lpad == b_eh {
+                                ins.target_bb = MirBlockId.from(r)
+                                mod_br = true
+                            }
+                        }
+                        if ins.false_bb.is_valid() && ins.false_bb.idx() < nb {
+                            let d = ins.false_bb.idx()
+                            let r = resolved[d]
+                            if r >= 0 && r != d && self.blocks[d].eh_lpad == b_eh {
+                                ins.false_bb = MirBlockId.from(r)
+                                mod_br = true
+                            }
+                        }
+                        if mod_br {
+                            self.insts[id.idx()] = ins
+                            changed += 1
+                        }
+                        break
+                    } else if ins.op == MirOp.Switch {
+                        var mod_sw = false
+                        if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                            let d = ins.target_bb.idx()
+                            let r = resolved[d]
+                            if r >= 0 && r != d && self.blocks[d].eh_lpad == b_eh {
+                                ins.target_bb = MirBlockId.from(r)
+                                mod_sw = true
+                            }
+                        }
+                        var sk = 1
+                        while sk < len(ins.arg_w) {
+                            let d = ins.arg_w[sk]
+                            if d >= 0 && d < nb {
+                                let r = resolved[d]
+                                if r >= 0 && r != d && self.blocks[d].eh_lpad == b_eh {
+                                    ins.arg_w[sk] = r
+                                    mod_sw = true
+                                }
+                            }
+                            sk += 2
+                        }
+                        if mod_sw {
+                            self.insts[id.idx()] = ins
+                            changed += 1
+                        }
+                        break
+                    } else if ins.op.is_terminator() {
+                        break
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+        changed
+    }
+
+    /// Tail-duplicates tiny pure loop-latch blocks (`1..=6` live scalar-slot insts ending in
+    /// `Jump(hdr)` back to an enclosing loop header, with `2..=16` `Jump` predecessors) into each
+    /// `Jump` predecessor so multi-arm loop bodies (switches/if-else ladders) jump directly back
+    /// to the loop header in one branch without an intermediate latch merge hop or extra phis.
+    pub pure fn tail_duplicate_tiny_latches(inout self) Int {
+        let nb = len(self.blocks)
+        let ni = len(self.insts)
+        if nb < 4 || ni == 0 || self.has_eh_unwind() {
+            return 0
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        var rpo_pos = cfg.rpo_num
+        // Track defining block of each vreg AND non-escaping scalar allocas (<= 8B, used solely
+        // as `a0` of `Load`/`Store`, guaranteeing zero GC-root or aliasing interaction).
+        var def_bb = List.filled(ni, -1)
+        var non_esc_scalar = List.filled(ni, false)
+        var bi = 0
+        while bi < nb {
+            let bis = self.blocks[bi].insts
+            var k = 0
+            while k < len(bis) {
+                let id = bis[k]
+                if id.is_valid() && id.idx() < ni {
+                    let ins = self.insts[id.idx()]
+                    if ins.op == MirOp.Alloca {
+                        def_bb[id.idx()] = 0
+                        if ins.int_val > 0 && ins.int_val <= 8 {
+                            non_esc_scalar[id.idx()] = true
+                        }
+                    } else if ins.op != MirOp.Nop {
+                        def_bb[id.idx()] = bi
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+        var ii = 0
+        while ii < ni {
+            let ins = self.insts[ii]
+            if ins.op != MirOp.Nop && ins.op != MirOp.Alloca {
+                if ins.a0.is_valid() && ins.a0.idx() < ni && ins.op != MirOp.Load && ins.op != MirOp.Store {
+                    non_esc_scalar[ins.a0.idx()] = false
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni {
+                    non_esc_scalar[ins.a1.idx()] = false
+                }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < ni {
+                        non_esc_scalar[av.idx()] = false
+                    }
+                    ak += 1
+                }
+            }
+            ii += 1
+        }
+        // Collect `Jump` predecessors AND total incoming CFG predecessor counts per target block.
+        var jmp_preds List[List[Int]] = []
+        var total_preds = List.filled(nb, 0)
+        bi = 0
+        while bi < nb {
+            jmp_preds.push([])
+            bi += 1
+        }
+        bi = 0
+        while bi < nb {
+            if rpo_pos[bi] >= 0 {
+                let bis = self.blocks[bi].insts
+                var k = 0
+                while k < len(bis) {
+                    let id = bis[k]
+                    if id.is_valid() && id.idx() < ni {
+                        let ins = self.insts[id.idx()]
+                        if ins.op == MirOp.Jump {
+                            if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                                let dst = ins.target_bb.idx()
+                                total_preds[dst] += 1
+                                if dst != bi {
+                                    var pl = jmp_preds[dst]
+                                    pl.push(bi)
+                                    jmp_preds[dst] = pl
+                                }
+                            }
+                            break
+                        } else if ins.op == MirOp.Branch {
+                            if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                                total_preds[ins.target_bb.idx()] += 1
+                            }
+                            if ins.false_bb.is_valid() && ins.false_bb.idx() < nb {
+                                total_preds[ins.false_bb.idx()] += 1
+                            }
+                            break
+                        } else if ins.op == MirOp.Switch {
+                            if ins.target_bb.is_valid() && ins.target_bb.idx() < nb {
+                                total_preds[ins.target_bb.idx()] += 1
+                            }
+                            var sk = 1
+                            while sk < len(ins.arg_w) {
+                                let sbb = ins.arg_w[sk]
+                                if sbb >= 0 && sbb < nb {
+                                    total_preds[sbb] += 1
+                                }
+                                sk += 2
+                            }
+                            break
+                        } else if ins.op.is_terminator() {
+                            break
+                        }
+                    }
+                    k += 1
+                }
+            }
+            bi += 1
+        }
+        var modified_bb = List.filled(nb, false)
+        var duplicated = 0
+        var lbb = 1
+        while lbb < nb {
+            let pl = jmp_preds[lbb]
+            // Tail-duplicate tiny merge latches (`total_preds >= 2`) into `Jump` predecessors so
+            // `Branch -> latch` fast paths obtain a unique predecessor for hot fallthrough layout,
+            // while multi-arm switch/if-else latches jump straight to the loop header.
+            if !modified_bb[lbb] && rpo_pos[lbb] >= 0 && total_preds[lbb] >= 2 && len(pl) >= 1
+                && len(pl) <= 16
+            {
+                let lbis = self.blocks[lbb].insts
+                var live_ids List[MirVReg] = []
+                var hdr = -1
+                var ok = true
+                var lk = 0
+                while lk < len(lbis) {
+                    let lid = lbis[lk]
+                    if lid.is_valid() {
+                        if lid.idx() >= ni {
+                            // Fail closed: never skip newly appended vregs in a modified block!
+                            ok = false
+                            break
+                        }
+                        let lins = self.insts[lid.idx()]
+                        if lins.op == MirOp.Nop {
+                            lk += 1
+                            continue
+                        }
+                        if lins.op == MirOp.Jump {
+                            if lins.target_bb.is_valid() && lins.target_bb.idx() < nb {
+                                let t = lins.target_bb.idx()
+                                // Require genuine natural-loop backedge (`hdr` dominates `lbb`),
+                                // never a forward diamond merge whose target precedes `lbb` in RPO!
+                                if t != lbb && rpo_pos[t] >= 0 && rpo_pos[t] < rpo_pos[lbb]
+                                    && blk_dominates(cfg.idom, t, lbb)
+                                {
+                                    hdr = t
+                                } else {
+                                    ok = false
+                                }
+                            } else {
+                                ok = false
+                            }
+                            break
+                        }
+                        if len(live_ids) >= 6 {
+                            ok = false
+                            break
+                        }
+                        let op_ok = lins.op.match(
+                            MirOp.ConstInt | MirOp.Add | MirOp.Sub | MirOp.Mul
+                            | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor
+                            | MirOp.Shl | MirOp.LShr | MirOp.AShr | MirOp.PtrAddImm
+                            | MirOp.Load | MirOp.Store
+                        )
+                        if !op_ok {
+                            ok = false
+                            break
+                        }
+                        if lins.op == MirOp.Store {
+                            if lins.a0.is_none() || lins.a0.idx() >= ni || !non_esc_scalar[lins.a0.idx()] {
+                                ok = false
+                                break
+                            }
+                        }
+                        if lins.a0.is_valid() && lins.a0.idx() < ni {
+                            let db = def_bb[lins.a0.idx()]
+                            if db != lbb && db != 0 {
+                                ok = false
+                                break
+                            }
+                        }
+                        if lins.a1.is_valid() && lins.a1.idx() < ni {
+                            let db = def_bb[lins.a1.idx()]
+                            if db != lbb && db != 0 {
+                                ok = false
+                                break
+                            }
+                        }
+                        if len(lins.args) > 0 {
+                            ok = false
+                            break
+                        }
+                        live_ids.push(lid)
+                    }
+                    lk += 1
+                }
+                if ok && hdr >= 0 && len(live_ids) >= 1 {
+                    var pi = 0
+                    while pi < len(pl) {
+                        let pbb = pl[pi]
+                        if !modified_bb[pbb] && pbb != lbb && pbb != hdr
+                            && self.blocks[pbb].eh_lpad == self.blocks[lbb].eh_lpad
+                        {
+                            let pbis = self.blocks[pbb].insts
+                            var term_pos = -1
+                            var pk = 0
+                            while pk < len(pbis) {
+                                let pid = pbis[pk]
+                                if pid.is_valid() && pid.idx() < len(self.insts)
+                                    && self.insts[pid.idx()].op.is_terminator()
+                                {
+                                    term_pos = pk
+                                    break
+                                }
+                                pk += 1
+                            }
+                            if term_pos >= 0 {
+                                let tid = pbis[term_pos]
+                                let tins = self.insts[tid.idx()]
+                                if tins.op == MirOp.Jump && tins.target_bb.idx() == lbb {
+                                    var new_pbis List[MirVReg] = []
+                                    var pj = 0
+                                    while pj < term_pos {
+                                        new_pbis.push(pbis[pj])
+                                        pj += 1
+                                    }
+                                    var remap List[(Int, MirVReg)] = []
+                                    var ci = 0
+                                    while ci < len(live_ids) {
+                                        let orig_id = live_ids[ci]
+                                        var cl = self.insts[orig_id.idx()]
+                                        let nid = MirVReg.from(len(self.insts))
+                                        cl.id = nid
+                                        if cl.a0.is_valid() {
+                                            var rmi = 0
+                                            while rmi < len(remap) {
+                                                if remap[rmi].0 == cl.a0.idx() {
+                                                    cl.a0 = remap[rmi].1
+                                                    break
+                                                }
+                                                rmi += 1
+                                            }
+                                        }
+                                        if cl.a1.is_valid() {
+                                            var rmi = 0
+                                            while rmi < len(remap) {
+                                                if remap[rmi].0 == cl.a1.idx() {
+                                                    cl.a1 = remap[rmi].1
+                                                    break
+                                                }
+                                                rmi += 1
+                                            }
+                                        }
+                                        self.insts.push(cl)
+                                        remap.push((orig_id.idx(), nid))
+                                        new_pbis.push(nid)
+                                        ci += 1
+                                    }
+                                    // Reuse `tid` as `Jump(hdr)` at the end of `pbb`.
+                                    var new_j = self.insts[tid.idx()]
+                                    new_j.target_bb = MirBlockId.from(hdr)
+                                    self.insts[tid.idx()] = new_j
+                                    new_pbis.push(tid)
+                                    var pblk = self.blocks[pbb]
+                                    pblk.insts = new_pbis
+                                    self.blocks[pbb] = pblk
+                                    modified_bb[pbb] = true
+                                    modified_bb[lbb] = true
+                                    duplicated += 1
+                                }
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+            lbb += 1
+        }
+        duplicated
+    }
+
+    /// Rotates tiny pure multi-backedge loop headers (`1..=5` non-terminator pure / non-escaping
+    /// scalar-load instructions ending in `Branch(cond, body, exit)`, with `2..=16` backedge
+    /// `Jump(hdr)` predecessors) by cloning the header check directly onto each backedge block.
+    /// Eliminates unconditional `b for_cond` hops on switch-dispatch and guarded-latch loops
+    /// while leaving single-backedge counted loops untouched for Kova's 4x loop unroller.
+    pub pure fn rotate_pure_loop_backedges(inout self) Int {
+        let nb = len(self.blocks)
+        if nb < 4 || len(self.insts) == 0 || self.has_eh_unwind() {
+            return 0
+        }
+        var total_rotated = 0
+        var round = 0
+        while round < 4 {
+            round += 1
+            let cfg = build_gc_shadow_cfg(self)
+            let ni = cfg.ni
+            // Identify non-escaping scalar allocas (<= 8B, used solely as `a0` of `Load`/`Store`).
+            var non_esc_scalar = List.filled(ni, false)
+            var ii = 0
+            while ii < ni {
+                let ins = self.insts[ii]
+                if ins.op == MirOp.Alloca && ins.int_val > 0 && ins.int_val <= 8 {
+                    non_esc_scalar[ii] = true
+                }
+                ii += 1
+            }
+            // Collect per-vreg external use blocks (first two distinct blocks != def_bb) and escape uses.
+            var use_bbs List[List[Int]] = []
+            ii = 0
+            while ii < ni {
+                use_bbs.push([])
+                ii += 1
+            }
+            var bi = 0
+            while bi < nb {
+                if cfg.reach[bi] {
+                    let bis = self.blocks[bi].insts
+                    let aend = cfg.active_end[bi]
+                    var k = 0
+                    while k < aend {
+                        let id = bis[k]
+                        if id.is_valid() && id.idx() < ni {
+                            let ins = self.insts[id.idx()]
+                            if ins.op != MirOp.Nop && ins.op != MirOp.Alloca {
+                                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                                    let u = ins.a0.idx()
+                                    if ins.op != MirOp.Load && ins.op != MirOp.Store {
+                                        non_esc_scalar[u] = false
+                                    }
+                                    if cfg.inst_bb[u] != bi {
+                                        var ul = use_bbs[u]
+                                        if len(ul) == 0 || ul[len(ul) - 1] != bi {
+                                            ul.push(bi)
+                                            use_bbs[u] = ul
+                                        }
+                                    }
+                                }
+                                if ins.a1.is_valid() && ins.a1.idx() < ni {
+                                    let u = ins.a1.idx()
+                                    non_esc_scalar[u] = false
+                                    if cfg.inst_bb[u] != bi {
+                                        var ul = use_bbs[u]
+                                        if len(ul) == 0 || ul[len(ul) - 1] != bi {
+                                            ul.push(bi)
+                                            use_bbs[u] = ul
+                                        }
+                                    }
+                                }
+                                var ak = 0
+                                while ak < len(ins.args) {
+                                    let av = ins.args[ak]
+                                    if av.is_valid() && av.idx() < ni {
+                                        let u = av.idx()
+                                        non_esc_scalar[u] = false
+                                        if cfg.inst_bb[u] != bi {
+                                            var ul = use_bbs[u]
+                                            if len(ul) == 0 || ul[len(ul) - 1] != bi {
+                                                ul.push(bi)
+                                                use_bbs[u] = ul
+                                            }
+                                        }
+                                    }
+                                    ak += 1
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+            // Also ensure allocas in `gc_roots` / `gc_root_witnesses` are never treated as pure scalar slots.
+            var gi = 0
+            while gi < len(self.gc_roots) {
+                let gv = self.gc_roots[gi].vreg
+                if gv.is_valid() && gv.idx() < ni {
+                    non_esc_scalar[gv.idx()] = false
+                }
+                gi += 1
+            }
+            // Mark certificate-guarded headers so final `verify_certs()` never loses an edge fact.
+            var cert_guard_bb = List.filled(nb, false)
+            var ci = 0
+            while ci < len(self.prove_bce_certs) {
+                let gb = self.prove_bce_certs[ci].guard_bb
+                if gb.is_valid() && gb.idx() < nb {
+                    cert_guard_bb[gb.idx()] = true
+                }
+                ci += 1
+            }
+            ci = 0
+            while ci < len(self.nil_certs) {
+                let gb = self.nil_certs[ci].guard_bb
+                if gb.is_valid() && gb.idx() < nb {
+                    cert_guard_bb[gb.idx()] = true
+                }
+                ci += 1
+            }
+
+            var rotated_this_round = false
+            var hdr = 1
+            while hdr < nb && !rotated_this_round {
+                if !cfg.reach[hdr] || cert_guard_bb[hdr] || cfg.term_op[hdr] != MirOp.Branch {
+                    hdr += 1
+                    continue
+                }
+                let h_eh = self.blocks[hdr].eh_lpad
+                let haend = cfg.active_end[hdr]
+                if haend < 2 {
+                    hdr += 1
+                    continue
+                }
+                let tid = self.blocks[hdr].insts[haend - 1]
+                if tid.is_none() || tid.idx() >= ni {
+                    hdr += 1
+                    continue
+                }
+                let term = self.insts[tid.idx()]
+                if term.op != MirOp.Branch || term.a0.is_none()
+                    || term.target_bb.is_none() || term.false_bb.is_none()
+                {
+                    hdr += 1
+                    continue
+                }
+                let tb = term.target_bb.idx()
+                let fb = term.false_bb.idx()
+                if tb < 0 || tb >= nb || fb < 0 || fb >= nb || tb == fb || tb == hdr || fb == hdr {
+                    hdr += 1
+                    continue
+                }
+                // Collect `Jump(hdr)` backedges (`rpo_num[hdr] < rpo_num[pbb]`).
+                var backedges List[Int] = []
+                let hpreds = cfg.preds[hdr]
+                var pi = 0
+                while pi < len(hpreds) {
+                    let pbb = hpreds[pi]
+                    if pbb > 0 && pbb < nb && pbb != hdr && cfg.reach[pbb]
+                        && cfg.rpo_num[hdr] < cfg.rpo_num[pbb]
+                        && cfg.term_op[pbb] == MirOp.Jump
+                        && self.blocks[pbb].eh_lpad == h_eh
+                    {
+                        backedges.push(pbb)
+                    }
+                    pi += 1
+                }
+                if len(backedges) < 2 || len(backedges) > 16 {
+                    hdr += 1
+                    continue
+                }
+                // Determine unique loop-body successor dominating all backedges.
+                var body_bb = -1
+                var tb_doms = true
+                var fb_doms = true
+                pi = 0
+                while pi < len(backedges) {
+                    if !blk_dominates(cfg.idom, tb, backedges[pi]) { tb_doms = false }
+                    if !blk_dominates(cfg.idom, fb, backedges[pi]) { fb_doms = false }
+                    pi += 1
+                }
+                if tb_doms && !fb_doms {
+                    body_bb = tb
+                } else if fb_doms && !tb_doms {
+                    body_bb = fb
+                } else {
+                    hdr += 1
+                    continue
+                }
+                if len(cfg.preds[body_bb]) != 1 || cfg.preds[body_bb][0] != hdr {
+                    hdr += 1
+                    continue
+                }
+                // Ensure no `BceCert` / `ProveBceCert` / `NilCert` dominated by `body_bb` depends
+                // on `hdr -> body_bb` (specifically `guard_bb == hdr`, or referencing a vreg defined
+                // in `hdr` or loading one of `hdr`'s branch-tested slots).
+                var hdr_slots List[Int] = []
+                var hsi = 0
+                while hsi < haend - 1 {
+                    let hsid = self.blocks[hdr].insts[hsi]
+                    if hsid.is_valid() && hsid.idx() < ni {
+                        let hsins = self.insts[hsid.idx()]
+                        if hsins.op == MirOp.Load && hsins.a0.is_valid() && hsins.a0.idx() < ni {
+                            hdr_slots.push(hsins.a0.idx())
+                        }
+                    }
+                    hsi += 1
+                }
+                var cert_conflict = false
+                ci = 0
+                while ci < len(self.bce_certs) {
+                    let bc = self.bce_certs[ci]
+                    let bv = bc.inst_id
+                    if bv.is_valid() && bv.idx() < ni {
+                        let cbb = cfg.inst_bb[bv.idx()]
+                        if cbb >= 0 && blk_dominates(cfg.idom, body_bb, cbb) {
+                            var touches_hdr = false
+                            if bc.idx_vreg.is_valid() && bc.idx_vreg.idx() < ni {
+                                let iv_ins = self.insts[bc.idx_vreg.idx()]
+                                if iv_ins.op != MirOp.ConstInt {
+                                    let iv_bb = cfg.inst_bb[bc.idx_vreg.idx()]
+                                    if iv_bb == hdr || !blk_dominates(cfg.idom, body_bb, iv_bb) {
+                                        touches_hdr = true
+                                    } else if iv_ins.op == MirOp.Load && iv_ins.a0.is_valid() {
+                                        var k = 0
+                                        while k < len(hdr_slots) {
+                                            if hdr_slots[k] == iv_ins.a0.idx() {
+                                                touches_hdr = true
+                                                break
+                                            }
+                                            k += 1
+                                        }
+                                    }
+                                }
+                            } else {
+                                touches_hdr = true
+                            }
+                            if touches_hdr {
+                                cert_conflict = true
+                                break
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+                if !cert_conflict {
+                    ci = 0
+                    while ci < len(self.prove_bce_certs) {
+                        let pc = self.prove_bce_certs[ci]
+                        let bv = pc.branch_inst_id
+                        if bv.is_valid() && bv.idx() < ni {
+                            let cbb = cfg.inst_bb[bv.idx()]
+                            if cbb >= 0 && blk_dominates(cfg.idom, body_bb, cbb) {
+                                var touches_hdr = pc.guard_bb.is_valid() && pc.guard_bb.idx() == hdr
+                                if !touches_hdr && pc.idx_vreg.is_valid() && pc.idx_vreg.idx() < ni {
+                                    if cfg.inst_bb[pc.idx_vreg.idx()] == hdr {
+                                        touches_hdr = true
+                                    } else {
+                                        let pi_ins = self.insts[pc.idx_vreg.idx()]
+                                        if pi_ins.op == MirOp.Load && pi_ins.a0.is_valid() {
+                                            var k = 0
+                                            while k < len(hdr_slots) {
+                                                if hdr_slots[k] == pi_ins.a0.idx() {
+                                                    touches_hdr = true
+                                                    break
+                                                }
+                                                k += 1
+                                            }
+                                        }
+                                    }
+                                }
+                                if !touches_hdr && pc.len_vreg.is_valid() && pc.len_vreg.idx() < ni {
+                                    if cfg.inst_bb[pc.len_vreg.idx()] == hdr {
+                                        touches_hdr = true
+                                    }
+                                }
+                                if touches_hdr {
+                                    cert_conflict = true
+                                    break
+                                }
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+                if !cert_conflict {
+                    ci = 0
+                    while ci < len(self.nil_certs) {
+                        let nc = self.nil_certs[ci]
+                        let bv = nc.branch_inst_id
+                        if bv.is_valid() && bv.idx() < ni {
+                            let cbb = cfg.inst_bb[bv.idx()]
+                            if cbb >= 0 && blk_dominates(cfg.idom, body_bb, cbb)
+                                && nc.guard_bb.is_valid() && nc.guard_bb.idx() == hdr
+                            {
+                                cert_conflict = true
+                                break
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+                if cert_conflict {
+                    hdr += 1
+                    continue
+                }
+                // Inspect `hdr`'s live non-terminator instructions (1..=5 pure / scalar-alloca loads).
+                var live_ids List[MirVReg] = []
+                var reload_ids List[MirVReg] = []
+                var ok = true
+                var hk = 0
+                while hk < haend - 1 {
+                    let hid = self.blocks[hdr].insts[hk]
+                    if hid.is_valid() && hid.idx() < ni {
+                        let hins = self.insts[hid.idx()]
+                        if hins.op == MirOp.Nop {
+                            hk += 1
+                            continue
+                        }
+                        if len(live_ids) >= 5 || len(hins.args) > 0 {
+                            ok = false
+                            break
+                        }
+                        let is_scalar_ld = hins.op == MirOp.Load
+                            && hins.a0.is_valid() && hins.a0.idx() < ni
+                            && non_esc_scalar[hins.a0.idx()]
+                        let is_pure_op = hins.op.match(
+                            MirOp.ConstInt | MirOp.Add | MirOp.Sub
+                            | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.LogicNot
+                            | MirOp.CmpEq | MirOp.CmpNe | MirOp.CmpSlt | MirOp.CmpSle
+                            | MirOp.CmpSgt | MirOp.CmpSge | MirOp.CmpUlt | MirOp.CmpUle
+                            | MirOp.CmpUgt | MirOp.CmpUge
+                        )
+                        if !is_scalar_ld && !is_pure_op {
+                            ok = false
+                            break
+                        }
+                        if hins.a0.is_valid() && hins.a0.idx() < ni {
+                            let db = cfg.inst_bb[hins.a0.idx()]
+                            if db != hdr && db != 0 && (db < 0 || !blk_dominates(cfg.idom, db, hdr)) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if hins.a1.is_valid() && hins.a1.idx() < ni {
+                            let db = cfg.inst_bb[hins.a1.idx()]
+                            if db != hdr && db != 0 && (db < 0 || !blk_dominates(cfg.idom, db, hdr)) {
+                                ok = false
+                                break
+                            }
+                        }
+                        let ext = use_bbs[hid.idx()]
+                        if len(ext) > 0 {
+                            if !is_scalar_ld {
+                                ok = false
+                                break
+                            }
+                            var ei = 0
+                            while ei < len(ext) {
+                                if !blk_dominates(cfg.idom, body_bb, ext[ei]) {
+                                    ok = false
+                                    break
+                                }
+                                ei += 1
+                            }
+                            if !ok {
+                                break
+                            }
+                            reload_ids.push(hid)
+                        }
+                        live_ids.push(hid)
+                    }
+                    hk += 1
+                }
+                // Check branch condition operand dominance too.
+                if ok && term.a0.idx() < ni {
+                    let cdb = cfg.inst_bb[term.a0.idx()]
+                    if cdb != hdr && cdb != 0 && (cdb < 0 || !blk_dominates(cfg.idom, cdb, hdr)) {
+                        ok = false
+                    }
+                }
+                if !ok || len(live_ids) == 0 {
+                    hdr += 1
+                    continue
+                }
+                // Step 1: For any scalar `Load` in `hdr` externally used inside `body_bb`-dominated
+                // blocks, prepend a fresh identical `Load` at the start of `body_bb` and rewrite
+                // all external uses (`!= hdr`) to preserve strict SSA dominance!
+                if len(reload_ids) > 0 {
+                    var rep = List.filled(ni, VNONE)
+                    var prepended List[MirVReg] = []
+                    var ri = 0
+                    while ri < len(reload_ids) {
+                        let oid = reload_ids[ri]
+                        var nld = self.insts[oid.idx()]
+                        let nid = MirVReg.from(len(self.insts))
+                        nld.id = nid
+                        self.insts.push(nld)
+                        rep[oid.idx()] = nid
+                        prepended.push(nid)
+                        ri += 1
+                    }
+                    var bbi = 0
+                    while bbi < nb {
+                        if bbi != hdr && cfg.reach[bbi] {
+                            let bis = self.blocks[bbi].insts
+                            var k = 0
+                            while k < len(bis) {
+                                let id = bis[k]
+                                if id.is_valid() && id.idx() < ni {
+                                    var ins = self.insts[id.idx()]
+                                    var mod_i = false
+                                    if ins.a0.is_valid() && ins.a0.idx() < ni && rep[ins.a0.idx()].is_valid() {
+                                        ins.a0 = rep[ins.a0.idx()]
+                                        mod_i = true
+                                    }
+                                    if ins.a1.is_valid() && ins.a1.idx() < ni && rep[ins.a1.idx()].is_valid() {
+                                        ins.a1 = rep[ins.a1.idx()]
+                                        mod_i = true
+                                    }
+                                    var ak = 0
+                                    while ak < len(ins.args) {
+                                        let av = ins.args[ak]
+                                        if av.is_valid() && av.idx() < ni && rep[av.idx()].is_valid() {
+                                            ins.args[ak] = rep[av.idx()]
+                                            mod_i = true
+                                        }
+                                        ak += 1
+                                    }
+                                    if mod_i {
+                                        self.insts[id.idx()] = ins
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                        bbi += 1
+                    }
+                    rewrite_bce_certs_with_dense_rep(self, rep)
+                    let old_body = self.blocks[body_bb].insts
+                    var new_body List[MirVReg] = []
+                    ri = 0
+                    while ri < len(prepended) {
+                        new_body.push(prepended[ri])
+                        ri += 1
+                    }
+                    ri = 0
+                    while ri < len(old_body) {
+                        new_body.push(old_body[ri])
+                        ri += 1
+                    }
+                    var bblk = self.blocks[body_bb]
+                    bblk.insts = new_body
+                    self.blocks[body_bb] = bblk
+                }
+                // Step 2: Clone `hdr`'s instructions + `Branch(cond, tb, fb)` onto every backedge!
+                pi = 0
+                while pi < len(backedges) {
+                    let pbb = backedges[pi]
+                    let pbis = self.blocks[pbb].insts
+                    let paend = cfg.active_end[pbb]
+                    if paend > 0 {
+                        let ptid = pbis[paend - 1]
+                        var new_pbis List[MirVReg] = []
+                        var pj = 0
+                        while pj < paend - 1 {
+                            new_pbis.push(pbis[pj])
+                            pj += 1
+                        }
+                        var remap List[(Int, MirVReg)] = []
+                        var ci2 = 0
+                        while ci2 < len(live_ids) {
+                            let orig_id = live_ids[ci2]
+                            var cl = self.insts[orig_id.idx()]
+                            let nid = MirVReg.from(len(self.insts))
+                            cl.id = nid
+                            if cl.a0.is_valid() {
+                                var rmi = 0
+                                while rmi < len(remap) {
+                                    if remap[rmi].0 == cl.a0.idx() {
+                                        cl.a0 = remap[rmi].1
+                                        break
+                                    }
+                                    rmi += 1
+                                }
+                            }
+                            if cl.a1.is_valid() {
+                                var rmi = 0
+                                while rmi < len(remap) {
+                                    if remap[rmi].0 == cl.a1.idx() {
+                                        cl.a1 = remap[rmi].1
+                                        break
+                                    }
+                                    rmi += 1
+                                }
+                            }
+                            self.insts.push(cl)
+                            remap.push((orig_id.idx(), nid))
+                            new_pbis.push(nid)
+                            ci2 += 1
+                        }
+                        var new_cond = term.a0
+                        var rmi = 0
+                        while rmi < len(remap) {
+                            if remap[rmi].0 == new_cond.idx() {
+                                new_cond = remap[rmi].1
+                                break
+                            }
+                            rmi += 1
+                        }
+                        var new_br = self.insts[ptid.idx()]
+                        new_br.op = MirOp.Branch
+                        new_br.a0 = new_cond
+                        new_br.a1 = VNONE
+                        new_br.target_bb = term.target_bb
+                        new_br.false_bb = term.false_bb
+                        self.insts[ptid.idx()] = new_br
+                        new_pbis.push(ptid)
+                        var pblk = self.blocks[pbb]
+                        pblk.insts = new_pbis
+                        self.blocks[pbb] = pblk
+                        total_rotated += 1
+                    }
+                    pi += 1
+                }
+                rotated_this_round = true
+            }
+            if !rotated_this_round {
+                break
+            }
+        }
+        total_rotated
+    }
+}
