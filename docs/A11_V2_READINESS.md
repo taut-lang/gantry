@@ -19,12 +19,13 @@ Read-only audit against `taut-kit@82981278` (`feat/a11-targetcaps-and-kbc-v2-cap
 
 ### Gantry Current State vs Cutover Diff
 
-| Gantry Location | Current (`2c1ebdd`) | Ready Post-Merge Cutover (`OPT-06`) |
+| Gantry Location | Current (`OPT-06` Adopted) | Upstream Sync Note |
 |---|---|---|
-| `layout/layout.taut::TargetSpec.has_hw_fma64` | Closed `@deny(wildcard_match)` match: `true` on ARM64, `false` on x86-64-v1 / x86-32 / Wasm32 | Delegate to `ksdk.TargetCaps.for_target(kbc_target).query_intrin(ksdk.K_INTRIN_FMA, 64).is_native()` |
-| `mir/builder_intrinsics.taut` | Lowers `math.{Sqrt,Abs,Floor,Ceil,Trunc,Copysign,Min,Max,FMA}` & `math/bits.*` to `MirOp.{FpIntrin,BitIntrin}` | Query `TargetCaps.query_intrin(iid, bw)` when target feature flags (`+fma`, `+popcnt`, `+lzcnt`, `+bmi1`, `+zbb`) are explicitly enabled via CLI |
-| `backend/kova/kbc_intrin.taut` | Emits canonical `K_OP_INTRIN` (`10..16`, `30..39`, `101..102`) with fail-closed validation | Zero wire change needed; `KbcTarget` capability checks guard any future `+avx2`/`+zbb`/`+fma` opt-in flags |
-| `backend/kova/kbc_facts_bridge.taut` | `gantry_target_cap_bridge(spec)` maps all 8 `TargetId`s to exact Kova arch IDs + baseline `DEF-295`/`DEF-296` flags | Replace internal summary with direct `ksdk.TargetCaps.for_kbc_target(...)` once `taut_kit` rev bumps |
+| `layout/target_caps.taut` | Canonical 3-axis `TargetCaps` (`TargetFeatureFlags` `FEAT_*` 0..34, `LoweringPath`, `FpContractMode`, `CostEstimate`, `IntrinCapQuery`, `x86_64_v1/v2/v3`) locked verbatim to `taut-kit#35` | Re-export directly from `taut_kit.kova_sdk.TargetCaps` when `taut.toml` bumps `taut_kit` |
+| `layout/layout.taut::TargetSpec.has_hw_fma64` | Delegates directly to `self.target_caps().can_lower_strict_fma(64)` (zero duplicated arch switch) | Already delegates via `TargetCaps` |
+| `mir/builder_intrinsics.taut` | Queries `target.target_caps()` (`can_lower_intrin_bw`, `can_lower_strict_fma`) for all `OPT-01` (`math.*`) & `OPT-02` (`math/bits.*`) lowerings | Supports explicit `+fma`/`+popcnt`/`+lzcnt`/`+bmi1` via `target_caps_with_features` |
+| `backend/kova/kbc_intrin.taut` | Fail-closed validation against `spec.target_caps()` (`E_KBC_DEF295_NO_HW_FMA`, `E_KBC_TARGET_CAP_BIT_INTRIN`, `E_KBC_TARGET_CAP_FP_INTRIN`) | Already unified on `TargetCaps` |
+| `backend/kova/kbc_facts_bridge.taut` | `gantry_target_cap_bridge(spec)` delegates directly to `spec.target_caps()` (zero duplicated arch table) | Already unified on `TargetCaps` |
 
 ---
 
