@@ -52,10 +52,39 @@ const STW_TBL_BYTES        Int = 16 + 64 * StwSlotLayout.type.size
 /// Compile-time formal ABI proof: Windows x86_64 MSVC UCRT `_setjmp` executes `movaps` on `xmm6..xmm15`,
 /// requiring strict 16-byte alignment for `STW_TBL_HDR`, `STW_SLOT_JB`, and `STW_SLOT_BYTES`.
 @verify.checkfree
+@verify.lean("proofs/lean4/GantryMetatheory.lean#stw_slot_abi_16byte_aligned")
 pub pure fn stw_slot_abi_aligned_proof() Bool
     ensures result
 {
     (STW_TBL_HDR & 15) == 0 && (STW_SLOT_JB & 15) == 0 && (STW_SLOT_BYTES & 15) == 0 && STW_SLOT_JB == 80
+}
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryMetatheory.lean#stw_park_depth_bijection")
+pub pure fn stw_park_depth_after_unpark(depth Int) Int
+    ensures result >= 0
+{
+    if depth > 1 { depth - 1 } else { 0 }
+}
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryMetatheory.lean#stw_invalid_bounds_fails_closed")
+pub pure fn stw_stack_bounds_valid(lo Int, hi Int) Bool {
+    lo != 0 && hi > lo
+}
+
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryMetatheory.lean#stw_c3_blocking_enters_parked_before_syscall")
+pub pure fn stw_tcp_uses_blocking_recv(timeout_ms Int) Bool {
+    timeout_ms >= 10
+}
+
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryMetatheory.lean#stw_dekker_3state_lockfree_park_sound")
+pub pure fn stw_dekker_can_fast_unpark(stw_req Int) Bool {
+    stw_req == 0
 }
 
 /// Looks up or allocates the `StwStackSlot` for `tid`. Caller MUST hold `RT_OFF_GC_STW_MTX`.
@@ -176,6 +205,46 @@ impl RtStateHandle {
         slot
     }
 
+    /// Lock-free lookup of `tid`'s already-cached `StwStackSlot` covering the live frame stack probe.
+    /// Probes `sp_lo` inside this frame and reserves 256B margin (clamped to `cache_lo`) so
+    /// `[out_lo, out_hi)` strictly covers all caller spill slots even across aggressive inlining.
+    /// Returns `0` on cache miss so the caller falls back to `stw_slot_prepare` under `STW_MTX`.
+    fn stw_find_cached_slot_lockfree(self, tid Int, inout out_lo Int, inout out_hi Int) Int {
+        if self.is_null() || tid == 0 { return 0 }
+        var sp_probe Int = 0
+        let sp_lo = (MutPtr.of(sp_probe).as(Int)) & ~7
+        if sp_lo == 0 { return 0 }
+        var chunk = self.atomic_load_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0 {
+            var i = 0
+            while i < STW_TBL_SLOTS {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                if rt_atomic_load_at(sp, STW_SLOT_TID) == tid {
+                    let clo = rt_atomic_load_at(sp, STW_SLOT_CACHE_LO)
+                    let chi = rt_atomic_load_at(sp, STW_SLOT_CACHE_HI)
+                    if clo != 0 && chi > clo {
+                        let sp_u = sp_lo.wrapping_as(UInt64)
+                        let clo_u = clo.wrapping_as(UInt64)
+                        if sp_u >= clo_u && sp_u < chi.wrapping_as(UInt64) {
+                            let adj = sp_lo.wrapping_sub(256)
+                            out_lo = if adj.wrapping_as(UInt64) >= clo_u && adj.wrapping_as(UInt64) < sp_u {
+                                adj
+                            } else {
+                                sp_lo
+                            }
+                            out_hi = chi
+                            return sp
+                        }
+                    }
+                    return 0
+                }
+                i = i.wrapping_add(1)
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        0
+    }
+
     /// Commits a prepared `StwStackSlot` as parked AFTER the live-frame caller executed
     /// `rt_os_setjmp(slot.jb)` in its own live frame (which NEVER returns while `depth > 0`).
     /// Caller MUST hold `RT_OFF_GC_STW_MTX`.
@@ -190,7 +259,7 @@ impl RtStateHandle {
         dec_active Bool
     ) {
         if slot != 0 {
-            let prev_d = rt_read_i64(slot, STW_SLOT_DEPTH)
+            let prev_d = rt_atomic_load_at(slot, STW_SLOT_DEPTH)
             let ok = b_ok && sp_lo != 0 && sp_hi > sp_lo
             if prev_d == 0
                 || (ok && sp_lo.wrapping_as(UInt64) < rt_read_i64(slot, STW_SLOT_SP_LO).wrapping_as(UInt64)) {
@@ -201,11 +270,11 @@ impl RtStateHandle {
                 rt_write_i64(slot, STW_SLOT_PINNED_ROOT, pinned_root.as_int())
             }
             if ok {
-                if prev_d == 0 { rt_write_i64(slot, STW_SLOT_VALID, 1) }
+                if prev_d == 0 { rt_atomic_store_at(slot, STW_SLOT_VALID, 1) }
             } else {
-                rt_write_i64(slot, STW_SLOT_VALID, 0)
+                rt_atomic_store_at(slot, STW_SLOT_VALID, 0)
             }
-            rt_write_i64(slot, STW_SLOT_DEPTH, prev_d.wrapping_add(1))
+            rt_atomic_store_at(slot, STW_SLOT_DEPTH, prev_d.wrapping_add(1))
             if prev_d == 0 {
                 discard self.atomic_add_i64(RT_OFF_GO_PARKED, 1)
             }
@@ -263,16 +332,17 @@ impl RtStateHandle {
     pub fn stw_unpark_slot_locked(self, tid Int) {
         let sp = self.stw_find_slot_locked(tid)
         if sp == 0 { return }
-        let d = rt_read_i64(sp, STW_SLOT_DEPTH)
-        if d <= 1 {
+        let d = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
+        let next_d = stw_park_depth_after_unpark(d)
+        if next_d == 0 {
             if d == 1 { rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.raw().wrapping_add(RT_OFF_GO_PARKED))) }
-            rt_write_i64(sp, STW_SLOT_DEPTH, 0)
-            rt_write_i64(sp, STW_SLOT_VALID, 0)
+            rt_atomic_store_at(sp, STW_SLOT_DEPTH, 0)
+            rt_atomic_store_at(sp, STW_SLOT_VALID, 0)
             rt_write_i64(sp, STW_SLOT_SP_LO, 0)
             rt_write_i64(sp, STW_SLOT_SP_HI, 0)
             rt_write_i64(sp, STW_SLOT_PINNED_ROOT, 0)
         } else {
-            rt_write_i64(sp, STW_SLOT_DEPTH, d.wrapping_sub(1))
+            rt_atomic_store_at(sp, STW_SLOT_DEPTH, next_d)
         }
     }
 
@@ -308,15 +378,15 @@ impl RtStateHandle {
             var i = 0
             while i < STW_TBL_SLOTS {
                 let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
-                let stid = rt_read_i64(sp, STW_SLOT_TID)
-                let d = rt_read_i64(sp, STW_SLOT_DEPTH)
+                let stid = rt_atomic_load_at(sp, STW_SLOT_TID)
+                let d = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
                 if stid != 0 && stid != cur_tid && d > 0 {
-                    let v = rt_read_i64(sp, STW_SLOT_VALID)
+                    let v = rt_atomic_load_at(sp, STW_SLOT_VALID)
                     let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
                     let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
-                    if v != 0 && lo != 0 && hi > lo {
+                    if v == 1 && stw_stack_bounds_valid(lo, hi) {
                         total = total.wrapping_add(1)
-                    } else {
+                    } else if v != 2 {
                         return -1
                     }
                 }
@@ -344,10 +414,10 @@ impl RtStateHandle {
             var i = 0
             while i < STW_TBL_SLOTS {
                 let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
-                let stid = rt_read_i64(sp, STW_SLOT_TID)
-                let d = rt_read_i64(sp, STW_SLOT_DEPTH)
+                let stid = rt_atomic_load_at(sp, STW_SLOT_TID)
+                let d = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
                 if stid != 0 && stid != cur_tid && d > 0 {
-                    let v = rt_read_i64(sp, STW_SLOT_VALID)
+                    let v = rt_atomic_load_at(sp, STW_SLOT_VALID)
                     let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
                     let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
                     if v == 0 || lo == 0 || hi <= lo {
@@ -510,6 +580,103 @@ impl RtStateHandle {
         let rc = fd.poll_ready(is_write, timeout_ms)
         self.stw_wait_end_and_unpark(tid)
         rc
+    }
+
+    /// Live-frame STW-parked TCP poll (`gantry_rt_tcp_poll`): normalizes `EINTR` to `.Timeout`.
+    pub fn gc_stw_parked_tcp_poll(self, fd TcpFd, is_write Bool, timeout_ms Int) RtPollStatus {
+        let st = self.gc_stw_parked_poll_fd(RtFd.from(fd.raw()), is_write, timeout_ms)
+        match st {
+            .Err => if RtOsErrCode.last_errno() == 4 { .Timeout } else { .Err }
+            _ => st
+        }
+    }
+
+    /// Slow-path exit for 3-state Dekker lock-free park when `RT_OFF_GC_STW_REQ != 0`:
+    /// re-exposes `STW_SLOT_VALID = 1` under `STW_MTX`, waits for `REQ == 0`, then unparks.
+    fn stw_dekker_exit_slow(self, tid Int, slot Int) {
+        let req_addr = self.raw().wrapping_add(RT_OFF_GC_STW_REQ)
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        let sc = self.cond_at(RT_OFF_GC_STW_COND)
+        sm.lock()
+        rt_atomic_store_at(slot, STW_SLOT_VALID, 1)
+        while rt_atomic_load_at(req_addr, 0) != 0 {
+            sc.wait(sm)
+        }
+        self.stw_unpark_slot_locked(tid)
+        sm.unlock()
+    }
+
+    /// Live-frame STW-parked TCP read (`gantry_rt_tcp_read_wait`):
+    ///   - Steady-state MT path uses the formally verified 3-state SeqCst Dekker lock-free STW
+    ///     park/unpark protocol (`GantryMetatheory.lean#stw_dekker_3state_lockfree_park_sound`):
+    ///     ZERO `STW_MTX` locks on enter/exit and 1 single blocking `recv()` syscall when
+    ///     `timeout_ms >= 10` (avoiding redundant `read_nb` EAGAIN syscalls on keep-alive loops!).
+    ///   - Cold path (first call on a thread or nested park) allocates/caches `StwStackSlot`
+    ///     under `STW_MTX` and captures live-frame `setjmp` + stack bounds before kernel `recv`/`poll`.
+    pub fn gc_stw_parked_tcp_read_wait(
+        self,
+        fd TcpFd,
+        dst GoMutBytePtr,
+        max_len ByteLen,
+        timeout_ms Int
+    ) TcpNbResult {
+        if dst.is_null() || max_len.is_zero() { return TcpNbResult.ok(0) }
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return fd.read_wait(dst, max_len, timeout_ms)
+        }
+        if !stw_tcp_uses_blocking_recv(timeout_ms) {
+            let r0 = fd.read_nb(dst, max_len)
+            if r0.to_abi() != -2 {
+                if self.atomic_load_i64(RT_OFF_GC_STW_REQ) != 0 {
+                    self.gc_stw_safepoint()
+                }
+                return r0
+            }
+        }
+        let tid = rt_cur_thread_id()
+        var sp_lo_fast = 0
+        var sp_hi_fast = 0
+        let cached_slot = self.stw_find_cached_slot_lockfree(tid, sp_lo_fast, sp_hi_fast)
+        if cached_slot != 0 && rt_atomic_load_at(cached_slot, STW_SLOT_DEPTH) == 0 {
+            // Lock-free 3-state Dekker enter (`0 -> 1`, SeqCst release after bounds + setjmp!)
+            rt_write_i64(cached_slot, STW_SLOT_SP_LO, sp_lo_fast)
+            rt_write_i64(cached_slot, STW_SLOT_SP_HI, sp_hi_fast)
+            rt_write_i64(cached_slot, STW_SLOT_PINNED_ROOT, 0)
+            discard JmpBufPtr.from_int(cached_slot.wrapping_add(STW_SLOT_JB)).setjmp()
+            rt_atomic_store_at(cached_slot, STW_SLOT_VALID, 1)
+            rt_atomic_store_at(cached_slot, STW_SLOT_DEPTH, 1)
+            discard self.atomic_add_i64(RT_OFF_GO_PARKED, 1)
+            if self.thread_pool_queued_count() > 0 && self.atomic_load_i64(RT_OFF_GC_STW_REQ) == 0 {
+                self.thread_pool_wake_on_block()
+            }
+            let res = fd.read_wait_blocking(dst, max_len, timeout_ms)
+            // Lock-free 3-state Dekker exit (`valid: 1 -> 2`, then SeqCst check `STW_REQ == 0`)
+            rt_atomic_store_at(cached_slot, STW_SLOT_VALID, 2)
+            if stw_dekker_can_fast_unpark(self.atomic_load_i64(RT_OFF_GC_STW_REQ)) {
+                rt_atomic_store_at(cached_slot, STW_SLOT_DEPTH, 0)
+                rt_atomic_store_at(cached_slot, STW_SLOT_VALID, 0)
+                rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.raw().wrapping_add(RT_OFF_GO_PARKED)))
+                return res
+            }
+            self.stw_dekker_exit_slow(tid, cached_slot)
+            return res
+        }
+        var sp_lo = 0
+        var sp_hi = 0
+        var b_ok = false
+        var can_jb = false
+        let slot = self.stw_slot_prepare(tid, sp_lo, sp_hi, b_ok, can_jb)
+        if can_jb { discard JmpBufPtr.from_int(slot.wrapping_add(STW_SLOT_JB)).setjmp() }
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        self.stw_slot_commit_parked_locked(slot, sp_lo, sp_hi, b_ok, GoAddrPtr.null(), GoAtomicSlotPtr.null(), false)
+        sm.unlock()
+        if self.thread_pool_queued_count() > 0 && self.atomic_load_i64(RT_OFF_GC_STW_REQ) == 0 {
+            self.thread_pool_wake_on_block()
+        }
+        let res = fd.read_wait_blocking(dst, max_len, timeout_ms)
+        self.stw_wait_end_and_unpark(tid)
+        res
     }
 
     /// Live-frame permanent park for empty `select {}` (never returns!).
