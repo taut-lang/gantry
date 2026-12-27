@@ -53,6 +53,25 @@ RELATED_POSTS_IN=/tmp/posts.json RELATED_POSTS_OUT=/tmp/out_gantry.json /tmp/rpg
 HTTP_ADDR=127.0.0.1:18080 /tmp/http_arena_gantry  # GET /plaintext -> 200 "Hello, World!", GET /json -> 200 {"message":"Hello, World!"}
 ```
 
+## Go `Sweet`-Class Macro Suite & `web-frameworks` Leaderboard Benchmarks (`gantry#56` §3)
+
+Five standalone standard-Go macro workloads (`go vet` clean, zero external dependencies, bit-exact `Gantry --opt O0 == --opt O2 == --opt O3 == Go 1.27.4` checksum parity) modeled on `the-benchmarker/web-frameworks` and the Go `Sweet` macro-benchmark suite, measured on Apple M4 Max (`darwin/arm64`, Go `1.27.4`, interleaved 5-run median via `/usr/bin/time -l`, fresh cold cache per compiler):
+
+| Workload | Description | Gantry `-O2` (ms / cyc) | Gantry `-O3` (ms / cyc) | Go 1.27.4 (ms / cyc) | `-O3` vs Go (wall / cyc) | Compile `-O2` vs Go (ms) | Stripped KB (`-O2` vs Go) | Peak RSS (`-O2` vs Go) | Checksum (`O0=O2=O3=Go`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `web_frameworks` | `the-benchmarker/web-frameworks` HTTP/1.1 keep-alive radix router (`GET /`, `GET /user/:id`, `POST /user`, JSON, 4 clients × 4,000 reqs) | 79.04 / 549.2M | 70.99 / 525.9M | **67.31** / **459.1M** | 0.95× / 0.87× | 2844.0 vs 2834.8 | **835.1** vs 4410.6 (**5.3×**) | **8.70** vs 10.92 MiB | `4300259676243772281` |
+| `sweet_biogo_igor` | Augmented AVL genomic interval tree (36K reads, 4 chroms, 12K range overlaps, `sort.Slice` pile clustering) | 42.65 / 82.7M | **31.28** / **72.4M** | 40.40 / 75.2M | **1.29× / 1.04×** | **874.0** vs 2801.4 (**3.2×**) | **255.7** vs 2309.1 (**9.0×**) | **9.70** vs 9.81 MiB | `5747030551667254787` |
+| `sweet_bleve_index` | Full-text inverted index (2,400 docs, tokenizer/stemmer, varint-delta postings, 120 BM25 queries + `sort.Slice`) | **52.38** / **153.9M** | **49.40** / **147.8M** | 62.43 / 160.9M | **1.26× / 1.09×** | **932.2** vs 2730.9 (**2.9×**) | **288.8** vs 2342.0 (**8.1×**) | **8.19** vs 9.50 MiB | `11771720352329549555` |
+| `sweet_fauxgl_raster` | Procedural 3D torus triangle rasterizer + Phong Z-buffer (`320×240`, 8 frames) | 27.12\* / **34.9M** | **19.78** / **37.2M** | 22.34 / 39.4M | **1.13× / 1.06×** | **785.0** vs 2317.2 (**3.0×**) | **255.5** vs 2276.4 (**8.9×**) | **3.55** vs 5.72 MiB | `10419810183746157627` |
+| `sweet_gopher_lua` | Register-based Lua bytecode VM, `LValue` interface dispatch, hybrid array+hash tables, sieve + `mixStep` | **19.32** / **32.8M** | **19.23** / **34.5M** | 26.71 / 57.3M | **1.39× / 1.66×** | **867.9** vs 2431.1 (**2.8×**) | **272.1** vs 2293.1 (**8.4×**) | **4.23** vs 9.75 MiB | `185141751` |
+
+\*Re-checked 5-run median on `sweet_fauxgl_raster`: `-O2` `23.38 ms` (`41.9M` cyc) / `-O3` `20.08 ms` (`41.1M` cyc) vs Go `21.36 ms` (`45.3M` cyc). Across all 5 workloads, Gantry delivers **5.3×–9.0× smaller stripped binaries**, **5/5 lower Peak RSS**, **2.8×–3.2× faster cold builds on all 4 `Sweet` workloads**, **4/4 `Sweet` wins at `--opt O3` (`1.13×–1.39×`)**, and **100% bit-exact parity**.
+
+### General-Purpose (`D-84`) Runtime & Verification Improvements Driven by `Sweet` / `web-frameworks`
+1. **STW-Safe Blocking TCP `read_wait`/`poll` & `A-08` 5-Color Gate Tightening (`runtime/{net_rt,stw_park,rt_exports_os}.taut`, `mir/{builder_proc_ext,shim_sync_conc}.taut`, `tools/check_pins/rt_coloring.taut`)**: Eliminated a latent STW timeout stall where `TCPConn.Read` (`ReadWait`) blocked in `recv()` without STW quiescence (stalling concurrent GC on every multi-goroutine TCP/HTTP server). Added lock-free non-blocking fast path + live-frame `gc_stw_parked_tcp_{read_wait,poll}`, enforced statically by `E_RT_COLOR3_BLOCKING_NO_STW` in `check_pins`. Cut `web_frameworks` wall latency **`315.84 ms -> 70.99 ms` (`4.45×`)** and Peak RSS **`19.34 MiB -> 8.70 MiB` (`2.22×`)**.
+2. **Word-Wide `NonNullAddr` `reflect.Swapper` (`runtime/reflect_rt.taut`)**: Replaced the byte-by-byte swap loop for `elem_size != 8` with an 8-byte aligned `NonNullAddr` `i64` word loop + byte tail (0 new `unsafe{}`), cutting `sweet_biogo_igor` instructions retired by **39.3%** (`299.7M -> 177.5M`).
+3. **Physical-Live Auto-GC Trigger (`GCS_OFF_AUTO_TRIG`, `runtime/{gc_collect,gc_alloc,str_slice_map}.taut`, `backend/kova/kbc_helpers.taut`)**: Tracked physical-live-scaled `auto_trig = max(1 MiB, 2 * live_phys)` directly in `GcStateLayout` (`+648`, checked in one branch by `__gantry_fast_gc_alloc`) instead of clamping back to `1 MiB` whenever logical `live_bytes <= 2 MiB`, cutting `sweet_bleve_index` GC cycles (`14 -> 2`) and instructions retired by **29.4%** (`731.8M -> 516.0M`).
+
 ---
 
 # Gantry M11 Frozen 6-Compiler Comprehensive Benchmarks (Historical Baseline)
