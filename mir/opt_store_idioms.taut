@@ -1,0 +1,250 @@
+// mir/opt_store_idioms.taut — Contiguous Endian Byte-Store Combining
+//
+// Strictly general Go-MIR optimization pass (zero benchmark-specific heuristics):
+//   - `combine_endian_byte_stores`: exact dual of `combine_endian_byte_loads`, merging
+//     contiguous same-block 4-byte / 8-byte BE & LE shifted byte stores into single
+//     `Store(4|8)` (+ `BitIntrin(Bswap)` for big-endian, e.g. `byteorder.BEPutUint64`).
+
+// =========================================================================
+// Contiguous 4-Byte / 8-Byte Big-Endian & Little-Endian Store Combining
+// =========================================================================
+
+record ByteStoreLeaf {
+    st_v     MirVReg
+    st_pos   Int
+    addr_v   MirVReg
+    base_ptr MirVReg
+    base_off MirVReg
+    delta    Int
+    src_v    MirVReg
+    shift    Int
+}
+
+/// Extracts `(src_v, shift_bits)` from a byte store payload `v` (`LShr(src, k)` or `src` with
+/// optional `& 0xff` / `& 0xffff` / `& 0xffffffff` masks). Shift must be a multiple of 8 in `0..=56`.
+pure fn idiom_extract_byte_store_src(f MirFunc, v MirVReg) (MirVReg, Int) {
+    let u = idiom_strip_byte_mask(f, v)
+    if u.is_none() || u.idx() >= f.insts.len() {
+        return (VNONE, -1)
+    }
+    let ins = f.insts[u.idx()]
+    if ins.op == MirOp.LShr {
+        match idiom_const_int(f, ins.a1) {
+            Some(sv) if sv >= 0 && sv <= 56 && (sv % 8) == 0 => {
+                let base_s = idiom_strip_byte_mask(f, ins.a0)
+                if base_s.is_valid() {
+                    return (base_s, sv)
+                }
+                return (VNONE, -1)
+            }
+            Some(_) | None => {
+                return (VNONE, -1)
+            }
+        }
+    }
+    (u, 0)
+}
+
+pure fn idiom_is_store_barrier(op MirOp) Bool {
+    op.match(
+        MirOp.Load
+        | MirOp.Store
+        | MirOp.MemCopy
+        | MirOp.Call
+        | MirOp.CallIndirect
+        | MirOp.SetJmp
+        | MirOp.LandingPad
+        | MirOp.AtomicLoad
+        | MirOp.AtomicStore
+        | MirOp.AtomicAdd
+        | MirOp.AtomicXchg
+        | MirOp.AtomicCas
+    )
+}
+
+impl MirFunc {
+    /// Combines contiguous same-block 4-byte / 8-byte BE & LE byte stores of shifted slices of
+    /// the same SSA value `src_v` into a single `Store(4|8)` (+ `BitIntrin(Bswap)` for BE),
+    /// eliminating 8-instruction byte scatter sequences (e.g. `internal/byteorder.BEPutUint64`).
+    pub pure fn combine_endian_byte_stores(inout self) Int {
+        let nb = self.blocks.len()
+        let ni = self.insts.len()
+        if nb == 0 || ni < 12 {
+            return 0
+        }
+        var combined = 0
+        var b = 0
+        while b < nb {
+            var pos = 0
+            while pos < self.blocks[b].insts.len() {
+                let vid = self.blocks[b].insts[pos]
+                let vi = vid.idx()
+                if vi >= 0 && vi < self.insts.len() {
+                    let ins = self.insts[vi]
+                    if ins.op == MirOp.Store && ins.aux == 1 && ins.a0.is_valid() && ins.a1.is_valid() {
+                        let (src0, sh0) = idiom_extract_byte_store_src(self, ins.a1)
+                        if src0.is_valid() && sh0 >= 0 {
+                            let (bp0, bo0, dl0) = idiom_unwrap_addr(self, ins.a0)
+                            // Scan forward in block `b` across non-barrier ops collecting contiguous byte stores
+                            // sharing `(src0, bp0, bo0)` (up to 8 stores).
+                            var leaves List[ByteStoreLeaf] = [
+                                ByteStoreLeaf {
+                                    st_v = vid,
+                                    st_pos = pos,
+                                    addr_v = ins.a0,
+                                    base_ptr = bp0,
+                                    base_off = bo0,
+                                    delta = dl0,
+                                    src_v = src0,
+                                    shift = sh0,
+                                },
+                            ]
+                            var scan = pos + 1
+                            let blen = self.blocks[b].insts.len()
+                            while scan < blen && leaves.len() < 8 {
+                                let svid = self.blocks[b].insts[scan]
+                                let svi = svid.idx()
+                                if svi < 0 || svi >= self.insts.len() {
+                                    break
+                                }
+                                let sins = self.insts[svi]
+                                if sins.op == MirOp.Nop {
+                                    scan += 1
+                                    continue
+                                }
+                                if sins.op == MirOp.Store && sins.aux == 1 && sins.a0.is_valid()
+                                    && sins.a1.is_valid()
+                                {
+                                    let (srck, shk) = idiom_extract_byte_store_src(self, sins.a1)
+                                    let (bpk, bok, dlk) = idiom_unwrap_addr(self, sins.a0)
+                                    if srck == src0 && shk >= 0 && bpk == bp0 && bok == bo0 {
+                                        leaves.push(ByteStoreLeaf {
+                                                st_v = svid,
+                                                st_pos = scan,
+                                                addr_v = sins.a0,
+                                                base_ptr = bpk,
+                                                base_off = bok,
+                                                delta = dlk,
+                                                src_v = srck,
+                                                shift = shk,
+                                        })
+                                        scan += 1
+                                        continue
+                                    }
+                                    break
+                                }
+                                if idiom_is_store_barrier(sins.op) || sins.op.is_terminator() {
+                                    break
+                                }
+                                scan += 1
+                            }
+                            let width = leaves.len()
+                            if width == 4 || width == 8 {
+                                var min_d = leaves[0].delta
+                                var addr_min = leaves[0].addr_v
+                                var li = 1
+                                while li < width {
+                                    if leaves[li].delta < min_d {
+                                        min_d = leaves[li].delta
+                                        addr_min = leaves[li].addr_v
+                                    }
+                                    li += 1
+                                }
+                                var seen_le = List.filled(width, false)
+                                var seen_be = List.filled(width, false)
+                                var le_ok = true
+                                var be_ok = true
+                                li = 0
+                                while li < width {
+                                    let d = leaves[li].delta - min_d
+                                    if d < 0 || d >= width {
+                                        le_ok = false
+                                        be_ok = false
+                                        break
+                                    }
+                                    if leaves[li].shift == d * 8 {
+                                        seen_le[d] = true
+                                    } else {
+                                        le_ok = false
+                                    }
+                                    if leaves[li].shift == (width - 1 - d) * 8 {
+                                        seen_be[d] = true
+                                    } else {
+                                        be_ok = false
+                                    }
+                                    li += 1
+                                }
+                                var k = 0
+                                while k < width {
+                                    if !seen_le[k] { le_ok = false }
+                                    if !seen_be[k] { be_ok = false }
+                                    k += 1
+                                }
+                                if le_ok || be_ok {
+                                    // Emit the wide store at `last_pos` (where `src0` and `addr_min`
+                                    // are both already defined in block `b`), and NOP the first `width - 1` stores!
+                                    let last_leaf = leaves[width - 1]
+                                    let last_vi = last_leaf.st_v.idx()
+                                    let last_pos = last_leaf.st_pos
+                                    var ki = 0
+                                    while ki < width - 1 {
+                                        var d_st = self.insts[leaves[ki].st_v.idx()]
+                                        d_st.op = MirOp.Nop
+                                        d_st.a0 = VNONE
+                                        d_st.a1 = VNONE
+                                        self.insts[leaves[ki].st_v.idx()] = d_st
+                                        ki += 1
+                                    }
+                                    if le_ok {
+                                        var rep = self.insts[last_vi]
+                                        rep.op = MirOp.Store
+                                        rep.a0 = addr_min
+                                        rep.a1 = src0
+                                        rep.aux = width
+                                        rep.int_val = 0
+                                        self.insts[last_vi] = rep
+                                        pos = last_pos
+                                    } else {
+                                        let bsw_id = MirVReg.from(self.insts.len())
+                                        var bsw = MirInst.new(
+                                            MirOp.BitIntrin,
+                                            src0,
+                                            VNONE,
+                                            BSWAP_INTRIN_ID,
+                                            width * 8,
+                                            ""
+                                        )
+                                        bsw.id = bsw_id
+                                        self.insts.push(bsw)
+                                        var nbl List[MirVReg] = []
+                                        var bi2 = 0
+                                        while bi2 < self.blocks[b].insts.len() {
+                                            if bi2 == last_pos {
+                                                nbl.push(bsw_id)
+                                            }
+                                            nbl.push(self.blocks[b].insts[bi2])
+                                            bi2 += 1
+                                        }
+                                        self.blocks[b].insts = nbl
+                                        var rep = self.insts[last_vi]
+                                        rep.op = MirOp.Store
+                                        rep.a0 = addr_min
+                                        rep.a1 = bsw_id
+                                        rep.aux = width
+                                        rep.int_val = 0
+                                        self.insts[last_vi] = rep
+                                        pos = last_pos + 1
+                                    }
+                                    combined += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += 1
+            }
+            b += 1
+        }
+        combined
+    }
+}

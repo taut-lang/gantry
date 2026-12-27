@@ -1,0 +1,632 @@
+// mir/opt_loop_sr.taut — Loop-Carried Element-Pointer Strength Reduction
+//
+// Strictly general Go-MIR optimization pass (zero benchmark-specific heuristics):
+// When a provably non-escaping base-pointer slot `base_slot` (8B pointer alloca or word 0 of a
+// non-escaping 24B slice-header alloca) and a provably non-escaping 8B scalar index slot `idx_slot`
+// are combined via `PtrAdd(Load(base_slot), Shl(Load(idx_slot), sh))` (or unshifted byte stride
+// `sh == 0`) at >= 3 loop sites, maintains a shadow 8B pointer slot:
+//   `mem[ptr_slot] == mem[base_slot] + (mem[idx_slot] << sh)` (mod 2^64)
+// initialized in `bb0` after both slots are initialized and updated right after every direct
+// `Store` to `base_slot` or `idx_slot` (with strength-reduced `PtrAddImm(Load(ptr_slot), ±c<<sh)`
+// for constant-step `Add`/`Sub` updates to `idx_slot`!).
+//
+// Soundness invariants:
+//   - Only runs on `SetJmp`/`LandingPad`/`eh_unwind`-free functions.
+//   - `base_slot` and `idx_slot` MUST be provably non-escaping (zero address-escape, zero `MemCopy`,
+//     zero alias writes; `base_slot` word 0 touched only by direct 8B `Load`/`Store`).
+//   - `bb0` MUST initialize both `base_slot` and `idx_slot` before leaving `bb0`, and no replaced
+//     `PtrAdd` may appear in `bb0` or be referenced by any `BceCert`/`ProveBceCert`/`NilCert`.
+//   - On every replaced `PtrAdd` site, neither `base_slot` nor `idx_slot` is written between the
+//     matching `Load(base_slot)`/`Load(idx_slot)` and `PtrAdd`.
+
+record LoopSrSite {
+    bb        Int
+    ptr_vid   MirVReg
+    base_slot Int
+    idx_slot  Int
+    shift     Int
+}
+
+record LoopSrGroup {
+    base_slot Int
+    idx_slot  Int
+    shift     Int
+    count     Int
+}
+
+/// Checks that `slot` is never stored to between `(start_bb, start_pos)` and `(end_bb, end_pos)`
+/// where either `start_bb == end_bb` (`start_pos < end_pos`) or `end_bb` has unique pred `start_bb`.
+pure fn sr_no_slot_store_between(
+    f MirFunc,
+    cfg GcShadowCfg,
+    slot Int,
+    start_bb Int,
+    start_pos Int,
+    end_bb Int,
+    end_pos Int
+) Bool {
+    if start_bb == end_bb {
+        if start_pos >= end_pos {
+            return false
+        }
+        let bis = f.blocks[start_bb].insts
+        var k = start_pos + 1
+        while k < end_pos {
+            let id = bis[k]
+            if id.is_valid() && id.idx() < cfg.ni {
+                let ins = f.insts[id.idx()]
+                if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() == slot {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return true
+    }
+    if cfg.preds[end_bb].len() != 1 || cfg.preds[end_bb][0] != start_bb {
+        return false
+    }
+    let sbis = f.blocks[start_bb].insts
+    let saend = cfg.active_end[start_bb]
+    var k = start_pos + 1
+    while k < saend {
+        let id = sbis[k]
+        if id.is_valid() && id.idx() < cfg.ni {
+            let ins = f.insts[id.idx()]
+            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() == slot {
+                return false
+            }
+        }
+        k += 1
+    }
+    let ebis = f.blocks[end_bb].insts
+    k = 0
+    while k < end_pos {
+        let id = ebis[k]
+        if id.is_valid() && id.idx() < cfg.ni {
+            let ins = f.insts[id.idx()]
+            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() == slot {
+                return false
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+/// Checks if `val_v` (stored into `idx_slot` at `(bb, st_pos)`) is a constant-step `Add`/`Sub`
+/// of a same-block `Load(idx_slot)` with no intervening `Store` to `base_slot` or `idx_slot`.
+/// Returns `(true, signed_step)` if so, else `(false, 0)`.
+pure fn sr_match_const_idx_step(
+    f MirFunc,
+    cfg GcShadowCfg,
+    base_slot Int,
+    idx_slot Int,
+    bb Int,
+    st_pos Int,
+    val_v MirVReg
+) (Bool, Int) {
+    if val_v.is_none() || val_v.idx() >= cfg.ni {
+        return (false, 0)
+    }
+    let vins = f.insts[val_v.idx()]
+    if (vins.op != MirOp.Add && vins.op != MirOp.Sub)
+        || vins.a0.is_none() || vins.a1.is_none()
+        || vins.a0.idx() >= cfg.ni || vins.a1.idx() >= cfg.ni
+    {
+        return (false, 0)
+    }
+    var ld_v = VNONE
+    var step = 0
+    let i0 = f.insts[vins.a0.idx()]
+    let i1 = f.insts[vins.a1.idx()]
+    if i0.op == MirOp.Load && i0.aux == 8 && i0.a0.is_valid() && i0.a0.idx() == idx_slot
+        && i1.op == MirOp.ConstInt
+    {
+        ld_v = vins.a0
+        step = if vins.op == MirOp.Add { i1.int_val } else { 0 - i1.int_val }
+    } else if vins.op == MirOp.Add
+        && i1.op == MirOp.Load && i1.aux == 8 && i1.a0.is_valid() && i1.a0.idx() == idx_slot
+        && i0.op == MirOp.ConstInt
+    {
+        ld_v = vins.a1
+        step = i0.int_val
+    } else {
+        return (false, 0)
+    }
+    if step < -4096 || step > 4096 {
+        return (false, 0)
+    }
+    let lbb = cfg.inst_bb[ld_v.idx()]
+    let lpos = cfg.inst_pos[ld_v.idx()]
+    if lbb != bb || lpos < 0 || lpos >= st_pos {
+        return (false, 0)
+    }
+    if !sr_no_slot_store_between(f, cfg, idx_slot, bb, lpos, bb, st_pos) {
+        return (false, 0)
+    }
+    if !sr_no_slot_store_between(f, cfg, base_slot, bb, lpos, bb, st_pos) {
+        return (false, 0)
+    }
+    (true, step)
+}
+
+impl MirFunc {
+    /// Promotes hot multi-site loop element addresses `PtrAdd(Load(base_slot), Shl(Load(idx_slot), sh))`
+    /// into a loop-carried shadow pointer alloca updated only on `base_slot`/`idx_slot` stores
+    /// (strength-reduced to `PtrAddImm` on constant-step index updates).
+    pub pure fn strength_reduce_loop_elem_ptrs(inout self) Int {
+        let nb = self.blocks.len()
+        let orig_ni = self.insts.len()
+        if nb < 4 || orig_ni < 16 || self.has_eh_unwind() {
+            return 0
+        }
+        var ii = 0
+        while ii < orig_ni {
+            let op = self.insts[ii].op
+            if op == MirOp.SetJmp || op == MirOp.LandingPad {
+                return 0
+            }
+            ii += 1
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        let ni = cfg.ni
+        // 1. Classify provably non-escaping `base_slot` (8B or 24B, word 0 only via direct 8B Load/Store;
+        //    non-zero offsets >= 8 via non-escaping PtrAddImm) and `idx_slot` (8B scalar Load/Store only).
+        var ok_base = List.filled(ni, false)
+        var ok_idx = List.filled(ni, false)
+        var base_field_ptr = List.filled(ni, -1)
+        ii = 0
+        while ii < ni {
+            let ins = self.insts[ii]
+            if ins.op == MirOp.Alloca && cfg.inst_bb[ii] == 0 {
+                if ins.int_val == 8 {
+                    ok_base[ii] = true
+                    ok_idx[ii] = true
+                } else if ins.int_val == 24 {
+                    ok_base[ii] = true
+                }
+            }
+            ii += 1
+        }
+        // First pass: identify `PtrAddImm(alloca, off >= 8)` field pointers on 24B slice headers.
+        ii = 0
+        while ii < ni {
+            let ins = self.insts[ii]
+            if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni
+                && ok_base[ins.a0.idx()] && self.insts[ins.a0.idx()].int_val == 24
+                && ins.int_val >= 8 && ins.int_val <= 16
+            {
+                base_field_ptr[ii] = ins.a0.idx()
+            }
+            ii += 1
+        }
+        // Second pass: disqualify any `base_slot` or `idx_slot` that escapes or has non-8B word-0 access.
+        ii = 0
+        while ii < ni {
+            let ins = self.insts[ii]
+            if ins.op != MirOp.Nop && ins.op != MirOp.Alloca {
+                if ins.a0.is_valid() && ins.a0.idx() < ni {
+                    let u = ins.a0.idx()
+                    if ok_idx[u] {
+                        if !((ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.aux == 8) {
+                            ok_idx[u] = false
+                        }
+                    }
+                    if ok_base[u] {
+                        let is_w0_rw = (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.aux == 8
+                        let is_field_off = ins.op == MirOp.PtrAddImm && base_field_ptr[ii] == u
+                        if !is_w0_rw && !is_field_off {
+                            ok_base[u] = false
+                        }
+                    }
+                    let fp_owner = base_field_ptr[u]
+                    if fp_owner >= 0 && ins.op != MirOp.Load && ins.op != MirOp.Store {
+                        ok_base[fp_owner] = false
+                    }
+                }
+                if ins.a1.is_valid() && ins.a1.idx() < ni {
+                    let u = ins.a1.idx()
+                    ok_base[u] = false
+                    ok_idx[u] = false
+                    let fp_owner = base_field_ptr[u]
+                    if fp_owner >= 0 {
+                        ok_base[fp_owner] = false
+                    }
+                }
+                var ak = 0
+                while ak < ins.args.len() {
+                    let av = ins.args[ak]
+                    if av.is_valid() && av.idx() < ni {
+                        let u = av.idx()
+                        ok_base[u] = false
+                        ok_idx[u] = false
+                        let fp_owner = base_field_ptr[u]
+                        if fp_owner >= 0 {
+                            ok_base[fp_owner] = false
+                        }
+                    }
+                    ak += 1
+                }
+            }
+            ii += 1
+        }
+        // `idx_slot` must not be a GC root.
+        var gi = 0
+        while gi < self.gc_roots.len() {
+            let gv = self.gc_roots[gi].vreg
+            if gv.is_valid() && gv.idx() < ni {
+                ok_idx[gv.idx()] = false
+            }
+            gi += 1
+        }
+
+        // 2. Mark vregs referenced by any existing certificate so we never disturb audited cert vregs.
+        var cert_vreg = List.filled(ni, false)
+        var ci = 0
+        while ci < self.bce_certs.len() {
+            let bc = self.bce_certs[ci]
+            if bc.inst_id.is_valid() && bc.inst_id.idx() < ni { cert_vreg[bc.inst_id.idx()] = true }
+            if bc.idx_vreg.is_valid() && bc.idx_vreg.idx() < ni { cert_vreg[bc.idx_vreg.idx()] = true }
+            ci += 1
+        }
+        ci = 0
+        while ci < self.prove_bce_certs.len() {
+            let pc = self.prove_bce_certs[ci]
+            if pc.branch_inst_id.is_valid() && pc.branch_inst_id.idx() < ni {
+                cert_vreg[pc.branch_inst_id.idx()] = true
+            }
+            if pc.idx_vreg.is_valid() && pc.idx_vreg.idx() < ni { cert_vreg[pc.idx_vreg.idx()] = true }
+            if pc.len_vreg.is_valid() && pc.len_vreg.idx() < ni { cert_vreg[pc.len_vreg.idx()] = true }
+            ci += 1
+        }
+        ci = 0
+        while ci < self.nil_certs.len() {
+            let nc = self.nil_certs[ci]
+            if nc.ptr_vreg.is_valid() && nc.ptr_vreg.idx() < ni { cert_vreg[nc.ptr_vreg.idx()] = true }
+            if nc.guard_inst_id.is_valid() && nc.guard_inst_id.idx() < ni {
+                cert_vreg[nc.guard_inst_id.idx()] = true
+            }
+            ci += 1
+        }
+
+        // 3. Collect loop-body `PtrAdd(Load(base_slot), Shl(Load(idx_slot), sh))` sites (`bb != 0`).
+        var sites List[LoopSrSite] = []
+        var groups List[LoopSrGroup] = []
+        var bi = 1
+        while bi < nb {
+            if cfg.reach[bi] && cfg.in_loop[bi] {
+                let bis = self.blocks[bi].insts
+                let aend = cfg.active_end[bi]
+                var pos = 0
+                while pos < aend {
+                    let pid = bis[pos]
+                    if pid.is_valid() && pid.idx() < ni && !cert_vreg[pid.idx()] {
+                        let pins = self.insts[pid.idx()]
+                        if pins.op == MirOp.PtrAdd && pins.a0.is_valid() && pins.a1.is_valid()
+                            && pins.a0.idx() < ni && pins.a1.idx() < ni
+                        {
+                            let bins = self.insts[pins.a0.idx()]
+                            if bins.op == MirOp.Load && bins.aux == 8
+                                && bins.a0.is_valid() && bins.a0.idx() < ni
+                                && ok_base[bins.a0.idx()]
+                            {
+                                let bslot = bins.a0.idx()
+                                let oins = self.insts[pins.a1.idx()]
+                                var idx_ld_v = VNONE
+                                var sh = -1
+                                if oins.op == MirOp.Shl && oins.a0.is_valid() && oins.a1.is_valid()
+                                    && oins.a0.idx() < ni && oins.a1.idx() < ni
+                                    && self.insts[oins.a1.idx()].op == MirOp.ConstInt
+                                {
+                                    let sv = self.insts[oins.a1.idx()].int_val
+                                    if sv >= 1 && sv <= 4 {
+                                        idx_ld_v = oins.a0
+                                        sh = sv
+                                    }
+                                } else if oins.op == MirOp.Load && oins.aux == 8 {
+                                    idx_ld_v = pins.a1
+                                    sh = 0
+                                }
+                                if idx_ld_v.is_valid() && idx_ld_v.idx() < ni && sh >= 0 {
+                                    let iins = self.insts[idx_ld_v.idx()]
+                                    if iins.op == MirOp.Load && iins.aux == 8
+                                        && iins.a0.is_valid() && iins.a0.idx() < ni
+                                        && ok_idx[iins.a0.idx()]
+                                        && iins.a0.idx() != bslot
+                                    {
+                                        let islot = iins.a0.idx()
+                                        let b_bb = cfg.inst_bb[pins.a0.idx()]
+                                        let b_pos = cfg.inst_pos[pins.a0.idx()]
+                                        let i_bb = cfg.inst_bb[idx_ld_v.idx()]
+                                        let i_pos = cfg.inst_pos[idx_ld_v.idx()]
+                                        if b_bb == bi && b_pos >= 0 && i_bb >= 0 && i_pos >= 0
+                                            && sr_no_slot_store_between(self, cfg, bslot, b_bb, b_pos, bi, pos)
+                                            && sr_no_slot_store_between(self, cfg, islot, i_bb, i_pos, bi, pos)
+                                        {
+                                            sites.push(LoopSrSite {
+                                                    bb = bi,
+                                                    ptr_vid = pid,
+                                                    base_slot = bslot,
+                                                    idx_slot = islot,
+                                                    shift = sh,
+                                            })
+                                            var found = false
+                                            var g = 0
+                                            while g < groups.len() {
+                                                if groups[g].base_slot == bslot
+                                                    && groups[g].idx_slot == islot
+                                                    && groups[g].shift == sh
+                                                {
+                                                    var gr = groups[g]
+                                                    gr.count += 1
+                                                    groups[g] = gr
+                                                    found = true
+                                                    break
+                                                }
+                                                g += 1
+                                            }
+                                            if !found {
+                                                groups.push(LoopSrGroup {
+                                                        base_slot = bslot,
+                                                        idx_slot = islot,
+                                                        shift = sh,
+                                                        count = 1,
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos += 1
+                }
+            }
+            bi += 1
+        }
+
+        // 4. Promote each qualifying group (`count >= 3`, both slots initialized in `bb0`).
+        var total_replaced = 0
+        var g = 0
+        while g < groups.len() {
+            let gr = groups[g]
+            if gr.count < 3 {
+                g += 1
+                continue
+            }
+            let bslot = gr.base_slot
+            let islot = gr.idx_slot
+            let sh = gr.shift
+            // Find last `Store` to `bslot` and `islot` in `bb0` (both must be initialized in `bb0`).
+            let b0_insts = self.blocks[0].insts
+            var last_b0_base = -1
+            var last_b0_idx = -1
+            var k0 = 0
+            while k0 < b0_insts.len() {
+                let id = b0_insts[k0]
+                if id.is_valid() && id.idx() < ni {
+                    let ins = self.insts[id.idx()]
+                    if ins.op == MirOp.Store && ins.a0.is_valid() {
+                        if ins.a0.idx() == bslot { last_b0_base = k0 }
+                        if ins.a0.idx() == islot { last_b0_idx = k0 }
+                    } else if ins.op.is_terminator() {
+                        break
+                    }
+                }
+                k0 += 1
+            }
+            if last_b0_base < 0 || last_b0_idx < 0 {
+                g += 1
+                continue
+            }
+            let init_after = if last_b0_base > last_b0_idx { last_b0_base } else { last_b0_idx }
+            // Allocate shadow 8B pointer slot in `bb0` and initialize it right after `init_after`.
+            let ptr_slot_id = MirVReg.from(self.insts.len())
+            var ptr_alloca = MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, 8, "")
+            ptr_alloca.id = ptr_slot_id
+            self.insts.push(ptr_alloca)
+
+            let init_b = MirVReg.from(self.insts.len())
+            var ib_ins = MirInst.new(MirOp.Load, MirVReg.from(bslot), VNONE, 8, 0, "")
+            ib_ins.id = init_b
+            self.insts.push(ib_ins)
+
+            let init_i = MirVReg.from(self.insts.len())
+            var ii_ins = MirInst.new(MirOp.Load, MirVReg.from(islot), VNONE, 8, 1, "")
+            ii_ins.id = init_i
+            self.insts.push(ii_ins)
+
+            var init_off = init_i
+            var init_seq List[MirVReg] = [init_b, init_i]
+            if sh > 0 {
+                let csh = MirVReg.from(self.insts.len())
+                var csh_ins = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sh, "")
+                csh_ins.id = csh
+                self.insts.push(csh_ins)
+
+                let shv = MirVReg.from(self.insts.len())
+                var shv_ins = MirInst.new(MirOp.Shl, init_i, csh, 0, 0, "")
+                shv_ins.id = shv
+                self.insts.push(shv_ins)
+
+                init_seq.push(csh)
+                init_seq.push(shv)
+                init_off = shv
+            }
+            let init_p = MirVReg.from(self.insts.len())
+            var ip_ins = MirInst.new(MirOp.PtrAdd, init_b, init_off, 0, 0, "")
+            ip_ins.id = init_p
+            self.insts.push(ip_ins)
+
+            let init_st = MirVReg.from(self.insts.len())
+            var ist_ins = MirInst.new(MirOp.Store, ptr_slot_id, init_p, 8, 0, "")
+            ist_ins.id = init_st
+            self.insts.push(ist_ins)
+            init_seq.push(init_p)
+            init_seq.push(init_st)
+
+            // Splice `ptr_slot_id` at start of `bb0` and `init_seq` immediately after `init_after`.
+            let cur_b0 = self.blocks[0].insts
+            var new_b0 List[MirVReg] = [ptr_slot_id]
+            var p0 = 0
+            while p0 < cur_b0.len() {
+                new_b0.push(cur_b0[p0])
+                if p0 == init_after {
+                    var q = 0
+                    while q < init_seq.len() {
+                        new_b0.push(init_seq[q])
+                        q += 1
+                    }
+                }
+                p0 += 1
+            }
+            var blk0 = self.blocks[0]
+            blk0.insts = new_b0
+            self.blocks[0] = blk0
+
+            // Maintain invariant in every block `b != 0` right after every `Store(bslot)` or `Store(islot)`.
+            var b = 1
+            while b < nb {
+                if cfg.reach[b] {
+                    let bis = self.blocks[b].insts
+                    var has_mut = false
+                    var pk = 0
+                    while pk < bis.len() {
+                        let id = bis[pk]
+                        if id.is_valid() && id.idx() < ni {
+                            let ins = self.insts[id.idx()]
+                            if ins.op == MirOp.Store && ins.a0.is_valid()
+                                && (ins.a0.idx() == bslot || ins.a0.idx() == islot)
+                            {
+                                has_mut = true
+                                break
+                            }
+                        }
+                        pk += 1
+                    }
+                    if has_mut {
+                        var new_bis List[MirVReg] = []
+                        pk = 0
+                        while pk < bis.len() {
+                            let id = bis[pk]
+                            new_bis.push(id)
+                            if id.is_valid() && id.idx() < ni {
+                                let ins = self.insts[id.idx()]
+                                if ins.op == MirOp.Store && ins.a0.is_valid()
+                                    && (ins.a0.idx() == bslot || ins.a0.idx() == islot)
+                                {
+                                    var did_step = false
+                                    if ins.a0.idx() == islot {
+                                        let orig_pk = cfg.inst_pos[id.idx()]
+                                        let (ok_step, step_v) = if orig_pk >= 0 {
+                                            sr_match_const_idx_step(
+                                                self,
+                                                cfg,
+                                                bslot,
+                                                islot,
+                                                b,
+                                                orig_pk,
+                                                ins.a1
+                                            )
+                                        } else {
+                                            (false, 0)
+                                        }
+                                        if ok_step {
+                                            let byte_delta = step_v << sh
+                                            let old_p = MirVReg.from(self.insts.len())
+                                            var op_ins = MirInst.new(MirOp.Load, ptr_slot_id, VNONE, 8, 0, "")
+                                            op_ins.id = old_p
+                                            self.insts.push(op_ins)
+
+                                            let new_p = MirVReg.from(self.insts.len())
+                                            var np_ins = MirInst.new(MirOp.PtrAddImm, old_p, VNONE, 0, byte_delta, "")
+                                            np_ins.id = new_p
+                                            self.insts.push(np_ins)
+
+                                            let st_p = MirVReg.from(self.insts.len())
+                                            var sp_ins = MirInst.new(MirOp.Store, ptr_slot_id, new_p, 8, 0, "")
+                                            sp_ins.id = st_p
+                                            self.insts.push(sp_ins)
+
+                                            new_bis.push(old_p)
+                                            new_bis.push(new_p)
+                                            new_bis.push(st_p)
+                                            did_step = true
+                                        }
+                                    }
+                                    if !did_step {
+                                        let rb = MirVReg.from(self.insts.len())
+                                        var rb_ins = MirInst.new(MirOp.Load, MirVReg.from(bslot), VNONE, 8, 0, "")
+                                        rb_ins.id = rb
+                                        self.insts.push(rb_ins)
+
+                                        let ri = MirVReg.from(self.insts.len())
+                                        var ri_ins = MirInst.new(MirOp.Load, MirVReg.from(islot), VNONE, 8, 1, "")
+                                        ri_ins.id = ri
+                                        self.insts.push(ri_ins)
+
+                                        new_bis.push(rb)
+                                        new_bis.push(ri)
+                                        var roff = ri
+                                        if sh > 0 {
+                                            let rc = MirVReg.from(self.insts.len())
+                                            var rc_ins = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sh, "")
+                                            rc_ins.id = rc
+                                            self.insts.push(rc_ins)
+
+                                            let rsh = MirVReg.from(self.insts.len())
+                                            var rsh_ins = MirInst.new(MirOp.Shl, ri, rc, 0, 0, "")
+                                            rsh_ins.id = rsh
+                                            self.insts.push(rsh_ins)
+
+                                            new_bis.push(rc)
+                                            new_bis.push(rsh)
+                                            roff = rsh
+                                        }
+                                        let rp = MirVReg.from(self.insts.len())
+                                        var rp_ins = MirInst.new(MirOp.PtrAdd, rb, roff, 0, 0, "")
+                                        rp_ins.id = rp
+                                        self.insts.push(rp_ins)
+
+                                        let rst = MirVReg.from(self.insts.len())
+                                        var rst_ins = MirInst.new(MirOp.Store, ptr_slot_id, rp, 8, 0, "")
+                                        rst_ins.id = rst
+                                        self.insts.push(rst_ins)
+
+                                        new_bis.push(rp)
+                                        new_bis.push(rst)
+                                    }
+                                }
+                            }
+                            pk += 1
+                        }
+                        var mblk = self.blocks[b]
+                        mblk.insts = new_bis
+                        self.blocks[b] = mblk
+                    }
+                }
+                b += 1
+            }
+
+            // Replace every matching `PtrAdd` site in this group with `Load(ptr_slot_id)`!
+            var si = 0
+            while si < sites.len() {
+                let st = sites[si]
+                if st.base_slot == bslot && st.idx_slot == islot && st.shift == sh {
+                    var rep_ins = self.insts[st.ptr_vid.idx()]
+                    rep_ins.op = MirOp.Load
+                    rep_ins.a0 = ptr_slot_id
+                    rep_ins.a1 = VNONE
+                    rep_ins.aux = 8
+                    rep_ins.int_val = 0
+                    self.insts[st.ptr_vid.idx()] = rep_ins
+                    total_replaced += 1
+                }
+                si += 1
+            }
+            g += 1
+        }
+        total_replaced
+    }
+}
