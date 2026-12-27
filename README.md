@@ -3,9 +3,9 @@
 [![Gantry CI](https://github.com/taut-lang/gantry/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/gantry/actions/workflows/ci.yml)
 [![Go 1.24–1.28](https://img.shields.io/badge/Go-1.24--1.28-00ADD8?logo=go&logoColor=white)](docs/DESIGN.md)
 [![Built with Taut + Kova](https://img.shields.io/badge/Built%20with-Taut%20%2B%20Kova-4F46E5)](https://github.com/taut-lang/taut)
-[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-228%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/GantryMetatheory.lean)
+[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-452%20Theorems%20%C2%B7%200%20sorry-10B981)](proofs/lean4/GantryMetatheory.lean)
 [![Model Check](https://img.shields.io/badge/Model%20Check-52%2F52%20Protocols-6366F1)](runtime/protocols.taut)
-[![Source Pins](https://img.shields.io/badge/Source%20Pins-104%2F104%20SHA--256%20%C2%B7%2066%2F66%20%40verify.lean-0EA5E9)](verify/pins.txt)
+[![Source Pins](https://img.shields.io/badge/Source%20Pins-121%2F121%20SHA--256%20%C2%B7%2089%2F89%20%40verify.lean-0EA5E9)](verify/pins.txt)
 [![Zero C / Zero LLVM](https://img.shields.io/badge/Runtime-0%20.c%20%C2%B7%200%20LLVM%20%C2%B7%200%20go%20bin-111827)](runtime/)
 
 **Gantry** (`github.com/taut-lang/gantry`) is a formally verified, standalone **Go 1.24–1.28** native compiler written in **[Taut](https://github.com/taut-lang/taut)** and **[Kova](https://github.com/taut-lang/kova)**.
@@ -24,7 +24,7 @@ Gantry compiles standard Go 1.24–1.28 packages directly into compact **50–90
 | **Runtime Implementation** | **100% Pure Taut** (`0 .c` files, Tricolor GC + Goroutines/Chan/Select + Reflect/JSON) | Go + Plan 9 asm | Go + C | Go + C overlays | Go + C |
 | **Native Binary Size (Core / JSON)** | **36–246 KB** (signed Mach-O / ELF / PE) | 1,789–3,695 KB raw / 1,167–2,436 KB `-s -w` | ~229–1,590 KB | 51–2,947 KB | ~96–433 KB |
 | **C / `stdcall` Interop** | Zero-cgo `gantry.CFunc[F]` / `StdcallFunc[F]` (**5.71× faster** runtime, **7.9× faster** build than cgo, `go vet` clean) | `cgo` | C FFI | `//llgo:link` + `cdecl` | `cgo` |
-| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (unified D-08 checked arithmetic), **52/52** `@verify.model_check`, per-compile cert auditor + opt-in `.kbc` v2 `FACT` emission, **104/104 SHA-256 + 66/66 `@verify.lean` source pins**, **direct-production Lean 4 export (228 audited theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
+| **Formal Verification Stack** | **Direct-Production 3-Tier + Pins**: Taut L0/L1 (unified D-08 checked arithmetic), **52/52** `@verify.model_check`, per-compile cert auditor + opt-in `.kbc` v2 `FACT` emission + `OPT-06` `TargetCaps`, **0 scattered `unsafe` outside `runtime/rt_mem.taut`**, **121/121 SHA-256 + 89/89 `@verify.lean` source pins**, **direct-production Lean 4 export (452 audited theorems · 0 `sorry`)** | None | Lean 4 + model tests (20 targets) + source pins | None | None |
 
 ---
 
