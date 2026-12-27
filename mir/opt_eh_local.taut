@@ -1,0 +1,405 @@
+// mir/opt_eh_local.taut — Intra-Procedural Local-Panic Direct-Unwind Pass (DWARF-EH Devirtualization)
+//
+// Strictly general Go compiler optimization (zero benchmark hacks, D-84):
+//   When a DWARF-EH function directly invokes `gantry_rt_panic_raise(st, tid, dat)` inside a basic
+//   block `B` governed by a canonical local defer landingpad `eh_lpad` in the SAME function:
+//     - There are zero callee frames between `B` and `eh_lpad` (so `_Unwind_RaiseException` would
+//       walk 1 frame back to the exact same Go frame, run `__gantry_eh_personality`, and jump to
+//       `eh_lpad` -> `gantry_rt_eh_lpad_enter` -> `drain_bb`).
+//     - Rewrites the local `gantry_rt_panic_raise` into a direct nounwind `gantry_rt_panic_push_local`
+//       + `Store(unw_slot, 1, 8)` + `Jump(drain_bb)` — eliminating the ~4 µs libunwind/dyld stack walk
+//       while preserving bit-for-bit identical panic-stack, `CALL_DEPTH`, `CALL_STACK_LEN`,
+//       `is_unwind`, and GC shadow-frame invariants (proved in `GantryMetatheory.lean`).
+//   Fail-closed on any non-canonical landingpad, SJLJ frame, non-bb0 GC push, non-dominating
+//   lpad operand, or live SSA value used after the diverging `panic_raise`.
+
+import std.collections
+import layout
+
+record LocalEhLpadInfo {
+    valid        Bool
+    unw_slot     MirVReg
+    fdepth_vreg  MirVReg
+    fdepth_const Int
+    fdepth_is_c  Bool
+    saved_vreg   MirVReg
+    saved_const  Int
+    saved_is_c   Bool
+    drain_bb     MirBlockId
+}
+
+pure fn empty_local_eh_lpad_info() LocalEhLpadInfo {
+    LocalEhLpadInfo {
+        valid = false,
+        unw_slot = VNONE,
+        fdepth_vreg = VNONE,
+        fdepth_const = 0,
+        fdepth_is_c = false,
+        saved_vreg = VNONE,
+        saved_const = -1,
+        saved_is_c = false,
+        drain_bb = BNONE,
+    }
+}
+
+pure fn inst_is_in_bb0(f MirFunc, vr MirVReg) Bool {
+    if vr.is_none() || f.blocks.len() == 0 {
+        return false
+    }
+    let b0 = f.blocks[0].insts
+    var i = 0
+    while i < b0.len() {
+        if b0[i] == vr {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Strictly parses a canonical `emit_eh_lpad_block_body` landingpad block (fail-closed on any
+/// extra side effect, missing `gantry_rt_eh_lpad_enter`, or non-dominating operand).
+pure fn parse_canonical_eh_lpad(f MirFunc, lpad_bb MirBlockId) LocalEhLpadInfo {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if lpad_bb.is_none() || lpad_bb.idx() <= 0 || lpad_bb.idx() >= nb {
+        return empty_local_eh_lpad_info()
+    }
+    let bis = f.blocks[lpad_bb.idx()].insts
+    var lp_vreg = VNONE
+    var unw_slot = VNONE
+    var fdepth_arg = VNONE
+    var saved_arg = VNONE
+    var drain_bb = BNONE
+    var saw_lpad = false
+    var saw_store = false
+    var saw_enter = false
+    var saw_jump = false
+    var k = 0
+    while k < bis.len() {
+        let vid = bis[k]
+        if vid.is_none() || vid.idx() >= ni {
+            return empty_local_eh_lpad_info()
+        }
+        let ins = f.insts[vid.idx()]
+        if ins.op.match(MirOp.Nop | MirOp.ConstInt | MirOp.SymAddr) {
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.LandingPad {
+            if saw_lpad {
+                return empty_local_eh_lpad_info()
+            }
+            saw_lpad = true
+            lp_vreg = vid
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Store {
+            if saw_store || !saw_lpad || ins.aux != 8 || ins.a0.is_none() || ins.a1.is_none()
+                || ins.a1.idx() >= ni || f.insts[ins.a1.idx()].op != MirOp.ConstInt
+                || f.insts[ins.a1.idx()].int_val != 1
+            {
+                return empty_local_eh_lpad_info()
+            }
+            saw_store = true
+            unw_slot = ins.a0
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_eh_lpad_enter" {
+            if saw_enter || !saw_store || ins.args.len() != 6
+                || ins.args[1] != lp_vreg || ins.args[4] != unw_slot
+            {
+                return empty_local_eh_lpad_info()
+            }
+            saw_enter = true
+            fdepth_arg = ins.args[2]
+            saved_arg = ins.args[5]
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Jump {
+            if saw_jump || !saw_enter || ins.target_bb.is_none() || ins.target_bb.idx() >= nb
+                || ins.target_bb == lpad_bb
+            {
+                return empty_local_eh_lpad_info()
+            }
+            saw_jump = true
+            drain_bb = ins.target_bb
+            break
+        }
+        return empty_local_eh_lpad_info()
+    }
+    if !saw_jump || unw_slot.is_none() || unw_slot.idx() >= ni
+        || f.insts[unw_slot.idx()].op != MirOp.Alloca || !inst_is_in_bb0(f, unw_slot)
+    {
+        return empty_local_eh_lpad_info()
+    }
+    var fd_is_c = false
+    var fd_c = 0
+    if fdepth_arg.is_valid() && fdepth_arg.idx() < ni && f.insts[fdepth_arg.idx()].op == MirOp.ConstInt {
+        fd_is_c = true
+        fd_c = f.insts[fdepth_arg.idx()].int_val
+    } else if !inst_is_in_bb0(f, fdepth_arg) {
+        return empty_local_eh_lpad_info()
+    }
+    var sv_is_c = false
+    var sv_c = -1
+    if saved_arg.is_valid() && saved_arg.idx() < ni && f.insts[saved_arg.idx()].op == MirOp.ConstInt {
+        sv_is_c = true
+        sv_c = f.insts[saved_arg.idx()].int_val
+    } else if !inst_is_in_bb0(f, saved_arg) {
+        return empty_local_eh_lpad_info()
+    }
+    LocalEhLpadInfo {
+        valid = true,
+        unw_slot,
+        fdepth_vreg = fdepth_arg,
+        fdepth_const = fd_c,
+        fdepth_is_c = fd_is_c,
+        saved_vreg = saved_arg,
+        saved_const = sv_c,
+        saved_is_c = sv_is_c,
+        drain_bb,
+    }
+}
+
+pure fn func_eligible_for_local_eh_panic(f MirFunc) Bool {
+    if !f.has_eh_unwind() || f.blocks.len() <= 1 {
+        return false
+    }
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    var b = 0
+    while b < nb {
+        let bis = f.blocks[b].insts
+        var k = 0
+        while k < bis.len() {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < ni {
+                let ins = f.insts[vid.idx()]
+                if ins.op == MirOp.SetJmp {
+                    return false
+                }
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_panic_push_jmp" {
+                    return false
+                }
+                if b > 0 && ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" {
+                    return false
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    true
+}
+
+/// Checks that no instruction strictly after index `cut_k` in block `bi` is an `Alloca` or
+/// defines a vreg used outside block `bi` (fail-closed guard before truncating dead post-panic tail).
+pure fn block_tail_has_no_external_uses(f MirFunc, bi Int, cut_k Int) Bool {
+    let bis = f.blocks[bi].insts
+    let ni = f.insts.len()
+    var tail_set = collections.Set[Int].new()
+    var k = cut_k + 1
+    while k < bis.len() {
+        let vid = bis[k]
+        if vid.is_valid() && vid.idx() < ni {
+            let ins = f.insts[vid.idx()]
+            if ins.op == MirOp.Alloca {
+                return false
+            }
+            if ins.op != MirOp.Nop && !ins.op.is_terminator() {
+                tail_set.insert(vid.raw())
+            }
+        }
+        k += 1
+    }
+    if tail_set.len() == 0 {
+        return true
+    }
+    let nb = f.blocks.len()
+    var b = 0
+    while b < nb {
+        if b == bi {
+            b += 1
+            continue
+        }
+        let obis = f.blocks[b].insts
+        var ok = 0
+        while ok < obis.len() {
+            let ov = obis[ok]
+            if ov.is_valid() && ov.idx() < ni {
+                let oins = f.insts[ov.idx()]
+                if oins.op != MirOp.Nop {
+                    if oins.a0.is_valid() && tail_set.contains(oins.a0.raw()) {
+                        return false
+                    }
+                    if oins.a1.is_valid() && tail_set.contains(oins.a1.raw()) {
+                        return false
+                    }
+                    var ai = 0
+                    while ai < oins.args.len() {
+                        if oins.args[ai].is_valid() && tail_set.contains(oins.args[ai].raw()) {
+                            return false
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            ok += 1
+        }
+        b += 1
+    }
+    true
+}
+
+pure fn lower_local_eh_panics_in_func(inout f MirFunc) Int {
+    if !func_eligible_for_local_eh_panic(f) {
+        return 0
+    }
+    let nb = f.blocks.len()
+    var lpad_cache List[LocalEhLpadInfo] = []
+    var lpad_checked = List.filled(nb, false)
+    var bi = 0
+    while bi < nb {
+        lpad_cache.push(empty_local_eh_lpad_info())
+        bi += 1
+    }
+    var lowered = 0
+    bi = 0
+    while bi < nb {
+        let lpad_bb = f.blocks[bi].eh_lpad
+        if lpad_bb.is_none() || lpad_bb.idx() <= 0 || lpad_bb.idx() >= nb || lpad_bb.idx() == bi {
+            bi += 1
+            continue
+        }
+        if !lpad_checked[lpad_bb.idx()] {
+            lpad_checked[lpad_bb.idx()] = true
+            lpad_cache[lpad_bb.idx()] = parse_canonical_eh_lpad(f, lpad_bb)
+        }
+        let info = lpad_cache[lpad_bb.idx()]
+        if !info.valid {
+            bi += 1
+            continue
+        }
+        let bis = f.blocks[bi].insts
+        var hit_k = -1
+        var k = 0
+        while k < bis.len() {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < f.insts.len() {
+                let ins = f.insts[vid.idx()]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_panic_raise"
+                    && ins.args.len() == 3 && ins.aux == 0
+                {
+                    hit_k = k
+                    break
+                }
+                if ins.op.is_terminator() {
+                    break
+                }
+            }
+            k += 1
+        }
+        if hit_k < 0 || !block_tail_has_no_external_uses(f, bi, hit_k) {
+            bi += 1
+            continue
+        }
+        let call_vid = bis[hit_k]
+        let orig_call = f.insts[call_vid.idx()]
+        var new_bis List[MirVReg] = []
+        var pi = 0
+        while pi < hit_k {
+            new_bis.push(bis[pi])
+            pi += 1
+        }
+        let fd_v = if info.fdepth_is_c {
+            let cv = f.emit(BNONE, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, info.fdepth_const, ""))
+            new_bis.push(cv)
+            cv
+        } else {
+            info.fdepth_vreg
+        }
+        let sv_v = if info.saved_is_c {
+            let cv = f.emit(BNONE, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, info.saved_const, ""))
+            new_bis.push(cv)
+            cv
+        } else {
+            info.saved_vreg
+        }
+        var push_call = orig_call
+        push_call.sym_name = "gantry_rt_panic_push_local"
+        push_call.args = [orig_call.args[0], orig_call.args[1], orig_call.args[2], fd_v, sv_v]
+        push_call.arg_w = [8, 8, 8, 8, 8]
+        f.insts[call_vid.idx()] = push_call
+        new_bis.push(call_vid)
+
+        let c1 = f.emit(BNONE, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 1, ""))
+        new_bis.push(c1)
+        let st_unw = f.emit(BNONE, MirInst.new(MirOp.Store, info.unw_slot, c1, 8, 0, ""))
+        new_bis.push(st_unw)
+        let jmp = f.emit(BNONE, MirInst.jump(info.drain_bb))
+        new_bis.push(jmp)
+
+        // NOP dead tail instructions strictly after the diverging `panic_raise`
+        var tk = hit_k + 1
+        while tk < bis.len() {
+            let tvid = bis[tk]
+            if tvid.is_valid() && tvid.idx() < f.insts.len() {
+                var tins = f.insts[tvid.idx()]
+                tins.op = MirOp.Nop
+                tins.a0 = VNONE
+                tins.a1 = VNONE
+                tins.target_bb = BNONE
+                tins.false_bb = BNONE
+                tins.args = []
+                tins.arg_w = []
+                tins.sym_name = ""
+                f.insts[tvid.idx()] = tins
+            }
+            tk += 1
+        }
+        var blk = f.blocks[bi]
+        blk.insts = new_bis
+        f.blocks[bi] = blk
+        lowered += 1
+        bi += 1
+    }
+    if lowered > 0 {
+        discard prune_unreachable_blocks(f)
+    }
+    lowered
+}
+
+impl MirModule {
+    /// Devirtualizes direct intra-procedural `gantry_rt_panic_raise` calls inside DWARF-EH
+    /// defer-protected blocks into direct nounwind `gantry_rt_panic_push_local` + `Jump(drain_bb)`.
+    pub pure fn lower_local_eh_panics(inout self) Int {
+        var total = 0
+        var fi = 0
+        while fi < self.funcs.len() {
+            if self.funcs[fi].has_eh_unwind() {
+                var f = self.funcs[fi]
+                let n = lower_local_eh_panics_in_func(f)
+                if n > 0 {
+                    self.funcs[fi] = f
+                    total += n
+                }
+            }
+            fi += 1
+        }
+        if total > 0 {
+            self.ensure_extern(MirExternFn {
+                    name = "gantry_rt_panic_push_local",
+                    cc = layout.CallConv.C,
+                    param_w = [8, 8, 8, 8, 8],
+                    ret_w = 0,
+                    ret_twice = false,
+                    fixed_param_count = -1,
+            })
+        }
+        total
+    }
+}

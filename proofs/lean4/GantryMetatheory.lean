@@ -1904,6 +1904,197 @@ theorem zerobase_and_zero_cap_closure_ptr_valid
   unfold boxZeroSized evalTypeAssert
   simp [htag]
 
+-- ============================================================================
+-- 42. Local-EH Panic Direct-Unwind Equivalence (`opt_eh_local.taut`)
+-- ============================================================================
+
+structure PanicEntry where
+  typeId : Int
+  data   : Int
+  owner  : Int
+  target : Int
+  deriving DecidableEq
+
+structure PanicRtState where
+  stack         : List PanicEntry
+  callDepth     : Int
+  callStackLen  : Int
+  snapBaseDepth : Int
+  deriving DecidableEq
+
+def goexitTypeId : Int := -999
+
+def stepPanicRaise (s : PanicRtState) (tid dat : Int) : PanicRtState :=
+  let tgt : Int := if s.callDepth == 0 then 0 else -1
+  { s with stack := { typeId := tid, data := dat, owner := s.callDepth, target := tgt } :: s.stack }
+
+def stepEhLpadEnter (s : PanicRtState) (frameDepth savedCsLen : Int) : PanicRtState :=
+  let s1 : PanicRtState :=
+    if savedCsLen >= 0 then
+      { s with callStackLen := savedCsLen, snapBaseDepth := savedCsLen }
+    else s
+  if frameDepth > 0 then
+    let st' :=
+      match s1.stack with
+      | top :: rest =>
+        if top.typeId != goexitTypeId then
+          { top with owner := frameDepth, target := frameDepth + 1 } :: rest
+        else
+          top :: rest
+      | [] => []
+    { s1 with callDepth := frameDepth, stack := st' }
+  else
+    s1
+
+def stepPanicPushLocal (s : PanicRtState) (tid dat frameDepth savedCsLen : Int) : PanicRtState :=
+  let effOwner : Int := if frameDepth > 0 then frameDepth else s.callDepth
+  let effTarget : Int :=
+    if frameDepth > 0 then frameDepth + 1
+    else if effOwner == 0 then 0
+    else -1
+  let top : PanicEntry := { typeId := tid, data := dat, owner := effOwner, target := effTarget }
+  let newCd : Int := if frameDepth > 0 then frameDepth else s.callDepth
+  let newCs : Int := if savedCsLen >= 0 then savedCsLen else s.callStackLen
+  let newSb : Int := if savedCsLen >= 0 then savedCsLen else s.snapBaseDepth
+  { stack := top :: s.stack, callDepth := newCd, callStackLen := newCs, snapBaseDepth := newSb }
+
+/-- **Theorem 67 (Intra-Procedural Local-EH Panic Push Equivalence)**:
+    For every non-Goexit panic (`tid ≠ -999`), pushing directly via `gantry_rt_panic_push_local`
+    produces bit-for-bit identical runtime panic-stack, `callDepth`, `callStackLen`, and
+    `snapBaseDepth` state as `gantry_rt_panic_raise` followed by `gantry_rt_eh_lpad_enter`. -/
+theorem local_eh_panic_push_equiv
+    (s : PanicRtState) (tid dat frameDepth savedCsLen : Int)
+    (htid : tid ≠ goexitTypeId) :
+    stepEhLpadEnter (stepPanicRaise s tid dat) frameDepth savedCsLen =
+      stepPanicPushLocal s tid dat frameDepth savedCsLen := by
+  unfold stepEhLpadEnter stepPanicRaise stepPanicPushLocal
+  have hne : (tid != goexitTypeId) = true := bne_iff_ne.mpr htid
+  by_cases hcs : savedCsLen >= 0 <;> by_cases hfd : frameDepth > 0 <;> simp [hcs, hfd, hne]
+
+-- ============================================================================
+-- 43. Go `math.Min`/`math.Max` Hardware `fminimum`/`fmaximum` Inf-Priority &
+--     `math/bits` Narrow Shift-Count Truncation Proofs (`OPT-01` & `OPT-02`)
+-- ============================================================================
+
+inductive FpClass where
+  | negInf | negFin | negZero | posZero | posFin | posInf | nan
+  deriving DecidableEq
+
+def fpOrdRank : FpClass → Nat
+  | .negInf  => 0
+  | .negFin  => 1
+  | .negZero => 2
+  | .posZero => 3
+  | .posFin  => 4
+  | .posInf  => 5
+  | .nan     => 6
+
+def hwFminimum (x y : FpClass) : FpClass :=
+  match x, y with
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | a, b => if fpOrdRank a <= fpOrdRank b then a else b
+
+def hwFmaximum (x y : FpClass) : FpClass :=
+  match x, y with
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | a, b => if fpOrdRank a >= fpOrdRank b then a else b
+
+def goMathMin (x y : FpClass) : FpClass :=
+  if x == .negInf || y == .negInf then .negInf
+  else if x == .nan || y == .nan then .nan
+  else if fpOrdRank x <= fpOrdRank y then x else y
+
+def goMathMax (x y : FpClass) : FpClass :=
+  if x == .posInf || y == .posInf then .posInf
+  else if x == .nan || y == .nan then .nan
+  else if fpOrdRank x >= fpOrdRank y then x else y
+
+def guardedHwMin (x y : FpClass) : FpClass :=
+  if x == .negInf || y == .negInf then .negInf else hwFminimum x y
+
+def guardedHwMax (x y : FpClass) : FpClass :=
+  if x == .posInf || y == .posInf then .posInf else hwFmaximum x y
+
+/-- **Theorem 68 (Go `math.Min` / `math.Max` Inf-Guarded Hardware `fminimum` / `fmaximum`)**:
+    Across all 49 IEEE-754 special-value class pairs (`±Inf`, `±0.0`, `NaN`, finite), guarding
+    Kova `INTRIN_FMINIMUM` / `INTRIN_FMAXIMUM` with `-Inf` / `+Inf` bitwise equality matches
+    Go stdlib `math.Min` and `math.Max` exact specification (including `Min(-Inf, NaN) = -Inf`
+    and `Max(+Inf, NaN) = +Inf`). -/
+theorem math_minmax_inf_priority_sound (x y : FpClass) :
+    guardedHwMin x y = goMathMin x y ∧ guardedHwMax x y = goMathMax x y := by
+  cases x <;> cases y <;> decide
+
+/-- **Theorem 69 (`math/bits` Narrow Rotate Shift-Count Truncation Invariance)**:
+    Truncating a 64-bit signed Go rotate shift count `k` to 8, 16, or 32 bits before Kova
+    `INTRIN_ROTL` preserves the exact modulo-width effective rotation count (`k mod W`). -/
+theorem math_bits_narrow_rotl_shift_mod_equiv (k : BitVec 64) :
+    (BitVec.truncate 8 k).toNat % 8 = k.toNat % 8 ∧
+    (BitVec.truncate 16 k).toNat % 16 = k.toNat % 16 ∧
+    (BitVec.truncate 32 k).toNat % 32 = k.toNat % 32 := by
+  simp [BitVec.truncate]
+
+/-- **Theorem 70 (Header-Bound Counted-IV Non-Negative BCE Soundness)**:
+    For any 64-bit signed induction variable `iv >= 0` guarded in the loop header by signed
+    `iv <s lim` (even when `lim` is loaded in the header), (1) unsigned `iv <u lim` holds for
+    that header SSA value `lim`, and (2) incrementing `iv + 1` never wraps negative (`iv + 1 >= 0`). -/
+theorem counted_iv_header_bound_nonneg_bce_sound (iv lim : BitVec 64)
+    (hnonneg : (0#64).sle iv = true) (hlt : iv.slt lim = true) :
+    iv.ult lim = true ∧ (0#64).sle (iv + 1#64) = true := by
+  have h0i : (0#64).toInt = 0 := by decide
+  have hiv_lt : iv.toNat < 2 ^ 63 := by
+    simp only [BitVec.sle, h0i, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at hnonneg
+    have := iv.isLt
+    split at hnonneg <;> omega
+  have hlim_lt : lim.toNat < 2 ^ 63 ∧ iv.toNat < lim.toNat := by
+    simp only [BitVec.slt, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at hlt
+    have := lim.isLt
+    split at hlt <;> split at hlt <;> omega
+  constructor
+  · simp only [BitVec.ult, decide_eq_true_eq]
+    omega
+  · have hadd : (iv + 1#64).toNat = iv.toNat + 1 := by
+      simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+    simp only [BitVec.sle, h0i, BitVec.toInt_eq_toNat_cond, hadd, decide_eq_true_eq]
+    split <;> omega
+
+/-- **Theorem 71 (Single-Branch In-Place Append Fast-Path Equivalence)**:
+    For any valid Go slice (`0 <= old_len <= old_cap <= INT64_MAX`) and positive append count
+    `1 <= add_n <= 2^62`, unsigned `(old_len + add_n) <=u old_cap` is true if and only if
+    `old_len + add_n` does not overflow signed `i64` (`>= 0`) AND fits within `old_cap`. -/
+theorem inplace_append_single_branch_equiv (oldLen oldCap addN : BitVec 64)
+    (hlen : (0#64).sle oldLen = true)
+    (hcap : (0#64).sle oldCap = true)
+    (haddLo : (1#64).sle addN = true)
+    (haddHi : addN.sle (4611686018427387903#64) = true) :
+    let newLen := oldLen + addN
+    newLen.ule oldCap = ((0#64).sle newLen && newLen.sle oldCap) := by
+  have h0i : (0#64).toInt = 0 := by decide
+  have h1i : (1#64).toInt = 1 := by decide
+  have hmaxAdd : (4611686018427387903#64).toInt = 4611686018427387903 := by decide
+  have hlen_lt : oldLen.toNat < 2 ^ 63 := by
+    simp only [BitVec.sle, h0i, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at hlen
+    have := oldLen.isLt
+    split at hlen <;> omega
+  have hcap_lt : oldCap.toNat < 2 ^ 63 := by
+    simp only [BitVec.sle, h0i, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at hcap
+    have := oldCap.isLt
+    split at hcap <;> omega
+  have hadd_bounds : 1 ≤ addN.toNat ∧ addN.toNat ≤ 4611686018427387903 := by
+    simp only [BitVec.sle, h1i, hmaxAdd, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq] at haddLo haddHi
+    have := addN.isLt
+    split at haddLo <;> split at haddHi <;> omega
+  have hsum : (oldLen + addN).toNat = oldLen.toNat + addN.toNat := by
+    simp only [BitVec.toNat_add]
+    omega
+  dsimp only
+  apply Bool.eq_iff_iff.mpr
+  simp only [BitVec.ule, BitVec.sle, h0i, BitVec.toInt_eq_toNat_cond, hsum,
+    Bool.and_eq_true, decide_eq_true_eq]
+  split <;> split <;> omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms slice_nextslicecap_ge
 #print axioms slice_grow_fits
@@ -1975,5 +2166,10 @@ theorem zerobase_and_zero_cap_closure_ptr_valid
 #print axioms closed_world_boxed_type_assert_negative_control
 #print axioms rtti_struct_fields_pruning_preserves_gc_bitmap
 #print axioms zerobase_and_zero_cap_closure_ptr_valid
+#print axioms local_eh_panic_push_equiv
+#print axioms math_minmax_inf_priority_sound
+#print axioms math_bits_narrow_rotl_shift_mod_equiv
+#print axioms counted_iv_header_bound_nonneg_bce_sound
+#print axioms inplace_append_single_branch_equiv
 
 end GantryMetatheory
