@@ -2,7 +2,7 @@
 
 Read-only audit against `taut-kit@82981278` (`feat/a11-targetcaps-and-kbc-v2-caps`) and `kova` (`c122f6a` + `ceebc90`), specifying the exact cutover contract once `taut-kit` and `kova` merge and `gantry/taut.toml` advances its pinned `taut_kit` revision.
 
-> **Current Status**: Gantry keeps `.kbc` v1 default wire output and pinned `taut.toml` untouched (`0` local path overrides). All staging wire-parity helpers, SHA-256 certificate sealing, and fail-closed negative-control tests live in [`backend/kova/kbc_facts_bridge.taut`](../backend/kova/kbc_facts_bridge.taut) and [`tests/a11_v2_facts_test.taut`](../tests/a11_v2_facts_test.taut).
+> **Current Status**: Gantry keeps `.kbc` v1 as the default wire output (100% compatible with released `kova v1.4.0`/`v1.5.0`) and `taut.toml` pinned cleanly (`0` local path overrides), while providing **real, byte-exact opt-in `.kbc` v2 `FACT` emission** via `--emit-kbc-v2-facts` / `GANTRY_KBC_V2_FACTS=1` (plus `--emit-kbc <file>`). Certified `BceCert` (`IntRange` + `NoSignedOverflow`), `ProveBceCert` (`IntRange`), and sound MIR arithmetic VRP (`BitAnd`, `LShr`, zero-extended narrow `Load`) facts are extracted, dominator-checked, SHA-256-sealed, encoded into `.kbc` v2 (`ver = 2`, `flags |= 128`, `"FACT"` trailer), and cross-verified in [`backend/kova/kbc_facts_bridge.taut`](../backend/kova/kbc_facts_bridge.taut) and [`tests/a11_v2_facts_test.taut`](../tests/a11_v2_facts_test.taut) (backed by 18 zero-`sorry` Lean 4 theorems in [`proofs/lean4/GantryMetatheory.lean`](../proofs/lean4/GantryMetatheory.lean)).
 
 ---
 
@@ -64,10 +64,7 @@ Read-only audit against `taut-kit@82981278` (`feat/a11-targetcaps-and-kbc-v2-cap
 
 ---
 
-## 3. Exact 1-PR Cutover Checklist (After `taut-kit` & `kova` Merge)
+## 3. Cutover Status & Remaining Upstream Bump Checklist
 
-1. Bump `taut_kit` git `rev` in `taut.toml` to the merged commit containing `82981278` (and Kova toolchain pin containing `c122f6a` + `ceebc90`).
-2. Add `facts List[ksdk.KbcFact] = []` field to `KbcFuncEnc` in `backend/kova/kbc_wire.taut`.
-3. In `encode_mir_func_to_kbc` (`backend/kova/kbc_emit.taut`), call `extract_kbc_v2_facts_for_func(f, bb_map, vmap, kf.blocks.len(), kf.insts.len())?` and assign `kf.facts`.
-4. In `encode_kbc_module_bytes` (`backend/kova/kbc_wire.taut`), when any `f.facts.len() > 0`: set `KBC_FLAG_HAS_FACTS`, call `stream.push_header_v2(flags, len(funcs), mod_name)`, and append `stream.push_facts_section(all_facts)` after the `CABI` trailer (keeping v1 byte-for-byte unchanged when `facts` is empty).
-5. Replace the mirrored enums/encoder in `backend/kova/kbc_facts_bridge.taut` with direct `ksdk.KbcFact` / `ksdk.TargetCaps` calls, verify `kova check` + `KbcDisasm` round-trip, and flip `OPT-06` & `OPT-10` in `taut-arena/ADOPTION_MATRIX.md` to `DONE`.
+1. **DONE in Gantry**: `KbcFuncEnc.facts` (`backend/kova/kbc_wire.taut`), live KBC dominator-checked fact extraction from `BceCert`/`ProveBceCert`/MIR VRP (`backend/kova/kbc_emit.taut` + `backend/kova/kbc_facts_bridge.taut`), `.kbc` v2 header (`ver = 2`, `flags |= 128`) + `"FACT"` trailer emission behind opt-in `--emit-kbc-v2-facts` / `GANTRY_KBC_V2_FACTS=1` (`backend/kova/{kbc_wire,kbc_units,driver,graph_cache}.taut`, `cmd/gantry/main.taut`), and full-module byte-exact cross-verifier `parse_and_verify_kbc_v2_module` + positive/negative-control suite (`tests/a11_v2_facts_test.taut`).
+2. **After `taut-kit` & `kova` A-11 v2 release**: Bump `taut_kit` git `rev` in `taut.toml` and Kova toolchain pin, replace the mirrored enums/encoder in `backend/kova/kbc_facts_bridge.taut` with direct `ksdk.KbcFact` / `ksdk.TargetCaps` calls, enable `.kbc` v2 by default once minimum supported Kova is v2, and flip `OPT-06` & `OPT-10` in `taut-arena/ADOPTION_MATRIX.md` to `DONE`.
