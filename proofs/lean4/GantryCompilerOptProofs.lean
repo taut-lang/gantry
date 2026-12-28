@@ -9,7 +9,7 @@
        address-taken `always_live_range`, post-call spill zero-clear, GC-free zero-push + 4 negative controls).
     2. `ProveBceCert` (`DEF-300`), `RemDivisorBound` (`URem`/`SRem`), `SuffixSubLen` (`Sub(len, k)`),
        Monotone Non-Negative Induction Variables, Unsigned-Zero Algebraic Identities & `CmpNe`
-       Nil-Guard Soundness (`mir/cert_pco.taut`, `mir/cert_prove_helpers.taut`, `mir/opt_prove.taut`,
+       Nil-Guard Soundness (`mir/cert_pco.taut`, `mir/cert_prove_cfg.taut`, `mir/opt_prove.taut`,
        `mir/opt_algebra.taut` + 5 explicit `DEF-300` & edge-case negative controls).
     3. Escape-Analysis Non-Escaping Stack Promotion & `NoCapture` Parameter Taint Lattice Soundness
        (`mir/opt_escape.taut`, `mir/opt_stack_map.taut`: taint monotonicity, frame-bounded lifetime,

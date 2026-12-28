@@ -1,0 +1,603 @@
+// mir/opt_param_copy.taut — Closed-World Read-Only By-Value Aggregate Parameter Copy Elision
+//
+// Go passes struct/array/slice/string arguments by value; Gantry's MIR builder lowers each
+// by-value aggregate parameter `Param(k)` (`40..256B`, 8B-aligned; small `16..32B` headers like
+// slices/strings/interfaces are deliberately preserved for SROA/load-forwarding/Prove BCE) by
+// copying it word-by-word into a fresh local `Alloca(sz)` at the start of `bb0`.
+//
+// When a Go function `f` never mutates its local copy `slot` AND either:
+//   (B1) `f` performs zero writes to non-local memory (pure read-only callee), OR
+//   (B2) `f` is non-address-taken in a closed world and every non-self call site passes a fresh,
+//        unshared, non-escaping caller `Alloca(>= sz)` (inductively preserving self-forwarding),
+// AND eliding `slot` removes zero live GC roots (`slot` has no GC pointers or `!may_gc(f)`),
+// this pass replaces `slot` with `Param(k)` directly and eliminates the `bb0` copy stores/loads!
+//
+// Formally verified in `proofs/lean4/GantryPerfWave2Proofs.lean`.
+
+import layout
+import std.collections
+import std.verify
+
+record ParamCopyCand {
+    func_idx    Int
+    func_name   Text
+    param_idx   Int
+    param_vreg  MirVReg
+    slot_vreg   MirVReg
+    byte_size   Int
+    copy_stores List[MirVReg]
+    copy_loads  List[MirVReg]
+    pure_ro     Bool
+}
+
+pure fn param_copy_resolve_base_off(f MirFunc, v MirVReg) (MirVReg, Int) {
+    let ni = f.insts.len()
+    if v.is_none() || v.idx() >= ni { return (VNONE, 0) }
+    let ins = f.inst_at(v)
+    if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni
+        && ins.int_val >= 0 && ins.int_val <= 256 {
+        return (ins.a0, ins.int_val)
+    }
+    (v, 0)
+}
+
+pure fn param_copy_vreg_in_list(xs List[MirVReg], v MirVReg) Bool {
+    var i = 0
+    while i < xs.len() {
+        if xs[i] == v { return true }
+        i += 1
+    }
+    false
+}
+
+/// Returns `true` iff `f` has zero `Store`s to non-local memory and zero external/indirect calls
+/// (only `Load`, pure arithmetic, stores to provably non-escaping local `Alloca`s, keep-alives,
+/// and direct self-calls).
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#param_copy_elision_read_equiv")
+pure fn func_is_pure_no_heap_write(f MirFunc, prov AllocaProv) Bool {
+    let ni = f.insts.len()
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op.match(
+            MirOp.CallIndirect | MirOp.MemCopy | MirOp.SetJmp | MirOp.LandingPad
+            | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas
+        ) {
+            return false
+        }
+        if ins.op == MirOp.Call && ins.sym_name != "__gantry_gc_keep_alive"
+            && ins.sym_name != f.name {
+            return false
+        }
+        if ins.op == MirOp.Store {
+            if ins.a0.is_none() || ins.a0.idx() >= ni { return false }
+            let r = prov.root_slot[ins.a0.idx()]
+            if r < 0 || prov.escapes[r] { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Scans `f` (`bb0`) for read-only large by-value aggregate parameter copy slots (`40..256B`, 8B-aligned)
+/// that satisfy Condition A (complete entry copy from `Param(k)`, zero mutations, read-only /
+/// self-forwarded uses only, and zero live GC-root impact under `DEF-303`). Small `16..32B` headers
+/// (slices, strings, interfaces) are left intact for local SROA/load-forwarding & `Prove` BCE.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#def303_param_copy_zero_gc_root_loss")
+pure fn find_param_copy_cands_in_func(
+    f MirFunc,
+    fi Int,
+    may_gc collections.Set[Text],
+    ro_params collections.Map[Text, Int]
+) List[ParamCopyCand] {
+    var out List[ParamCopyCand] = []
+    let ni = f.insts.len()
+    if ni < 8 || f.blocks.len() == 0 || f.cc != layout.CallConv.Go || f.has_eh_unwind() {
+        return out
+    }
+    var i = 0
+    while i < ni {
+        if f.insts[i].op == MirOp.SetJmp || f.insts[i].op == MirOp.LandingPad {
+            return out
+        }
+        i += 1
+    }
+    let fn_may_gc = may_gc.contains(f.name)
+    var gc_root_slots = List.filled(ni, false)
+    var gri = 0
+    while gri < f.gc_roots.len() {
+        let gr = f.gc_roots[gri]
+        if !gr.is_boxed && gr.vreg.is_valid() && gr.vreg.idx() < ni {
+            gc_root_slots[gr.vreg.idx()] = true
+        }
+        gri += 1
+    }
+
+    let cfg = build_gc_shadow_cfg(f)
+    let prov = analyze_alloca_provenance(f, cfg)
+    let pure_ro = func_is_pure_no_heap_write(f, prov)
+
+    // Walk `bb0` prefix while only entry setup ops / local-alloca stores appear (no call/alias write!).
+    let b0 = f.blocks[0].insts
+    let b0_end = cfg.active_end[0]
+    var in_entry_prefix = List.filled(ni, false)
+    var k = 0
+    while k < b0_end && k < b0.len() {
+        let vid = b0[k]
+        if vid.is_none() || vid.idx() >= ni {
+            k += 1
+            continue
+        }
+        let ins = f.inst_at(vid)
+        if ins.op.match(
+            MirOp.Nop | MirOp.Param | MirOp.Alloca | MirOp.PtrAddImm | MirOp.Load
+            | MirOp.ConstInt | MirOp.SymAddr | MirOp.ConstStr
+        ) {
+            in_entry_prefix[vid.idx()] = true
+        } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < ni
+            && prov.root_slot[ins.a0.idx()] >= 0 {
+            in_entry_prefix[vid.idx()] = true
+        } else {
+            break
+        }
+        k += 1
+    }
+
+    // Inspect every 40..256B 8B-aligned `Alloca` in `bb0` entry prefix (preserving 16..32B headers
+    // for local SROA/load-forwarding and `Prove` BCE).
+    i = 0
+    while i < ni {
+        let ains = f.insts[i]
+        if ains.op == MirOp.Alloca && in_entry_prefix[i]
+            && ains.int_val >= 40 && ains.int_val <= 256 && (ains.int_val % 8) == 0 {
+            // `DEF-303` GC safety: NEVER drop a local `Alloca` that holds GC roots in a `may_gc` func!
+            if fn_may_gc && gc_root_slots[i] {
+                i += 1
+                continue
+            }
+            let sz = ains.int_val
+            let nw = sz / 8
+            var word_store = List.filled(nw, VNONE)
+            var word_load = List.filled(nw, VNONE)
+            var matched_param = VNONE
+            var slot_ok = true
+
+            // Pass 1: match the exact `nw` entry copy stores `Store(slot + w*8, Load(Param(k) + w*8))`.
+            var ui = 0
+            while ui < ni && slot_ok {
+                let u = f.insts[ui]
+                if u.op == MirOp.Store && u.a0.is_valid() && u.a0.idx() < ni
+                    && prov.root_slot[u.a0.idx()] == i {
+                    let off = prov.root_off[u.a0.idx()]
+                    if !in_entry_prefix[ui] || u.aux != 8 || (off % 8) != 0 || off < 0 || off >= sz {
+                        slot_ok = false
+                        break
+                    }
+                    let w = off / 8
+                    if word_store[w].is_valid() || u.a1.is_none() || u.a1.idx() >= ni {
+                        slot_ok = false
+                        break
+                    }
+                    let ld = f.inst_at(u.a1)
+                    if ld.op != MirOp.Load || ld.aux != 8 || !in_entry_prefix[ld.id.idx()] {
+                        slot_ok = false
+                        break
+                    }
+                    let (pbase, poff) = param_copy_resolve_base_off(f, ld.a0)
+                    if pbase.is_none() || pbase.idx() >= ni || poff != off {
+                        slot_ok = false
+                        break
+                    }
+                    let pins = f.inst_at(pbase)
+                    if pins.op != MirOp.Param || pins.int_val < 0 || pins.int_val >= f.param_count {
+                        slot_ok = false
+                        break
+                    }
+                    if matched_param.is_valid() && matched_param != pbase {
+                        slot_ok = false
+                        break
+                    }
+                    matched_param = pbase
+                    word_store[w] = u.id
+                    word_load[w] = ld.id
+                }
+                ui += 1
+            }
+
+            if !slot_ok || matched_param.is_none() {
+                i += 1
+                continue
+            }
+            var wi = 0
+            while wi < nw {
+                if word_store[wi].is_none() || word_load[wi].is_none() {
+                    slot_ok = false
+                    break
+                }
+                wi += 1
+            }
+            let target_pidx = f.inst_at(matched_param).int_val
+
+            // Pass 2: verify EVERY remaining use of `slot` across `f` is strictly read-only or self-forwarded.
+            ui = 0
+            while ui < ni && slot_ok {
+                let u = f.insts[ui]
+                if u.op == MirOp.Nop || ui == i {
+                    ui += 1
+                    continue
+                }
+                if u.op == MirOp.PtrAddImm {
+                    if u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == i {
+                        if prov.root_slot[ui] != i || prov.root_off[ui] < 0 || prov.root_off[ui] >= sz {
+                            slot_ok = false
+                        }
+                    }
+                    ui += 1
+                    continue
+                }
+                if u.op == MirOp.Load {
+                    if u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == i {
+                        let off = prov.root_off[u.a0.idx()]
+                        let lw = if u.aux > 0 { u.aux } else { 8 }
+                        if off < 0 || off + lw > sz { slot_ok = false }
+                    }
+                    ui += 1
+                    continue
+                }
+                if u.op == MirOp.Store {
+                    if u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == i {
+                        slot_ok = false
+                        break
+                    }
+                    ui += 1
+                    continue
+                }
+                if u.op == MirOp.Call {
+                    if (u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == i)
+                        || (u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == i) {
+                        slot_ok = false
+                        break
+                    }
+                    let is_ka = u.sym_name == "__gantry_gc_keep_alive"
+                    let is_self = u.sym_name == f.name
+                    let ro_mask = ro_params.get(u.sym_name) ?? 0
+                    var ai = 0
+                    while ai < u.args.len() {
+                        let av = u.args[ai]
+                        if av.is_valid() && av.idx() < ni && prov.root_slot[av.idx()] == i {
+                            let is_self_fwd = is_self && av == ains.id && ai == target_pidx
+                            let is_ro_arg = is_ka || (ai < 62 && ((ro_mask >> ai) & 1) == 1)
+                            if !is_self_fwd && !is_ro_arg {
+                                slot_ok = false
+                                break
+                            }
+                        }
+                        ai += 1
+                    }
+                    ui += 1
+                    continue
+                }
+                if (u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == i)
+                    || (u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == i) {
+                    slot_ok = false
+                    break
+                }
+                var ai = 0
+                while ai < u.args.len() {
+                    let av = u.args[ai]
+                    if av.is_valid() && av.idx() < ni && prov.root_slot[av.idx()] == i {
+                        slot_ok = false
+                        break
+                    }
+                    ai += 1
+                }
+                ui += 1
+            }
+
+            if slot_ok {
+                out.push(ParamCopyCand {
+                        func_idx = fi,
+                        func_name = f.name,
+                        param_idx = target_pidx,
+                        param_vreg = matched_param,
+                        slot_vreg = ains.id,
+                        byte_size = sz,
+                        copy_stores = word_store,
+                        copy_loads = word_load,
+                        pure_ro,
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Checks whether local `Alloca` `av` in caller `g` is fresh, unshared, and non-escaping except
+/// into `ro_params` calls, `__gantry_gc_keep_alive`, and direct `Call(@callee_name)` at `param_idx`.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#apply_writes_disjoint_preserves_region")
+pure fn caller_alloca_is_disjoint_for_param(
+    g MirFunc,
+    av MirVReg,
+    min_sz Int,
+    callee_name Text,
+    param_idx Int,
+    ro_params collections.Map[Text, Int]
+) Bool {
+    let ni = g.insts.len()
+    if av.is_none() || av.idx() >= ni || g.has_eh_unwind() { return false }
+    let ains = g.inst_at(av)
+    if ains.op != MirOp.Alloca || ains.int_val < min_sz { return false }
+    var i = 0
+    while i < ni {
+        if g.insts[i].op == MirOp.SetJmp || g.insts[i].op == MirOp.LandingPad { return false }
+        i += 1
+    }
+    let cfg = build_gc_shadow_cfg(g)
+    let prov = analyze_alloca_provenance(g, cfg)
+    let rslot = av.idx()
+    i = 0
+    while i < ni {
+        let u = g.insts[i]
+        if u.op == MirOp.Nop || i == rslot || u.op == MirOp.Load || u.op == MirOp.PtrAddImm {
+            if u.op == MirOp.PtrAddImm && u.a0.is_valid() && u.a0.idx() < ni
+                && prov.root_slot[u.a0.idx()] == rslot && prov.root_slot[i] != rslot {
+                return false
+            }
+            i += 1
+            continue
+        }
+        if u.op == MirOp.Store {
+            if u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == rslot {
+                return false
+            }
+            i += 1
+            continue
+        }
+        if u.op == MirOp.Call {
+            if (u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == rslot)
+                || (u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == rslot) {
+                return false
+            }
+            let is_ka = u.sym_name == "__gantry_gc_keep_alive"
+            let ro_mask = ro_params.get(u.sym_name) ?? 0
+            var ai = 0
+            while ai < u.args.len() {
+                let ua = u.args[ai]
+                if ua.is_valid() && ua.idx() < ni && prov.root_slot[ua.idx()] == rslot {
+                    let ok_callee = u.sym_name == callee_name && ai == param_idx && ua == av
+                    let ok_ro = is_ka || (ai < 62 && ((ro_mask >> ai) & 1) == 1)
+                    if !ok_callee && !ok_ro { return false }
+                }
+                ai += 1
+            }
+            i += 1
+            continue
+        }
+        if (u.a0.is_valid() && u.a0.idx() < ni && prov.root_slot[u.a0.idx()] == rslot)
+            || (u.a1.is_valid() && u.a1.idx() < ni && prov.root_slot[u.a1.idx()] == rslot) {
+            return false
+        }
+        var ai = 0
+        while ai < u.args.len() {
+            let ua = u.args[ai]
+            if ua.is_valid() && ua.idx() < ni && prov.root_slot[ua.idx()] == rslot {
+                return false
+            }
+            ai += 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// Applies verified param-copy elision `(slot -> param_vreg)` to `f`, NOPing `slot`, its entry
+/// copy stores, and any entry copy loads that have zero remaining uses.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#param_copy_elision_preserves_arg_count")
+pure fn apply_param_copy_elision(inout f MirFunc, c ParamCopyCand) Int {
+    let ni = f.insts.len()
+    let slot = c.slot_vreg
+    let p = c.param_vreg
+    var i = 0
+    while i < ni {
+        var ins = f.insts[i]
+        if ins.id == slot || param_copy_vreg_in_list(c.copy_stores, ins.id) {
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[i] = ins
+        } else if ins.op != MirOp.Nop {
+            var chg = false
+            if ins.a0 == slot {
+                ins.a0 = p
+                chg = true
+            }
+            if ins.a1 == slot {
+                ins.a1 = p
+                chg = true
+            }
+            var ai = 0
+            while ai < ins.args.len() {
+                if ins.args[ai] == slot {
+                    ins.args[ai] = p
+                    chg = true
+                }
+                ai += 1
+            }
+            if chg {
+                f.insts[i] = ins
+            }
+        }
+        i += 1
+    }
+    // Kill now-dead entry copy loads (zero remaining uses across `f`)
+    var li = 0
+    while li < c.copy_loads.len() {
+        let lv = c.copy_loads[li]
+        var used = false
+        i = 0
+        while i < ni {
+            let u = f.insts[i]
+            if u.op != MirOp.Nop {
+                if u.a0 == lv || u.a1 == lv || inst_uses_vreg_in_args(u, lv) {
+                    used = true
+                    break
+                }
+            }
+            i += 1
+        }
+        if !used && lv.is_valid() && lv.idx() < ni {
+            var lins = f.insts[lv.idx()]
+            lins.op = MirOp.Nop
+            lins.a0 = VNONE
+            lins.a1 = VNONE
+            f.insts[lv.idx()] = lins
+        }
+        li += 1
+    }
+    if f.esc_certs.len() > 0 {
+        var kept List[EscapeCert] = []
+        var ei = 0
+        while ei < f.esc_certs.len() {
+            if f.esc_certs[ei].alloca_inst_id != slot {
+                kept.push(f.esc_certs[ei])
+            }
+            ei += 1
+        }
+        f.esc_certs = kept
+    }
+    c.copy_stores.len() + 1
+}
+
+impl MirModule {
+    /// Elides redundant `bb0` by-value aggregate parameter copies across the module whenever
+    /// proved alias-free (Case B1 pure read-only callee or Case B2 closed-world disjoint allocas).
+    @verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#wave2_param_copy_and_def303_sound")
+    pub pure fn elide_readonly_param_copies(
+        inout self,
+        may_gc collections.Set[Text],
+        ro_params collections.Map[Text, Int]
+    ) Int {
+        // Collect all address-taken / externally-callable functions (fail-closed for Case B2).
+        var addr_taken = collections.Set[Text].new()
+        if self.dep_split_enabled {
+            if !self.dep_init_sym.is_empty() { addr_taken.insert(self.dep_init_sym) }
+            var dsi = 0
+            while dsi < self.dep_fn_syms.len() {
+                addr_taken.insert(self.dep_fn_syms[dsi])
+                dsi += 1
+            }
+        }
+        var di = 0
+        while di < self.rodata.len() {
+            let blob = self.rodata[di]
+            if blob.sym_name != "__gantry_func_table" {
+                var ri = 0
+                while ri < blob.relocs.len() {
+                    addr_taken.insert(blob.relocs[ri].target_sym)
+                    ri += 1
+                }
+            }
+            di += 1
+        }
+        var fi = 0
+        while fi < self.funcs.len() {
+            let f = self.funcs[fi]
+            if f.name == "main" || f.cc != layout.CallConv.Go || f.is_cabi_tramp {
+                addr_taken.insert(f.name)
+            }
+            var ii = 0
+            while ii < f.insts.len() {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+                    addr_taken.insert(ins.sym_name)
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+
+        // Gather all Condition-A candidates across module functions.
+        var cands List[ParamCopyCand] = []
+        fi = 0
+        while fi < self.funcs.len() {
+            let fc = find_param_copy_cands_in_func(self.funcs[fi], fi, may_gc, ro_params)
+            var ci = 0
+            while ci < fc.len() {
+                cands.push(fc[ci])
+                ci += 1
+            }
+            fi += 1
+        }
+        if cands.len() == 0 { return 0 }
+
+        var elided = 0
+        var ci = 0
+        while ci < cands.len() {
+            let c = cands[ci]
+            var alias_ok = c.pure_ro
+            if !alias_ok && !addr_taken.contains(c.func_name) {
+                var all_calls_ok = true
+                var saw_call = false
+                var gfi = 0
+                while gfi < self.funcs.len() && all_calls_ok {
+                    let g = self.funcs[gfi]
+                    var gi = 0
+                    while gi < g.insts.len() && all_calls_ok {
+                        let ins = g.insts[gi]
+                        if ins.op == MirOp.Call && ins.sym_name == c.func_name {
+                            saw_call = true
+                            if c.param_idx >= ins.args.len() {
+                                all_calls_ok = false
+                                break
+                            }
+                            let av = ins.args[c.param_idx]
+                            let is_self_fwd = gfi == c.func_idx
+                                && (av == c.slot_vreg || av == c.param_vreg)
+                            if is_self_fwd {
+                                // Ensure `slot`/`param` is not aliased at another arg of same call.
+                                var aj = 0
+                                while aj < ins.args.len() {
+                                    if aj != c.param_idx
+                                        && (ins.args[aj] == c.slot_vreg || ins.args[aj] == c.param_vreg) {
+                                        all_calls_ok = false
+                                        break
+                                    }
+                                    aj += 1
+                                }
+                            } else {
+                                if !caller_alloca_is_disjoint_for_param(
+                                    g, av, c.byte_size, c.func_name, c.param_idx, ro_params
+                                ) {
+                                    all_calls_ok = false
+                                    break
+                                }
+                                var aj = 0
+                                while aj < ins.args.len() {
+                                    if aj != c.param_idx && ins.args[aj] == av {
+                                        all_calls_ok = false
+                                        break
+                                    }
+                                    aj += 1
+                                }
+                            }
+                        }
+                        gi += 1
+                    }
+                    gfi += 1
+                }
+                alias_ok = all_calls_ok && saw_call
+            }
+            if alias_ok {
+                var f = self.funcs[c.func_idx]
+                elided += apply_param_copy_elision(f, c)
+                self.funcs[c.func_idx] = f
+            }
+            ci += 1
+        }
+        elided
+    }
+}
