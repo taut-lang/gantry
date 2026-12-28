@@ -13,9 +13,17 @@
 
 import std.collections
 import std.ffi
+import std.verify
 import kernels
 import kernels.coro as coro_abi
 import taut_kit.coro_kit
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum LoopSpinClass {
+    BoundedPureCpu = 0
+    SpinWait = 1
+}
 
 @ffi.repr(UInt8)
 @derive(FromRepr, Name)
@@ -104,7 +112,7 @@ pub pure fn is_coro_lowerable_suspend(sym Text) Bool {
             | RtHelperClass.SyncLockBlocking | RtHelperClass.SleepBlocking
             | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
             | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
-            | RtHelperClass.General => false
+            | RtHelperClass.General | RtHelperClass.UnregisteredRt => false
     }
 }
 
@@ -118,7 +126,7 @@ pub pure fn is_suspending_rt_call(sym Text) Bool {
             | RtHelperClass.PanicRaise | RtHelperClass.PanicAlloc | RtHelperClass.PanicRterr
             | RtHelperClass.GoroutineSpawn | RtHelperClass.CoroSafeNoSuspend
             | RtHelperClass.GcAllocPrim | RtHelperClass.RetBufNoGc | RtHelperClass.AllocNoGc
-            | RtHelperClass.General => false
+            | RtHelperClass.General | RtHelperClass.UnregisteredRt => false
     }
 }
 
@@ -141,14 +149,364 @@ pure fn clamp_frame_raw(raw Int) Int {
     }
 }
 
-/// Runs bottom-up 3-point `CoroEffect` lattice + `TrySync` + Structured Frame Fusion analysis.
+/// Classifies a suspend-free loop from its static features (`GantryCBoundaryProofs.lean#atomic_spin_loop_rejected_from_coro`).
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#atomic_spin_loop_rejected_from_coro")
+pub pure fn classify_loop_spin_features(
+    has_atomic_op Bool,
+    reads_mutable_global Bool,
+    has_local_bounded_iv Bool
+) LoopSpinClass {
+    if has_atomic_op || reads_mutable_global {
+        LoopSpinClass.SpinWait
+    } else if has_local_bounded_iv {
+        LoopSpinClass.BoundedPureCpu
+    } else {
+        LoopSpinClass.SpinWait
+    }
+}
+
+/// Computes the set of provably immutable, non-escaping module globals (`!is_mut`, zero stores,
+/// zero atomic writes, zero address escapes into calls/stores).
+impl MirModule {
+    pub pure fn compute_immutable_globals(self) collections.Set[Text] {
+        var cand = collections.Set[Text].new()
+        var ri = 0
+        while ri < self.rodata.len()
+            invariant 0 <= ri && ri <= self.rodata.len()
+        {
+            if !self.rodata[ri].is_mut {
+                cand.insert(self.rodata[ri].sym_name)
+            }
+            ri += 1
+        }
+        var si = 0
+        while si < self.strings.len()
+            invariant 0 <= si && si <= self.strings.len()
+        {
+            cand.insert(self.strings[si].sym_name)
+            si += 1
+        }
+        var poisoned = collections.Set[Text].new()
+        var fi = 0
+        while fi < self.funcs.len()
+            invariant 0 <= fi && fi <= self.funcs.len()
+        {
+            let f = self.funcs[fi]
+            let ni = f.insts.len()
+            var sym_of = List.filled(ni, "")
+            var ii = 0
+            while ii < ni
+                invariant 0 <= ii && ii <= ni
+            {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.SymAddr && cand.contains(ins.sym_name) {
+                    sym_of[ii] = ins.sym_name
+                } else if (ins.op == MirOp.PtrAdd || ins.op == MirOp.PtrAddImm)
+                    && ins.a0.is_valid() && ins.a0.idx() < ni {
+                    sym_of[ii] = sym_of[ins.a0.idx()]
+                }
+                ii += 1
+            }
+            ii = 0
+            while ii < ni
+                invariant 0 <= ii && ii <= ni
+            {
+                let ins = f.insts[ii]
+                if ins.op.match(MirOp.Store | MirOp.MemCopy | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg |
+                    MirOp.AtomicCas) {
+                    if ins.a0.is_valid() && ins.a0.idx() < ni && !sym_of[ins.a0.idx()].is_empty() {
+                        poisoned.insert(sym_of[ins.a0.idx()])
+                    }
+                    if ins.a1.is_valid() && ins.a1.idx() < ni && !sym_of[ins.a1.idx()].is_empty() {
+                        poisoned.insert(sym_of[ins.a1.idx()])
+                    }
+                } else if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
+                    var ai = 0
+                    while ai < ins.args.len()
+                        invariant 0 <= ai && ai <= ins.args.len()
+                    {
+                        let av = ins.args[ai]
+                        if av.is_valid() && av.idx() < ni && !sym_of[av.idx()].is_empty() {
+                            poisoned.insert(sym_of[av.idx()])
+                        }
+                        ai += 1
+                    }
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+        var out = collections.Set[Text].new()
+        ri = 0
+        while ri < self.rodata.len()
+            invariant 0 <= ri && ri <= self.rodata.len()
+        {
+            let nm = self.rodata[ri].sym_name
+            if !self.rodata[ri].is_mut && !poisoned.contains(nm) {
+                out.insert(nm)
+            }
+            ri += 1
+        }
+        si = 0
+        while si < self.strings.len()
+            invariant 0 <= si && si <= self.strings.len()
+        {
+            let nm = self.strings[si].sym_name
+            if !poisoned.contains(nm) {
+                out.insert(nm)
+            }
+            si += 1
+        }
+        out
+    }
+}
+
+/// Classifies all suspend-free loops in `self` as `BoundedPureCpu` vs `SpinWait` so that spin-loop
+/// goroutines (`for flag.Load() == 0 {}`, `for !ready {}`) NEVER lower to non-preemptive stackless
+/// coroutines (preventing `GOMAXPROCS=1` starvation/deadlock!).
+impl MirFunc {
+    pub pure fn classify_func_spin_loops(self, imm_globals collections.Set[Text]) LoopSpinClass {
+        let src = self
+        let nb = src.blocks.len()
+        let ni = src.insts.len()
+        if nb == 0 || ni == 0 {
+            return LoopSpinClass.BoundedPureCpu
+        }
+        let rpo = src.compute_rpo()
+        var rpo_pos = List.filled(nb, -1)
+        var ri = 0
+        while ri < rpo.len()
+            invariant 0 <= ri && ri <= rpo.len()
+        {
+            let b = rpo[ri]
+            if b >= 0 && b < nb { rpo_pos[b] = ri }
+            ri += 1
+        }
+        // Classify pointer provenance for every vreg: 1 = local unescaped Alloca, 2 = immutable global, 0 = mutable/shared
+        var ptr_kind = List.filled(ni, 0)
+        var escaped_alloca = List.filled(ni, false)
+        var ii = 0
+        while ii < ni
+            invariant 0 <= ii && ii <= ni
+        {
+            let ins = src.insts[ii]
+            if ins.op == MirOp.Alloca {
+                ptr_kind[ii] = 1
+            } else if ins.op == MirOp.SymAddr && imm_globals.contains(ins.sym_name) {
+                ptr_kind[ii] = 2
+            } else if (ins.op == MirOp.PtrAdd || ins.op == MirOp.PtrAddImm)
+                && ins.a0.is_valid() && ins.a0.idx() < ni {
+                ptr_kind[ii] = ptr_kind[ins.a0.idx()]
+            }
+            ii += 1
+        }
+        ii = 0
+        while ii < ni
+            invariant 0 <= ii && ii <= ni
+        {
+            let ins = src.insts[ii]
+            if ins.op == MirOp.Store && ins.a1.is_valid() && ins.a1.idx() < ni && ptr_kind[ins.a1.idx()] == 1 {
+                escaped_alloca[ins.a1.idx()] = true
+            } else if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
+                var ai = 0
+                while ai < ins.args.len()
+                    invariant 0 <= ai && ai <= ins.args.len()
+                {
+                    let av = ins.args[ai]
+                    if av.is_valid() && av.idx() < ni && ptr_kind[av.idx()] == 1 {
+                        escaped_alloca[av.idx()] = true
+                    }
+                    ai += 1
+                }
+            }
+            ii += 1
+        }
+        // Detect back-edges `b -> h` where `rpo_pos[h] <= rpo_pos[b]`, collect loop body blocks `[h..b]`
+        var bi = 0
+        while bi < nb
+            invariant 0 <= bi && bi <= nb
+        {
+            let bp = rpo_pos[bi]
+            if bp < 0 {
+                bi += 1
+                continue
+            }
+            let ids = src.blocks[bi].insts
+            var back_hdr = -1
+            var ki = 0
+            while ki < ids.len()
+                invariant 0 <= ki && ki <= ids.len()
+            {
+                let ins = src.inst_at(ids[ki])
+                if ins.op == MirOp.Jump {
+                    let tb = ins.target_bb.idx()
+                    if tb >= 0 && tb < nb && rpo_pos[tb] >= 0 && rpo_pos[tb] <= bp {
+                        back_hdr = rpo_pos[tb]
+                    }
+                    break
+                } else if ins.op == MirOp.Branch {
+                    let tb = ins.target_bb.idx()
+                    let fb = ins.false_bb.idx()
+                    if tb >= 0 && tb < nb && rpo_pos[tb] >= 0 && rpo_pos[tb] <= bp {
+                        back_hdr = rpo_pos[tb]
+                    } else if fb >= 0 && fb < nb && rpo_pos[fb] >= 0 && rpo_pos[fb] <= bp {
+                        back_hdr = rpo_pos[fb]
+                    }
+                    break
+                } else if ins.op.is_terminator() {
+                    break
+                }
+                ki += 1
+            }
+            if back_hdr >= 0 && back_hdr < rpo.len() {
+                // Inspect loop blocks `rpo[back_hdr..=bp]`
+                var has_susp = false
+                var has_atomic = false
+                var has_local_iv_store = false
+                var reads_mut_exit = false
+                var p = back_hdr
+                while p <= bp && p < rpo.len()
+                    invariant back_hdr <= p && p <= rpo.len()
+                {
+                    let lb = rpo[p]
+                    let lb_ids = src.blocks[lb].insts
+                    var li = 0
+                    while li < lb_ids.len()
+                        invariant 0 <= li && li <= lb_ids.len()
+                    {
+                        let lins = src.inst_at(lb_ids[li])
+                        if lins.op == MirOp.Call && is_suspending_rt_call(lins.sym_name) {
+                            has_susp = true
+                        } else if lins.op.match(
+                            MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd
+                            | MirOp.AtomicXchg | MirOp.AtomicCas
+                        ) {
+                            has_atomic = true
+                        } else if lins.op == MirOp.Store && lins.a0.is_valid() && lins.a0.idx() < ni
+                            && ptr_kind[lins.a0.idx()] == 1 && !escaped_alloca[lins.a0.idx()] {
+                            has_local_iv_store = true
+                        } else if lins.op == MirOp.Branch && lins.a0.is_valid() && lins.a0.idx() < ni {
+                            // Trace loop exit branch condition backward up to 8 hops for mutable shared loads
+                            var wl List[Int] = [lins.a0.idx()]
+                            var steps = 0
+                            while wl.len() > 0 && steps < 16
+                                invariant 0 <= steps && steps <= 16
+                            {
+                                let cur = wl[wl.len() - 1]
+                                discard wl.pop()
+                                steps += 1
+                                if cur < 0 || cur >= ni { continue }
+                                let cins = src.insts[cur]
+                                if cins.op == MirOp.AtomicLoad {
+                                    has_atomic = true
+                                } else if cins.op == MirOp.Load && cins.a0.is_valid() && cins.a0.idx() < ni {
+                                    let pk = ptr_kind[cins.a0.idx()]
+                                    if pk == 0 || (pk == 1 && escaped_alloca[cins.a0.idx()]) {
+                                        reads_mut_exit = true
+                                    }
+                                } else {
+                                    if cins.a0.is_valid() && cins.a0.idx() < ni { wl.push(cins.a0.idx()) }
+                                    if cins.a1.is_valid() && cins.a1.idx() < ni { wl.push(cins.a1.idx()) }
+                                }
+                            }
+                        }
+                        li += 1
+                    }
+                    p += 1
+                }
+                if !has_susp {
+                    let lc = classify_loop_spin_features(has_atomic, reads_mut_exit, has_local_iv_store)
+                    if lc == LoopSpinClass.SpinWait {
+                        return LoopSpinClass.SpinWait
+                    }
+                }
+            }
+            bi += 1
+        }
+        LoopSpinClass.BoundedPureCpu
+    }
+}
+
+/// Traces which parameters (`Param(p)`) of `f` flow into `CallIndirect` targets, and whether
+/// any `CallIndirect` target is unparameterized (unknown dynamic fn pointer).
+pure fn analyze_cb_param_indirects(f MirFunc) (Int, Bool) {
+    let ni = f.insts.len()
+    var param_of = List.filled(ni, -1)
+    var ii = 0
+    while ii < ni
+        invariant 0 <= ii && ii <= ni
+    {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Param && ins.int_val >= 0 && ins.int_val < 62 {
+            param_of[ii] = ins.int_val
+        } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < ni {
+            let p0 = param_of[ins.a0.idx()]
+            if p0 >= 0 { param_of[ii] = p0 }
+        }
+        ii += 1
+    }
+    var cb_mask = 0
+    var has_unparam = false
+    ii = 0
+    while ii < ni
+        invariant 0 <= ii && ii <= ni
+    {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.CallIndirect && ins.int_val == 0 {
+            let p = if ins.a0.is_valid() && ins.a0.idx() < ni { param_of[ins.a0.idx()] } else { -1 }
+            if p >= 0 && p < 62 {
+                cb_mask = cb_mask | (1 << p)
+            } else {
+                has_unparam = true
+            }
+        }
+        ii += 1
+    }
+    (cb_mask, has_unparam)
+}
+
+/// Resolves a direct function symbol passed as callback argument `arg_v` (via `SymAddr` or
+/// funcval `.rodata` relocation) so `StaticParam` higher-order calls instantiate precisely.
+pure fn resolve_cb_arg_sym(
+    f MirFunc,
+    arg_v MirVReg,
+    funcval_targets collections.Map[Text, Text]
+) Text {
+    let ni = f.insts.len()
+    if arg_v.is_none() || arg_v.idx() >= ni {
+        return ""
+    }
+    let ins = f.insts[arg_v.idx()]
+    if ins.op == MirOp.SymAddr {
+        match funcval_targets.get(ins.sym_name) {
+            Some(tgt) => tgt
+            None => ins.sym_name
+        }
+    } else {
+        ""
+    }
+}
+
+/// Runs bottom-up 3-point `CoroEffect` lattice (with parameterized callback-arg propagation!)
+/// + `TrySync` + Structured Frame Fusion analysis.
 impl MirModule {
     pub fn analyze_coros(self) CoroAnalysisReport {
         let nf = self.funcs.len()
         var sym_idx = collections.Map[Text, MirFuncId].new()
+        var funcval_targets = collections.Map[Text, Text].new()
+        var rbi = 0
+        while rbi < self.rodata.len() {
+            let rb = self.rodata[rbi]
+            if rb.relocs.len() > 0 && rb.relocs[0].byte_off == 0 {
+                funcval_targets.set(rb.sym_name, rb.relocs[0].target_sym)
+            }
+            rbi += 1
+        }
         var effects List[CoroEffect] = []
         var direct_susp List[Int] = []
         var direct_trysync List[Int] = []
+        var cb_param_masks List[Int] = []
+        var unparam_indirect List[Bool] = []
         for i, f in self.funcs {
             sym_idx.set(f.name, MirFuncId.from(i))
             var spts = 0
@@ -166,6 +524,9 @@ impl MirModule {
                     has_indirect = true
                 }
             }
+            let (cb_m, unp) = analyze_cb_param_indirects(f)
+            cb_param_masks.push(cb_m)
+            unparam_indirect.push(unp)
             let eff0 = if spts > 0 {
                 CoroEffect.MaySuspend
             } else if has_indirect {
@@ -179,7 +540,7 @@ impl MirModule {
         }
 
         // Stage 1: Bottom-up 3-point lattice fixpoint via `taut_kit.coro_kit.CallGraph`
-        // cross-checked with verified `kernels.coro_effect_join`
+        // + parameterized callback-arg instantiation (`GantryCBoundaryProofs.lean#param_cb_maysuspend_arg_propagates_maysuspend`)!
         var cg = coro_kit.CallGraph.new()
         for i, f in self.funcs {
             let tk_eff = match effects[i] {
@@ -193,7 +554,27 @@ impl MirModule {
             for _, ins in f.insts {
                 if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
                     match sym_idx.get(ins.sym_name) {
-                        Some(ci) => { cg.add_call(i, ci.idx()) }
+                        Some(ci) => {
+                            let cidx = ci.idx()
+                            // If callee is purely parameterized by `cb_param_masks[cidx]` (no unparam indirect),
+                            // instantiate against actual callback arg instead of blindly propagating `StaticParam`!
+                            if effects[cidx] == CoroEffect.StaticParam && cb_param_masks[cidx] != 0
+                                && !unparam_indirect[cidx] {
+                                var p = 0
+                                while p < ins.args.len() && p < 62 {
+                                    if (cb_param_masks[cidx] & (1 << p)) != 0 {
+                                        let cb_sym = resolve_cb_arg_sym(f, ins.args[p], funcval_targets)
+                                        match sym_idx.get(cb_sym) {
+                                            Some(cbi) => { cg.add_call(i, cbi.idx()) }
+                                            None => { cg.add_call(i, cidx) }
+                                        }
+                                    }
+                                    p += 1
+                                }
+                            } else {
+                                cg.add_call(i, cidx)
+                            }
+                        }
                         None => {}
                     }
                 }

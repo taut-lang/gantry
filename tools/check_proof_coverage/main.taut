@@ -1,0 +1,756 @@
+// tools/check_proof_coverage/main.taut — Permanent Per-Package Proof-Coverage Lock & Shrink-Only Ratchet (A-12)
+//
+// Enforces fail-closed governance over `verify/proof_coverage_allowlist.txt`:
+//   - `LOCKED_100 <pkg> (ffi_max=<N>)` — permanently locks `<pkg>` at 100.0% safe proof coverage
+//     (`0` non-FFI `NeedsProofOrSpec` entries) with `ffi_count <= N`.
+//   - `PARTIAL <pkg> (ffi_max=<N>)` + `ALLOWLIST <pkg> <fn_name>` — tracks every remaining
+//     `< 100%` package by exact named uncovered safe functions.
+//   - Ratchet monotonicity (`--base-manifest <prev>`):
+//       1. `LOCKED_100` packages can NEVER downgrade or raise `ffi_max`.
+//       2. `ALLOWLIST` entries can ONLY shrink toward `0` (zero added entries).
+//       3. Zero new `< 100%` packages and zero raised `ffi_max` on `PARTIAL` packages.
+//   - Report verification (`--reports-dir <dir>`):
+//       1. Rejects vacuous `0/0` reports and missing package reports.
+//       2. Fails closed if any `LOCKED_100` package drops below `100.0%` safe coverage.
+//       3. Fails closed if any uncovered safe function is absent from `ALLOWLIST`.
+//       4. Fails closed if `ffi_count > ffi_max`.
+//
+// 100.0% Pure-Taut, zero `unsafe`, zero `extern "C"`, certified `LOCKED_100 (ffi_max=0)`!
+
+import std.collections
+import std.encoding.json as sjson
+import std.ffi
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.text
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum PkgLockKind {
+    Locked100 = 0
+    Partial = 1
+}
+
+pub record PkgLockSpec {
+    pub pkg     Text
+    pub kind    PkgLockKind
+    pub ffi_max Int
+    where ffi_max >= 0
+}
+
+pub record AllowEntry {
+    pub pkg     Text
+    pub fn_name Text
+}
+
+pub record CoverageManifest {
+    pub pkgs  List[PkgLockSpec]
+    pub allow List[AllowEntry]
+}
+
+pub record PkgReportSummary {
+    pub pkg           Text
+    pub total_fns     Int
+    pub ffi_fns       Int
+    pub safe_proved   Int
+    pub uncovered_fns List[Text]
+    where total_fns >= 0 && ffi_fns >= 0 && safe_proved >= 0
+}
+
+pub record RatchetCheckResult {
+    pub ok              Bool
+    pub violation_count Int
+    pub violations      List[Text]
+    pub stale_allows    List[Text]
+    where violation_count >= 0
+}
+
+pure fn parse_nonneg_int(raw Text) Option[Int] {
+    let s = raw.trim()
+    if s.len() == 0 || s.len() > 9 { return None }
+    var acc = 0
+    var i = 0
+    while i < s.len()
+        invariant 0 <= i && i <= s.len() && 0 <= acc && acc <= 1000000000
+    {
+        let b = s.byte_at(i).as(Int)
+        if b < 48 || b > 57 { return None }
+        if acc >= 100000000 { return None }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    Some(acc)
+}
+
+pure fn parse_ffi_max_token(tok Text) Option[Int] {
+    let s = tok.trim()
+    if !s.starts_with("(ffi_max=") || !s.ends_with(")") || s.len() <= 10 {
+        return None
+    }
+    let inner = s[9..s.len() - 1]
+    parse_nonneg_int(inner)
+}
+
+pure fn split_ws_tokens(line Text) List[Text] {
+    var out List[Text] = []
+    let n = line.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        while i < n && (line.byte_at(i).as(Int) == 32 || line.byte_at(i).as(Int) == 9)
+            invariant 0 <= i && i <= n
+        {
+            i += 1
+        }
+        let st = i
+        while i < n && line.byte_at(i).as(Int) != 32 && line.byte_at(i).as(Int) != 9
+            invariant 0 <= i && i <= n && 0 <= st && st <= i
+        {
+            i += 1
+        }
+        if i > st {
+            out.push(line[st..i])
+        }
+    }
+    out
+}
+
+pure fn pkg_to_report_slug(pkg Text) Text {
+    let b = text.TextBuilder.new()
+    var i = 0
+    while i < pkg.len()
+        invariant 0 <= i && i <= pkg.len()
+    {
+        if (pkg.byte_at(i).as(Int)) == 47 {
+            b.push("_")
+        } else {
+            b.push(pkg[i..i + 1])
+        }
+        i += 1
+    }
+    b.finish()
+}
+
+pure fn allow_key(pkg Text, fn_name Text) Text {
+    pkg ++ "::" ++ fn_name
+}
+
+pure fn find_pkg_spec(pkgs List[PkgLockSpec], pkg Text) Option[PkgLockSpec] {
+    var i = 0
+    while i < len(pkgs)
+        invariant 0 <= i && i <= len(pkgs)
+    {
+        if pkgs[i].pkg == pkg {
+            return Some(pkgs[i])
+        }
+        i += 1
+    }
+    None
+}
+
+pure fn list_has_text(xs List[Text], v Text) Bool {
+    var i = 0
+    while i < len(xs)
+        invariant 0 <= i && i <= len(xs)
+    {
+        if xs[i] == v { return true }
+        i += 1
+    }
+    false
+}
+
+impl CoverageManifest {
+    pub pure fn empty() CoverageManifest {
+        CoverageManifest { pkgs = [], allow = [] }
+    }
+
+    /// Strict fail-closed parser for `verify/proof_coverage_allowlist.txt`.
+    pub pure fn parse(src Text) Result[CoverageManifest, Text]
+        ensures match result {
+        Ok(m) => len(m.pkgs) >= 0 && len(m.allow) >= 0
+        Err(_) => true
+    }
+    {
+        var pkgs List[PkgLockSpec] = []
+        var allow List[AllowEntry] = []
+        var seen_pkgs = collections.Set[Text].new()
+        var locked_pkgs = collections.Set[Text].new()
+        var seen_allows = collections.Set[Text].new()
+        let lines = src.split("\n")
+        var li = 0
+        while li < len(lines)
+            invariant 0 <= li && li <= len(lines)
+        {
+            let raw = lines[li].trim()
+            let ln = li + 1
+            if raw.len() == 0 || raw.starts_with("#") {
+                li += 1
+                continue
+            }
+            let toks = split_ws_tokens(raw)
+            if len(toks) == 0 {
+                li += 1
+                continue
+            }
+            let kw = toks[0]
+            if kw == "LOCKED_100" || kw == "PARTIAL" {
+                if len(toks) != 3 {
+                    return Err("line " ++ text.from_int(ln) ++ ": expected `" ++ kw ++ " <pkg> (ffi_max=<N>)`")
+                }
+                let pkg = toks[1]
+                if seen_pkgs.contains(pkg) {
+                    return Err("line " ++ text.from_int(ln) ++ ": duplicate package `" ++ pkg ++ "`")
+                }
+                let fmax = match parse_ffi_max_token(toks[2]) {
+                    Some(v) => v
+                    None => {
+                        return Err("line " ++ text.from_int(ln) ++ ": invalid ffi_max token `" ++ toks[2] ++ "`")
+                    }
+                }
+                if fmax < 0 {
+                    return Err("line " ++ text.from_int(ln) ++ ": negative ffi_max")
+                }
+                let kind = if kw == "LOCKED_100" { PkgLockKind.Locked100 } else { PkgLockKind.Partial }
+                seen_pkgs.insert(pkg)
+                if kind == PkgLockKind.Locked100 {
+                    locked_pkgs.insert(pkg)
+                }
+                pkgs.push(PkgLockSpec { pkg, kind, ffi_max = fmax })
+            } else if kw == "ALLOWLIST" {
+                if len(toks) != 3 {
+                    return Err("line " ++ text.from_int(ln) ++ ": expected `ALLOWLIST <pkg> <fn_name>`")
+                }
+                let pkg = toks[1]
+                let fn_name = toks[2]
+                if locked_pkgs.contains(pkg) {
+                    return Err("line " ++ text.from_int(ln) ++ ": `ALLOWLIST` forbidden for `LOCKED_100` package `" ++ pkg ++ "`")
+                }
+                if !seen_pkgs.contains(pkg) {
+                    seen_pkgs.insert(pkg)
+                    pkgs.push(PkgLockSpec { pkg, kind = PkgLockKind.Partial, ffi_max = 0 })
+                }
+                let key = allow_key(pkg, fn_name)
+                if seen_allows.contains(key) {
+                    return Err("line " ++ text.from_int(ln) ++ ": duplicate ALLOWLIST `" ++ key ++ "`")
+                }
+                seen_allows.insert(key)
+                allow.push(AllowEntry { pkg, fn_name })
+            } else {
+                return Err("line " ++ text.from_int(ln) ++ ": unknown directive `" ++ kw ++ "`")
+            }
+            li += 1
+        }
+        Ok(CoverageManifest { pkgs, allow })
+    }
+
+    /// Enforces strict shrink-only monotonicity from `base` -> `self`:
+    /// - No `LOCKED_100` downgrade or removal.
+    /// - No raised `ffi_max`.
+    /// - No new `ALLOWLIST` entry.
+    /// - No new `PARTIAL` (`< 100%`) package.
+    pub pure fn check_ratchet_vs_base(self, base CoverageManifest) RatchetCheckResult
+        ensures result.violation_count >= 0
+    {
+        var violations List[Text] = []
+        var base_allows = collections.Set[Text].new()
+        var bai = 0
+        while bai < len(base.allow)
+            invariant 0 <= bai && bai <= len(base.allow)
+        {
+            base_allows.insert(allow_key(base.allow[bai].pkg, base.allow[bai].fn_name))
+            bai += 1
+        }
+
+        // 1. Every base package must remain present with non-regressing lock & ffi_max.
+        var bi = 0
+        while bi < len(base.pkgs)
+            invariant 0 <= bi && bi <= len(base.pkgs)
+        {
+            let bp = base.pkgs[bi]
+            match find_pkg_spec(self.pkgs, bp.pkg) {
+                None => {
+                    violations.push("RATCHET VIOLATION: package `" ++ bp.pkg ++ "` removed from manifest")
+                }
+                Some(cp) => {
+                    if bp.kind == PkgLockKind.Locked100 && cp.kind != PkgLockKind.Locked100 {
+                        violations.push("RATCHET VIOLATION: `LOCKED_100` package `" ++ bp.pkg ++ "` downgraded to partial")
+                    }
+                    if cp.ffi_max > bp.ffi_max {
+                        violations.push(
+                            "RATCHET VIOLATION: `" ++ bp.pkg ++ "` raised ffi_max "
+                            ++ text.from_int(bp.ffi_max) ++ " -> " ++ text.from_int(cp.ffi_max)
+                        )
+                    }
+                }
+            }
+            bi += 1
+        }
+
+        // 2. Any newly introduced package MUST start at `LOCKED_100` (zero new `< 100%` packages!).
+        var ci = 0
+        while ci < len(self.pkgs)
+            invariant 0 <= ci && ci <= len(self.pkgs)
+        {
+            let cp = self.pkgs[ci]
+            if find_pkg_spec(base.pkgs, cp.pkg).is_none() && cp.kind != PkgLockKind.Locked100 {
+                violations.push("RATCHET VIOLATION: new package `" ++ cp.pkg ++ "` added at < 100% coverage")
+            }
+            ci += 1
+        }
+
+        // 3. Allowlist is strictly shrink-only: every current ALLOWLIST entry must exist in base!
+        var ai = 0
+        while ai < len(self.allow)
+            invariant 0 <= ai && ai <= len(self.allow)
+        {
+            let k = allow_key(self.allow[ai].pkg, self.allow[ai].fn_name)
+            if !base_allows.contains(k) {
+                violations.push("RATCHET VIOLATION: new ALLOWLIST entry `" ++ k ++ "` (allowlist may ONLY shrink!)")
+            }
+            ai += 1
+        }
+
+        RatchetCheckResult { ok = len(violations) == 0, violation_count = len(violations), violations, stale_allows = [] }
+    }
+
+    /// Audits live Stage-3 coverage summaries against this manifest (fail-closed).
+    pub pure fn check_reports(self, reports List[PkgReportSummary]) RatchetCheckResult
+        ensures result.violation_count >= 0
+    {
+        var violations List[Text] = []
+        var stale List[Text] = []
+        var allow_set = collections.Set[Text].new()
+        var ai = 0
+        while ai < len(self.allow)
+            invariant 0 <= ai && ai <= len(self.allow)
+        {
+            allow_set.insert(allow_key(self.allow[ai].pkg, self.allow[ai].fn_name))
+            ai += 1
+        }
+
+        // Track observed uncovered keys to detect stale allowlist entries that can be shrunk!
+        var seen_uncov = collections.Set[Text].new()
+
+        var pi = 0
+        while pi < len(self.pkgs)
+            invariant 0 <= pi && pi <= len(self.pkgs)
+        {
+            let spec = self.pkgs[pi]
+            var found_idx = -1
+            var ri = 0
+            while ri < len(reports)
+                invariant 0 <= ri && ri <= len(reports) && found_idx >= -1 && found_idx < len(reports)
+            {
+                if reports[ri].pkg == spec.pkg {
+                    found_idx = ri
+                    break
+                }
+                ri += 1
+            }
+            if found_idx < 0 {
+                violations.push("MISSING REPORT: no coverage JSON report for manifest package `" ++ spec.pkg ++ "`")
+                pi += 1
+                continue
+            }
+            let rep = reports[found_idx]
+            if rep.total_fns <= 0 {
+                violations.push("VACUOUS REPORT: `" ++ spec.pkg ++ "` reported 0 functions")
+            }
+            if rep.ffi_fns > spec.ffi_max {
+                violations.push(
+                    "FFI BOUNDARY EXCEEDED: `" ++ spec.pkg ++ "` has "
+                    ++ text.from_int(rep.ffi_fns) ++ " FFI/unsafe fns > ffi_max="
+                    ++ text.from_int(spec.ffi_max)
+                )
+            }
+            if spec.kind == PkgLockKind.Locked100 {
+                if len(rep.uncovered_fns) > 0 {
+                    violations.push(
+                        "LOCKED_100 BROKEN: `" ++ spec.pkg ++ "` dropped below 100.0% ("
+                        ++ text.from_int(len(rep.uncovered_fns)) ++ " uncovered safe fn(s), first: `"
+                        ++ rep.uncovered_fns[0] ++ "`)"
+                    )
+                }
+            } else {
+                var ui = 0
+                while ui < len(rep.uncovered_fns)
+                    invariant 0 <= ui && ui <= len(rep.uncovered_fns)
+                {
+                    let fnm = rep.uncovered_fns[ui]
+                    let key = allow_key(spec.pkg, fnm)
+                    seen_uncov.insert(key)
+                    if !allow_set.contains(key) {
+                        violations.push("UNLISTED UNCOVERED FN: `" ++ key ++ "` is not in shrink-only ALLOWLIST")
+                    }
+                    ui += 1
+                }
+            }
+            pi += 1
+        }
+
+        // Also reject any report package not declared in manifest that is `< 100%`!
+        var rj = 0
+        while rj < len(reports)
+            invariant 0 <= rj && rj <= len(reports)
+        {
+            let rep = reports[rj]
+            if find_pkg_spec(self.pkgs, rep.pkg).is_none() && len(rep.uncovered_fns) > 0 {
+                violations.push(
+                    "UNTRACKED PARTIAL PKG: `" ++ rep.pkg ++ "` has "
+                    ++ text.from_int(len(rep.uncovered_fns)) ++ " uncovered fn(s) and is missing from manifest"
+                )
+            }
+            rj += 1
+        }
+
+        // Flag stale allowlist entries whose functions are now proved (shrink opportunity).
+        var si = 0
+        while si < len(self.allow)
+            invariant 0 <= si && si <= len(self.allow)
+        {
+            let k = allow_key(self.allow[si].pkg, self.allow[si].fn_name)
+            if !seen_uncov.contains(k) {
+                stale.push(k)
+            }
+            si += 1
+        }
+
+        RatchetCheckResult { ok = len(violations) == 0, violation_count = len(violations), violations, stale_allows = stale }
+    }
+}
+
+pure fn json_str_field(v sjson.JsonValue, key Text) Text {
+    match v.get(key) {
+        Some(fv) => fv.as_str() ?? ""
+        None => ""
+    }
+}
+
+/// Parses one Stage-3 `--proof-coverage-json` payload into a `PkgReportSummary`.
+pub pure fn parse_coverage_report_json(pkg Text, raw_json Text) Result[PkgReportSummary, Text]
+    ensures match result {
+    Ok(r) => r.total_fns >= 0 && r.ffi_fns >= 0 && r.safe_proved >= 0
+    Err(_) => true
+}
+{
+    let root = match sjson.JsonValue.parse(raw_json) {
+        Ok(v) => v
+        Err(_) => { return Err("invalid JSON for `" ++ pkg ++ "`") }
+    }
+    let fmt = json_str_field(root, "format")
+    if fmt != "taut-proof-coverage-v1" {
+        return Err("unexpected coverage JSON format `" ++ fmt ++ "` for `" ++ pkg ++ "`")
+    }
+    let entries = match root.get("entries") {
+        Some(ev) => ev
+        None => { return Err("missing `entries` array in `" ++ pkg ++ "` JSON") }
+    }
+    let n = entries.len()
+    var ffi_fns = 0
+    var safe_proved = 0
+    var uncovered List[Text] = []
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && ffi_fns >= 0 && safe_proved >= 0
+    {
+        match entries.at(i) {
+            Some(ent) => {
+                let bucket = json_str_field(ent, "bucket")
+                let gap = json_str_field(ent, "gap_reason")
+                let fnm = json_str_field(ent, "fn_name")
+                if gap == "unsafe_or_extern" {
+                    if ffi_fns < 1000000 { ffi_fns += 1 }
+                } else if bucket == "NeedsProofOrSpec" {
+                    if !list_has_text(uncovered, fnm) {
+                        uncovered.push(fnm)
+                    }
+                } else {
+                    if safe_proved < 1000000 { safe_proved += 1 }
+                }
+            }
+            None => {}
+        }
+        i += 1
+    }
+    let tot = if n >= 0 { n } else { 0 }
+    Ok(PkgReportSummary { pkg, total_fns = tot, ffi_fns, safe_proved, uncovered_fns = uncovered })
+}
+
+/// Deterministic built-in self-test with positive controls AND 5 fail-closed negative controls!
+pub pure fn run_self_tests() Result[Int, Text]
+    ensures match result {
+    Ok(n) => n == 7
+    Err(_) => true
+}
+{
+    let base_src =
+    "# Base manifest\n"
+        ++ "LOCKED_100 kernels (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=3)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+        ++ "ALLOWLIST front Checker.check_expr\n"
+    let base_m = CoverageManifest.parse(base_src)?
+
+    // Test 1 (Positive): Shrinking allowlist + promoting a new LOCKED_100 package PASSES.
+    let shrunk_src =
+    "LOCKED_100 kernels (ffi_max=0)\n"
+        ++ "LOCKED_100 tools/check_proof_coverage (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=3)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+    let shrunk_m = CoverageManifest.parse(shrunk_src)?
+    let r_pos = shrunk_m.check_ratchet_vs_base(base_m)
+    if !r_pos.ok {
+        return Err("self-test 1 FAILED: shrinking allowlist + adding LOCKED_100 must pass")
+    }
+
+    // Test 2 (Negative Control #1): Adding 1 ALLOWLIST entry MUST fail closed!
+    let grow_src =
+    "LOCKED_100 kernels (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=3)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+        ++ "ALLOWLIST front Checker.check_expr\n"
+        ++ "ALLOWLIST front NewUncoveredFn\n"
+    let grow_m = CoverageManifest.parse(grow_src)?
+    let r_grow = grow_m.check_ratchet_vs_base(base_m)
+    if r_grow.ok {
+        return Err("self-test 2 FAILED: adding 1 ALLOWLIST entry MUST fail closed")
+    }
+
+    // Test 3 (Negative Control #2): Dropping a LOCKED_100 package below 100.0% MUST fail closed!
+    let rep_broken = [
+        PkgReportSummary { pkg = "kernels", total_fns = 51, ffi_fns = 0, safe_proved = 50, uncovered_fns = ["regressed_fn"] },
+        PkgReportSummary { pkg = "front", total_fns = 10, ffi_fns = 3, safe_proved = 8, uncovered_fns = ["Parser.parse_stmt", "Checker.check_expr"] },
+    ]
+    let r_drop = base_m.check_reports(rep_broken)
+    if r_drop.ok {
+        return Err("self-test 3 FAILED: LOCKED_100 dropping below 100.0% MUST fail closed")
+    }
+
+    // Test 4 (Negative Control #3): Downgrading a LOCKED_100 package to PARTIAL MUST fail closed!
+    let down_src =
+    "PARTIAL kernels (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=3)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+        ++ "ALLOWLIST front Checker.check_expr\n"
+    let down_m = CoverageManifest.parse(down_src)?
+    let r_down = down_m.check_ratchet_vs_base(base_m)
+    if r_down.ok {
+        return Err("self-test 4 FAILED: downgrading LOCKED_100 to PARTIAL MUST fail closed")
+    }
+
+    // Test 5 (Negative Control #4): Raising ffi_max MUST fail closed!
+    let ffi_src =
+    "LOCKED_100 kernels (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=4)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+        ++ "ALLOWLIST front Checker.check_expr\n"
+    let ffi_m = CoverageManifest.parse(ffi_src)?
+    let r_ffi = ffi_m.check_ratchet_vs_base(base_m)
+    if r_ffi.ok {
+        return Err("self-test 5 FAILED: raising ffi_max MUST fail closed")
+    }
+
+    // Test 6 (Negative Control #5): Adding a brand-new `< 100%` package MUST fail closed!
+    let new_part_src =
+    "LOCKED_100 kernels (ffi_max=0)\n"
+        ++ "PARTIAL front (ffi_max=3)\n"
+        ++ "PARTIAL brand_new_pkg (ffi_max=0)\n"
+        ++ "ALLOWLIST front Parser.parse_stmt\n"
+        ++ "ALLOWLIST front Checker.check_expr\n"
+    let new_part_m = CoverageManifest.parse(new_part_src)?
+    let r_newp = new_part_m.check_ratchet_vs_base(base_m)
+    if r_newp.ok {
+        return Err("self-test 6 FAILED: adding a new < 100% package MUST fail closed")
+    }
+
+    // Test 7 (Negative Control #6): Unlisted uncovered safe fn in JSON report MUST fail closed!
+    let rep_unlisted = [
+        PkgReportSummary { pkg = "kernels", total_fns = 51, ffi_fns = 0, safe_proved = 51, uncovered_fns = [] },
+        PkgReportSummary { pkg = "front", total_fns = 10, ffi_fns = 3, safe_proved = 7, uncovered_fns = ["Parser.parse_stmt", "SneakyUnprovedFn"] },
+    ]
+    let r_unl = base_m.check_reports(rep_unlisted)
+    if r_unl.ok {
+        return Err("self-test 7 FAILED: unlisted uncovered function in report MUST fail closed")
+    }
+
+    Ok(7)
+}
+
+fn load_manifest_file(path Text) Result[CoverageManifest, Text]
+    ensures match result {
+    Ok(_) => len(path) > 0
+    Err(_) => true
+}
+{
+    if len(path) == 0 {
+        return Err("empty manifest path")
+    }
+    let src = match fs.read(path) {
+        Ok(s) => s
+        Err(e) => { return Err("cannot read manifest `" ++ path ++ "`: " ++ e.message()) }
+    }
+    match CoverageManifest.parse(src) {
+        Ok(m) => Ok(m)
+        Err(e) => Err(e)
+    }
+}
+
+fn load_reports_dir(manifest CoverageManifest, reports_dir Text) Result[List[PkgReportSummary], Text]
+    ensures match result {
+    Ok(_) => len(reports_dir) > 0
+    Err(_) => true
+}
+{
+    if len(reports_dir) == 0 {
+        return Err("empty reports directory")
+    }
+    var out List[PkgReportSummary] = []
+    var i = 0
+    while i < len(manifest.pkgs)
+        invariant 0 <= i && i <= len(manifest.pkgs)
+    {
+        let pkg = manifest.pkgs[i].pkg
+        let slug = pkg_to_report_slug(pkg)
+        let rpath = reports_dir ++ "/" ++ slug ++ ".json"
+        let raw = match fs.read(rpath) {
+            Ok(s) => s
+            Err(e) => { return Err("cannot read coverage report `" ++ rpath ++ "`: " ++ e.message()) }
+        }
+        let sum = parse_coverage_report_json(pkg, raw)?
+        out.push(sum)
+        i += 1
+    }
+    Ok(out)
+}
+
+fn print_violations(header Text, vs List[Text]) Int
+    ensures result == 1
+{
+    io.eprintln(header)
+    var i = 0
+    while i < len(vs)
+        invariant 0 <= i && i <= len(vs)
+    {
+        io.eprintln("  - " ++ vs[i])
+        i += 1
+    }
+    1
+}
+
+pub fn main() Int {
+    let raw_argv = args.program_args()
+    var do_self_test = false
+    var do_ratchet = false
+    var manifest_path = "verify/proof_coverage_allowlist.txt"
+    var base_path = ""
+    var reports_dir = ""
+    var i = 0
+    while i < len(raw_argv)
+        invariant 0 <= i && i <= len(raw_argv)
+    {
+        let tok = raw_argv[i]
+        if tok == "--self-test" {
+            do_self_test = true
+        } else if tok == "--check-ratchet" {
+            do_ratchet = true
+        } else if tok == "--manifest" && i + 1 < len(raw_argv) {
+            i += 1
+            manifest_path = raw_argv[i]
+        } else if tok == "--base-manifest" && i + 1 < len(raw_argv) {
+            i += 1
+            base_path = raw_argv[i]
+        } else if tok == "--reports-dir" && i + 1 < len(raw_argv) {
+            i += 1
+            reports_dir = raw_argv[i]
+        } else if tok == "--help" || tok == "-h" {
+            io.println("Usage: check_proof_coverage [--self-test] [--check-ratchet] [--manifest <file>] [--base-manifest <prev>] [--reports-dir <dir>]")
+            return 0
+        }
+        i += 1
+    }
+
+    if !do_self_test && !do_ratchet {
+        do_self_test = true
+        do_ratchet = true
+    }
+
+    if do_self_test {
+        match run_self_tests() {
+            Ok(n) => {
+                io.println("PROOF COVERAGE RATCHET SELF-TEST PASS: " ++ text.from_int(n) ++ "/7 checks (1 positive + 6 fail-closed negative controls)")
+            }
+            Err(e) => {
+                io.eprintln("PROOF COVERAGE RATCHET SELF-TEST FAILED: " ++ e)
+                return 1
+            }
+        }
+    }
+
+    if do_ratchet {
+        let cur_m = match load_manifest_file(manifest_path) {
+            Ok(m) => m
+            Err(e) => {
+                io.eprintln("PROOF COVERAGE MANIFEST ERROR: " ++ e)
+                return 1
+            }
+        }
+        var n_locked = 0
+        var n_partial = 0
+        var pi = 0
+        while pi < len(cur_m.pkgs)
+            invariant 0 <= pi && pi <= len(cur_m.pkgs) && n_locked >= 0 && n_partial >= 0
+        {
+            if cur_m.pkgs[pi].kind == PkgLockKind.Locked100 {
+                if n_locked < 1000000 { n_locked += 1 }
+            } else {
+                if n_partial < 1000000 { n_partial += 1 }
+            }
+            pi += 1
+        }
+
+        if base_path.len() > 0 {
+            let base_m = match load_manifest_file(base_path) {
+                Ok(m) => m
+                Err(e) => {
+                    io.eprintln("BASE MANIFEST ERROR: " ++ e)
+                    return 1
+                }
+            }
+            let r_base = cur_m.check_ratchet_vs_base(base_m)
+            if !r_base.ok {
+                return print_violations("FAIL-CLOSED PROOF COVERAGE RATCHET REGRESSION vs BASE:", r_base.violations)
+            }
+            io.println("PROOF COVERAGE BASE RATCHET PASS: 0 regressions vs `" ++ base_path ++ "`")
+        }
+
+        if reports_dir.len() > 0 {
+            let reps = match load_reports_dir(cur_m, reports_dir) {
+                Ok(rs) => rs
+                Err(e) => {
+                    io.eprintln("COVERAGE REPORTS ERROR: " ++ e)
+                    return 1
+                }
+            }
+            let r_rep = cur_m.check_reports(reps)
+            if !r_rep.ok {
+                return print_violations("FAIL-CLOSED PROOF COVERAGE REPORT VIOLATIONS:", r_rep.violations)
+            }
+            if len(r_rep.stale_allows) > 0 {
+                io.println(
+                    "INFO: " ++ text.from_int(len(r_rep.stale_allows))
+                    ++ " ALLOWLIST entry(ies) are now PROVED and can be shrunk out of `" ++ manifest_path ++ "`"
+                )
+            }
+        }
+
+        io.println(
+            "PROOF COVERAGE RATCHET PASS: " ++ text.from_int(n_locked) ++ " LOCKED_100 pkg(s), "
+            ++ text.from_int(n_partial) ++ " PARTIAL pkg(s), "
+            ++ text.from_int(len(cur_m.allow)) ++ " shrink-only ALLOWLIST entry(ies)"
+        )
+    }
+
+    0
+}

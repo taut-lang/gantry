@@ -1,0 +1,683 @@
+// mir/opt_cboundary.taut — IPA Pure-Leaf Zero-Guard Fast Path for C Callbacks &
+//                          Whole-Program `!uses_go_spawn` Static Syscall Fence Elision
+//
+// Proved sound in `proofs/lean4/GantryCBoundaryProofs.lean`:
+//   1. `pure_leaf_zero_guard_gc_noninterference` & `pure_leaf_never_needs_cfence`:
+//      A C->Go callback (`is_c_callback == true`) whose transitive call graph performs ZERO heap
+//      allocations, ZERO non-local stores / write barriers, ZERO panics / unwinds / traps, ZERO
+//      suspends / locks / atomics, ZERO runtime/TLS calls, and ZERO indirect/external calls is
+//      observationally non-interfering with STW mark-sweep GC and NEVER unwinds. Stripping its
+//      `gantry_rt_callback_enter` / `gantry_rt_callback_exit` guards before inlining lets
+//      `inline_small_funcs` fold the pure Go leaf directly into the native C-ABI trampoline
+//      (0 runtime calls, 0 TLS, 0 locks, 0 `$cfence`!).
+//   2. `elide_syscall_fence_iff`:
+//      When whole-program reachability proves `!uses_go_spawn && !has_nonleaf_c_callback`, zero
+//      concurrent Go mutator threads can exist, so `gantry_rt_entersyscall` / `gantry_rt_exitsyscall`
+//      are statically elided. When `has_nonleaf_c_callback == true` without `go`, `main()` is
+//      guaranteed to initialize `gantry_rt_conc_init` so foreign pure-C pthreads can lazily attach.
+
+import std.collections
+import std.verify
+import layout
+
+pub record CBoundaryOptStats {
+    pub pure_leaf_cbs       Int
+    pub cold_sunk_cbs       Int
+    pub stripped_cb_guards  Int
+    pub elided_syscalls     Int
+    pub injected_conc_init  Bool
+}
+
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#elide_syscall_fence_iff")
+pub pure fn can_elide_syscall_fence(uses_go_spawn Bool, has_nonleaf_c_callback Bool) Bool {
+    !uses_go_spawn && !has_nonleaf_c_callback
+}
+
+/// Canonical set of cold noreturn runtime panic helpers eligible for Tier-2 Cold-Panic Sinking.
+pure fn is_cold_noreturn_panic_sym(sym Text) Bool {
+    sym.match(
+        "__gantry_panic_nil_deref" | "__gantry_panic_nil_deref_at"
+        | "__gantry_panic_index_oob" | "__gantry_panic_slice_oob"
+        | "gantry_rt_panic_rterr" | "gantry_rt_panic_raise"
+        | "gantry_rt_panic_slice_bounds" | "gantry_rt_panic_fault"
+        | "gantry_rt_panic_type_assert"
+    )
+}
+
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#pure_leaf_iff_all_false")
+pure fn is_pure_leaf_op(op MirOp) Bool {
+    match op {
+        MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param
+            | MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.Neg
+            | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.Shl | MirOp.AShr | MirOp.LShr | MirOp.BitNot
+            | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv | MirOp.FNeg
+            | MirOp.CmpEq | MirOp.CmpNe | MirOp.CmpSlt | MirOp.CmpSle | MirOp.CmpSgt | MirOp.CmpSge
+            | MirOp.CmpUlt | MirOp.CmpUle | MirOp.CmpUgt | MirOp.CmpUge | MirOp.LogicNot
+            | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe | MirOp.FCmpGt | MirOp.FCmpGe
+            | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.FPToUI | MirOp.FExt | MirOp.FTrunc
+            | MirOp.Alloca | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store | MirOp.MemCopy
+            | MirOp.Call | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin
+            | MirOp.Jump | MirOp.Branch | MirOp.Ret | MirOp.Switch => true
+        MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem
+            | MirOp.CallIndirect | MirOp.SetJmp | MirOp.LandingPad | MirOp.Unreachable
+            | MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg
+            | MirOp.AtomicCas => false
+    }
+}
+
+pure fn is_local_alloca_ptr(f MirFunc, v MirVReg) Bool {
+    let ni = f.insts.len()
+    if v.is_none() || v.idx() >= ni {
+        return false
+    }
+    var cur = v.idx()
+    var hops = 0
+    while hops < 16
+        invariant 0 <= hops && hops <= 16
+    {
+        if cur < 0 || cur >= ni {
+            return false
+        }
+        let ins = f.insts[cur]
+        if ins.op == MirOp.Alloca {
+            return true
+        }
+        if ins.op == MirOp.PtrAddImm || ins.op == MirOp.PtrAdd {
+            if ins.a0.is_none() {
+                return false
+            }
+            cur = ins.a0.idx()
+            hops += 1
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Checks local Strict-Pure-Leaf eligibility across ONLY live reachable block instructions
+/// (ignoring dead pruned blocks and ignoring `callback_enter`/`callback_exit` inside
+/// `f.is_c_callback` trampolines) and collects defined callees.
+pure fn check_func_local_pure_leaf(
+    f MirFunc,
+    defined collections.Map[Text, Int],
+    inout callees List[Int]
+) Bool {
+    if f.has_eh_unwind() {
+        return false
+    }
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    var bi = 0
+    while bi < nb
+        invariant 0 <= bi && bi <= nb
+    {
+        let bis = f.blocks[bi].insts
+        var k = 0
+        while k < bis.len()
+            invariant 0 <= k && k <= bis.len()
+        {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < ni {
+                let ins = f.insts[vid.idx()]
+                if !is_pure_leaf_op(ins.op) {
+                    return false
+                }
+                if ins.op == MirOp.Store || ins.op == MirOp.MemCopy {
+                    if !is_local_alloca_ptr(f, ins.a0) {
+                        return false
+                    }
+                } else if ins.op == MirOp.SymAddr {
+                    if ins.sym_name == RT_STATE_SYM && !f.is_c_callback {
+                        return false
+                    }
+                } else if ins.op == MirOp.Call {
+                    if f.is_c_callback
+                        && (ins.sym_name == "gantry_rt_callback_enter" || ins.sym_name == "gantry_rt_callback_exit") {
+                        k += 1
+                        continue
+                    }
+                    match defined.get(ins.sym_name) {
+                        Some(ci) => { callees.push(ci) }
+                        None => { return false }
+                    }
+                }
+                if ins.op.is_terminator() {
+                    break
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    true
+}
+
+/// Tier-2 Cold-Panic-Sinking eligibility (`GantryCBoundaryProofs.lean#cold_panic_sunk_normal_path_zero_guards`):
+/// Checks whether C callback trampoline `f` is pure-leaf on EVERY normal-return path, with all
+/// non-pure-leaf behavior strictly confined to cold `Unreachable`-terminated noreturn panic blocks
+/// (e.g., `*(*int32)(a)` nil-deref checks in `qsort` comparators).
+/// Returns `(ok, panic_block_indices, panic_pos_in_block)`.
+pure fn find_cb_cold_panic_sites(
+    f MirFunc,
+    defined collections.Map[Text, Int],
+    is_leaf List[Bool]
+) (Bool, List[Int], List[Int]) {
+    var empty_b List[Int] = []
+    var empty_p List[Int] = []
+    if !f.is_c_callback || f.has_eh_unwind() {
+        return (false, empty_b, empty_p)
+    }
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    var has_enter = false
+    var has_exit = false
+    var panic_bbs List[Int] = []
+    var panic_pos List[Int] = []
+    var bi = 0
+    while bi < nb
+        invariant 0 <= bi && bi <= nb
+    {
+        let bis = f.blocks[bi].insts
+        var blk_panic_k = -1
+        var blk_saw_unreach = false
+        var saw_term = false
+        var k = 0
+        while k < bis.len()
+            invariant 0 <= k && k <= bis.len()
+        {
+            let vid = bis[k]
+            if vid.is_valid() && vid.idx() < ni {
+                let ins = f.insts[vid.idx()]
+                if ins.op == MirOp.Unreachable {
+                    // `Unreachable` is ONLY allowed immediately after a cold noreturn panic call
+                    if blk_panic_k < 0 {
+                        return (false, empty_b, empty_p)
+                    }
+                    blk_saw_unreach = true
+                    saw_term = true
+                    break
+                }
+                if blk_panic_k >= 0 && ins.op != MirOp.Nop {
+                    // No active instructions permitted between the cold panic call and `Unreachable`
+                    return (false, empty_b, empty_p)
+                }
+                if !is_pure_leaf_op(ins.op) {
+                    return (false, empty_b, empty_p)
+                }
+                if ins.op == MirOp.Store || ins.op == MirOp.MemCopy {
+                    if !is_local_alloca_ptr(f, ins.a0) {
+                        return (false, empty_b, empty_p)
+                    }
+                } else if ins.op == MirOp.Call {
+                    if ins.sym_name == "gantry_rt_callback_enter" {
+                        has_enter = true
+                    } else if ins.sym_name == "gantry_rt_callback_exit" {
+                        has_exit = true
+                    } else if is_cold_noreturn_panic_sym(ins.sym_name) {
+                        if blk_panic_k >= 0 {
+                            return (false, empty_b, empty_p)
+                        }
+                        blk_panic_k = k
+                    } else {
+                        match defined.get(ins.sym_name) {
+                            Some(ci) => {
+                                if ci < 0 || ci >= is_leaf.len() || !is_leaf[ci] {
+                                    return (false, empty_b, empty_p)
+                                }
+                            }
+                            None => { return (false, empty_b, empty_p) }
+                        }
+                    }
+                }
+                if ins.op.is_terminator() {
+                    saw_term = true
+                    break
+                }
+            }
+            k += 1
+        }
+        if blk_panic_k >= 0 {
+            if !blk_saw_unreach || !saw_term {
+                return (false, empty_b, empty_p)
+            }
+            panic_bbs.push(bi)
+            panic_pos.push(blk_panic_k)
+        }
+        bi += 1
+    }
+    if panic_bbs.len() == 0 || !has_enter || !has_exit {
+        return (false, empty_b, empty_p)
+    }
+    (true, panic_bbs, panic_pos)
+}
+
+/// Strips top-level `callback_enter`/`callback_exit` from normal return paths and sinks
+/// `gantry_rt_callback_enter(RT_STATE_SYM)` strictly into each cold noreturn panic block
+/// right before its panic call (1:1 paired with `cb_lpad -> gantry_rt_cb_unwind -> callback_exit`).
+pure fn sink_cb_guards_to_cold_panics(
+    inout f MirFunc,
+    panic_bbs List[Int],
+    panic_pos List[Int]
+) Int
+    ensures result >= 0
+{
+    let stripped = strip_pure_leaf_cb_guards(f)
+    var pi = 0
+    while pi < panic_bbs.len() && pi < panic_pos.len()
+        invariant 0 <= pi && pi <= panic_bbs.len()
+    {
+        let bi = panic_bbs[pi]
+        let pk = panic_pos[pi]
+        if bi >= 0 && bi < f.blocks.len() {
+            let st_id = MirVReg.from(f.insts.len())
+            var st_ins = MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, RT_STATE_SYM)
+            st_ins.id = st_id
+            f.insts.push(st_ins)
+
+            let ent_id = MirVReg.from(f.insts.len())
+            var ent_ins = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_callback_enter")
+            ent_ins.id = ent_id
+            ent_ins.args = [st_id]
+            ent_ins.arg_w = [8]
+            f.insts.push(ent_ins)
+
+            let old_bis = f.blocks[bi].insts
+            var new_bis List[MirVReg] = []
+            var k = 0
+            while k < old_bis.len()
+                invariant 0 <= k && k <= old_bis.len()
+            {
+                if k == pk {
+                    new_bis.push(st_id)
+                    new_bis.push(ent_id)
+                }
+                new_bis.push(old_bis[k])
+                k += 1
+            }
+            var blk = f.blocks[bi]
+            blk.insts = new_bis
+            f.blocks[bi] = blk
+        }
+        pi += 1
+    }
+    stripped
+}
+
+pure fn strip_pure_leaf_cb_guards(inout f MirFunc) Int
+    ensures result >= 0
+{
+    var stripped = 0
+    let ni = f.insts.len()
+    var state_sym_ids List[Int] = []
+    var ii = 0
+    while ii < ni
+        invariant 0 <= ii && ii <= ni && stripped >= 0
+    {
+        var ins = f.insts[ii]
+        if ins.op == MirOp.Call
+            && (ins.sym_name == "gantry_rt_callback_enter" || ins.sym_name == "gantry_rt_callback_exit") {
+            if ins.args.len() == 1 && ins.args[0].is_valid() && ins.args[0].idx() < ni {
+                let s_idx = ins.args[0].idx()
+                if f.insts[s_idx].op == MirOp.SymAddr && f.insts[s_idx].sym_name == RT_STATE_SYM {
+                    state_sym_ids.push(s_idx)
+                }
+            }
+            ins.op = MirOp.Nop
+            ins.a0 = VNONE
+            ins.a1 = VNONE
+            ins.args = []
+            ins.arg_w = []
+            ins.sym_name = ""
+            f.insts[ii] = ins
+            stripped += 1
+        }
+        ii += 1
+    }
+    if stripped > 0 && state_sym_ids.len() > 0 {
+        var si = 0
+        while si < state_sym_ids.len()
+            invariant 0 <= si && si <= state_sym_ids.len()
+        {
+            let sid = state_sym_ids[si]
+            var used = false
+            var ui = 0
+            while ui < ni
+                invariant 0 <= ui && ui <= ni
+            {
+                let uins = f.insts[ui]
+                if uins.op != MirOp.Nop && inst_refs_vreg(uins, MirVReg.from(sid)) {
+                    used = true
+                    break
+                }
+                ui += 1
+            }
+            if !used {
+                var dead = f.insts[sid]
+                dead.op = MirOp.Nop
+                dead.sym_name = ""
+                f.insts[sid] = dead
+            }
+            si += 1
+        }
+    }
+    stripped
+}
+
+pure fn inject_conc_init_into_main(inout m MirModule) Bool {
+    var main_idx = -1
+    var fi = 0
+    while fi < m.funcs.len()
+        invariant 0 <= fi && fi <= m.funcs.len()
+    {
+        if m.funcs[fi].name == "main" {
+            main_idx = fi
+            break
+        }
+        fi += 1
+    }
+    if main_idx < 0 {
+        return false
+    }
+    var mf = m.funcs[main_idx]
+    if mf.blocks.len() == 0 {
+        return false
+    }
+    var ii = 0
+    while ii < mf.insts.len()
+        invariant 0 <= ii && ii <= mf.insts.len()
+    {
+        let ins = mf.insts[ii]
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_conc_init" {
+            return false
+        }
+        ii += 1
+    }
+    let b0_insts = mf.blocks[0].insts
+    var gc_init_pos = -1
+    var st_vreg = VNONE
+    var k = 0
+    while k < b0_insts.len()
+        invariant 0 <= k && k <= b0_insts.len()
+    {
+        let iid = b0_insts[k]
+        if iid.is_valid() && iid.idx() < mf.insts.len() {
+            let ins = mf.insts[iid.idx()]
+            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_init" && ins.args.len() >= 1 {
+                gc_init_pos = k
+                st_vreg = ins.args[0]
+                break
+            }
+        }
+        k += 1
+    }
+    if gc_init_pos < 0 || st_vreg.is_none() {
+        return false
+    }
+    let cid = MirVReg.from(mf.insts.len())
+    var call_i = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_conc_init")
+    call_i.id = cid
+    call_i.args = [st_vreg]
+    call_i.arg_w = [8]
+    mf.insts.push(call_i)
+    var nb0 List[MirVReg] = []
+    k = 0
+    while k < b0_insts.len()
+        invariant 0 <= k && k <= b0_insts.len()
+    {
+        if k == gc_init_pos {
+            nb0.push(cid)
+        }
+        nb0.push(b0_insts[k])
+        k += 1
+    }
+    var blk0 = mf.blocks[0]
+    blk0.insts = nb0
+    mf.blocks[0] = blk0
+    m.funcs[main_idx] = mf
+    m.ensure_extern(MirExternFn {
+            name = "gantry_rt_conc_init",
+            cc = layout.CallConv.C,
+            param_w = [8],
+            ret_w = 0,
+            ret_twice = false,
+            fixed_param_count = -1,
+    })
+    true
+}
+
+impl MirModule {
+    /// Runs IPA Pure-Leaf C-callback zero-guard specialization (Tier-1 StrictPureLeaf +
+    /// Tier-2 ColdPanicSunkPureLeaf) and whole-program static
+    /// `!uses_go_spawn && !has_nonleaf_c_callback` syscall-fence elision.
+    pub pure fn optimize_c_boundary_guards(inout self) CBoundaryOptStats
+        ensures result.pure_leaf_cbs >= 0 && result.cold_sunk_cbs >= 0
+        && result.stripped_cb_guards >= 0 && result.elided_syscalls >= 0
+    {
+        let nf = self.funcs.len()
+        if nf == 0 {
+            return CBoundaryOptStats {
+                pure_leaf_cbs = 0,
+                cold_sunk_cbs = 0,
+                stripped_cb_guards = 0,
+                elided_syscalls = 0,
+                injected_conc_init = false,
+            }
+        }
+        var defined = collections.Map[Text, Int].new()
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
+            defined.set(self.funcs[fi].name, fi)
+            fi += 1
+        }
+
+        // 1. Local Pure-Leaf eligibility + call-graph edges
+        var is_leaf = List.filled(nf, false)
+        var adj List[List[Int]] = []
+        fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
+            var edges List[Int] = []
+            is_leaf[fi] = check_func_local_pure_leaf(self.funcs[fi], defined, edges)
+            adj.push(edges)
+            fi += 1
+        }
+
+        // 2. Monotone greatest-fixpoint closure (`GantryCBoundaryProofs.lean#pure_leaf_step_monotone`)
+        var changed = true
+        var rounds = 0
+        let max_rounds = nf + 2
+        while changed && rounds < max_rounds
+            invariant 0 <= rounds && rounds <= max_rounds
+        {
+            changed = false
+            rounds += 1
+            fi = 0
+            while fi < nf
+                invariant 0 <= fi && fi <= nf
+            {
+                if is_leaf[fi] {
+                    let edges = adj[fi]
+                    var ei = 0
+                    while ei < edges.len()
+                        invariant 0 <= ei && ei <= edges.len()
+                    {
+                        let ci = edges[ei]
+                        if ci < 0 || ci >= nf || !is_leaf[ci] {
+                            is_leaf[fi] = false
+                            changed = true
+                            break
+                        }
+                        ei += 1
+                    }
+                }
+                fi += 1
+            }
+        }
+
+        // 3. Specialize C callbacks:
+        //    - Tier 1 (`StrictPureLeaf`): zero guards, zero `$cfence`, zero `conc_init`
+        //    - Tier 2 (`ColdPanicSunkPureLeaf`): zero guards on normal return paths; `callback_enter`
+        //      sunk strictly into cold `Unreachable`-terminated panic blocks + keeps `$cfence` & `conc_init`
+        //    - Tier 3 (`FullGuarded`): retains full entry/exit STW-safe guards + `$cfence` & `conc_init`
+        var pure_leaf_cbs = 0
+        var cold_sunk_cbs = 0
+        var stripped_cb_guards = 0
+        var has_nonleaf_cb = false
+        var uses_go_spawn = false
+        var has_main_entry = false
+        fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && pure_leaf_cbs >= 0 && cold_sunk_cbs >= 0 && stripped_cb_guards >= 0
+        {
+            var f = self.funcs[fi]
+            if f.name == "main" {
+                has_main_entry = true
+            }
+            if f.is_c_callback {
+                if is_leaf[fi] {
+                    f.is_pure_leaf_cb = true
+                    pure_leaf_cbs += 1
+                    stripped_cb_guards += strip_pure_leaf_cb_guards(f)
+                    self.funcs[fi] = f
+                } else {
+                    f.is_pure_leaf_cb = false
+                    has_nonleaf_cb = true
+                    let (can_sink, pbbs, ppos) = find_cb_cold_panic_sites(f, defined, is_leaf)
+                    if can_sink {
+                        stripped_cb_guards += sink_cb_guards_to_cold_panics(f, pbbs, ppos)
+                        cold_sunk_cbs += 1
+                    }
+                    self.funcs[fi] = f
+                }
+            }
+            var ii = 0
+            while ii < f.insts.len()
+                invariant 0 <= ii && ii <= f.insts.len()
+            {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Call
+                    && ins.sym_name.match(
+                    "gantry_rt_go_spawn" | "gantry_rt_coro_spawn"
+                    | "gantry_rt_thread_pool_worker" | "gantry_rt_conc_init"
+                ) {
+                    uses_go_spawn = true
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+
+        // 4. Whole-program static syscall elision (ONLY on complete programs with `main`
+        //    and `!dep_split_enabled` so library/incremental units never prematurely elide!)
+        var elided_syscalls = 0
+        if has_main_entry && !self.dep_split_enabled && can_elide_syscall_fence(uses_go_spawn, has_nonleaf_cb) {
+            fi = 0
+            while fi < nf
+                invariant 0 <= fi && fi <= nf && elided_syscalls >= 0
+            {
+                var f = self.funcs[fi]
+                var chg = false
+                var ii = 0
+                while ii < f.insts.len()
+                    invariant 0 <= ii && ii <= f.insts.len() && elided_syscalls >= 0
+                {
+                    var ins = f.insts[ii]
+                    if ins.op == MirOp.Call
+                        && (ins.sym_name == "gantry_rt_entersyscall" || ins.sym_name == "gantry_rt_exitsyscall") {
+                        ins.op = MirOp.Nop
+                        ins.a0 = VNONE
+                        ins.a1 = VNONE
+                        ins.args = []
+                        ins.arg_w = []
+                        ins.sym_name = ""
+                        f.insts[ii] = ins
+                        elided_syscalls += 1
+                        chg = true
+                    }
+                    ii += 1
+                }
+                if chg {
+                    self.funcs[fi] = f
+                }
+                fi += 1
+            }
+        }
+
+        // 5. Guarantee `conc_init` runs in `main()` whenever any non-leaf C callback exists
+        //    (so pure-C pthreads can lazily attach & synchronize with STW GC even without `go`!)
+        var injected_conc = false
+        if has_main_entry && has_nonleaf_cb {
+            injected_conc = inject_conc_init_into_main(self)
+        }
+
+        CBoundaryOptStats {
+            pure_leaf_cbs,
+            cold_sunk_cbs,
+            stripped_cb_guards,
+            elided_syscalls,
+            injected_conc_init = injected_conc,
+        }
+    }
+}
+
+pure fn cert_resolve_alloca_off(f MirFunc, v MirVReg) (Int, Int) {
+    let ni = f.insts.len()
+    if v.is_none() || v.idx() >= ni {
+        return (-1, 0)
+    }
+    var cur = v.idx()
+    var off = 0
+    var hops = 0
+    while hops < 32 {
+        let ins = f.insts[cur]
+        if ins.op == MirOp.Alloca {
+            return (cur, off)
+        }
+        if ins.op == MirOp.PtrAddImm && ins.a0.is_valid() && ins.a0.idx() < ni {
+            off += ins.int_val
+            cur = ins.a0.idx()
+            hops += 1
+        } else {
+            return (-1, 0)
+        }
+    }
+    (-1, 0)
+}
+
+pure fn cert_set_wit_bit(inout bits List[Int], base Int, bit Int, n_wit Int, wbits Int, ww Int) {
+    if bit >= 0 && bit < n_wit && wbits > 0 {
+        let wi = bit / wbits
+        let idx = wrapping { base + wi }
+        if wi >= 0 && wi < ww && idx >= 0 && idx < bits.len() {
+            bits[idx] = bits[idx] | (1 << (bit % wbits))
+        }
+    }
+}
+
+pure fn cert_join_push_edge(
+    inout in_seen List[Bool],
+    inout in_may List[Bool],
+    inout in_must List[Bool],
+    t Int,
+    e_may Bool,
+    e_must Bool
+) Bool {
+    if !in_seen[t] {
+        in_seen[t] = true
+        in_may[t] = e_may
+        in_must[t] = e_must
+        return true
+    }
+    let nm = in_may[t] || e_may
+    let nmu = in_must[t] && e_must
+    if nm != in_may[t] || nmu != in_must[t] {
+        in_may[t] = nm
+        in_must[t] = nmu
+        return true
+    }
+    false
+}

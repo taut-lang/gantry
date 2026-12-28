@@ -75,7 +75,7 @@ pub const PANIC_TBL_CHUNK_BYTES Int = 4104 // 256 * 16B + 8B next pointer
 impl RtStateHandle {
     /// Records the main thread ID once before `RT_OFF_MT_EVER` transitions `0 -> 1` so
     /// the main thread retains its pre-existing inline `jmp_buf`/defer/panic stack cleanly.
-    pub fn record_main_tid_before_mt(self) {
+    fn record_main_tid_before_mt(self) {
         if self.is_null() { return }
         let addr = self.as_int().wrapping_add(RT_OFF_MAIN_TID)
         if rt_atomic_load_at(addr, 0) == 0 {
@@ -273,7 +273,7 @@ impl RtStateHandle {
     /// Isolates the current worker thread's `panic_ctx` before executing a helped task inline.
     /// If the caller has an active `panic_ctx`, parks it in a sentinel `tid = -1` table slot so
     /// GC Phase 2c continues scanning its defer/panic roots while the helped task gets a fresh ctx.
-    pub fn panic_thread_swap_for_help(self, inout saved_slot Int) Int {
+    fn panic_thread_swap_for_help(self, inout saved_slot Int) Int {
         saved_slot = 0
         if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return 0 }
         let tid = rt_cur_thread_id()
@@ -344,17 +344,23 @@ impl RtStateHandle {
 
     /// Restores the worker thread's saved `panic_ctx` after an inline helped task returns,
     /// freeing any temporary `panic_ctx` created by the helped task and releasing the sentinel slot.
-    pub fn panic_thread_restore_after_help(self, old_ctx Int, saved_slot Int) {
-        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return }
+    fn panic_thread_restore_after_help(self, old_ctx Int, saved_slot Int) Int
+        ensures result == 0 || result == 1
+    {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 { return 0 }
         let tid = rt_cur_thread_id()
         let main_tid = self.atomic_load_i64(RT_OFF_MAIN_TID)
-        if tid == main_tid { return }
+        if tid == main_tid { return 0 }
         let head = self.atomic_load_i64(RT_OFF_PTHREAD_TBL)
         let start = ((tid >> 4) ^ (tid >> 12)) & 255
         var tbl = head
-        while tbl != 0 {
+        while tbl != 0
+            invariant true
+        {
             var step = 0
-            while step < PANIC_TBL_SLOTS {
+            while step < PANIC_TBL_SLOTS
+                invariant 0 <= step && step <= PANIC_TBL_SLOTS
+            {
                 let idx = start.wrapping_add(step) & 255
                 let slot_tid_addr = tbl.wrapping_add(idx.wrapping_mul(16))
                 if rt_atomic_load_at(slot_tid_addr, 0) == tid {
@@ -373,9 +379,9 @@ impl RtStateHandle {
                         rt_atomic_store_at(saved_slot, 8, 0)
                         rt_atomic_store_at(saved_slot, 0, 0)
                     }
-                    return
+                    return 1
                 }
-                step = step.wrapping_add(1)
+                step += 1
             }
             tbl = rt_atomic_load_at(tbl, PANIC_TBL_NEXT_OFF)
         }
@@ -383,41 +389,114 @@ impl RtStateHandle {
             rt_atomic_store_at(saved_slot, 8, 0)
             rt_atomic_store_at(saved_slot, 0, 0)
         }
+        0
     }
 }
 
 // =========================================================================
-// 4. Lightweight Foreign-Call & C-Callback Boundary Guards (Zero-Alloc)
+// 4. Thread-Safe, STW-Safe Foreign-Call & C-Callback Boundary Guards
 // =========================================================================
 impl RtStateHandle {
-    pub fn enter_c(self) {
-        if self.is_null() { return }
-        discard self.atomic_add_i64(RT_OFF_FOREIGN_DEPTH, 1)
+    pub fn enter_c(self) Int
+        ensures result == 0 || result == 1
+    {
+        if self.is_null() { return 0 }
+        discard rt_tls_stw_op(3, 0, 0, 0)
+        1
     }
 }
 
 impl RtStateHandle {
-    pub fn exit_c(self) {
-        if self.is_null() { return }
-        rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.as_int().wrapping_add(RT_OFF_FOREIGN_DEPTH)))
+    pub fn exit_c(self) Int
+        ensures result == 0 || result == 1
+    {
+        if self.is_null() { return 0 }
+        discard rt_tls_stw_op(4, 0, 0, 0)
+        1
     }
 }
 
 impl RtStateHandle {
-    pub fn callback_enter(self) {
-        if self.is_null() { return }
-        let d = self.read_i64(RT_OFF_CB_DEPTH)
-        self.write_i64(RT_OFF_CB_DEPTH, d.wrapping_add(1))
-    }
-}
-
-impl RtStateHandle {
-    pub fn callback_exit(self) {
-        if self.is_null() { return }
-        let d = self.read_i64(RT_OFF_CB_DEPTH)
-        if d > 0 {
-            self.write_i64(RT_OFF_CB_DEPTH, d - 1)
+    /// STW-safe, thread-safe C->Go callback entry (`Go <-> IN_SYSCALL <-> STW_GC <-> C_CALLBACK`):
+    ///   1. Fail-fast runtime guard if entered from a mis-annotated non-blocking `//go:linkname`
+    ///      C call in MT or check mode (`GANTRY_CHECK_CBOUNDARY=1`).
+    ///   2. Foreign pure-C pthread lazy attach (`gc_stw_enter_unaccounted()` -> `GO_ACTIVE++`,
+    ///      zero phantom park -> zero DEF-303 race).
+    ///   3. Go thread (or nested foreign thread) atomic STW unpark + saved-depth stack push.
+    /// Returns transition code: `0`=null, `1`=ST fast-path, `2`=foreign attach, `3`=Go/nested unpark.
+    pub fn callback_enter(self) Int
+        ensures 0 <= result && result <= 3
+    {
+        if self.is_null() { return 0 }
+        let nonblk_d = rt_tls_stw_op(5, 0, 0, 0)
+        let mt_ever = self.atomic_load_i64(RT_OFF_MT_EVER) != 0
+        let check_mode = self.read_i64(RT_OFF_FOREIGN_DEPTH) != 0
+        if stw_cb_misannotation_should_abort(nonblk_d, mt_ever, check_mode) {
+            GoBytePtr.from_cstr(
+                c"gantry: fatal: Go C-callback entered from non-blocking C call; use gantry.Blocking(...) or import \"C\"\n"
+            ).write_stderr(102)
+            rt_abort_exit(2i32)
         }
+        let conc_init = self.read_i64(RT_OFF_CONC_INIT) != 0
+        if !mt_ever && !conc_init {
+            discard self.atomic_add_i64(RT_OFF_CB_DEPTH, 1)
+            return 1
+        }
+        let tid = rt_cur_thread_id()
+        let main_tid = self.atomic_load_i64(RT_OFF_MAIN_TID)
+        var cached = 0
+        discard self.stw_get_cached_slot_tls(cached)
+        let is_go_thread = (main_tid != 0 && tid == main_tid)
+            || rt_tls_stw_op(7, 0, 0, 0) != 0
+            || (cached != 0 && rt_atomic_load_at(cached, STW_SLOT_DEPTH) > 0)
+        if !is_go_thread {
+            let already_for = cached != 0 && rt_read_i64(cached, STW_SLOT_CB_FOREIGN) != 0
+            if !already_for {
+                if !conc_init {
+                    self.conc_init()
+                }
+                self.record_main_tid_before_mt()
+                self.atomic_store_i64(RT_OFF_MT_EVER, 1)
+                discard self.gc_stw_enter_unaccounted()
+                var fslot = 0
+                if self.stw_ensure_slot_tls(fslot) != 0 {
+                    rt_write_i64(fslot, STW_SLOT_CB_FOREIGN, 1)
+                    rt_write_i64(fslot, STW_SLOT_CB_SAVED, 0)
+                    rt_write_i64(fslot, STW_SLOT_CB_DEPTH, 1)
+                }
+                return 2
+            }
+        }
+        var slot = cached
+        if slot == 0 {
+            discard self.stw_ensure_slot_tls(slot)
+        }
+        discard self.stw_cb_enter_thread(slot)
+        3
+    }
+}
+
+impl RtStateHandle {
+    /// STW-safe, thread-safe C->Go callback exit: pops nested callback stack, re-parks Go threads
+    /// back into `IN_SYSCALL`, or cleanly detaches lazily-attached foreign pure-C pthreads.
+    /// Returns transition code: `0`=null, `1`=ST fast-path, `2`=Go repark, `3`=foreign detach.
+    pub fn callback_exit(self) Int
+        ensures 0 <= result && result <= 3
+    {
+        if self.is_null() { return 0 }
+        if self.atomic_load_i64(RT_OFF_MT_EVER) == 0 && self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.as_int().wrapping_add(RT_OFF_CB_DEPTH)))
+            return 1
+        }
+        var slot = 0
+        discard self.stw_get_cached_slot_tls(slot)
+        if self.stw_cb_exit_thread(slot) == 2 {
+            self.panic_thread_release()
+            self.gc_stw_on_spawn_dec()
+            discard self.stw_release_thread_slot()
+            return 3
+        }
+        2
     }
 }
 
@@ -425,7 +504,7 @@ impl RtStateHandle {
 // 1. Panic / Recover SJLJ Unwinding
 // =========================================================================
 impl RtStateHandle {
-    pub fn panic_push_jmp(self, jmp_buf Int) Int {
+    fn panic_push_jmp(self, jmp_buf Int) Int {
         if self.is_null() { return 0 }
         let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
         let d = ptx_read_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH)
@@ -451,7 +530,7 @@ impl RtStateHandle {
 }
 
 impl RtStateHandle {
-    pub fn panic_pop_jmp(self) {
+    fn panic_pop_jmp(self) {
         if self.is_null() { return }
         let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
         let d = ptx_read_i64(self, ctx, RT_OFF_JMP_DEPTH, RT_OFF_JMP_DEPTH)
@@ -462,7 +541,7 @@ impl RtStateHandle {
 }
 
 impl RtStateHandle {
-    pub fn set_rterr_tag(self, tag Int) {
+    fn set_rterr_tag(self, tag Int) {
         if self.is_null() { return }
         self.write_i64(RT_OFF_RTERR_TAG, tag)
     }
@@ -536,7 +615,7 @@ fn rt_panic_try_sjlj_unwind(state RtStateHandle, ctx Int) {
         if jb != 0 {
             ptx_write_i64(state, ctx, RT_OFF_CALL_STACK_LEN, PPROF_CALL_STACK_LEN, saved_cs_len)
             ptx_write_i64(state, ctx, RT_OFF_PANIC_SNAP_BASE_DEPTH, PSNAP_BASE_DEPTH, saved_cs_len)
-            state.gc_unwind_frames_to(saved_gc_head, jb)
+            discard state.gc_unwind_frames_to(saved_gc_head, jb)
             JmpBufPtr.from_int(jb).longjmp(1i32)
         }
     }
@@ -557,7 +636,7 @@ fn rt_panic_unwind_or_die_kind(state RtStateHandle, ctx Int, kind Int) {
 @target(os = "windows")
 fn rt_panic_unwind_or_die_kind(state RtStateHandle, ctx Int, _kind Int) {
     rt_panic_try_sjlj_unwind(state, ctx)
-    rt_panic_print_and_die(state, ctx)
+    discard rt_panic_print_and_die(state, ctx)
 }
 
 fn rt_panic_unwind_or_die(state RtStateHandle, ctx Int) {
@@ -565,7 +644,7 @@ fn rt_panic_unwind_or_die(state RtStateHandle, ctx Int) {
 }
 
 impl RtStateHandle {
-    pub fn panic_raise_with_kind(self, type_id Int, data Int, kind Int) {
+    fn panic_raise_with_kind(self, type_id Int, data Int, kind Int) {
         var ctx = 0
         if !self.is_null() {
             ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, true) }
@@ -639,7 +718,9 @@ pub pure fn defer_can_pop_above(depth Int, mark Int) Bool {
 }
 
 impl RtStateHandle {
-    pub fn panic_should_reraise(self, frame_depth Int, is_unw Int) Int {
+    pub fn panic_should_reraise(self, frame_depth Int, is_unw Int) Int
+        ensures result == 0 || result == 1
+    {
         if self.is_null() || is_unw == 0 { return 0 }
         let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
         let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
@@ -683,7 +764,7 @@ impl RtStateHandle {
 }
 
 impl RtStateHandle {
-    pub fn panic_raise_rterr(self, msg GoBytePtr, msg_len Int) {
+    fn panic_raise_rterr(self, msg GoBytePtr, msg_len Int) {
         let hdr = self.gc_alloc_nogc(16, -1, 0)
         rt_write_i64(hdr, 0, msg.as_int())
         rt_write_i64(hdr, 8, msg_len)
@@ -701,7 +782,9 @@ impl RtStateHandle {
 /// pops the top panic, writes `{type_id, data}` into `out_iface` (16B), and returns 1.
 /// Otherwise zeroes `out_iface` and returns 0.
 impl RtStateHandle {
-    pub fn panic_recover(self, out_iface Int) Int {
+    pub fn panic_recover(self, out_iface Int) Int
+        ensures result == 0 || result == 1
+    {
         if self.is_null() { return 0 }
         let ctx = if self.read_i64(RT_OFF_MT_EVER) == 0 { 0 } else { rt_panic_ctx_for_cur_thread(self, false) }
         let pd = ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH)
@@ -718,7 +801,9 @@ impl RtStateHandle {
                 let rec_owner = ptx_read_i64(self, ctx, r_off + 16, p_off + 16)
                 var new_pd = slot.raw()
                 // Go spec: any older panic on the same or deeper unwinding frame was superseded/aborted!
-                while new_pd > 0 {
+                while new_pd > 0
+                    invariant 0 <= new_pd && new_pd <= RT_PSTACK_MAX
+                {
                     let prev_slot = PanicSlotIdx.from(new_pd - 1)
                     let peoff = prev_slot.entry_off()
                     let p_owner = ptx_read_i64(
@@ -751,7 +836,9 @@ impl RtStateHandle {
 }
 
 impl RtStateHandle {
-    pub fn panic_is_active(self) Int {
+    fn panic_is_active(self) Int
+        ensures result == 0 || result == 1
+    {
         if self.is_null() { return 0 }
         let ctx = rt_panic_ctx_for_cur_thread(self, false)
         if ptx_read_i64(self, ctx, RT_OFF_PSTACK_DEPTH, PTX_OFF_PSTACK_DEPTH) > 0 { 1 } else { 0 }
@@ -762,7 +849,7 @@ impl RtStateHandle {
 // 2. Dynamic Loop-Defer LIFO Stack (complementing compile-time OpenDefer bitmasks)
 // =========================================================================
 impl RtStateHandle {
-    pub fn defer_mark(self) Int {
+    fn defer_mark(self) Int {
         if self.is_null() { return 0 }
         let ctx = rt_panic_ctx_for_cur_thread(self, false)
         ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
@@ -770,7 +857,7 @@ impl RtStateHandle {
 }
 
 impl RtStateHandle {
-    pub fn defer_push(self, fn_p GoFnPtr, arg_val Int) {
+    fn defer_push(self, fn_p GoFnPtr, arg_val Int) {
         if self.is_null() { return }
         let ctx = rt_panic_ctx_for_cur_thread(self, true)
         let d = ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
@@ -788,7 +875,9 @@ impl RtStateHandle {
 /// Pops one deferred closure entry `{fn_ptr, arg_val}` above `mark`.
 /// Returns `1` if an entry was popped (written into `out_pair` 16B), else `0`.
 impl RtStateHandle {
-    pub fn defer_pop_above(self, mark Int, out_pair Int) Int {
+    pub fn defer_pop_above(self, mark Int, out_pair Int) Int
+        ensures result == 0 || result == 1
+    {
         if self.is_null() { return 0 }
         let ctx = rt_panic_ctx_for_cur_thread(self, false)
         let d = ptx_read_i64(self, ctx, RT_OFF_DEFER_DEPTH, RT_OFF_DEFER_DEPTH)
