@@ -1,0 +1,183 @@
+// front/cboundary_diag.taut — Compile-Time C-Boundary Mis-Annotation Diagnostics
+//
+// Proved in `proofs/lean4/GantryCBoundaryProofs.lean`:
+//   - `all_17_blocking_apis_detected`: flags direct non-blocking `//go:linkname ... C.*` calls
+//     or non-blocking `gantry.Func`/`gantry.Fn` bindings to known blocking OS/libc APIs
+//     (`read`, `write`, `poll`, `kevent`, `epoll_wait`, `select`, `sleep`, `usleep`, `nanosleep`,
+//     `pthread_mutex_lock`, `pthread_cond_wait`, `recv`, `send`, `accept`, `connect`, `waitpid`, `flock`).
+//   - `all_6_callback_apis_detected`: flags non-blocking bindings to callback-taking C APIs
+//     (`qsort`, `bsearch`, `pthread_create`, `signal`, `sigaction`, `atexit`).
+//   - `blocking_linkname_never_warns`: zero warnings on properly annotated `gantry.Blocking(...)`
+//     or `import "C"` (`entersyscall`/`exitsyscall`) bindings.
+
+import std.text
+import std.verify
+import layout
+
+/// Known blocking OS/libc APIs that MUST run under `gantry.Blocking(...)` or `import "C"`
+/// (`entersyscall`/`exitsyscall`) so STW GC and the M:N scheduler never stall.
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#all_17_blocking_apis_detected")
+pub pure fn is_known_blocking_c_api(sym Text) Bool {
+    match sym {
+        "read" | "write" | "poll" | "kevent" | "epoll_wait" | "select"
+            | "sleep" | "usleep" | "nanosleep" | "pthread_mutex_lock" | "pthread_cond_wait"
+            | "recv" | "send" | "accept" | "connect" | "waitpid" | "flock" => true
+        _ => false
+    }
+}
+
+/// Known callback-taking C APIs whose callbacks may re-enter Go (`qsort`, `bsearch`,
+/// `pthread_create`, `signal`, `sigaction`, `atexit`).
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#all_6_callback_apis_detected")
+pub pure fn is_known_callback_c_api(sym Text) Bool {
+    match sym {
+        "qsort" | "bsearch" | "pthread_create" | "signal" | "sigaction" | "atexit" => true
+        _ => false
+    }
+}
+
+/// Returns diagnostic code (`""` if clean, `"W_CBOUNDARY_BLOCKING_CALL"`, or
+/// `"W_CBOUNDARY_CALLBACK_API"`) for a C linkname call site.
+@verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#blocking_linkname_never_warns")
+pub pure fn classify_cboundary_call_diag(sym Text, is_blocking Bool) Text {
+    if is_blocking {
+        ""
+    } else if is_known_blocking_c_api(sym) {
+        "W_CBOUNDARY_BLOCKING_CALL"
+    } else if is_known_callback_c_api(sym) {
+        "W_CBOUNDARY_CALLBACK_API"
+    } else {
+        ""
+    }
+}
+
+/// Pure formatting helper for C-boundary mis-annotation warnings.
+pub pure fn format_cboundary_warning(filename Text, line Int, code Text, go_name Text, c_sym Text, via_fn Bool) Text {
+    let prefix = filename ++ ":" ++ text.from_int(line) ++ ": "
+    if code == "W_CBOUNDARY_BLOCKING_CALL" {
+        if via_fn {
+            prefix ++ "W_CBOUNDARY_FN_ON_BLOCKING: non-blocking gantry.Func/Fn binds blocking C API `"
+                ++ c_sym ++ "` via `" ++ go_name
+                ++ "`; use gantry.Blocking(" ++ go_name ++ ") / gantry.BlockingFn(...) or import \"C\""
+        } else {
+            prefix ++ "W_CBOUNDARY_BLOCKING_CALL: direct non-blocking //go:linkname call `"
+                ++ go_name ++ "` -> C.`" ++ c_sym
+                ++ "` can stall STW GC; wrap with gantry.Blocking(" ++ go_name
+                ++ ") / gantry.BlockingFn(...) or import \"C\""
+        }
+    } else {
+        prefix ++ "W_CBOUNDARY_CALLBACK_API: non-blocking //go:linkname call `"
+            ++ go_name ++ "` -> C.`" ++ c_sym
+            ++ "` invokes C callbacks; use gantry.Blocking(" ++ go_name
+            ++ ") / import \"C\" if callbacks are not PureLeaf"
+    }
+}
+
+impl CheckedProgram {
+    pure fn extract_gantry_cboundary_helper(self, callee_id ExprId) Text {
+        var cur_id = callee_id
+        var depth = 0
+        while depth < 4
+            invariant 0 <= depth && depth <= 4
+        {
+            let callee = self.file.expr_at(cur_id)
+            if callee.kind == ExprKind.Selector {
+                let lhs_e = self.file.expr_at(callee.lhs)
+                if lhs_e.kind == ExprKind.Ident
+                    && (lhs_e.text == "gantry"
+                    || (!self.gantry_pkg_alias.is_empty() && lhs_e.text == self.gantry_pkg_alias))
+                {
+                    if callee.text.match("Func" | "Stdcall") {
+                        return callee.text
+                    }
+                }
+                return ""
+            } else if callee.kind == ExprKind.Index {
+                cur_id = callee.lhs
+                depth += 1
+            } else {
+                return ""
+            }
+        }
+        ""
+    }
+
+    pure fn check_cboundary_linkname_usage(inout self, go_name Text, line Int, via_fn Bool) {
+        match self.linknames.get(go_name) {
+            Some(ln) => {
+                if !ln.is_blocking {
+                    let code = classify_cboundary_call_diag(ln.target_sym, ln.is_blocking)
+                    if !code.is_empty() {
+                        self.warnings.push(
+                            format_cboundary_warning(
+                                self.file.filename,
+                                line,
+                                code,
+                                go_name,
+                                ln.target_sym,
+                                via_fn,
+                            )
+                        )
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Scans all call expressions in the checked file for unannotated blocking or
+    /// callback-taking C linkname calls and populates `self.warnings`, returning the
+    /// number of warnings appended (clamped to `[0, 1_000_000]`).
+    pub pure fn audit_cboundary_calls(inout self) Int
+        ensures 0 <= result && result <= 1000000
+    {
+        var added = 0
+        var i = 0
+        while i < len(self.file.exprs)
+            invariant 0 <= i && i <= len(self.file.exprs) && 0 <= added && added <= 1000000
+        {
+            let e = self.file.exprs[i]
+            if e.kind == ExprKind.Call {
+                let helper_name = self.extract_gantry_cboundary_helper(e.lhs)
+                if helper_name.match("Func" | "Stdcall") && len(e.args) == 1 {
+                    let arg0 = self.file.expr_at(e.args[0])
+                    if arg0.kind == ExprKind.Ident {
+                        let before = len(self.warnings)
+                        self.check_cboundary_linkname_usage(arg0.text, e.line, true)
+                        if len(self.warnings) > before && added < 1000000 {
+                            added += 1
+                        }
+                    }
+                }
+                let callee = self.file.expr_at(e.lhs)
+                if callee.kind == ExprKind.Ident {
+                    let before = len(self.warnings)
+                    self.check_cboundary_linkname_usage(callee.text, e.line, false)
+                    if len(self.warnings) > before && added < 1000000 {
+                        added += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        added
+    }
+}
+
+impl GoFile {
+    pub pure fn check(self, target layout.TargetSpec) Result[CheckedProgram, Text]
+        ensures match result {
+        Ok(p) => p.dep_sem_types_end >= 0
+        Err(_) => true
+    }
+    {
+        var c = Checker.new(self, target)
+        var audited = c.check_all()?
+        discard audited.audit_cboundary_calls()
+        if audited.dep_sem_types_end >= 0 {
+            Ok(audited)
+        } else {
+            Err("invalid dep_sem_types_end")
+        }
+    }
+}

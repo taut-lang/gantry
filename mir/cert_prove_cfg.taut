@@ -1,0 +1,1247 @@
+// mir/cert_prove_cfg.taut — Shared Independent CFG, Slot-Provenance & Guard Audit Predicates
+//
+// Sibling file of `mir/cert_prove.taut` (package `mir`).
+
+import std.verify
+
+// =========================================================================
+// 2. Shared Independent CFG, Slot-Provenance & Guard Predicates
+// =========================================================================
+
+record ProveAuditCtx {
+    cfg             GcShadowCfg
+    prov            AllocaProv
+    has_setjmp      Bool
+    slot_store_head List[Int]
+    store_next      List[Int]
+}
+
+pure fn build_prove_audit_ctx(f MirFunc) ProveAuditCtx {
+    let cfg = build_gc_shadow_cfg(f)
+    let prov = analyze_alloca_provenance(f, cfg)
+    let ni = cfg.ni
+    var has_setjmp = f.has_eh_unwind()
+    var slot_store_head = List.filled(ni, -1)
+    var store_next = List.filled(ni, -1)
+    var i = 0
+    while i < ni {
+        let ins = f.insts[i]
+        if ins.op == MirOp.SetJmp || ins.op == MirOp.LandingPad {
+            has_setjmp = true
+        } else if ins.op == MirOp.Store && cfg.inst_bb[i] >= 0 && ins.a0.is_valid() && ins.a0.idx() < ni {
+            let r = prov.root_slot[ins.a0.idx()]
+            if r >= 0 {
+                store_next[i] = slot_store_head[r]
+                slot_store_head[r] = i
+            }
+        }
+        i += 1
+    }
+    ProveAuditCtx { cfg, prov, has_setjmp, slot_store_head, store_next }
+}
+
+pure fn prove_is_infallible_alloc_sym(sym Text) Bool {
+    sym.match(
+        "gantry_rt_gc_alloc"
+        | "gantry_rt_gc_alloc_nogc"
+        | "gantry_rt_alloc"
+        | "gantry_rt_ret_buf"
+        | "__gantry_fast_ret_buf"
+    )
+}
+
+pure fn prove_block_is_noreturn_trap(f MirFunc, cfg GcShadowCfg, bb Int) Bool {
+    if bb < 0 || bb >= cfg.nb {
+        return false
+    }
+    let aend = cfg.active_end[bb]
+    if aend <= 0 {
+        return false
+    }
+    let last_id = f.blocks[bb].insts[aend - 1]
+    if last_id.is_none() || last_id.idx() >= cfg.ni {
+        return false
+    }
+    f.inst_at(last_id).op == MirOp.Unreachable
+}
+
+/// Resolves `v` through `PtrAddImm` chains to `(root_alloca_idx, total_byte_off)`.
+pure fn prove_resolve_alloca_off(f MirFunc, v MirVReg) (Int, Int) {
+    let ni = f.insts.len()
+    var cur = v
+    var off = 0
+    var hops = 0
+    while hops < 16 && cur.is_valid() && cur.idx() < ni {
+        let ins = f.inst_at(cur)
+        if ins.op == MirOp.Alloca {
+            return (cur.idx(), off)
+        }
+        if ins.op == MirOp.PtrAddImm && ins.int_val >= 0 && off + ins.int_val <= 65536 {
+            off += ins.int_val
+            cur = ins.a0
+            hops += 1
+        } else {
+            break
+        }
+    }
+    (-1, 0)
+}
+
+/// Fail-closed O(1) non-escaping check on `slot_idx` (`Alloca`) using precomputed `AllocaProv`.
+pure fn prove_alloca_is_non_escaping_prov(f MirFunc, prov AllocaProv, has_setjmp Bool, slot_idx Int) Bool {
+    if has_setjmp || slot_idx < 0 || slot_idx >= f.insts.len() || f.insts[slot_idx].op != MirOp.Alloca {
+        return false
+    }
+    !prov.escapes[slot_idx]
+}
+
+/// Fail-closed O(1) non-escaping check on `slot_idx` (`Alloca`) using precomputed `ProveAuditCtx`.
+pure fn prove_alloca_is_non_escaping_ctx(f MirFunc, ctx ProveAuditCtx, slot_idx Int) Bool {
+    prove_alloca_is_non_escaping_prov(f, ctx.prov, ctx.has_setjmp, slot_idx)
+}
+
+/// Fail-closed non-escaping check on `slot_idx` (`Alloca`) for standalone callers (`opt_devirt`).
+pure fn prove_alloca_is_non_escaping(f MirFunc, cfg GcShadowCfg, slot_idx Int) Bool {
+    let ni = cfg.ni
+    if slot_idx < 0 || slot_idx >= ni || f.insts[slot_idx].op != MirOp.Alloca || f.has_eh_unwind() {
+        return false
+    }
+    var i = 0
+    while i < ni {
+        if f.insts[i].op == MirOp.SetJmp || f.insts[i].op == MirOp.LandingPad {
+            return false
+        }
+        i += 1
+    }
+    let prov = analyze_alloca_provenance(f, cfg)
+    !prov.escapes[slot_idx]
+}
+
+/// Checks whether a live `MirOp.Branch` in `pbb` entering `succ_bb` (where `len(preds[succ_bb]) == 1`)
+/// establishes a comparison `(cmp_op, lhs, rhs, truth)` where `truth == true` on true edge and `false` on false edge.
+@verify.lean("proofs/lean4/GantryCompilerOptProofs.lean#cmp_ne_zero_unwrap_iff_bool")
+pure fn prove_edge_branch_cond(
+    f MirFunc,
+    cfg GcShadowCfg,
+    pbb Int,
+    succ_bb Int
+) Option[(MirOp, MirVReg, MirVReg, Bool)] {
+    if pbb < 0 || pbb >= cfg.nb || succ_bb < 0 || succ_bb >= cfg.nb {
+        return None
+    }
+    if cfg.preds[succ_bb].len() != 1 || cfg.preds[succ_bb][0] != pbb {
+        return None
+    }
+    let aend = cfg.active_end[pbb]
+    if aend <= 0 {
+        return None
+    }
+    let tid = f.blocks[pbb].insts[aend - 1]
+    if tid.is_none() || tid.idx() >= cfg.ni {
+        return None
+    }
+    let term = f.inst_at(tid)
+    if term.op != MirOp.Branch || term.a0.is_none() || term.a0.idx() >= cfg.ni {
+        return None
+    }
+    if term.target_bb.idx() == term.false_bb.idx() {
+        return None
+    }
+    var truth = if term.target_bb.idx() == succ_bb {
+        true
+    } else if term.false_bb.idx() == succ_bb {
+        false
+    } else {
+        return None
+    }
+    var cond = f.inst_at(term.a0)
+    var steps = 0
+    while steps < 6 {
+        steps += 1
+        if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a1.is_valid()
+            && cond.a0.idx() < cfg.ni && cond.a1.idx() < cfg.ni
+            && f.inst_at(cond.a1).op == MirOp.ConstInt && f.inst_at(cond.a1).int_val == 0
+            && is_cmp_op(f.inst_at(cond.a0).op) {
+            cond = f.inst_at(cond.a0)
+            continue
+        }
+        if cond.op == MirOp.CmpEq && cond.a0.is_valid() && cond.a1.is_valid()
+            && cond.a0.idx() < cfg.ni && cond.a1.idx() < cfg.ni
+            && f.inst_at(cond.a1).op == MirOp.ConstInt && f.inst_at(cond.a1).int_val == 0 {
+            if is_cmp_op(f.inst_at(cond.a0).op) {
+                truth = !truth
+                cond = f.inst_at(cond.a0)
+                continue
+            }
+        }
+        if cond.op == MirOp.LogicNot && cond.a0.is_valid() && cond.a0.idx() < cfg.ni {
+            truth = !truth
+            cond = f.inst_at(cond.a0)
+            continue
+        }
+        break
+    }
+    Some((cond.op, cond.a0, cond.a1, truth))
+}
+
+/// Checks whether a live `MirOp.Switch` in `pbb` entering unique-pred `succ_bb` proves `scrut == case_val`.
+pure fn prove_edge_switch_eq(
+    f MirFunc,
+    cfg GcShadowCfg,
+    pbb Int,
+    succ_bb Int
+) Option[(MirVReg, Int)] {
+    if pbb < 0 || pbb >= cfg.nb || succ_bb < 0 || succ_bb >= cfg.nb {
+        return None
+    }
+    if cfg.preds[succ_bb].len() != 1 || cfg.preds[succ_bb][0] != pbb {
+        return None
+    }
+    let aend = cfg.active_end[pbb]
+    if aend <= 0 {
+        return None
+    }
+    let tid = f.blocks[pbb].insts[aend - 1]
+    if tid.is_none() || tid.idx() >= cfg.ni {
+        return None
+    }
+    let term = f.inst_at(tid)
+    if term.op != MirOp.Switch || term.a0.is_none() || term.a0.idx() >= cfg.ni {
+        return None
+    }
+    if term.target_bb.is_valid() && term.target_bb.idx() == succ_bb {
+        return None
+    }
+    var found = false
+    var cval = 0
+    var sk = 0
+    while sk + 1 < term.arg_w.len() {
+        if term.arg_w[sk + 1] == succ_bb {
+            if found && cval != term.arg_w[sk] {
+                return None
+            }
+            found = true
+            cval = term.arg_w[sk]
+        }
+        sk += 2
+    }
+    if found { Some((term.a0, cval)) } else { None }
+}
+
+/// Checks if two SSA vregs represent the same runtime value at `use_bb`:
+/// either exact SSA equality, OR both are `Load`s of identical width/signedness from the exact same
+/// `(non_escaping_alloca, off)` with ZERO stores to `(slot, off)` in the entire function after the
+/// first dominating store (or zero stores anywhere between them when single-store / read-only!).
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#cross_block_unmodified_slot_load_equiv")
+pure fn prove_vregs_equiv_at(
+    f MirFunc,
+    cfg GcShadowCfg,
+    v1 MirVReg,
+    v2 MirVReg,
+    use_bb Int
+) Bool {
+    if v1 == v2 {
+        return true
+    }
+    if v1.is_none() || v2.is_none() || v1.idx() >= cfg.ni || v2.idx() >= cfg.ni {
+        return false
+    }
+    let i1 = f.inst_at(v1)
+    let i2 = f.inst_at(v2)
+    if i1.op == MirOp.ConstInt && i2.op == MirOp.ConstInt && i1.int_val == i2.int_val {
+        return true
+    }
+    if i1.op == MirOp.Load && i2.op == MirOp.Load && i1.aux == i2.aux && i1.int_val == i2.int_val {
+        let (s1, o1) = prove_resolve_alloca_off(f, i1.a0)
+        let (s2, o2) = prove_resolve_alloca_off(f, i2.a0)
+        if s1 >= 0 && s1 == s2 && o1 == o2 && prove_alloca_is_non_escaping(f, cfg, s1) {
+            // Count reachable overlapping stores to `(s1, o1)`; if exactly 1 store dominates both loads,
+            // both loads are guaranteed to observe the exact same value!
+            let lw = if i1.aux > 0 { i1.aux } else { 8 }
+            var st_cnt = 0
+            var st_bb = -1
+            var st_pos = -1
+            var k = 0
+            while k < cfg.ni {
+                let ins = f.insts[k]
+                if ins.op == MirOp.Store && cfg.inst_bb[k] >= 0 {
+                    let (ss, so) = prove_resolve_alloca_off(f, ins.a0)
+                    let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                    if ss == s1 && so < o1 + lw && so + sw > o1 {
+                        st_cnt += 1
+                        st_bb = cfg.inst_bb[k]
+                        st_pos = cfg.inst_pos[k]
+                    }
+                }
+                k += 1
+            }
+            let b1 = cfg.inst_bb[v1.idx()]
+            let b2 = cfg.inst_bb[v2.idx()]
+            if st_cnt == 1 && b1 >= 0 && b2 >= 0 {
+                let dom1 = (st_bb == b1 && st_pos < cfg.inst_pos[v1.idx()])
+                    || (st_bb != b1 && blk_dominates(cfg.idom, st_bb, b1))
+                let dom2 = (st_bb == b2 && st_pos < cfg.inst_pos[v2.idx()])
+                    || (st_bb != b2 && blk_dominates(cfg.idom, st_bb, b2))
+                if dom1 && dom2 {
+                    return true
+                }
+            }
+            // Same-block with zero intervening stores to `(s1, o1)` between `v1` and `v2`
+            if b1 >= 0 && b1 == b2 && blk_dominates(cfg.idom, b1, use_bb) {
+                let p1 = cfg.inst_pos[v1.idx()]
+                let p2 = cfg.inst_pos[v2.idx()]
+                let lo_p = if p1 < p2 { p1 } else { p2 }
+                let hi_p = if p1 < p2 { p2 } else { p1 }
+                let bis = f.blocks[b1].insts
+                var ok = true
+                var j = lo_p + 1
+                while j < hi_p {
+                    let jid = bis[j]
+                    if jid.is_valid() && jid.idx() < cfg.ni && f.inst_at(jid).op == MirOp.Store {
+                        let (ss, so) = prove_resolve_alloca_off(f, f.inst_at(jid).a0)
+                        let sw = if f.inst_at(jid).aux > 0 { f.inst_at(jid).aux } else { 8 }
+                        if ss == s1 && so < o1 + lw && so + sw > o1 {
+                            ok = false
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if ok { return true }
+            }
+            // Cross-block unmodified 8-byte single-word slot load equivalence (dominator-ordered)
+            if o1 == 0 && lw == 8 && f.insts[s1].int_val == 8 && b1 >= 0 && b2 >= 0 {
+                let p1 = cfg.inst_pos[v1.idx()]
+                let p2 = cfg.inst_pos[v2.idx()]
+                if blk_dominates(cfg.idom, b1, b2) && blk_dominates(cfg.idom, b2, use_bb)
+                    && prove_slot_unmodified_between(f, cfg, MirVReg.from(s1), b1, p1, b2, p2) {
+                    return true
+                }
+                if blk_dominates(cfg.idom, b2, b1) && blk_dominates(cfg.idom, b1, use_bb)
+                    && prove_slot_unmodified_between(f, cfg, MirVReg.from(s1), b2, p2, b1, p1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a backward-CFG path from `(use_bb, use_pos)` back to `(guard_bb, guard_pos)`
+/// (with `guard_bb` dominating `use_bb`) is free of any store targeting `slot` at offset 0.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#cross_block_unmodified_compose")
+pure fn prove_slot_unmodified_between(
+    f MirFunc,
+    cfg GcShadowCfg,
+    slot MirVReg,
+    guard_bb Int,
+    guard_pos Int,
+    use_bb Int,
+    use_pos Int
+) Bool {
+    if guard_bb < 0 || guard_bb >= cfg.nb || use_bb < 0 || use_bb >= cfg.nb {
+        return false
+    }
+    if !blk_dominates(cfg.idom, guard_bb, use_bb) {
+        return false
+    }
+    if guard_bb == use_bb {
+        if use_pos < guard_pos { return false }
+        let bis = f.blocks[guard_bb].insts
+        var p = if guard_pos < 0 { 0 } else { guard_pos + 1 }
+        while p < use_pos && p < bis.len() {
+            let vid = bis[p]
+            if vid.is_valid() && vid.idx() < cfg.ni && idiom_store_targets_slot_off(f, f.inst_at(vid), slot, 0) {
+                return false
+            }
+            p += 1
+        }
+        return true
+    }
+    let gbis = f.blocks[guard_bb].insts
+    var gp = if guard_pos < 0 { 0 } else { guard_pos + 1 }
+    while gp < cfg.active_end[guard_bb] && gp < gbis.len() {
+        let vid = gbis[gp]
+        if vid.is_valid() && vid.idx() < cfg.ni && idiom_store_targets_slot_off(f, f.inst_at(vid), slot, 0) {
+            return false
+        }
+        gp += 1
+    }
+    let ubis = f.blocks[use_bb].insts
+    var up = 0
+    while up < use_pos && up < ubis.len() {
+        let vid = ubis[up]
+        if vid.is_valid() && vid.idx() < cfg.ni && idiom_store_targets_slot_off(f, f.inst_at(vid), slot, 0) {
+            return false
+        }
+        up += 1
+    }
+    var visited = List.filled(cfg.nb, false)
+    visited[guard_bb] = true
+    var work List[Int] = []
+    var pi = 0
+    while pi < cfg.preds[use_bb].len() {
+        let pb = cfg.preds[use_bb][pi]
+        if pb >= 0 && pb < cfg.nb && !visited[pb] {
+            visited[pb] = true
+            work.push(pb)
+        }
+        pi += 1
+    }
+    var steps = 0
+    while work.len() > 0 {
+        steps += 1
+        if steps > 1024 { return false }
+        let b = work[work.len() - 1]
+        discard work.pop()
+        if b == use_bb {
+            var sp = use_pos + 1
+            while sp < cfg.active_end[use_bb] && sp < ubis.len() {
+                let vid = ubis[sp]
+                if vid.is_valid() && vid.idx() < cfg.ni
+                    && idiom_store_targets_slot_off(f, f.inst_at(vid), slot, 0) {
+                    return false
+                }
+                sp += 1
+            }
+            continue
+        }
+        let bis = f.blocks[b].insts
+        var p = 0
+        while p < cfg.active_end[b] && p < bis.len() {
+            let vid = bis[p]
+            if vid.is_valid() && vid.idx() < cfg.ni && idiom_store_targets_slot_off(f, f.inst_at(vid), slot, 0) {
+                return false
+            }
+            p += 1
+        }
+        var k = 0
+        while k < cfg.preds[b].len() {
+            let pb = cfg.preds[b][k]
+            if pb >= 0 && pb < cfg.nb && !visited[pb] {
+                visited[pb] = true
+                work.push(pb)
+            }
+            k += 1
+        }
+    }
+    true
+}
+
+/// Fail-closed inductive proof that non-escaping 8-byte `Alloca` `slot` only ever holds values
+/// in `[0, INT64_MAX]`: initialized `>= 0` before any load/update, and every other store is
+/// `Add(Load(slot), 1)` strictly guarded by a dominating signed `Load(slot) <s lim` check
+/// with no intervening store to `slot` (eliminating signed wraparound).
+@verify.lean("proofs/lean4/GantryCompilerOptProofs.lean#monotone_nonneg_iv_trace_sound")
+pure fn prove_is_monotone_nonneg_slot(f MirFunc, cfg GcShadowCfg, slot MirVReg) Bool {
+    if f.has_eh_unwind() || slot.is_none() || slot.idx() >= cfg.ni { return false }
+    let sins0 = f.inst_at(slot)
+    if sins0.op != MirOp.Alloca || sins0.int_val != 8 || !idiom_slot_is_local_only(f, slot) {
+        return false
+    }
+    var i = 0
+    while i < cfg.ni {
+        let fi = f.inst_at(MirVReg.from(i))
+        if fi.op == MirOp.SetJmp || fi.op == MirOp.LandingPad { return false }
+        i += 1
+    }
+    var init_bbs List[Int] = []
+    var init_pos List[Int] = []
+    var inc_ids List[Int] = []
+    var inc_lds List[MirVReg] = []
+    var load_ids List[Int] = []
+    i = 0
+    while i < cfg.ni {
+        let sb = cfg.inst_bb[i]
+        if sb >= 0 {
+            let ins = f.inst_at(MirVReg.from(i))
+            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+                let (rs, ro) = prove_resolve_alloca_off(f, ins.a0)
+                if rs == slot.idx() {
+                    if ro != 0 || ins.aux != 8 || ins.a1.is_none() || ins.a1.idx() >= cfg.ni {
+                        return false
+                    }
+                    let vi = f.inst_at(ins.a1)
+                    if vi.op == MirOp.ConstInt && vi.int_val >= 0 {
+                        init_bbs.push(sb)
+                        init_pos.push(cfg.inst_pos[i])
+                    } else if vi.op == MirOp.Add {
+                        let p1r = (idiom_const_int(f, vi.a1) ?? -1) == 1
+                        let p1l = (idiom_const_int(f, vi.a0) ?? -1) == 1
+                        let base_op = if p1r { vi.a0 } else if p1l { vi.a1 } else { VNONE }
+                        match idiom_match_slot_load(f, base_op, 0) {
+                            Some(s2) if s2 == slot => {
+                                inc_ids.push(i)
+                                inc_lds.push(base_op)
+                            }
+                            _ => { return false }
+                        }
+                    } else {
+                        return false
+                    }
+                }
+            } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+                let (rs, ro) = prove_resolve_alloca_off(f, ins.a0)
+                if rs == slot.idx() {
+                    if ro != 0 || ins.aux != 8 { return false }
+                    load_ids.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    if init_bbs.len() == 0 || inc_ids.len() == 0 { return false }
+    // Require at least one `init_store` to strictly dominate all loads and all increment stores.
+    var has_dom_init = false
+    var ii = 0
+    while ii < init_bbs.len() {
+        let ib = init_bbs[ii]
+        let ip = init_pos[ii]
+        var all_dom = true
+        var li = 0
+        while li < load_ids.len() {
+            let lbb = cfg.inst_bb[load_ids[li]]
+            let lpos = cfg.inst_pos[load_ids[li]]
+            let ok = (ib == lbb && ip < lpos) || (ib != lbb && blk_dominates(cfg.idom, ib, lbb))
+            if !ok {
+                all_dom = false
+                break
+            }
+            li += 1
+        }
+        if all_dom {
+            var ui = 0
+            while ui < inc_ids.len() {
+                let ubb = cfg.inst_bb[inc_ids[ui]]
+                let upos = cfg.inst_pos[inc_ids[ui]]
+                let ok = (ib == ubb && ip < upos) || (ib != ubb && blk_dominates(cfg.idom, ib, ubb))
+                if !ok {
+                    all_dom = false
+                    break
+                }
+                ui += 1
+            }
+        }
+        if all_dom {
+            has_dom_init = true
+            break
+        }
+        ii += 1
+    }
+    if !has_dom_init { return false }
+    // Every `Add(ld, 1)` store must read an unmodified value guarded by dominating signed `cmp_v <s lim`.
+    var ui = 0
+    while ui < inc_ids.len() {
+        let st_i = inc_ids[ui]
+        let ld_v = inc_lds[ui]
+        let sb = cfg.inst_bb[st_i]
+        let sp = cfg.inst_pos[st_i]
+        let lb = cfg.inst_bb[ld_v.idx()]
+        let lp = cfg.inst_pos[ld_v.idx()]
+        if !prove_slot_unmodified_between(f, cfg, slot, lb, lp, sb, sp) {
+            return false
+        }
+        var guarded = false
+        var cur = sb
+        var steps = 0
+        while cur > 0 && steps < 256 {
+            // Check that EVERY predecessor of `cur` enters `cur` via a signed `Load(slot) <s lim` guard
+            // with no intervening store to `slot` before `(sb, sp)` (handles tail-duplicated loop headers!).
+            let ps = cfg.preds[cur]
+            if ps.len() > 0 && ps.len() <= 8 {
+                var all_preds_ok = true
+                var pi = 0
+                while pi < ps.len() {
+                    let pbb = ps[pi]
+                    var p_ok = false
+                    if pbb >= 0 && pbb < cfg.nb && cfg.active_end[pbb] > 0 {
+                        let tid = f.blocks[pbb].insts[cfg.active_end[pbb] - 1]
+                        if tid.is_valid() && tid.idx() < cfg.ni {
+                            let term = f.inst_at(tid)
+                            if term.op == MirOp.Branch && term.a0.is_valid() && term.a0.idx() < cfg.ni
+                                && term.target_bb.idx() != term.false_bb.idx()
+                                && (term.target_bb.idx() == cur || term.false_bb.idx() == cur) {
+                                var truth = term.target_bb.idx() == cur
+                                var cond = f.inst_at(term.a0)
+                                var uw = 0
+                                while uw < 4 {
+                                    uw += 1
+                                    if cond.op == MirOp.CmpNe && cond.a0.is_valid() && cond.a1.is_valid()
+                                        && cond.a0.idx() < cfg.ni && cond.a1.idx() < cfg.ni
+                                        && f.inst_at(cond.a1).op == MirOp.ConstInt && f.inst_at(cond.a1).int_val == 0
+                                        && is_cmp_op(f.inst_at(cond.a0).op) {
+                                        cond = f.inst_at(cond.a0)
+                                        continue
+                                    }
+                                    if cond.op == MirOp.LogicNot && cond.a0.is_valid() && cond.a0.idx() < cfg.ni {
+                                        truth = !truth
+                                        cond = f.inst_at(cond.a0)
+                                        continue
+                                    }
+                                    break
+                                }
+                                let is_slt = (truth && cond.op == MirOp.CmpSlt) || (!truth && cond.op == MirOp.CmpSge)
+                                let is_sgt = (truth && cond.op == MirOp.CmpSgt) || (!truth && cond.op == MirOp.CmpSle)
+                                let cmp_v = if is_slt { cond.a0 } else if is_sgt { cond.a1 } else { VNONE }
+                                if cmp_v.is_valid() && cmp_v.idx() < cfg.ni {
+                                    let cb = cfg.inst_bb[cmp_v.idx()]
+                                    let cp = cfg.inst_pos[cmp_v.idx()]
+                                    let matches_slot = cmp_v == ld_v || match idiom_match_slot_load(f, cmp_v, 0) {
+                                        Some(s3) => s3 == slot
+                                        None => false
+                                    }
+                                    // Verify zero stores to `slot` from `cmp_v` to `pbb`'s branch AND from `cur` to `(sb, sp)`.
+                                    let p_clean = matches_slot
+                                        && prove_slot_unmodified_between(
+                                        f, cfg, slot, cb, cp, pbb, cfg.active_end[pbb]
+                                    )
+                                    if p_clean && prove_slot_unmodified_between(f, cfg, slot, cur, -1, sb, sp) {
+                                        p_ok = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !p_ok {
+                        all_preds_ok = false
+                        break
+                    }
+                    pi += 1
+                }
+                if all_preds_ok {
+                    guarded = true
+                    break
+                }
+            }
+            let pbb = cfg.idom[cur]
+            if pbb < 0 || pbb == cur { break }
+            cur = pbb
+            steps += 1
+        }
+        if !guarded { return false }
+        ui += 1
+    }
+    true
+}
+
+/// Checks if `v` is a `Load(slot)` of a provably monotone non-negative induction slot.
+pure fn prove_is_monotone_nonneg_load(f MirFunc, cfg GcShadowCfg, v MirVReg) Bool {
+    match idiom_match_slot_load(f, v, 0) {
+        Some(slot) => prove_is_monotone_nonneg_slot(f, cfg, slot)
+        None => false
+    }
+}
+
+/// Independent fail-closed auditor for `ProveBceKind.RemDivisorBound`:
+/// verifies `idx_v = URem(a, d)` with `d == len_v` and `d != 0`, OR `idx_v = SRem(a, d)`
+/// with `d == len_v`, `a >= 0`, and `d >= 1` (proving `idx_v <u len_v`).
+@verify.lean("proofs/lean4/GantryCompilerOptProofs.lean#prove_bce_urem_lt_divisor")
+pure fn audit_rem_divisor_bound(
+    f MirFunc,
+    cfg GcShadowCfg,
+    idx_v MirVReg,
+    len_v MirVReg,
+    use_bb Int
+) Bool {
+    if idx_v.is_none() || idx_v.idx() >= cfg.ni || len_v.is_none() || len_v.idx() >= cfg.ni {
+        return false
+    }
+    let ins = f.inst_at(idx_v)
+    if !ins.op.match(MirOp.URem | MirOp.SRem) || ins.a0.is_none() || ins.a1.is_none()
+        || ins.a0.idx() >= cfg.ni || ins.a1.idx() >= cfg.ni {
+        return false
+    }
+    if !prove_vregs_equiv_at(f, cfg, ins.a1, len_v, use_bb) {
+        return false
+    }
+    if ins.op == MirOp.URem {
+        // Require `d != 0` via constant, lower bound `>= 1`, or dominating `d != 0` edge.
+        let dins = f.inst_at(ins.a1)
+        if dins.op == MirOp.ConstInt && dins.int_val != 0 { return true }
+        let (dhlo, dlo, _, _) = audit_dom_bounds(f, cfg, ins.a1, use_bb, 0)
+        if dhlo && dlo >= 1 { return true }
+        var cur = use_bb
+        var steps = 0
+        while cur > 0 && steps < 4096 {
+            let pbb = cfg.idom[cur]
+            if pbb < 0 || pbb == cur { break }
+            match prove_edge_branch_cond(f, cfg, pbb, cur) {
+                Some((cop, lhs, rhs, truth)) => {
+                    let is_nn = (!truth && cop == MirOp.CmpEq) || (truth && cop == MirOp.CmpNe)
+                    if is_nn && lhs.is_valid() && rhs.is_valid() && lhs.idx() < cfg.ni && rhs.idx() < cfg.ni {
+                        let rins = f.inst_at(rhs)
+                        if rins.op == MirOp.ConstInt && rins.int_val == 0
+                            && prove_vregs_equiv_at(f, cfg, lhs, ins.a1, use_bb) {
+                            return true
+                        }
+                        let lins2 = f.inst_at(lhs)
+                        if lins2.op == MirOp.ConstInt && lins2.int_val == 0
+                            && prove_vregs_equiv_at(f, cfg, rhs, ins.a1, use_bb) {
+                            return true
+                        }
+                    }
+                }
+                None => {}
+            }
+            cur = pbb
+            steps += 1
+        }
+        return false
+    }
+    // `SRem(a, d)`: require `a >= 0` and `d >= 1`.
+    let (ahlo, alo, _, _) = audit_dom_bounds(f, cfg, ins.a0, use_bb, 0)
+    let a_nonneg = (ahlo && alo >= 0) || prove_is_monotone_nonneg_load(f, cfg, ins.a0)
+    let (dhlo, dlo, _, _) = audit_dom_bounds(f, cfg, ins.a1, use_bb, 0)
+    a_nonneg && dhlo && dlo >= 1
+}
+
+/// Independent fail-closed auditor for `ProveBceKind.SuffixSubLen`:
+/// verifies `idx_v = Sub(len_v, ConstInt(k))` with `(1 if strict else 0) <= k <= 65536`
+/// and dominating `len_v >= k` (proving `len_v - k <u len_v` when strict, `<=u len_v` otherwise).
+@verify.lean("proofs/lean4/GantryCompilerOptProofs.lean#prove_bce_suffix_sub_len_strict")
+pure fn audit_suffix_sub_len(
+    f MirFunc,
+    cfg GcShadowCfg,
+    idx_v MirVReg,
+    len_v MirVReg,
+    use_bb Int,
+    strict Bool
+) Bool {
+    if idx_v.is_none() || idx_v.idx() >= cfg.ni || len_v.is_none() || len_v.idx() >= cfg.ni {
+        return false
+    }
+    let ins = f.inst_at(idx_v)
+    if ins.op != MirOp.Sub || ins.a0.is_none() || ins.a1.is_none()
+        || ins.a0.idx() >= cfg.ni || ins.a1.idx() >= cfg.ni {
+        return false
+    }
+    let k_ins = f.inst_at(ins.a1)
+    let min_k = if strict { 1 } else { 0 }
+    if k_ins.op != MirOp.ConstInt || k_ins.int_val < min_k || k_ins.int_val > 65536 {
+        return false
+    }
+    if !prove_vregs_equiv_at(f, cfg, ins.a0, len_v, use_bb) {
+        return false
+    }
+    let (lhlo, llo, _, _) = audit_dom_bounds(f, cfg, len_v, use_bb, 0)
+    lhlo && llo >= k_ins.int_val
+}
+
+/// Seeds `dom_has_lo[v] = true, dom_lo[v] = 0` for every `Load(slot)` of a provably monotone
+/// non-negative induction slot so signed `<s`/`<=s` edges promote directly to unsigned `<u`/`<=u`.
+pure fn prove_seed_monotone_nonneg_loads(
+    f MirFunc,
+    cfg GcShadowCfg,
+    has_setjmp Bool,
+    inout dom_has_lo List[Bool],
+    inout dom_lo List[Int]
+) {
+    if has_setjmp { return }
+    let ni = cfg.ni
+    var slot_nn = List.filled(ni, false)
+    var any_nn = false
+    var i = 0
+    while i < ni {
+        let fi = f.inst_at(MirVReg.from(i))
+        if cfg.inst_bb[i] >= 0 && fi.op == MirOp.Alloca && fi.int_val == 8 {
+            if prove_is_monotone_nonneg_slot(f, cfg, MirVReg.from(i)) {
+                slot_nn[i] = true
+                any_nn = true
+            }
+        }
+        i += 1
+    }
+    if !any_nn { return }
+    i = 0
+    while i < ni {
+        if cfg.inst_bb[i] >= 0 {
+            match idiom_match_slot_load(f, MirVReg.from(i), 0) {
+                Some(s) if s.idx() < ni && slot_nn[s.idx()] => {
+                    dom_has_lo[i] = true
+                    dom_lo[i] = 0
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+}
+
+pure fn prove_eval_interval_fast(
+    f MirFunc,
+    cfg GcShadowCfg,
+    v MirVReg,
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int],
+    depth Int
+) Option[(Int, Int)] {
+    let (has_lo, lo, has_hi, hi) = prove_eval_bounds_fast(
+        f, cfg, v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth
+    )
+    if has_lo && has_hi && lo <= hi { Some((lo, hi)) } else { None }
+}
+
+pure fn audit_dom_interval(
+    f MirFunc,
+    cfg GcShadowCfg,
+    v MirVReg,
+    use_bb Int,
+    depth Int
+) Option[(Int, Int)] {
+    let (has_lo, lo, has_hi, hi) = audit_dom_bounds(f, cfg, v, use_bb, depth)
+    if has_lo && has_hi && lo <= hi { Some((lo, hi)) } else { None }
+}
+
+/// Checks if `Sub(x, Mul(UDiv(x, d), d))` represents exact Euclidean unsigned remainder `x %u d`,
+/// returning `Some(d)` (`1 <= d <= 4611686018427387903`) when sound (for 32-bit `aux == 4`, requires
+/// `x` in `[0, 2^32 - 1]` and `d <= 2^31 - 1` so `q * d <= x` never wraps 32-bit arithmetic!).
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#euclidean_urem_sub_exact_bv64")
+pure fn match_euclidean_urem_sub(
+    f MirFunc,
+    cfg GcShadowCfg,
+    sub_ins MirInst
+) Option[(MirVReg, Int, Bool)] {
+    if sub_ins.op != MirOp.Sub || sub_ins.a0.is_none() || sub_ins.a1.is_none()
+        || sub_ins.a0.idx() >= cfg.ni || sub_ins.a1.idx() >= cfg.ni {
+        return None
+    }
+    let m = f.inst_at(sub_ins.a1)
+    if m.op != MirOp.Mul || m.a0.is_none() || m.a1.is_none()
+        || m.a0.idx() >= cfg.ni || m.a1.idx() >= cfg.ni {
+        return None
+    }
+    var qv = VNONE
+    var dv = 0
+    let ma0 = f.inst_at(m.a0)
+    let ma1 = f.inst_at(m.a1)
+    if ma1.op == MirOp.ConstInt && ma1.int_val >= 1 && ma1.int_val <= 4611686018427387903 {
+        qv = m.a0
+        dv = ma1.int_val
+    } else if ma0.op == MirOp.ConstInt && ma0.int_val >= 1 && ma0.int_val <= 4611686018427387903 {
+        qv = m.a1
+        dv = ma0.int_val
+    } else {
+        return None
+    }
+    if qv.is_none() || qv.idx() >= cfg.ni { return None }
+    let qi = f.inst_at(qv)
+    if qi.op != MirOp.UDiv || qi.a0 != sub_ins.a0 || qi.a1.is_none() || qi.a1.idx() >= cfg.ni {
+        return None
+    }
+    let di = f.inst_at(qi.a1)
+    if di.op != MirOp.ConstInt || di.int_val != dv { return None }
+    let need_u32 = sub_ins.aux == 4 || m.aux == 4
+    if need_u32 && dv > 2147483647 { return None }
+    Some((sub_ins.a0, dv, need_u32))
+}
+
+pure fn prove_merge_extra_bounds(
+    has_lo Bool,
+    lo Int,
+    has_hi Bool,
+    hi Int,
+    ehlo Bool,
+    elo Int,
+    ehhi Bool,
+    ehi Int
+) (Bool, Int, Bool, Int) {
+    let n_hlo = has_lo || ehlo
+    let n_lo = if ehlo && (!has_lo || elo > lo) { elo } else { lo }
+    let n_hhi = has_hi || ehhi
+    let n_hi = if ehhi && (!has_hi || ehi < hi) { ehi } else { hi }
+    (n_hlo, n_lo, n_hhi, n_hi)
+}
+
+/// Evaluates Wave-2 VRP bounds for `URem`, `UDiv`, `BitIntrin(Clz|Ctz|Popcnt)`, and Euclidean
+/// `Sub(x, Mul(UDiv(x, d), d))` in `prove_eval_bounds_fast`.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#urem_const_bounds")
+pure fn prove_eval_extra_bounds_fast(
+    f MirFunc,
+    cfg GcShadowCfg,
+    ins MirInst,
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int],
+    depth Int
+) (Bool, Int, Bool, Int) {
+    if ins.op == MirOp.URem {
+        if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.inst_at(ins.a1).op == MirOp.ConstInt {
+            let d = f.inst_at(ins.a1).int_val
+            if d >= 1 && d <= 4611686018427387903 {
+                return (true, 0, true, d - 1)
+            }
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.UDiv {
+        if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.inst_at(ins.a1).op == MirOp.ConstInt {
+            let d = f.inst_at(ins.a1).int_val
+            if d >= 1 && d <= 4611686018427387903 {
+                let (ahlo, alo, ahhi, ahi) = prove_eval_bounds_fast(
+                    f, cfg, ins.a0, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                )
+                if ahlo && ahhi && alo >= 0 && alo <= ahi {
+                    return (true, alo / d, true, ahi / d)
+                }
+            }
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.BitIntrin {
+        if ins.aux.match(10 | 11 | 12) && ins.int_val.match(8 | 16 | 32 | 64) {
+            return (true, 0, true, ins.int_val)
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.Sub {
+        match match_euclidean_urem_sub(f, cfg, ins) {
+            Some((xv, d, need_u32)) => {
+                if !need_u32 {
+                    return (true, 0, true, d - 1)
+                }
+                let (xhlo, xlo, xhhi, xhi) = prove_eval_bounds_fast(
+                    f, cfg, xv, dom_has_lo, dom_lo, dom_has_hi, dom_hi, depth + 1
+                )
+                if xhlo && xhhi && xlo >= 0 && xlo <= xhi && xhi <= 4294967295 {
+                    return (true, 0, true, d - 1)
+                }
+            }
+            None => {}
+        }
+    }
+    (false, 0, false, 0)
+}
+
+/// Independent auditor counterpart of `prove_eval_extra_bounds_fast` for `audit_dom_bounds`.
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#udiv_const_monotone_bounds")
+pure fn audit_extra_dom_bounds(
+    f MirFunc,
+    cfg GcShadowCfg,
+    ins MirInst,
+    use_bb Int,
+    depth Int
+) (Bool, Int, Bool, Int) {
+    if ins.op == MirOp.URem {
+        if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.inst_at(ins.a1).op == MirOp.ConstInt {
+            let d = f.inst_at(ins.a1).int_val
+            if d >= 1 && d <= 4611686018427387903 {
+                return (true, 0, true, d - 1)
+            }
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.UDiv {
+        if ins.a1.is_valid() && ins.a1.idx() < cfg.ni && f.inst_at(ins.a1).op == MirOp.ConstInt {
+            let d = f.inst_at(ins.a1).int_val
+            if d >= 1 && d <= 4611686018427387903 {
+                let (ahlo, alo, ahhi, ahi) = audit_dom_bounds(f, cfg, ins.a0, use_bb, depth + 1)
+                if ahlo && ahhi && alo >= 0 && alo <= ahi {
+                    return (true, alo / d, true, ahi / d)
+                }
+            }
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.BitIntrin {
+        if ins.aux.match(10 | 11 | 12) && ins.int_val.match(8 | 16 | 32 | 64) {
+            return (true, 0, true, ins.int_val)
+        }
+        return (false, 0, false, 0)
+    }
+    if ins.op == MirOp.Sub {
+        match match_euclidean_urem_sub(f, cfg, ins) {
+            Some((xv, d, need_u32)) => {
+                if !need_u32 {
+                    return (true, 0, true, d - 1)
+                }
+                let (xhlo, xlo, xhhi, xhi) = audit_dom_bounds(f, cfg, xv, use_bb, depth + 1)
+                if xhlo && xhhi && xlo >= 0 && xlo <= xhi && xhi <= 4294967295 {
+                    return (true, 0, true, d - 1)
+                }
+            }
+            None => {}
+        }
+    }
+    (false, 0, false, 0)
+}
+
+/// Fail-closed inductive proof that non-escaping 8-byte `Alloca` `slot` is initialized to `len_v`
+/// (dominating all loads/updates) and EVERY other store is `Sub(Load(slot), ConstInt(c))`
+/// (`1 <= c <= 65536`) guarded by `Load(slot) >=s c` with no intervening store, proving
+/// `Load(slot) <=s len_v` at every reachable load (`MonotoneDecSubLen` invariant!).
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#monotone_dec_trace_from_len")
+pure fn prove_is_monotone_dec_slot_bounded_by(
+    f MirFunc,
+    cfg GcShadowCfg,
+    slot MirVReg,
+    len_v MirVReg
+) Bool {
+    if f.has_eh_unwind() || slot.is_none() || slot.idx() >= cfg.ni
+        || len_v.is_none() || len_v.idx() >= cfg.ni {
+        return false
+    }
+    let s0 = f.inst_at(slot)
+    if s0.op != MirOp.Alloca || s0.int_val != 8 || !idiom_slot_is_local_only(f, slot) {
+        return false
+    }
+    var i = 0
+    while i < cfg.ni {
+        if f.insts[i].op == MirOp.SetJmp || f.insts[i].op == MirOp.LandingPad { return false }
+        i += 1
+    }
+    var init_bbs List[Int] = []
+    var init_pos List[Int] = []
+    var dec_ids List[Int] = []
+    var dec_lds List[MirVReg] = []
+    var dec_cs List[Int] = []
+    var load_ids List[Int] = []
+    i = 0
+    while i < cfg.ni {
+        let sb = cfg.inst_bb[i]
+        if sb >= 0 {
+            let ins = f.insts[i]
+            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+                let (rs, ro) = prove_resolve_alloca_off(f, ins.a0)
+                if rs == slot.idx() {
+                    if ro != 0 || ins.aux != 8 || ins.a1.is_none() || ins.a1.idx() >= cfg.ni {
+                        return false
+                    }
+                    if ins.a1 == len_v {
+                        init_bbs.push(sb)
+                        init_pos.push(cfg.inst_pos[i])
+                    } else {
+                        let vi = f.inst_at(ins.a1)
+                        if vi.op != MirOp.Sub || vi.a0.is_none() || vi.a1.is_none()
+                            || vi.a0.idx() >= cfg.ni || vi.a1.idx() >= cfg.ni {
+                            return false
+                        }
+                        let ci = f.inst_at(vi.a1)
+                        if ci.op != MirOp.ConstInt || ci.int_val < 1 || ci.int_val > 65536 {
+                            return false
+                        }
+                        match idiom_match_slot_load(f, vi.a0, 0) {
+                            Some(s2) if s2 == slot => {
+                                dec_ids.push(i)
+                                dec_lds.push(vi.a0)
+                                dec_cs.push(ci.int_val)
+                            }
+                            _ => return false
+                        }
+                    }
+                }
+            } else if ins.op == MirOp.Load && ins.a0.is_valid() && ins.a0.idx() < cfg.ni {
+                let (rs, ro) = prove_resolve_alloca_off(f, ins.a0)
+                if rs == slot.idx() {
+                    if ro != 0 || ins.aux != 8 { return false }
+                    load_ids.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    if init_bbs.len() == 0 || dec_ids.len() == 0 { return false }
+    // Verify at least one init store dominates every load and decrement store.
+    var has_dom_init = false
+    var ii = 0
+    while ii < init_bbs.len() {
+        let ib = init_bbs[ii]
+        let ip = init_pos[ii]
+        var all_dom = true
+        var li = 0
+        while li < load_ids.len() {
+            let lbb = cfg.inst_bb[load_ids[li]]
+            let lpos = cfg.inst_pos[load_ids[li]]
+            if !((ib == lbb && ip < lpos) || (ib != lbb && blk_dominates(cfg.idom, ib, lbb))) {
+                all_dom = false
+                break
+            }
+            li += 1
+        }
+        if all_dom {
+            var ui = 0
+            while ui < dec_ids.len() {
+                let ubb = cfg.inst_bb[dec_ids[ui]]
+                let upos = cfg.inst_pos[dec_ids[ui]]
+                if !((ib == ubb && ip < upos) || (ib != ubb && blk_dominates(cfg.idom, ib, ubb))) {
+                    all_dom = false
+                    break
+                }
+                ui += 1
+            }
+        }
+        if all_dom {
+            has_dom_init = true
+            break
+        }
+        ii += 1
+    }
+    if !has_dom_init { return false }
+    // Every decrement store `slot = ld - c` must read unmodified `ld` with dominating `ld >=s c`.
+    var ui = 0
+    while ui < dec_ids.len() {
+        let st_i = dec_ids[ui]
+        let ld_v = dec_lds[ui]
+        let c = dec_cs[ui]
+        let sb = cfg.inst_bb[st_i]
+        let sp = cfg.inst_pos[st_i]
+        let lb = cfg.inst_bb[ld_v.idx()]
+        let lp = cfg.inst_pos[ld_v.idx()]
+        if !prove_slot_unmodified_between(f, cfg, slot, lb, lp, sb, sp) {
+            return false
+        }
+        let (hlo, lo, _, _) = audit_dom_bounds(f, cfg, ld_v, sb, 0)
+        if !hlo || lo < c { return false }
+        ui += 1
+    }
+    true
+}
+
+/// Independent fail-closed auditor for `ProveBceKind.MonotoneDecSubLen`:
+/// verifies `idx_v = Sub(Load(slot), ConstInt(j))` where `slot` is monotone-decreasing from `len_v`,
+/// `(1 if strict else 0) <= j <= 65536`, and dominating bounds prove `Load(slot) >=s j` (and `>= 0`).
+@verify.lean("proofs/lean4/GantryPerfWave2Proofs.lean#monotone_dec_sub_len_strict_ult")
+pure fn audit_monotone_dec_sub_len(
+    f MirFunc,
+    cfg GcShadowCfg,
+    idx_v MirVReg,
+    len_v MirVReg,
+    use_bb Int,
+    strict Bool
+) Bool {
+    if idx_v.is_none() || idx_v.idx() >= cfg.ni || len_v.is_none() || len_v.idx() >= cfg.ni {
+        return false
+    }
+    let ins = f.inst_at(idx_v)
+    if ins.op != MirOp.Sub || ins.a0.is_none() || ins.a1.is_none()
+        || ins.a0.idx() >= cfg.ni || ins.a1.idx() >= cfg.ni {
+        return false
+    }
+    let k_ins = f.inst_at(ins.a1)
+    let min_k = if strict { 1 } else { 0 }
+    if k_ins.op != MirOp.ConstInt || k_ins.int_val < min_k || k_ins.int_val > 65536 {
+        return false
+    }
+    let slot = match idiom_match_slot_load(f, ins.a0, 0) {
+        Some(s) => s
+        None => return false
+    }
+    let (lhlo, llo, _, _) = audit_dom_bounds(f, cfg, ins.a0, use_bb, 0)
+    if !lhlo || llo < k_ins.int_val || llo < 0 { return false }
+    prove_is_monotone_dec_slot_bounded_by(f, cfg, slot, len_v)
+}
+
+/// Checks whether `idx_v <u len_v` (`strict == true`) or `idx_v <=u len_v` (`strict == false`)
+/// is proved by `RemDivisorBound` (`URem`/`SRem`), `SuffixSubLen` (`Sub(len_v, k)`), or
+/// `MonotoneDecSubLen` (`Sub(Load(dec_slot), j)` where `dec_slot <=s len_v` and `Load(dec_slot) >=s j`).
+pure fn prove_match_rem_or_suffix_bce(
+    f MirFunc,
+    cfg GcShadowCfg,
+    bb Int,
+    idx_v MirVReg,
+    len_v MirVReg,
+    strict Bool,
+    dom_nil_gbb List[Int],
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int]
+) Option[(ProveBceKind, Int, Int)] {
+    let ni = cfg.ni
+    if idx_v.is_none() || idx_v.idx() >= ni || len_v.is_none() || len_v.idx() >= ni {
+        return None
+    }
+    let ins = f.inst_at(idx_v)
+    if strict && ins.op.match(MirOp.URem | MirOp.SRem) && ins.a0.is_valid() && ins.a1 == len_v {
+        if ins.op == MirOp.URem {
+            let li = len_v.idx()
+            let lins = f.inst_at(len_v)
+            let (dhlo, dlo, _, _) = prove_eval_bounds_fast(
+                f, cfg, len_v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+            )
+            let d_nz = (lins.op == MirOp.ConstInt && lins.int_val != 0)
+                || dom_nil_gbb[li] >= 0
+                || (dhlo && dlo >= 1)
+            if d_nz {
+                return Some((ProveBceKind.RemDivisorBound, 0, 1))
+            }
+        } else {
+            let (ahlo, alo, _, _) = prove_eval_bounds_fast(
+                f, cfg, ins.a0, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+            )
+            let (dhlo, dlo, _, _) = prove_eval_bounds_fast(
+                f, cfg, len_v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+            )
+            if ahlo && alo >= 0 && dhlo && dlo >= 1 {
+                return Some((ProveBceKind.RemDivisorBound, 0, 1))
+            }
+        }
+    }
+    if ins.op == MirOp.Sub && ins.a0.is_valid() && ins.a1.is_valid()
+        && ins.a0.idx() < ni && ins.a1.idx() < ni {
+        let kins = f.inst_at(ins.a1)
+        let min_k = if strict { 1 } else { 0 }
+        if kins.op == MirOp.ConstInt && kins.int_val >= min_k && kins.int_val <= 65536 {
+            if ins.a0 == len_v {
+                let (lhlo, llo, _, _) = prove_eval_bounds_fast(
+                    f, cfg, len_v, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+                )
+                if lhlo && llo >= kins.int_val {
+                    return Some((ProveBceKind.SuffixSubLen, kins.int_val, if strict { 1 } else { 0 }))
+                }
+            } else if audit_monotone_dec_sub_len(f, cfg, idx_v, len_v, bb, strict) {
+                return Some((ProveBceKind.MonotoneDecSubLen, kins.int_val, if strict { 1 } else { 0 }))
+            }
+        }
+    }
+    None
+}
+
+/// Derives unsigned relational facts `lhs <u rhs` / `lhs <=u rhs` from a branch edge,
+/// including signed-to-unsigned promotion whenever `0 <= lhs` is already established.
+@verify.lean("proofs/lean4/GantryCompilerOptProofs.lean#signed_nonneg_sle_implies_ule")
+pure fn prove_collect_edge_rel_fact(
+    f MirFunc,
+    cfg GcShadowCfg,
+    cop MirOp,
+    lhs MirVReg,
+    rhs MirVReg,
+    truth Bool,
+    bb Int,
+    dom_has_lo List[Bool],
+    dom_lo List[Int],
+    dom_has_hi List[Bool],
+    dom_hi List[Int],
+    inout rel_facts List[ProveRelFact]
+) {
+    if rel_facts.len() >= 64 { return }
+    if (truth && cop == MirOp.CmpUlt) || (!truth && cop == MirOp.CmpUge) {
+        rel_facts.push(ProveRelFact { lhs, rhs, strict = true, guard_bb = bb })
+    } else if (truth && cop == MirOp.CmpUle) || (!truth && cop == MirOp.CmpUgt) {
+        rel_facts.push(ProveRelFact { lhs, rhs, strict = false, guard_bb = bb })
+    } else if (truth && cop == MirOp.CmpUgt) || (!truth && cop == MirOp.CmpUle) {
+        rel_facts.push(ProveRelFact { lhs = rhs, rhs = lhs, strict = true, guard_bb = bb })
+    } else if (truth && cop == MirOp.CmpUge) || (!truth && cop == MirOp.CmpUlt) {
+        rel_facts.push(ProveRelFact { lhs = rhs, rhs = lhs, strict = false, guard_bb = bb })
+    } else if (truth && cop == MirOp.CmpSlt) || (!truth && cop == MirOp.CmpSge)
+        || (truth && cop == MirOp.CmpSle) || (!truth && cop == MirOp.CmpSgt) {
+        let (lhlo, llo, _, _) = prove_eval_bounds_fast(
+            f, cfg, lhs, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+        )
+        if lhlo && llo >= 0 {
+            let st = (truth && cop == MirOp.CmpSlt) || (!truth && cop == MirOp.CmpSge)
+            rel_facts.push(ProveRelFact { lhs, rhs, strict = st, guard_bb = bb })
+        }
+    } else if (truth && cop == MirOp.CmpSgt) || (!truth && cop == MirOp.CmpSle)
+        || (truth && cop == MirOp.CmpSge) || (!truth && cop == MirOp.CmpSlt) {
+        let (rhlo, rlo, _, _) = prove_eval_bounds_fast(
+            f, cfg, rhs, dom_has_lo, dom_lo, dom_has_hi, dom_hi, 0
+        )
+        if rhlo && rlo >= 0 {
+            let st = (truth && cop == MirOp.CmpSgt) || (!truth && cop == MirOp.CmpSle)
+            rel_facts.push(ProveRelFact { lhs = rhs, rhs = lhs, strict = st, guard_bb = bb })
+        }
+    }
+}

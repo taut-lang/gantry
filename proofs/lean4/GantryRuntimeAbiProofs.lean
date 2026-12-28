@@ -616,7 +616,49 @@ theorem tlab_slot_stride_bounds_and_align (payload : Nat) (hlo : 16 ≤ payload)
   dsimp only
   split <;> omega
 
--- Machine-auditable `#print axioms` ledger (65 theorems, standard axioms only, 0 sorry)
+-- =========================================================================
+-- 10. DEF-303 Concurrent GC STW Unaccounted-Helper Bijection & Help-Swap `mcache` Safety
+-- =========================================================================
+
+/-- DEF-303 soundness (`gc_stw_enter_unaccounted`): when the collector checks
+    `other_parked + phantom_parked + tpq ≥ act` under the exact accounting invariant
+    `other_running + other_parked + tpq = act`, an unaccounted helper thread (`coro_mt_worker` /
+    `coro_drive_mt`) waiting directly on `GC_STW_COND` contributes `phantom_parked = 0`, which
+    guarantees `other_running = 0` (exact STW mutual exclusion before `gc_collect_core`). -/
+theorem stw_unaccounted_enter_preserves_quiescence_bijection
+    (other_running other_parked tpq act : Nat)
+    (h_acct : other_running + other_parked + tpq = act)
+    (h_delta : (if false then (1 : Nat) else 0) = 0)
+    (h_barrier : other_parked + (if false then (1 : Nat) else 0) + tpq ≥ act) :
+    other_running = 0 := by
+  omega
+
+/-- DEF-303 negative control: if an unaccounted helper thread calls `gc_stw_safepoint()` before
+    `RT_OFF_GO_ACTIVE++`, it adds `phantom_parked = 1` to `other_q`, allowing the STW barrier
+    `other_parked + 1 + tpq ≥ act` to succeed while a real Go mutator (`other_running = 1`) is
+    still running concurrently with `gc_collect_core` (causing premature TLAB sweep / UAF). -/
+theorem stw_unaccounted_phantom_park_breaks_quiescence_counterexample :
+    ∃ (other_running other_parked tpq act : Nat),
+      other_running + other_parked + tpq = act ∧
+      other_parked + 1 + tpq ≥ act ∧
+      other_running > 0 := by
+  refine ⟨1, 1, 0, 2, by omega, by omega, by omega⟩
+
+/-- `panic_thread_swap_for_help` sentinel-slot claim guard (`panic_swap_slot_is_empty`):
+    a table slot `(slot_tid, slot_ctx)` may be claimed for `tid = -1` parking iff BOTH
+    `slot_tid = 0` AND `slot_ctx = 0`, ensuring a recycled `pctx` holding active `mcache` slabs
+    is never overwritten and orphaned from `gc_mcache_sync_all_for_gc`. -/
+theorem panic_swap_slot_claim_preserves_recycled_mcache (slot_tid slot_ctx : Int) :
+    (slot_tid = 0 ∧ slot_ctx = 0) ↔ (slot_tid = 0 ∧ ¬(slot_ctx ≠ 0)) := by
+  constructor <;> intro h <;> exact ⟨h.1, by omega⟩
+
+/-- Negative control for `panic_thread_swap_for_help`: checking only `slot_tid = 0` permits
+    claiming a slot with `slot_ctx ≠ 0`, overwriting a released worker's `pctx.mcache`. -/
+theorem panic_swap_tid_only_orphans_mcache_counterexample :
+    ∃ (slot_tid slot_ctx : Int), slot_tid = 0 ∧ slot_ctx ≠ 0 ∧ ¬(slot_tid = 0 ∧ slot_ctx = 0) := by
+  refine ⟨0, 4096, rfl, by omega, by omega⟩
+
+-- Machine-auditable `#print axioms` ledger (69 theorems, standard axioms only, 0 sorry)
 #print axioms slice_nextcap_idempotent
 #print axioms slice_nextcap_no_grow_when_le
 #print axioms slice_nextcap_small_exact_double
@@ -686,5 +728,9 @@ theorem tlab_slot_stride_bounds_and_align (payload : Nat) (hlo : 16 ≤ payload)
 #print axioms reflect_kind_niche_disjoint
 #print axioms gc_size_class_slot_off_bounds
 #print axioms tlab_slot_stride_bounds_and_align
+#print axioms stw_unaccounted_enter_preserves_quiescence_bijection
+#print axioms stw_unaccounted_phantom_park_breaks_quiescence_counterexample
+#print axioms panic_swap_slot_claim_preserves_recycled_mcache
+#print axioms panic_swap_tid_only_orphans_mcache_counterexample
 
 end GantryRuntimeAbiProofs

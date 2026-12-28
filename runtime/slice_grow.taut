@@ -5,6 +5,7 @@
 //   2. `grow_fits`       : checked allocation byte size `cap * elem_size` never overflows
 //   3. Exportable to Lean 4 (`taut check --export-lean4`) with 0 `sorry`.
 
+import std.ffi
 import std.verify
 import kernels.rt as rt_kernels
 
@@ -58,5 +59,184 @@ pub pure fn grow_target_cap(
         old_cap
     } else {
         nextslicecap(req, old_cap)
+    }
+}
+
+// =========================================================================
+// Go Slice Primitives (`{ptr, len, cap}`) using formally verified `nextslicecap`
+// =========================================================================
+
+fn rt_slice_grow_impl(
+    old GoAddrPtr,
+    old_len Int,
+    old_cap Int,
+    new_len Int,
+    elem_size Int,
+    out_slice_hdr GoSliceHdrPtr,
+    zero_init Bool,
+) Int {
+    let old_raw = old.as_int()
+    let esz = if elem_size <= 0 { 1 } else { elem_size }
+    let nl = if new_len < 0 { 0 } else if new_len > MAX_SLICE_CAP { MAX_SLICE_CAP } else { new_len }
+    let oc = if old_cap < 0 { 0 } else if old_cap > MAX_SLICE_CAP { MAX_SLICE_CAP } else { old_cap }
+    if nl <= oc && !old.is_null() {
+        out_slice_hdr.write_slice(GoMutBytePtr.from_int(old_raw), nl, oc)
+        return old_raw
+    }
+    let new_cap = if nl > oc && (nl - oc) <= 1048576 {
+        grow_target_cap(oc, oc, nl - oc)
+    } else {
+        nextslicecap(nl, oc)
+    }
+    let alloc_cap = if new_cap <= 0 { 1 } else { new_cap }
+    if alloc_cap > RT_MAX_SINGLE_ALLOC / esz { rt_abort_exit(134i32) }
+    let byte_sz = alloc_cap.wrapping_mul(esz)
+    let new_ptr = if zero_init { rt_alloc_zero(byte_sz) } else { rt_alloc_uninit(byte_sz) }
+    if !old.is_null() && old_len > 0 {
+        let copy_n = if old_len < nl { old_len } else { nl }
+        discard rt_copy_bytes(new_ptr, old_raw, copy_n.wrapping_mul(esz))
+    }
+    out_slice_hdr.write_slice(GoMutBytePtr.from_int(new_ptr), nl, alloc_cap)
+    new_ptr
+}
+
+/// Grows a slice buffer if `new_len > old_cap`, writing `{new_ptr, new_len, new_cap}`
+/// into `out_slice_hdr` (24 bytes) and returning `new_ptr`.
+@ffi.export("gantry_rt_slice_grow")
+pub fn rt_slice_grow(
+    old GoAddrPtr, old_len Int, old_cap Int, new_len Int, elem_size Int, out_slice_hdr GoSliceHdrPtr
+) Int {
+    rt_slice_grow_impl(old, old_len, old_cap, new_len, elem_size, out_slice_hdr, true)
+}
+
+/// Pointer-free scalar slice growth: uses verified `nextslicecap` + uninitialized `malloc` + `memmove`.
+@ffi.export("gantry_rt_slice_grow_noscan")
+pub fn rt_slice_grow_noscan(
+    old GoAddrPtr, old_len Int, old_cap Int, new_len Int, elem_size Int, out_slice_hdr GoSliceHdrPtr
+) Int {
+    rt_slice_grow_impl(old, old_len, old_cap, new_len, elem_size, out_slice_hdr, false)
+}
+
+@ffi.export("gantry_rt_slice_copy")
+pub fn rt_slice_copy(dst GoMutBytePtr, dst_len Int, src GoBytePtr, src_len Int, elem_size Int) Int {
+    if dst.is_null() || src.is_null() || dst_len <= 0 || src_len <= 0 || elem_size <= 0 {
+        return 0
+    }
+    let n = if dst_len < src_len { dst_len } else { src_len }
+    discard rt_copy_bytes(dst.as_int(), src.as_int(), n.wrapping_mul(elem_size))
+    n
+}
+
+/// GC-managed 4-arg slice growth (`hdr_ptr` holds `{old_ptr, old_len, old_cap}`, updated in-place).
+/// `elem_info = (elem_size << 1) | noscan`. Strictly 4 params for Win64 ABI register parity.
+impl RtStateHandle {
+    pub fn gc_slice_grow(self, hdr GoSliceHdrPtr, new_len Int, elem_info Int) Int {
+        if hdr.is_null() { return 0 }
+        let hdr_raw = hdr.as_int()
+        let old_ptr = rt_read_i64(hdr_raw, GO_SLICE_OFF_DATA)
+        let old_len = rt_read_i64(hdr_raw, GO_SLICE_OFF_LEN)
+        let old_cap = rt_read_i64(hdr_raw, GO_SLICE_OFF_CAP)
+        let noscan = elem_info & 1
+        let raw_esz = wrapping { ((elem_info.as(UInt64)) >> 1u64).as(Int) }
+        let esz = if raw_esz <= 0 { 1 } else { raw_esz }
+        let nl = if new_len < 0 { 0 } else if new_len > MAX_SLICE_CAP { MAX_SLICE_CAP } else { new_len }
+        let oc = if old_cap < 0 { 0 } else if old_cap > MAX_SLICE_CAP { MAX_SLICE_CAP } else { old_cap }
+        if nl <= oc && old_ptr != 0 {
+            rt_write_i64(hdr_raw, 8, nl)
+            return old_ptr
+        }
+        // Fast path for empty `[]byte` / `noscan` small initial growth (e.g. `strings.Builder.WriteString` after `Reset()`):
+        // skips `grow_target_cap`, `gc_size_class`, `gc_class_bytes`, and 64-bit `sdiv`!
+        if old_ptr == 0 && noscan != 0 && esz == 1 && nl > 0 && nl <= 256 {
+            let alloc_cap = if nl <= 16 {
+                16
+            } else if nl <= 32 {
+                32
+            } else if nl <= 64 {
+                64
+            } else if nl <= 128 {
+                128
+            } else {
+                256
+            }
+            let new_ptr = self.gc_alloc(alloc_cap, 0, 1)
+            rt_write_i64(hdr_raw, 0, new_ptr)
+            rt_write_i64(hdr_raw, 8, nl)
+            rt_write_i64(hdr_raw, 16, alloc_cap)
+            return new_ptr
+        }
+        let new_cap = if nl > oc && (nl - oc) <= 1048576 {
+            grow_target_cap(oc, oc, nl - oc)
+        } else {
+            nextslicecap(nl, oc)
+        }
+        var alloc_cap = if new_cap <= 0 { 1 } else { new_cap }
+        if alloc_cap > 1048576 || esz > 256 {
+            if alloc_cap > RT_MAX_SINGLE_ALLOC / esz {
+                rt_abort_exit(134i32)
+            }
+        }
+        let raw_bytes = alloc_cap.wrapping_mul(esz)
+        // Round slice capacity up to the paid-for GC size class (matches Go `runtime.growslice`
+        // `roundupsize`), eliminating redundant small-slice reallocations at zero extra memory cost!
+        if raw_bytes <= 4096 {
+            let cls_bytes = if raw_bytes <= 16 {
+                16
+            } else if raw_bytes <= 32 {
+                32
+            } else if raw_bytes <= 64 {
+                64
+            } else if raw_bytes <= 128 {
+                128
+            } else if raw_bytes <= 256 {
+                256
+            } else if raw_bytes <= 512 {
+                512
+            } else if raw_bytes <= 1024 {
+                1024
+            } else if raw_bytes <= 2048 {
+                2048
+            } else {
+                4096
+            }
+            let rounded_cap = if esz == 1 {
+                cls_bytes
+            } else if esz == 8 {
+                cls_bytes >> 3
+            } else {
+                cls_bytes / esz
+            }
+            if rounded_cap > alloc_cap {
+                alloc_cap = rounded_cap
+            }
+        }
+        let byte_sz = alloc_cap.wrapping_mul(esz)
+        let pmask = if noscan != 0 { 0 } else { -1 }
+        let has_copy = old_ptr != 0 && old_len > 0
+        let copy_bytes = if has_copy {
+            let copy_n = if old_len < nl { old_len } else { nl }
+            copy_n.wrapping_mul(esz)
+        } else {
+            0
+        }
+        // Always zero-initialize spare capacity so reslicing into `s[:cap(s)]` never observes
+        // uninitialized heap memory. When copying old elements into a `noscan` slice, skip
+        // zeroing the overwritten prefix and zero only `[copy_bytes, byte_sz)`.
+        let alloc_mode = if noscan != 0 {
+            if copy_bytes > 0 { 2 } else { 1 }
+        } else {
+            0
+        }
+        let new_ptr = self.gc_alloc(byte_sz, pmask, alloc_mode)
+        if copy_bytes > 0 {
+            rt_copy_fresh(new_ptr, old_ptr, copy_bytes)
+            if noscan != 0 && copy_bytes < byte_sz {
+                rt_zero_bytes(new_ptr.wrapping_add(copy_bytes), byte_sz.wrapping_sub(copy_bytes))
+            }
+        }
+        rt_write_i64(hdr_raw, 0, new_ptr)
+        rt_write_i64(hdr_raw, 8, nl)
+        rt_write_i64(hdr_raw, 16, alloc_cap)
+        new_ptr
     }
 }
