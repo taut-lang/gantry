@@ -3,561 +3,666 @@
 
 import std.collections
 
-impl MirFunc {
-    pub pure fn kill_dead_gc_roots_before_calls(inout self) Int {
-        if self.blocks.len() == 0 || self.insts.len() == 0 {
-            return 0
-        }
-        // 1. Locate `gantry_rt_gc_push_frame(st, gcf)` in entry block
-        var gcf = VNONE
-        let b0 = self.blocks[0].insts
-        var k0 = 0
-        while k0 < b0.len() {
-            let ins = self.inst_at(b0[k0])
-            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && ins.args.len() >= 2 {
-                gcf = ins.args[1]
-                break
-            }
-            k0 += 1
-        }
-        if gcf.is_none() {
-            return 0
-        }
+record GcKillSlotTable {
+    gcf             MirVReg
+    slot_root       List[MirVReg]
+    slot_box        List[MirVReg]
+    slot_sz_off     List[Int]
+    slot_reg_iid    List[MirVReg]
+    is_reg_iid      List[Bool]
+    cannot_kill_pre Int
+}
 
-        // 2. Collect all registered shadow-frame slots `(root_addr, box_val, sz_off, reg_store_iid)`
-        //    in strictly linear O(N) time with dense `List[...]` tables (zero hash sets, zero O(N^2) scans!)
-        let n_inst = self.insts.len()
-        var user_used = List.filled(n_inst, false)
-        var store_to_cnt = List.filled(n_inst, 0)
-        var first_store_val = List.filled(n_inst, VNONE)
-        var sz_reg_cnt = List.filled(48, 0)
-        var sz_reg_iid = List.filled(48, VNONE)
-        var is_reg_iid = List.filled(n_inst, false)
+record GcKillAliasResult {
+    ok            Bool
+    val_slot_mask List[Int]
+    cannot_kill   Int
+}
 
-        var ii = 0
-        while ii < n_inst {
-            let ins = self.insts[ii]
-            if ins.op.match(MirOp.Load | MirOp.PtrAdd | MirOp.PtrAddImm) {
-                if ins.a0.is_valid() && ins.a0.idx() < n_inst { user_used[ins.a0.idx()] = true }
-                if ins.a1.is_valid() && ins.a1.idx() < n_inst { user_used[ins.a1.idx()] = true }
-            } else if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst {
-                let pa = self.inst_at(ins.a0)
-                let dst_is_gcf = pa.op == MirOp.PtrAddImm && pa.a0 == gcf
-                if dst_is_gcf {
-                    if pa.int_val >= 32 && ((pa.int_val - 32) % 16) == 0 {
-                        let sidx = (pa.int_val - 32) / 16
-                        if sidx >= 0 && sidx < 48 {
-                            let is_zero_sz = ins.a1.is_valid() && ins.a1.idx() < n_inst
-                                && self.inst_at(ins.a1).op == MirOp.ConstInt
-                                && self.inst_at(ins.a1).int_val == 0
-                            if !is_zero_sz {
-                                sz_reg_cnt[sidx] += 1
-                                sz_reg_iid[sidx] = MirVReg.from(ii)
-                                is_reg_iid[ii] = true
-                            }
+record GcKillCfgResult {
+    ok          Bool
+    inst_use    List[Int]
+    live_out    List[Int]
+    slot_reg_bb List[MirBlockId]
+    slot_reg_pos List[Int]
+}
+
+/// Phase 1+2: Locate `gantry_rt_gc_push_frame(st, gcf)` and collect registered shadow-frame slots.
+pure fn gc_liveness_collect_slots(f MirFunc) Option[GcKillSlotTable] {
+    if f.blocks.len() == 0 || f.insts.len() == 0 {
+        return None
+    }
+    var gcf MirVReg = VNONE
+    let b0 = f.blocks[0].insts
+    var k0 = 0
+    while k0 < b0.len() {
+        let ins = f.inst_at(b0[k0])
+        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && ins.args.len() >= 2 {
+            gcf = ins.args[1]
+            break
+        }
+        k0 += 1
+    }
+    if gcf.is_none() {
+        return None
+    }
+
+    let n_inst = f.insts.len()
+    var user_used = List.filled(n_inst, false)
+    var store_to_cnt = List.filled(n_inst, 0)
+    var first_store_val List[MirVReg] = List.filled(n_inst, VNONE)
+    var sz_reg_cnt = List.filled(48, 0)
+    var sz_reg_iid List[MirVReg] = List.filled(48, VNONE)
+    var is_reg_iid = List.filled(n_inst, false)
+
+    var ii = 0
+    while ii < n_inst
+        invariant 0 <= ii && ii <= n_inst && user_used.len() == n_inst && store_to_cnt.len() == n_inst
+        && first_store_val.len() == n_inst && sz_reg_cnt.len() == 48 && sz_reg_iid.len() == 48
+        && is_reg_iid.len() == n_inst
+    {
+        let ins = f.insts[ii]
+        let a0i = ins.a0.idx()
+        let a1i = ins.a1.idx()
+        if ins.op.match(MirOp.Load | MirOp.PtrAdd | MirOp.PtrAddImm) {
+            if a0i >= 0 && a0i < n_inst { user_used[a0i] = true }
+            if a1i >= 0 && a1i < n_inst { user_used[a1i] = true }
+        } else if ins.op == MirOp.Store && a0i >= 0 && a0i < n_inst {
+            let pa = f.inst_at(ins.a0)
+            let dst_is_gcf = pa.op == MirOp.PtrAddImm && pa.a0 == gcf
+            if dst_is_gcf {
+                if pa.int_val >= 32 && ((pa.int_val - 32) % 16) == 0 {
+                    let sidx = (pa.int_val - 32) / 16
+                    if sidx >= 0 && sidx < 48 {
+                        let is_zero_sz = a1i >= 0 && a1i < n_inst
+                            && f.inst_at(ins.a1).op == MirOp.ConstInt
+                            && f.inst_at(ins.a1).int_val == 0
+                        if !is_zero_sz {
+                            if sz_reg_cnt[sidx] < 1000000000 { sz_reg_cnt[sidx] += 1 }
+                            sz_reg_iid[sidx] = MirVReg.from(ii)
+                            is_reg_iid[ii] = true
                         }
+                    }
+                }
+            } else {
+                if a1i >= 0 && a1i < n_inst {
+                    user_used[a1i] = true
+                }
+                if ins.a1.is_valid() {
+                    if store_to_cnt[a0i] == 0 {
+                        first_store_val[a0i] = ins.a1
+                    }
+                    if store_to_cnt[a0i] < 1000000000 { store_to_cnt[a0i] += 1 }
+                }
+            }
+        } else if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
+            var ai = 0
+            while ai < ins.args.len() invariant 0 <= ai && user_used.len() == n_inst {
+                let avi = ins.args[ai].idx()
+                if avi >= 0 && avi < n_inst { user_used[avi] = true }
+                ai += 1
+            }
+        }
+        ii += 1
+    }
+
+    var slot_root List[MirVReg] = []
+    var slot_box List[MirVReg] = []
+    var slot_sz_off List[Int] = []
+    var slot_reg_iid List[MirVReg] = []
+    var is_broot_slot = List.filled(n_inst, false)
+    var any_broot = false
+    var cannot_kill_pre = 0
+
+    ii = 0
+    while ii < n_inst && slot_root.len() < 48
+        invariant 0 <= ii && ii <= n_inst && is_broot_slot.len() == n_inst && is_reg_iid.len() == n_inst
+        && slot_box.len() == slot_root.len() && slot_sz_off.len() == slot_root.len()
+        && slot_reg_iid.len() == slot_root.len()
+    {
+        let ins = f.insts[ii]
+        let a0i = ins.a0.idx()
+        if ins.op == MirOp.Store && a0i >= 0 && a0i < n_inst {
+            let pa = f.inst_at(ins.a0)
+            if pa.op == MirOp.PtrAddImm && pa.a0 == gcf && pa.int_val >= 24 && ((pa.int_val - 24) % 16) == 0 {
+                let pair_off = pa.int_val
+                let sidx = (pair_off - 24) / 16
+                let root_v = ins.a1
+                let rvi = root_v.idx()
+                let root_is_used_by_user = rvi >= 0 && rvi < n_inst && user_used[rvi]
+                var box_v MirVReg = VNONE
+                var box_store_count = 0
+                if !root_is_used_by_user && rvi >= 0 && rvi < n_inst {
+                    box_v = first_store_val[rvi]
+                    box_store_count = store_to_cnt[rvi]
+                    is_broot_slot[rvi] = true
+                    any_broot = true
+                }
+                let reg_sz_count = if sidx >= 0 && sidx < 48 { sz_reg_cnt[sidx] } else { 0 }
+                var reg_sz_iid MirVReg = if sidx >= 0 && sidx < 48 { sz_reg_iid[sidx] } else { VNONE }
+                if reg_sz_iid.is_none() {
+                    reg_sz_iid = MirVReg.from(ii)
+                }
+                is_reg_iid[ii] = true
+                slot_root.push(root_v)
+                slot_box.push(box_v)
+                slot_sz_off.push(pair_off + 8)
+                slot_reg_iid.push(reg_sz_iid)
+                if (!root_is_used_by_user && box_store_count > 1) || reg_sz_count != 1 {
+                    let sh = slot_root.len() - 1
+                    if sh >= 0 && sh < 62 {
+                        cannot_kill_pre = cannot_kill_pre | (1 << sh)
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    if any_broot {
+        ii = 0
+        while ii < n_inst invariant 0 <= ii && ii <= n_inst && is_reg_iid.len() == n_inst {
+            let ins = f.insts[ii]
+            let a0i = ins.a0.idx()
+            if ins.op == MirOp.Store && a0i >= 0 && a0i < n_inst
+                && is_broot_slot[a0i] && ins.a1.is_valid() {
+                is_reg_iid[ii] = true
+            }
+            ii += 1
+        }
+    }
+    let n_slots = slot_root.len()
+    if n_slots == 0 || slot_box.len() != n_slots || slot_sz_off.len() != n_slots
+        || slot_reg_iid.len() != n_slots {
+        return None
+    }
+    Some(GcKillSlotTable {
+            gcf = gcf,
+            slot_root = slot_root,
+            slot_box = slot_box,
+            slot_sz_off = slot_sz_off,
+            slot_reg_iid = slot_reg_iid,
+            is_reg_iid = is_reg_iid,
+            cannot_kill_pre = cannot_kill_pre,
+    })
+}
+
+/// Phase 3: Propagate derived pointer aliases and stack-address escape masks.
+pure fn gc_liveness_propagate_aliases(f MirFunc, st GcKillSlotTable) GcKillAliasResult {
+    let n_inst = f.insts.len()
+    let n_slots = st.slot_root.len()
+    if st.slot_box.len() != n_slots || st.is_reg_iid.len() != n_inst || n_slots > 48 {
+        return GcKillAliasResult { ok = false, val_slot_mask = [], cannot_kill = 0 }
+    }
+    var val_slot_mask = List.filled(n_inst, 0)
+    var seen_src_stamp = List.filled(n_inst, 0)
+    var cur_src_stamp = 0
+    var si = 0
+    while si < n_slots
+        invariant 0 <= si && si <= n_slots && val_slot_mask.len() == n_inst && seen_src_stamp.len() == n_inst
+    {
+        let bit = 1 << si
+        let sri = st.slot_root[si].idx()
+        if sri >= 0 && sri < n_inst {
+            val_slot_mask[sri] = val_slot_mask[sri] | bit
+        }
+        let sbi = st.slot_box[si].idx()
+        if sbi >= 0 && sbi < n_inst {
+            val_slot_mask[sbi] = val_slot_mask[sbi] | bit
+            let bins = f.inst_at(st.slot_box[si])
+            let ba0i = bins.a0.idx()
+            if bins.op == MirOp.Load && ba0i >= 0 && ba0i < n_inst {
+                if cur_src_stamp < 1000000000 { cur_src_stamp += 1 }
+                var cur_src = bins.a0
+                var hops = 0
+                while hops < n_inst
+                    invariant 0 <= hops && val_slot_mask.len() == n_inst && seen_src_stamp.len() == n_inst
+                {
+                    let csi = cur_src.idx()
+                    if csi < 0 || csi >= n_inst || seen_src_stamp[csi] == cur_src_stamp {
+                        break
+                    }
+                    seen_src_stamp[csi] = cur_src_stamp
+                    val_slot_mask[csi] = val_slot_mask[csi] | bit
+                    let cins = f.inst_at(cur_src)
+                    let ca0i = cins.a0.idx()
+                    if cins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load)
+                        && ca0i >= 0 && ca0i < n_inst
+                    {
+                        cur_src = cins.a0
+                        hops += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        si += 1
+    }
+    var is_reg_root = List.filled(n_inst, false)
+    si = 0
+    while si < n_slots invariant 0 <= si && si <= n_slots && is_reg_root.len() == n_inst {
+        let sri = st.slot_root[si].idx()
+        if sri >= 0 && sri < n_inst { is_reg_root[sri] = true }
+        let sbi = st.slot_box[si].idx()
+        if sbi >= 0 && sbi < n_inst { is_reg_root[sbi] = true }
+        si += 1
+    }
+
+    let max_prop_rounds = if n_inst < 256 { n_inst + 1 } else { 256 }
+    var p_round = 0
+    var p_converged = false
+    while p_round < max_prop_rounds invariant 0 <= p_round && val_slot_mask.len() == n_inst {
+        var p_chg = false
+        var ii = 0
+        while ii < n_inst invariant 0 <= ii && ii <= n_inst && val_slot_mask.len() == n_inst {
+            let ins = f.insts[ii]
+            let a0i = ins.a0.idx()
+            if ins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load | MirOp.AtomicLoad)
+                && a0i >= 0 && a0i < n_inst
+            {
+                let pm = val_slot_mask[a0i]
+                if (val_slot_mask[ii] | pm) != val_slot_mask[ii] {
+                    val_slot_mask[ii] = val_slot_mask[ii] | pm
+                    p_chg = true
+                }
+            } else if (ins.op.match(MirOp.Store | MirOp.AtomicStore | MirOp.AtomicXchg | MirOp.MemCopy)
+                || ins.op == MirOp.AtomicCas) && !st.is_reg_iid[ii]
+                && a0i >= 0 && a0i < n_inst
+            {
+                var vm = 0
+                if ins.op == MirOp.AtomicCas {
+                    if ins.args.len() >= 2 {
+                        let arg1i = ins.args[1].idx()
+                        if arg1i >= 0 && arg1i < n_inst { vm = val_slot_mask[arg1i] }
                     }
                 } else {
-                    if ins.a1.is_valid() && ins.a1.idx() < n_inst {
-                        user_used[ins.a1.idx()] = true
-                    }
-                    let a0i = ins.a0.idx()
-                    if ins.a1.is_valid() {
-                        if store_to_cnt[a0i] == 0 {
-                            first_store_val[a0i] = ins.a1
-                        }
-                        store_to_cnt[a0i] += 1
-                    }
+                    let a1i = ins.a1.idx()
+                    if a1i >= 0 && a1i < n_inst { vm = val_slot_mask[a1i] }
                 }
-            } else if ins.op == MirOp.Call || ins.op == MirOp.CallIndirect {
-                var ai = 0
-                while ai < ins.args.len() {
-                    let av = ins.args[ai]
-                    if av.is_valid() && av.idx() < n_inst { user_used[av.idx()] = true }
-                    ai += 1
-                }
-            }
-            ii += 1
-        }
-
-        var slot_root List[MirVReg] = []
-        var slot_box List[MirVReg] = []
-        var slot_sz_off List[Int] = []
-        var slot_reg_iid List[MirVReg] = []
-        var is_broot_slot = List.filled(n_inst, false)
-        var any_broot = false
-        var cannot_kill_pre = 0
-
-        ii = 0
-        while ii < n_inst && slot_root.len() < 48 {
-            let ins = self.insts[ii]
-            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst {
-                let pa = self.inst_at(ins.a0)
-                if pa.op == MirOp.PtrAddImm && pa.a0 == gcf && pa.int_val >= 24 && ((pa.int_val - 24) % 16) == 0 {
-                    let pair_off = pa.int_val
-                    let sidx = (pair_off - 24) / 16
-                    let root_v = ins.a1
-                    let root_is_used_by_user = root_v.is_valid() && root_v.idx() < n_inst && user_used[root_v.idx()]
-                    var box_v = VNONE
-                    var box_store_count = 0
-                    if !root_is_used_by_user && root_v.is_valid() && root_v.idx() < n_inst {
-                        box_v = first_store_val[root_v.idx()]
-                        box_store_count = store_to_cnt[root_v.idx()]
-                        is_broot_slot[root_v.idx()] = true
-                        any_broot = true
-                    }
-                    let reg_sz_count = if sidx >= 0 && sidx < 48 { sz_reg_cnt[sidx] } else { 0 }
-                    var reg_sz_iid = if sidx >= 0 && sidx < 48 { sz_reg_iid[sidx] } else { VNONE }
-                    if reg_sz_iid.is_none() {
-                        reg_sz_iid = MirVReg.from(ii)
-                    }
-                    is_reg_iid[ii] = true
-                    slot_root.push(root_v)
-                    slot_box.push(box_v)
-                    slot_sz_off.push(pair_off + 8)
-                    slot_reg_iid.push(reg_sz_iid)
-                    // Fail-closed: if a boxed `broot` has multiple stores or multiple size activations, never kill early.
-                    if (!root_is_used_by_user && box_store_count > 1) || reg_sz_count != 1 {
-                        cannot_kill_pre = cannot_kill_pre | (1 << (slot_root.len() - 1))
-                    }
-                }
-            }
-            ii += 1
-        }
-        if any_broot {
-            ii = 0
-            while ii < n_inst {
-                let ins = self.insts[ii]
-                if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n_inst
-                    && is_broot_slot[ins.a0.idx()] && ins.a1.is_valid() {
-                    is_reg_iid[ii] = true
-                }
-                ii += 1
-            }
-        }
-        let n_slots = slot_root.len()
-        if n_slots == 0 {
-            return 0
-        }
-
-        // 3. Propagate derived pointer aliases (`PtrAddImm`/`PtrAdd` from `root_v` or `box_v`) -> slot bitmask
-        var val_slot_mask = List.filled(n_inst, 0)
-        var seen_src_stamp = List.filled(n_inst, 0)
-        var cur_src_stamp = 0
-        var si = 0
-        while si < n_slots {
-            let bit = 1 << si
-            if slot_root[si].is_valid() && slot_root[si].idx() < n_inst {
-                val_slot_mask[slot_root[si].idx()] = val_slot_mask[slot_root[si].idx()] | bit
-            }
-            if slot_box[si].is_valid() && slot_box[si].idx() < n_inst {
-                val_slot_mask[slot_box[si].idx()] = val_slot_mask[slot_box[si].idx()] | bit
-                // If `box_v` was loaded from a container header (`dptr = Load(hdr)` or `Load(PtrAdd*(base, ...))`),
-                // propagate the root bit back through `PtrAddImm`/`PtrAdd`/`Load` base chains so any later reload
-                // or sibling `PtrAdd(base, ...)` (e.g. `gantry_rt_gc_str_concat`) keeps this root slot live!
-                let bins = self.inst_at(slot_box[si])
-                if bins.op == MirOp.Load && bins.a0.is_valid() && bins.a0.idx() < n_inst {
-                    cur_src_stamp += 1
-                    var cur_src = bins.a0
+                if vm != 0 {
+                    var dbase = ins.a0
                     var hops = 0
-                    while hops < n_inst && cur_src.is_valid() && cur_src.idx() < n_inst
-                        && seen_src_stamp[cur_src.idx()] != cur_src_stamp
-                    {
-                        seen_src_stamp[cur_src.idx()] = cur_src_stamp
-                        val_slot_mask[cur_src.idx()] = val_slot_mask[cur_src.idx()] | bit
-                        let cins = self.inst_at(cur_src)
-                        if cins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load)
-                            && cins.a0.is_valid() && cins.a0.idx() < n_inst
-                        {
-                            cur_src = cins.a0
+                    var resolved = false
+                    while hops < n_inst {
+                        let dbi = dbase.idx()
+                        if dbi < 0 || dbi >= n_inst { break }
+                        let dop = f.inst_at(dbase).op
+                        let da0i = f.inst_at(dbase).a0.idx()
+                        if dop.match(MirOp.PtrAddImm | MirOp.PtrAdd) && da0i >= 0 && da0i < n_inst {
+                            dbase = f.inst_at(dbase).a0
                             hops += 1
                         } else {
+                            resolved = true
                             break
                         }
                     }
-                }
-            }
-            si += 1
-        }
-        var is_reg_root = List.filled(n_inst, false)
-        si = 0
-        while si < n_slots {
-            if slot_root[si].is_valid() && slot_root[si].idx() < n_inst { is_reg_root[slot_root[si].idx()] = true }
-            if slot_box[si].is_valid() && slot_box[si].idx() < n_inst { is_reg_root[slot_box[si].idx()] = true }
-            si += 1
-        }
-        // Propagate root provenance through full `PtrAddImm`/`PtrAdd`/`Load`/`AtomicLoad` chains AND
-        // `Store`/`MemCopy` into UNREGISTERED ephemeral local `Alloca` temps; fail closed if unconverged!
-        let max_prop_rounds = if n_inst < 256 { n_inst + 1 } else { 256 }
-        var p_round = 0
-        var p_converged = false
-        while p_round < max_prop_rounds {
-            var p_chg = false
-            ii = 0
-            while ii < n_inst {
-                let ins = self.insts[ii]
-                if ins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Load | MirOp.AtomicLoad)
-                    && ins.a0.is_valid() && ins.a0.idx() < n_inst
-                {
-                    let pm = val_slot_mask[ins.a0.idx()]
-                    if (val_slot_mask[ii] | pm) != val_slot_mask[ii] {
-                        val_slot_mask[ii] = val_slot_mask[ii] | pm
-                        p_chg = true
+                    if !resolved {
+                        return GcKillAliasResult { ok = false, val_slot_mask = [], cannot_kill = 0 }
                     }
-                } else if (ins.op.match(MirOp.Store | MirOp.AtomicStore | MirOp.AtomicXchg | MirOp.MemCopy)
-                    || ins.op == MirOp.AtomicCas) && !is_reg_iid[ii]
-                    && ins.a0.is_valid() && ins.a0.idx() < n_inst
-                {
-                    var vm = 0
-                    if ins.op == MirOp.AtomicCas {
-                        if ins.args.len() >= 2 && ins.args[1].is_valid() && ins.args[1].idx() < n_inst {
-                            vm = val_slot_mask[ins.args[1].idx()]
+                    let dbi = dbase.idx()
+                    if dbi >= 0 && dbi < n_inst && f.inst_at(dbase).op == MirOp.Alloca
+                        && dbase != st.gcf && !is_reg_root[dbi] {
+                        if (val_slot_mask[dbi] | vm) != val_slot_mask[dbi] {
+                            val_slot_mask[dbi] = val_slot_mask[dbi] | vm
+                            p_chg = true
                         }
-                    } else if ins.a1.is_valid() && ins.a1.idx() < n_inst {
-                        vm = val_slot_mask[ins.a1.idx()]
-                    }
-                    if vm != 0 {
-                        // Strip full `PtrAddImm`/`PtrAdd` chains to locate the underlying base Alloca!
-                        var dbase = ins.a0
-                        var hops = 0
-                        var resolved = false
-                        while hops < n_inst && dbase.is_valid() && dbase.idx() < n_inst {
-                            let dop = self.inst_at(dbase).op
-                            if dop.match(MirOp.PtrAddImm | MirOp.PtrAdd)
-                                && self.inst_at(dbase).a0.is_valid()
-                                && self.inst_at(dbase).a0.idx() < n_inst
-                            {
-                                dbase = self.inst_at(dbase).a0
-                                hops += 1
-                            } else {
-                                resolved = true
-                                break
-                            }
-                        }
-                        if !resolved {
-                            return 0
-                        }
-                        if self.inst_at(dbase).op == MirOp.Alloca && dbase != gcf && !is_reg_root[dbase.idx()] {
-                            if (val_slot_mask[dbase.idx()] | vm) != val_slot_mask[dbase.idx()] {
-                                val_slot_mask[dbase.idx()] = val_slot_mask[dbase.idx()] | vm
-                                p_chg = true
-                            }
-                        }
-                    }
-                }
-                ii += 1
-            }
-            if !p_chg {
-                p_converged = true
-                break
-            }
-            p_round += 1
-        }
-        if !p_converged {
-            return 0
-        }
-
-        // Check if any non-boxed root's STACK ADDRESS (`root_v` or `PtrAdd*`/`Add`/`Sub` derived from `root_v`,
-        // NOT a loaded field value like `sink = p.h`!) escapes via `Store(_, root_addr)` outside registration.
-        var addr_slot_mask = List.filled(n_inst, 0)
-        si = 0
-        while si < n_slots {
-            if slot_box[si].is_none() && slot_root[si].is_valid() && slot_root[si].idx() < n_inst {
-                addr_slot_mask[slot_root[si].idx()] = addr_slot_mask[slot_root[si].idx()] | (1 << si)
-            }
-            si += 1
-        }
-        var a_round = 0
-        var a_converged = false
-        while a_round < max_prop_rounds {
-            var a_chg = false
-            ii = 0
-            while ii < n_inst {
-                let ins = self.insts[ii]
-                if ins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Add | MirOp.Sub) {
-                    var am = 0
-                    if ins.a0.is_valid() && ins.a0.idx() < n_inst { am = am | addr_slot_mask[ins.a0.idx()] }
-                    if ins.op.match(MirOp.Add | MirOp.Sub) && ins.a1.is_valid() && ins.a1.idx() < n_inst {
-                        am = am | addr_slot_mask[ins.a1.idx()]
-                    }
-                    if (addr_slot_mask[ii] | am) != addr_slot_mask[ii] {
-                        addr_slot_mask[ii] = addr_slot_mask[ii] | am
-                        a_chg = true
-                    }
-                }
-                ii += 1
-            }
-            if !a_chg {
-                a_converged = true
-                break
-            }
-            a_round += 1
-        }
-        if !a_converged {
-            return 0
-        }
-        var cannot_kill = cannot_kill_pre
-        ii = 0
-        while ii < n_inst {
-            if !is_reg_iid[ii] {
-                let ins = self.insts[ii]
-                if ins.op.match(MirOp.Store | MirOp.AtomicStore | MirOp.AtomicXchg | MirOp.MemCopy)
-                    && ins.a1.is_valid() && ins.a1.idx() < n_inst
-                {
-                    let m = addr_slot_mask[ins.a1.idx()]
-                    if m != 0 {
-                        cannot_kill = cannot_kill | m
-                    }
-                } else if ins.op == MirOp.AtomicCas {
-                    var cai = 0
-                    while cai < ins.args.len() {
-                        let cav = ins.args[cai]
-                        if cav.is_valid() && cav.idx() < n_inst {
-                            cannot_kill = cannot_kill | addr_slot_mask[cav.idx()]
-                        }
-                        cai += 1
                     }
                 }
             }
             ii += 1
         }
+        if !p_chg {
+            p_converged = true
+            break
+        }
+        p_round += 1
+    }
+    if !p_converged {
+        return GcKillAliasResult { ok = false, val_slot_mask = [], cannot_kill = 0 }
+    }
 
-        // 4. Compute per-instruction and per-block use bitmasks + backward CFG liveness fixpoint
-        let n_bb = self.blocks.len()
-        var inst_use = List.filled(n_inst, 0)
-        ii = 0
-        while ii < n_inst {
-            if !is_reg_iid[ii] {
-                let ins = self.insts[ii]
-                if ins.op != MirOp.Jump && ins.op != MirOp.Alloca && ins.op != MirOp.ConstInt
-                    && ins.op != MirOp.ConstStr && ins.op != MirOp.SymAddr && ins.op != MirOp.Param
-                {
-                    var um = 0
-                    if ins.a0.is_valid() && ins.a0.idx() < n_inst { um = um | val_slot_mask[ins.a0.idx()] }
-                    if ins.a1.is_valid() && ins.a1.idx() < n_inst {
-                        um = um | val_slot_mask[ins.a1.idx()]
-                    }
-                    var ai = 0
-                    while ai < ins.args.len() {
-                        let av = ins.args[ai]
-                        if av.is_valid() && av.idx() < n_inst { um = um | val_slot_mask[av.idx()] }
-                        ai += 1
-                    }
-                    inst_use[ii] = um
+    var addr_slot_mask = List.filled(n_inst, 0)
+    si = 0
+    while si < n_slots invariant 0 <= si && si <= n_slots && addr_slot_mask.len() == n_inst {
+        let sri = st.slot_root[si].idx()
+        if st.slot_box[si].is_none() && sri >= 0 && sri < n_inst {
+            addr_slot_mask[sri] = addr_slot_mask[sri] | (1 << si)
+        }
+        si += 1
+    }
+    var a_round = 0
+    var a_converged = false
+    while a_round < max_prop_rounds invariant 0 <= a_round && addr_slot_mask.len() == n_inst {
+        var a_chg = false
+        var ii = 0
+        while ii < n_inst invariant 0 <= ii && ii <= n_inst && addr_slot_mask.len() == n_inst {
+            let ins = f.insts[ii]
+            if ins.op.match(MirOp.PtrAddImm | MirOp.PtrAdd | MirOp.Add | MirOp.Sub) {
+                var am = 0
+                let a0i = ins.a0.idx()
+                if a0i >= 0 && a0i < n_inst { am = am | addr_slot_mask[a0i] }
+                let a1i = ins.a1.idx()
+                if ins.op.match(MirOp.Add | MirOp.Sub) && a1i >= 0 && a1i < n_inst {
+                    am = am | addr_slot_mask[a1i]
+                }
+                if (addr_slot_mask[ii] | am) != addr_slot_mask[ii] {
+                    addr_slot_mask[ii] = addr_slot_mask[ii] | am
+                    a_chg = true
                 }
             }
             ii += 1
         }
-
-        var blk_use List[Int] = []
-        var live_in List[Int] = []
-        var live_out List[Int] = []
-        var bi = 0
-        while bi < n_bb {
-            var bm = 0
-            let bis = self.blocks[bi].insts
-            var ki = 0
-            while ki < bis.len() {
-                bm = bm | inst_use[bis[ki].idx()]
-                ki += 1
-            }
-            blk_use.push(bm)
-            live_in.push(bm)
-            live_out.push(0)
-            bi += 1
+        if !a_chg {
+            a_converged = true
+            break
         }
-        // Detect ALL `MirOp.SetJmp` (`defer`/`recover` epilogue targets) across all blocks: any panic/call
-        // can longjmp directly to a `SetJmp` recovery target, so slots live-in there MUST stay live across
-        // all blocks! Fail closed (abort early root killing) if any `SetJmp` recovery target cannot be resolved.
-        var setjmp_targets List[Int] = []
-        bi = 0
-        while bi < n_bb {
-            let bis = self.blocks[bi].insts
-            var sji = 0
-            var sj_vid = VNONE
-            while sji < bis.len() {
-                let sj_ins = self.inst_at(bis[sji])
-                if sj_ins.op == MirOp.SetJmp {
-                    sj_vid = bis[sji]
+        a_round += 1
+    }
+    if !a_converged {
+        return GcKillAliasResult { ok = false, val_slot_mask = [], cannot_kill = 0 }
+    }
+    var cannot_kill = st.cannot_kill_pre
+    var ii = 0
+    while ii < n_inst invariant 0 <= ii && ii <= n_inst {
+        if !st.is_reg_iid[ii] {
+            let ins = f.insts[ii]
+            let a1i = ins.a1.idx()
+            if ins.op.match(MirOp.Store | MirOp.AtomicStore | MirOp.AtomicXchg | MirOp.MemCopy)
+                && a1i >= 0 && a1i < n_inst
+            {
+                let m = addr_slot_mask[a1i]
+                if m != 0 {
+                    cannot_kill = cannot_kill | m
                 }
-                sji += 1
+            } else if ins.op == MirOp.AtomicCas {
+                var cai = 0
+                while cai < ins.args.len() {
+                    let cavi = ins.args[cai].idx()
+                    if cavi >= 0 && cavi < n_inst {
+                        cannot_kill = cannot_kill | addr_slot_mask[cavi]
+                    }
+                    cai += 1
+                }
             }
-            if sj_vid.is_valid() {
-                if bis.len() == 0 {
-                    return 0
+        }
+        ii += 1
+    }
+    GcKillAliasResult { ok = true, val_slot_mask = val_slot_mask, cannot_kill = cannot_kill }
+}
+
+/// Phase 4: Compute per-instruction/per-block use bitmasks, `SetJmp` recovery targets,
+/// backward CFG liveness fixpoint, and registration block/position of each slot.
+pure fn gc_liveness_compute_cfg_live(
+    f MirFunc,
+    st GcKillSlotTable,
+    val_slot_mask List[Int]
+) GcKillCfgResult {
+    let n_inst = f.insts.len()
+    let n_bb = f.blocks.len()
+    let n_slots = st.slot_reg_iid.len()
+    if st.is_reg_iid.len() != n_inst || val_slot_mask.len() != n_inst {
+        return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
+    }
+    var inst_use = List.filled(n_inst, 0)
+    var ii = 0
+    while ii < n_inst invariant 0 <= ii && ii <= n_inst && inst_use.len() == n_inst {
+        if !st.is_reg_iid[ii] {
+            let ins = f.insts[ii]
+            if ins.op != MirOp.Jump && ins.op != MirOp.Alloca && ins.op != MirOp.ConstInt
+                && ins.op != MirOp.ConstStr && ins.op != MirOp.SymAddr && ins.op != MirOp.Param
+            {
+                var um = 0
+                let a0i = ins.a0.idx()
+                if a0i >= 0 && a0i < n_inst { um = um | val_slot_mask[a0i] }
+                let a1i = ins.a1.idx()
+                if a1i >= 0 && a1i < n_inst { um = um | val_slot_mask[a1i] }
+                var ai = 0
+                while ai < ins.args.len() {
+                    let avi = ins.args[ai].idx()
+                    if avi >= 0 && avi < n_inst { um = um | val_slot_mask[avi] }
+                    ai += 1
                 }
-                let term = self.insts[bis[bis.len() - 1].idx()]
-                if term.op == MirOp.Branch && term.a0.is_valid() && term.a0.idx() < n_inst
-                    && term.target_bb.is_valid() && term.target_bb.idx() < n_bb
-                    && term.false_bb.is_valid() && term.false_bb.idx() < n_bb
-                {
-                    // Verify `term.a0` actually tests `sj_vid` and determine recovery edge polarity!
-                    var rec_bb = -1
-                    if term.a0 == sj_vid {
-                        rec_bb = term.target_bb.idx()
-                    } else {
-                        let cond = self.inst_at(term.a0)
-                        let lhs_sj = cond.a0 == sj_vid
-                        let rhs_sj = cond.a1 == sj_vid
-                        let lhs_z = cond.a0.is_valid() && cond.a0.idx() < n_inst
-                            && self.inst_at(cond.a0).op == MirOp.ConstInt
-                            && self.inst_at(cond.a0).int_val == 0
-                        let rhs_z = cond.a1.is_valid() && cond.a1.idx() < n_inst
-                            && self.inst_at(cond.a1).op == MirOp.ConstInt
-                            && self.inst_at(cond.a1).int_val == 0
-                        if (lhs_sj && rhs_z) || (rhs_sj && lhs_z) {
-                            if cond.op == MirOp.CmpNe {
-                                rec_bb = term.target_bb.idx()
-                            } else if cond.op == MirOp.CmpEq {
-                                rec_bb = term.false_bb.idx()
-                            }
-                        }
-                    }
-                    if rec_bb >= 0 {
-                        setjmp_targets.push(rec_bb)
-                    } else {
-                        // Unrecognized SetJmp branch predicate/polarity: fail closed and keep all roots alive!
-                        return 0
-                    }
+                inst_use[ii] = um
+            }
+        }
+        ii += 1
+    }
+
+    var blk_use = List.filled(n_bb, 0)
+    var live_in = List.filled(n_bb, 0)
+    var live_out = List.filled(n_bb, 0)
+    var bi = 0
+    while bi < n_bb invariant 0 <= bi && bi <= n_bb && blk_use.len() == n_bb && live_in.len() == n_bb {
+        var bm = 0
+        let bis = f.blocks[bi].insts
+        var ki = 0
+        while ki < bis.len() {
+            let kidx = bis[ki].idx()
+            if kidx >= 0 && kidx < n_inst { bm = bm | inst_use[kidx] }
+            ki += 1
+        }
+        blk_use[bi] = bm
+        live_in[bi] = bm
+        bi += 1
+    }
+
+    var setjmp_targets List[Int] = []
+    bi = 0
+    while bi < n_bb invariant 0 <= bi && bi <= n_bb {
+        let bis = f.blocks[bi].insts
+        var sji = 0
+        var sj_vid MirVReg = VNONE
+        while sji < bis.len() {
+            let sj_ins = f.inst_at(bis[sji])
+            if sj_ins.op == MirOp.SetJmp {
+                sj_vid = bis[sji]
+            }
+            sji += 1
+        }
+        if sj_vid.is_valid() {
+            if bis.len() == 0 {
+                return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
+            }
+            let last_i = bis[bis.len() - 1].idx()
+            if last_i < 0 || last_i >= n_inst {
+                return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
+            }
+            let term = f.insts[last_i]
+            let ta0i = term.a0.idx()
+            let tbi = term.target_bb.idx()
+            let fbi = term.false_bb.idx()
+            if term.op == MirOp.Branch && ta0i >= 0 && ta0i < n_inst
+                && tbi >= 0 && tbi < n_bb && fbi >= 0 && fbi < n_bb
+            {
+                var rec_bb = -1
+                if term.a0 == sj_vid {
+                    rec_bb = tbi
                 } else {
-                    // Unresolvable SetJmp recovery CFG: fail closed and keep all GC roots alive!
-                    return 0
+                    let cond = f.inst_at(term.a0)
+                    let lhs_sj = cond.a0 == sj_vid
+                    let rhs_sj = cond.a1 == sj_vid
+                    let ca0i = cond.a0.idx()
+                    let ca1i = cond.a1.idx()
+                    let lhs_z = ca0i >= 0 && ca0i < n_inst
+                        && f.inst_at(cond.a0).op == MirOp.ConstInt
+                        && f.inst_at(cond.a0).int_val == 0
+                    let rhs_z = ca1i >= 0 && ca1i < n_inst
+                        && f.inst_at(cond.a1).op == MirOp.ConstInt
+                        && f.inst_at(cond.a1).int_val == 0
+                    if (lhs_sj && rhs_z) || (rhs_sj && lhs_z) {
+                        if cond.op == MirOp.CmpNe {
+                            rec_bb = tbi
+                        } else if cond.op == MirOp.CmpEq {
+                            rec_bb = fbi
+                        }
+                    }
                 }
+                if rec_bb >= 0 {
+                    setjmp_targets.push(rec_bb)
+                } else {
+                    return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
+                }
+            } else {
+                return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
             }
-            bi += 1
         }
-        let max_cfg_rounds = if n_bb + 32 > 256 {
-            if n_bb + 32 > 1024 { 1024 } else { n_bb + 32 }
-        } else {
-            256
-        }
-        var changed = true
-        var rounds = 0
-        while changed && rounds < max_cfg_rounds {
-            changed = false
-            rounds += 1
-            bi = n_bb - 1
-            while bi >= 0 {
-                let bis = self.blocks[bi].insts
-                var lo = 0
-                var sti = 0
-                while sti < setjmp_targets.len() {
-                    let stgt = setjmp_targets[sti]
-                    if bi != stgt {
-                        lo = lo | live_in[stgt]
-                    }
-                    sti += 1
+        bi += 1
+    }
+
+    let max_cfg_rounds = if n_bb + 32 > 256 {
+        if n_bb + 32 > 1024 { 1024 } else { n_bb + 32 }
+    } else {
+        256
+    }
+    var changed = true
+    var rounds = 0
+    while changed && rounds < max_cfg_rounds
+        invariant 0 <= rounds && live_in.len() == n_bb && live_out.len() == n_bb && blk_use.len() == n_bb
+    {
+        changed = false
+        rounds += 1
+        bi = n_bb - 1
+        while bi >= 0 && bi < n_bb
+            invariant live_in.len() == n_bb && live_out.len() == n_bb && blk_use.len() == n_bb
+        {
+            let bis = f.blocks[bi].insts
+            var lo = 0
+            var sti = 0
+            while sti < setjmp_targets.len() {
+                let stgt = setjmp_targets[sti]
+                if stgt >= 0 && stgt < n_bb && bi != stgt {
+                    lo = lo | live_in[stgt]
                 }
-                if bis.len() > 0 {
-                    let blk_eh = self.blocks[bi].eh_lpad
-                    if blk_eh.is_valid() && blk_eh.idx() < n_bb {
-                        lo = lo | live_in[blk_eh.idx()]
-                    }
-                    let term = self.insts[bis[bis.len() - 1].idx()]
-                    if term.op == MirOp.Jump && term.target_bb.is_valid() && term.target_bb.idx() < n_bb {
-                        lo = lo | live_in[term.target_bb.idx()]
+                sti += 1
+            }
+            if bis.len() > 0 {
+                let ehi = f.blocks[bi].eh_lpad.idx()
+                if ehi >= 0 && ehi < n_bb {
+                    lo = lo | live_in[ehi]
+                }
+                let last_i = bis[bis.len() - 1].idx()
+                if last_i >= 0 && last_i < n_inst {
+                    let term = f.insts[last_i]
+                    let tbi = term.target_bb.idx()
+                    let fbi = term.false_bb.idx()
+                    if term.op == MirOp.Jump && tbi >= 0 && tbi < n_bb {
+                        lo = lo | live_in[tbi]
                     } else if term.op == MirOp.Branch {
-                        if term.target_bb.is_valid() && term.target_bb.idx() < n_bb {
-                            lo = lo | live_in[term.target_bb.idx()]
-                        }
-                        if term.false_bb.is_valid() && term.false_bb.idx() < n_bb {
-                            lo = lo | live_in[term.false_bb.idx()]
-                        }
+                        if tbi >= 0 && tbi < n_bb { lo = lo | live_in[tbi] }
+                        if fbi >= 0 && fbi < n_bb { lo = lo | live_in[fbi] }
                     } else if term.op == MirOp.Switch {
-                        if term.target_bb.is_valid() && term.target_bb.idx() < n_bb {
-                            lo = lo | live_in[term.target_bb.idx()]
-                        }
+                        if tbi >= 0 && tbi < n_bb { lo = lo | live_in[tbi] }
                         var sk = 1
-                        while sk < term.arg_w.len() {
+                        while sk < term.arg_w.len() invariant 1 <= sk {
                             let sbb = term.arg_w[sk]
                             if sbb >= 0 && sbb < n_bb { lo = lo | live_in[sbb] }
                             sk += 2
                         }
                     }
                 }
-                let li = blk_use[bi] | lo
-                if lo != live_out[bi] || li != live_in[bi] {
-                    live_out[bi] = lo
-                    live_in[bi] = li
-                    changed = true
-                }
-                bi -= 1
             }
+            let li = blk_use[bi] | lo
+            if lo != live_out[bi] || li != live_in[bi] {
+                live_out[bi] = lo
+                live_in[bi] = li
+                changed = true
+            }
+            bi -= 1
         }
-        if changed {
-            // Unconverged backward CFG liveness: fail closed and abort ALL early root killing!
+    }
+    if changed {
+        return GcKillCfgResult { ok = false, inst_use = [], live_out = [], slot_reg_bb = [], slot_reg_pos = [] }
+    }
+
+    var slot_reg_bb List[MirBlockId] = List.filled(n_slots, BNONE)
+    var slot_reg_pos = List.filled(n_slots, -1)
+    bi = 0
+    while bi < n_bb invariant 0 <= bi && bi <= n_bb && slot_reg_bb.len() == n_slots && slot_reg_pos.len() == n_slots {
+        let bis = f.blocks[bi].insts
+        var ki = 0
+        while ki < bis.len() invariant 0 <= ki && slot_reg_bb.len() == n_slots && slot_reg_pos.len() == n_slots {
+            var si = 0
+            while si < n_slots invariant 0 <= si && si <= n_slots && slot_reg_bb.len() == n_slots
+                && slot_reg_pos.len() == n_slots {
+                if bis[ki] == st.slot_reg_iid[si] {
+                    slot_reg_bb[si] = MirBlockId.from(bi)
+                    slot_reg_pos[si] = ki
+                }
+                si += 1
+            }
+            ki += 1
+        }
+        bi += 1
+    }
+    GcKillCfgResult {
+        ok = true,
+        inst_use = inst_use,
+        live_out = live_out,
+        slot_reg_bb = slot_reg_bb,
+        slot_reg_pos = slot_reg_pos,
+    }
+}
+
+impl MirFunc {
+    pub pure fn kill_dead_gc_roots_before_calls(inout self) Int
+        ensures result >= 0
+    {
+        let st = match gc_liveness_collect_slots(self) {
+            Some(v) => v
+            None => { return 0 }
+        }
+        let alias = gc_liveness_propagate_aliases(self, st)
+        if !alias.ok {
+            return 0
+        }
+        let cfg = gc_liveness_compute_cfg_live(self, st, alias.val_slot_mask)
+        if !cfg.ok {
+            return 0
+        }
+        let n_inst = self.insts.len()
+        let n_bb = self.blocks.len()
+        let n_slots = st.slot_sz_off.len()
+        if cfg.inst_use.len() != n_inst || cfg.live_out.len() != n_bb
+            || cfg.slot_reg_bb.len() != n_slots || cfg.slot_reg_pos.len() != n_slots || n_slots > 48 {
             return 0
         }
 
-        // Track which block registers each slot (only kill a slot once registered!)
-        var slot_reg_bb List[MirBlockId] = []
-        var slot_reg_pos List[Int] = []
-        si = 0
-        while si < n_slots {
-            slot_reg_bb.push(BNONE)
-            slot_reg_pos.push(-1)
-            si += 1
-        }
-        bi = 0
-        while bi < n_bb {
-            let bis = self.blocks[bi].insts
-            var ki = 0
-            while ki < bis.len() {
-                si = 0
-                while si < n_slots {
-                    if bis[ki] == slot_reg_iid[si] {
-                        slot_reg_bb[si] = MirBlockId.from(bi)
-                        slot_reg_pos[si] = ki
-                    }
-                    si += 1
-                }
-                ki += 1
-            }
-            bi += 1
-        }
-
-        // 5. Insert dead-slot zeroing right before eligible `Call` safepoints!
+        // Phase 5: Insert dead-slot zeroing right before eligible `Call` safepoints!
         var kills = 0
-        bi = 0
-        while bi < n_bb {
+        var bi = 0
+        while bi < n_bb && bi < self.blocks.len()
+            invariant 0 <= bi && bi <= n_bb && kills >= 0
+        {
             let bis = self.blocks[bi].insts
             let mlen = bis.len()
             if mlen == 0 {
                 bi += 1
                 continue
             }
-            var kill_at List[Int] = []
-            var ki = 0
-            while ki < mlen {
-                kill_at.push(0)
-                ki += 1
-            }
-            var live = live_out[bi]
-            ki = mlen - 1
-            while ki >= 0 {
+            var kill_at = List.filled(mlen, 0)
+            var live = cfg.live_out[bi]
+            var ki = mlen - 1
+            while ki >= 0 && ki < mlen invariant kill_at.len() == mlen {
                 let cid = bis[ki]
+                let cidx = cid.idx()
+                let cu = if cidx >= 0 && cidx < n_inst { cfg.inst_use[cidx] } else { 0 }
                 let ins = self.inst_at(cid)
                 let is_gc_safe_call = (ins.op == MirOp.Call && is_gc_root_kill_safepoint_rt_call(ins.sym_name))
                     || ins.op == MirOp.CallIndirect
-                // Go calls (`go_*` / `gom_*` / indirect Go fns) push their own GC frame for live params
-                // before any GC can run, so caller slots dead after the call MUST be killed before the
-                // call (Go `stackobj.go`/`stackobj3.go` exact liveness). Runtime C helpers (`gantry_rt_*`)
-                // do NOT push a Go GC frame for their pointer args, so keep args live across them!
                 let call_live = if ins.op == MirOp.Call && ins.sym_name.starts_with("gantry_rt_") {
-                    live | inst_use[cid.idx()]
+                    live | cu
                 } else {
                     live
                 }
                 if is_gc_safe_call {
                     var km = 0
-                    si = 0
-                    while si < n_slots {
+                    var si = 0
+                    while si < n_slots invariant 0 <= si && si <= n_slots {
                         let bit = 1 << si
-                        if ((call_live & bit) == 0) && ((cannot_kill & bit) == 0) {
-                            // Kill only if registered in entry block `0` (before `ki` if `bi == 0`) or earlier in `bi`
+                        if ((call_live & bit) == 0) && ((alias.cannot_kill & bit) == 0) {
                             let cur_bb_id = MirBlockId.from(bi)
-                            let reg_ok = (slot_reg_bb[si] == MirBlockId.entry() && (bi != 0 || slot_reg_pos[si] < ki))
-                                || (slot_reg_bb[si] == cur_bb_id && slot_reg_pos[si] < ki)
+                            let reg_ok = (cfg.slot_reg_bb[si] == MirBlockId.entry() && (bi != 0 || cfg.slot_reg_pos[si] < ki))
+                                || (cfg.slot_reg_bb[si] == cur_bb_id && cfg.slot_reg_pos[si] < ki)
                             if reg_ok {
                                 km = km | bit
                             }
@@ -566,15 +671,16 @@ impl MirFunc {
                     }
                     kill_at[ki] = km
                 }
-                live = live | inst_use[cid.idx()]
+                live = live | cu
                 ki -= 1
             }
 
-            // Rebuild block `bi` inserting zero stores for newly dead slots before each safepoint call
             var emitted_kill = 0
             var new_bis List[MirVReg] = []
             ki = 0
-            while ki < mlen {
+            while ki < mlen
+                invariant 0 <= ki && ki <= mlen && kill_at.len() == mlen && kills >= 0
+            {
                 let km = kill_at[ki] & ~emitted_kill
                 if km != 0 {
                     let z_id = MirVReg.from(self.insts.len())
@@ -582,11 +688,13 @@ impl MirFunc {
                     z_i.id = z_id
                     self.insts.push(z_i)
                     new_bis.push(z_id)
-                    si = 0
-                    while si < n_slots {
+                    var si = 0
+                    while si < n_slots
+                        invariant 0 <= si && si <= n_slots && kills >= 0
+                    {
                         if ((km >> si) & 1) != 0 {
                             let pa_id = MirVReg.from(self.insts.len())
-                            var pa_i = MirInst.new(MirOp.PtrAddImm, gcf, VNONE, 0, slot_sz_off[si], "")
+                            var pa_i = MirInst.new(MirOp.PtrAddImm, st.gcf, VNONE, 0, st.slot_sz_off[si], "")
                             pa_i.id = pa_id
                             self.insts.push(pa_i)
                             let st_id = MirVReg.from(self.insts.len())
@@ -595,7 +703,7 @@ impl MirFunc {
                             self.insts.push(st_i)
                             new_bis.push(pa_id)
                             new_bis.push(st_id)
-                            kills += 1
+                            if kills < 1000000000 { kills += 1 }
                         }
                         si += 1
                     }
@@ -604,7 +712,7 @@ impl MirFunc {
                 new_bis.push(bis[ki])
                 ki += 1
             }
-            if emitted_kill != 0 {
+            if emitted_kill != 0 && bi < self.blocks.len() {
                 self.blocks[bi].insts = new_bis
             }
             bi += 1
@@ -615,9 +723,7 @@ impl MirFunc {
 
 /// Soundly widens non-address-taken unsigned narrow scalar `Alloca`s (`1`/`2`/`4` bytes,
 /// `SetJmp`-free) whose stored values are provably zero-extended in `[0, 2^(8*w)-1]` to 8-byte
-/// `Alloca`s (`Load(8)`/`Store(8)`). Lets Kova `mem2reg` promote `uint32`/`uint16`/`byte` loop
-/// variables (e.g. SHA-256 `a..hh` & Wasm `i32` slots) straight to 64-bit registers with zero
-/// per-iteration `zext.i64`/`trunc.i32` (`mov w, w`) overhead!
+/// `Alloca`s (`Load(8)`/`Store(8)`).
 pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
     let n = f.insts.len()
     if n == 0 { return 0 }
@@ -628,7 +734,7 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
         return 0
     }
     var i = 0
-    while i < n {
+    while i < n invariant 0 <= i && i <= n && cand_w.len() == n {
         let ins = f.insts[i]
         if ins.op == MirOp.SetJmp || ins.op == MirOp.LandingPad
             || (ins.op == MirOp.Call && is_setjmp_blocking_rt_call(ins.sym_name)) {
@@ -642,26 +748,27 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
     }
     if cand_cnt == 0 { return 0 }
 
-    // Disqualify any slot that is address-taken, accessed with mismatched width, or sign-extended.
     i = 0
-    while i < n {
+    while i < n invariant 0 <= i && i <= n && disq.len() == n && cand_w.len() == n {
         let ins = f.insts[i]
+        let a0i = ins.a0.idx()
+        let a1i = ins.a1.idx()
         match ins.op {
             MirOp.Load => {
-                if ins.a0.is_valid() && ins.a0.idx() < n {
-                    let sw = cand_w[ins.a0.idx()]
+                if a0i >= 0 && a0i < n {
+                    let sw = cand_w[a0i]
                     if sw > 0 && (ins.aux != sw || (ins.aux != 1 && ins.aux != 2 && ins.aux != 4)
                         || ins.int_val != 0) {
-                        disq[ins.a0.idx()] = true
+                        disq[a0i] = true
                     }
                 }
             }
             MirOp.Store => {
-                if ins.a1.is_valid() && ins.a1.idx() < n { disq[ins.a1.idx()] = true }
-                if ins.a0.is_valid() && ins.a0.idx() < n {
-                    let sw = cand_w[ins.a0.idx()]
+                if a1i >= 0 && a1i < n { disq[a1i] = true }
+                if a0i >= 0 && a0i < n {
+                    let sw = cand_w[a0i]
                     if sw > 0 && ins.aux != sw {
-                        disq[ins.a0.idx()] = true
+                        disq[a0i] = true
                     }
                 }
             }
@@ -679,12 +786,12 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
                 | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas
                 | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Branch | MirOp.Ret | MirOp.Switch
                 | MirOp.LandingPad => {
-                if ins.a0.is_valid() && ins.a0.idx() < n { disq[ins.a0.idx()] = true }
-                if ins.a1.is_valid() && ins.a1.idx() < n { disq[ins.a1.idx()] = true }
+                if a0i >= 0 && a0i < n { disq[a0i] = true }
+                if a1i >= 0 && a1i < n { disq[a1i] = true }
                 var ai = 0
-                while ai < ins.args.len() {
-                    let av = ins.args[ai]
-                    if av.is_valid() && av.idx() < n { disq[av.idx()] = true }
+                while ai < ins.args.len() invariant 0 <= ai && disq.len() == n {
+                    let avi = ins.args[ai].idx()
+                    if avi >= 0 && avi < n { disq[avi] = true }
                     ai += 1
                 }
             }
@@ -692,12 +799,10 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
         i += 1
     }
 
-    // Fixpoint: verify every value stored into each surviving candidate slot is provably
-    // zero-extended within `[0, (1 << (8*w)) - 1]`.
     var valid = List.filled(n, false)
     var valid_cnt = 0
     i = 0
-    while i < n {
+    while i < n invariant 0 <= i && i <= n && valid.len() == n {
         if cand_w[i] > 0 && !disq[i] {
             valid[i] = true
             valid_cnt += 1
@@ -708,43 +813,49 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
 
     var changed = true
     var rounds = 0
-    while changed && rounds < 12 {
+    while changed && rounds < 12 invariant 0 <= rounds && rounds <= 12 && valid.len() == n {
         changed = false
         rounds += 1
         i = 0
-        while i < n {
+        while i < n invariant 0 <= i && i <= n && valid.len() == n {
             let ins = f.insts[i]
-            if ins.op == MirOp.Store && ins.a0.is_valid() && ins.a0.idx() < n && valid[ins.a0.idx()] {
-                let sw = cand_w[ins.a0.idx()]
+            let a0i = ins.a0.idx()
+            if ins.op == MirOp.Store && a0i >= 0 && a0i < n && valid[a0i] {
+                let sw = cand_w[a0i]
                 let max_v = if sw == 1 { 255 } else if sw == 2 { 65535 } else { 4294967295 }
                 let min_shr = 64 - sw * 8
                 var zext_ok = false
-                if ins.a1.is_valid() && ins.a1.idx() < n {
+                let a1i = ins.a1.idx()
+                if a1i >= 0 && a1i < n {
                     let src = f.inst_at(ins.a1)
                     match src.op {
                         MirOp.ConstInt => {
                             zext_ok = src.int_val >= 0 && src.int_val <= max_v
                         }
                         MirOp.Load => {
+                            let sa0i = src.a0.idx()
                             if src.int_val == 0 && src.aux.match(1 | 2 | 4)
                                 && src.aux <= sw {
                                 zext_ok = true
-                            } else if src.a0.is_valid() && src.a0.idx() < n && valid[src.a0.idx()]
-                                && cand_w[src.a0.idx()] <= sw {
+                            } else if sa0i >= 0 && sa0i < n && valid[sa0i]
+                                && cand_w[sa0i] <= sw {
                                 zext_ok = true
                             }
                         }
                         MirOp.BitAnd => {
-                            let c0 = src.a0.is_valid() && src.a0.idx() < n
+                            let sa0i = src.a0.idx()
+                            let sa1i = src.a1.idx()
+                            let c0 = sa0i >= 0 && sa0i < n
                                 && f.inst_at(src.a0).op == MirOp.ConstInt
                                 && f.inst_at(src.a0).int_val >= 0 && f.inst_at(src.a0).int_val <= max_v
-                            let c1 = src.a1.is_valid() && src.a1.idx() < n
+                            let c1 = sa1i >= 0 && sa1i < n
                                 && f.inst_at(src.a1).op == MirOp.ConstInt
                                 && f.inst_at(src.a1).int_val >= 0 && f.inst_at(src.a1).int_val <= max_v
                             zext_ok = c0 || c1
                         }
                         MirOp.LShr => {
-                            zext_ok = src.a1.is_valid() && src.a1.idx() < n
+                            let sa1i = src.a1.idx()
+                            zext_ok = sa1i >= 0 && sa1i < n
                                 && f.inst_at(src.a1).op == MirOp.ConstInt
                                 && f.inst_at(src.a1).int_val >= min_shr
                                 && f.inst_at(src.a1).int_val < 64
@@ -772,7 +883,7 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
                     }
                 }
                 if !zext_ok {
-                    valid[ins.a0.idx()] = false
+                    valid[a0i] = false
                     valid_cnt -= 1
                     changed = true
                 }
@@ -782,17 +893,17 @@ pure fn widen_unsigned_narrow_allocas(inout f MirFunc) Int {
     }
     if valid_cnt == 0 { return 0 }
 
-    // Rewrite every surviving slot & its loads/stores to 64-bit (`w = 8`)!
     var widened = 0
     i = 0
-    while i < n {
+    while i < n invariant 0 <= i && i <= n && f.insts.len() == n {
         var ins = f.insts[i]
+        let a0i = ins.a0.idx()
         if ins.op == MirOp.Alloca && valid[i] {
             ins.int_val = 8
             f.insts[i] = ins
             widened += 1
-        } else if (ins.op == MirOp.Load || ins.op == MirOp.Store) && ins.a0.is_valid()
-            && ins.a0.idx() < n && valid[ins.a0.idx()] {
+        } else if (ins.op == MirOp.Load || ins.op == MirOp.Store) && a0i >= 0
+            && a0i < n && valid[a0i] {
             ins.aux = 8
             f.insts[i] = ins
         }
