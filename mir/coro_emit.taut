@@ -1,0 +1,561 @@
+// mir/coro_emit.taut — Phase-3 Coroutine Resume State-Machine MIR Emitter
+//
+// Emits the concrete `fn @<resume_name>(i64 %frame) -> (i64) cc(c)` state machine
+// from a verified `CoroLowerPrep` + `coro_kit.CoroFrameLayout`.
+
+import std.collections
+import std.verify
+import kernels.coro as coro_abi
+import layout
+import taut_kit.coro_kit
+
+record CoroLowerPrep {
+    src                MirFunc
+    n_inst             Int
+    n_bb               Int
+    rpo                List[Int]
+    remat              CoroRematState
+    seg_list           List[coro_kit.CfgSegment]
+    bb_entry_seg       List[Int]
+    inst_use_seg       List[Int]
+    suspend_after_segs List[Int]
+    has_select         Bool
+    has_chan_send_gen  Bool
+    has_chan_recv_i64  Bool
+    has_chan_recv_gen  Bool
+    needs_scr_arg1     Bool
+    n_susp             Int
+    nsegs              Int
+    root_alloca        List[Int]
+    alloca_class       List[AllocaKind]
+    val_list           List[coro_kit.CoroVal]
+    val_to_vreg        List[Int]
+    vreg_to_val        List[Int]
+    val_is_escaping    List[Bool]
+    val_uses           List[List[Int]]
+    ev_first           List[List[Int]]
+    ev_last            List[List[Int]]
+    n_vals             Int
+}
+
+/// Emits the complete resume function MIR from a verified `CoroLowerPrep` and packed frame layout.
+@verify.lean("proofs/lean4/GantryWave6Proofs.lean#w6_build_mir_lower_stats_nonneg")
+pure fn coro_emit_resume_mir_fn(
+    prep CoroLowerPrep,
+    remat CoroRematState,
+    val_to_vreg List[Int],
+    resume_name Text,
+    env_word_off Int,
+    packed coro_kit.CoroFrameLayout,
+    scratch_val_idx Int,
+    scratch_bytes Int
+) Result[(MirFunc, Int), Text] {
+    let src = prep.src
+    let n_inst = prep.n_inst
+    let n_bb = prep.n_bb
+    let rpo = prep.rpo
+    let has_select = prep.has_select
+    let has_chan_send_gen = prep.has_chan_send_gen
+    let has_chan_recv_i64 = prep.has_chan_recv_i64
+    let has_chan_recv_gen = prep.has_chan_recv_gen
+    let needs_scr_arg1 = prep.needs_scr_arg1
+    let n_susp = prep.n_susp
+    let alloca_class = prep.alloca_class
+    var alloca_off = List.filled(n_inst, -1)
+    var spill_off = List.filled(n_inst, -1)
+    var scr_base = -1
+    for _, sl in packed.slots {
+        if sl.val_id == scratch_val_idx {
+            scr_base = sl.offset
+        } else if sl.val_id >= 0 && sl.val_id < val_to_vreg.len() {
+            let orig_i = val_to_vreg[sl.val_id]
+            if orig_i >= 0 && orig_i < n_inst {
+                if src.insts[orig_i].op == MirOp.Alloca {
+                    alloca_off[orig_i] = sl.offset
+                } else {
+                    spill_off[orig_i] = sl.offset
+                }
+            }
+        }
+    }
+    if !coro_abi.coro_slot_in_frame_bounds(scr_base, scratch_bytes, packed.total_bytes) {
+        return Err(f"coroutine `{resume_name}` missing or out-of-bounds packed suspend scratch slot")
+    }
+    let scr_arg0 = scr_base + coro_abi.CORO_SCRATCH_ARG0_OFF
+    let scr_arg1 = scr_base + coro_abi.CORO_SCRATCH_ARG1_OFF
+    let scr_ok = scr_base + coro_abi.CORO_SCRATCH_SELECT_OUT
+    let may_have_ptr_in_scr1 = has_select || has_chan_send_gen || has_chan_recv_gen
+
+    // 6. Create resume function + packed-meta dispatcher + park block + stack-only allocas
+    var rf = MirFunc.new(resume_name, layout.CallConv.C, 1, 8)
+    let dbg_map = CoroFrameDebugMap.build(
+        src,
+        resume_name,
+        packed,
+        val_to_vreg,
+        remat.kind,
+        remat.off,
+        alloca_off,
+        spill_off
+    )
+    discard dbg_map.verify(packed)?
+    rf.coro_debug = Some(dbg_map)
+
+    let bb_disp = rf.add_block("coro_disp")
+    let frame_val = rf.emit(bb_disp, MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+    let meta_addr = rf.emit(bb_disp, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, coro_abi.CF_OFF_META, ""))
+    let meta_val = rf.emit(bb_disp, MirInst.new(MirOp.Load, meta_addr, VNONE, 8, 0, ""))
+    let meta_shifted = if coro_abi.CORO_META_STATE_SHIFT == 0 {
+        meta_val
+    } else {
+        let sh_c = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_META_STATE_SHIFT, ""))
+        rf.emit(bb_disp, MirInst.new(MirOp.LShr, meta_val, sh_c, 0, 0, ""))
+    }
+    let mask16 = rf.emit(bb_disp, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_META_STATE_MASK, ""))
+    let state_val = rf.emit(bb_disp, MirInst.new(MirOp.BitAnd, meta_shifted, mask16, 0, 0, ""))
+
+    let local_pair = if has_chan_recv_i64 || has_chan_recv_gen {
+        rf.emit(bb_disp, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, 16, ""))
+    } else {
+        VNONE
+    }
+    let local_ok = if has_chan_recv_gen {
+        rf.emit(bb_disp, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, 8, ""))
+    } else {
+        VNONE
+    }
+    var stack_alloca_map = collections.Map[MirVReg, MirVReg].new()
+    for _, bi in rpo {
+        for _, iid in src.blocks[bi].insts {
+            let idx = iid.idx()
+            let ins = src.insts[idx]
+            if ins.op == MirOp.Alloca && alloca_off[idx] < 0 {
+                let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
+                let al = if ins.aux > 0 { ins.aux } else { 8 }
+                let sa = rf.emit(bb_disp, MirInst.new(MirOp.Alloca, VNONE, VNONE, al, sz, ""))
+                stack_alloca_map.set(iid, sa)
+            }
+        }
+    }
+
+    var disp_checks List[MirBlockId] = []
+    disp_checks.push(bb_disp)
+    var si = 1
+    while si < n_susp {
+        disp_checks.push(rf.add_block(f"coro_disp_{si}"))
+        si += 1
+    }
+    let bb_park = rf.add_block("coro_park")
+    let one_park = rf.emit(bb_park, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_POLL_PARKED, ""))
+    discard rf.emit(bb_park, MirInst.new(MirOp.Ret, one_park, VNONE, 8, 0, ""))
+
+    var retry_bbs List[MirBlockId] = []
+    si = 0
+    while si < n_susp {
+        retry_bbs.push(rf.add_block(f"coro_retry_{si + 1}"))
+        si += 1
+    }
+    var orig_entry_bbs = List.filled(n_bb, BNONE)
+    for _, bi in rpo {
+        orig_entry_bbs[bi] = rf.add_block(f"coro_bb_{bi}")
+    }
+
+    si = 0
+    while si < n_susp {
+        let chk_bb = disp_checks[si]
+        let next_bb = if si + 1 < n_susp { disp_checks[si + 1] } else { orig_entry_bbs[0] }
+        let sid_c = rf.emit(chk_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, si + 1, ""))
+        let is_s = rf.emit(chk_bb, MirInst.new(MirOp.CmpEq, state_val, sid_c, 0, 0, ""))
+        discard rf.emit(chk_bb, MirInst.branch(is_s, retry_bbs[si], next_bb))
+        si += 1
+    }
+
+    // 7. Lower every RPO-reachable block, splitting ONLY at actual suspend calls
+    var global_stack_ssa = collections.Map[MirVReg, MirVReg].new()
+    var next_sid = 0
+    for _, bi in rpo {
+        var cur_bb = orig_entry_bbs[bi]
+        var seg_map = collections.Map[MirVReg, MirVReg].new()
+        let ids = src.blocks[bi].insts
+        var ki = 0
+        while ki < ids.len() {
+            let iid = ids[ki]
+            let idx = iid.idx()
+            let ins = src.insts[idx]
+            if ins.op == MirOp.Alloca || ins.op == MirOp.Nop || remat.kind[idx] != RematKind.None {
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Call && is_coro_lowerable_suspend(ins.sym_name) {
+                let rbb = retry_bbs[next_sid]
+                let sid = next_sid + 1
+                next_sid += 1
+                let cbb = rf.add_block(f"coro_cont_{sid}")
+                var rargs List[MirVReg] = []
+                var ai = 0
+                while ai < ins.args.len() {
+                    if ins.sym_name == "gantry_rt_chan_recv_i64" && ai == 1 {
+                        let okv = ins.args[1]
+                        let is_ok_slot = okv.is_valid() && okv.idx() < n_inst
+                            && alloca_class[okv.idx()] == AllocaKind.RecvOk
+                        let is_ok_null = okv.is_valid() && okv.idx() < n_inst
+                            && src.inst_at(okv).op == MirOp.ConstInt && src.inst_at(okv).int_val == 0
+                        if is_ok_slot || is_ok_null {
+                            rargs.push(VNONE)
+                        } else {
+                            rargs.push(
+                                coro_resolve_val(
+                                    rf,
+                                    src,
+                                    cur_bb,
+                                    frame_val,
+                                    okv,
+                                    env_word_off,
+                                    alloca_off,
+                                    spill_off,
+                                    remat,
+                                    stack_alloca_map,
+                                    global_stack_ssa,
+                                    seg_map
+                                )
+                            )
+                        }
+                    } else {
+                        rargs.push(
+                            coro_resolve_val(
+                                rf,
+                                src,
+                                cur_bb,
+                                frame_val,
+                                ins.args[ai],
+                                env_word_off,
+                                alloca_off,
+                                spill_off,
+                                remat,
+                                stack_alloca_map,
+                                global_stack_ssa,
+                                seg_map
+                            )
+                        )
+                    }
+                    ai += 1
+                }
+                if ins.sym_name.match("gantry_rt_chan_send_i64" | "gantry_rt_chan_send") {
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
+                    let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p1, rargs[1], 8, 0, ""))
+                    discard rf.emit(cur_bb, MirInst.jump(rbb))
+
+                    let r_p0 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, MirInst.new(MirOp.Load, r_p0, VNONE, 8, 0, ""))
+                    let r_p1 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    let r_val = rf.emit(rbb, MirInst.new(MirOp.Load, r_p1, VNONE, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sid, ""))
+                    let csym = if ins.sym_name == "gantry_rt_chan_send_i64" {
+                        "gantry_rt_coro_chan_send_i64"
+                    } else {
+                        "gantry_rt_coro_chan_send"
+                    }
+                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, csym)
+                    ci.args = [frame_val, r_ch, r_val, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                    let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[MirVReg, MirVReg].new()
+                } else if ins.sym_name == "gantry_rt_chan_recv_i64" {
+                    let okv_orig = ins.args[1]
+                    let is_ok_slot = okv_orig.is_valid() && okv_orig.idx() < n_inst
+                        && alloca_class[okv_orig.idx()] == AllocaKind.RecvOk
+                    let is_ok_null = okv_orig.is_valid() && okv_orig.idx() < n_inst
+                        && src.inst_at(okv_orig).op == MirOp.ConstInt && src.inst_at(okv_orig).int_val == 0
+                    let zero_scr1 = (is_ok_slot || is_ok_null) && may_have_ptr_in_scr1 && needs_scr_arg1
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, zero_scr1, scr_arg1)
+
+                    let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    if !is_ok_slot && !is_ok_null {
+                        let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                        discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p1, rargs[1], 8, 0, ""))
+                    }
+                    discard rf.emit(cur_bb, MirInst.jump(rbb))
+
+                    let r_p0 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, MirInst.new(MirOp.Load, r_p0, VNONE, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sid, ""))
+                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_coro_chan_recv_i64")
+                    ci.args = [frame_val, r_ch, local_pair, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                    let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
+
+                    if is_ok_slot {
+                        cur_bb = cbb
+                        seg_map = collections.Map[MirVReg, MirVReg].new()
+                        let dst_ok = coro_resolve_val(
+                            rf,
+                            src,
+                            cur_bb,
+                            frame_val,
+                            okv_orig,
+                            env_word_off,
+                            alloca_off,
+                            spill_off,
+                            remat,
+                            stack_alloca_map,
+                            global_stack_ssa,
+                            seg_map
+                        )
+                        let w_oka = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, local_pair, VNONE, 0, 8, ""))
+                        let w_okv = rf.emit(cur_bb, MirInst.new(MirOp.Load, w_oka, VNONE, 8, 0, ""))
+                        discard rf.emit(cur_bb, MirInst.new(MirOp.Store, dst_ok, w_okv, 8, 0, ""))
+                        let d_val = rf.emit(cur_bb, MirInst.new(MirOp.Load, local_pair, VNONE, 8, 0, ""))
+                        coro_record_def(
+                            rf,
+                            cur_bb,
+                            frame_val,
+                            iid,
+                            d_val,
+                            spill_off,
+                            remat.kind,
+                            seg_map,
+                            global_stack_ssa
+                        )
+                    } else if is_ok_null {
+                        cur_bb = cbb
+                        seg_map = collections.Map[MirVReg, MirVReg].new()
+                        let d_val = rf.emit(cur_bb, MirInst.new(MirOp.Load, local_pair, VNONE, 8, 0, ""))
+                        coro_record_def(
+                            rf,
+                            cur_bb,
+                            frame_val,
+                            iid,
+                            d_val,
+                            spill_off,
+                            remat.kind,
+                            seg_map,
+                            global_stack_ssa
+                        )
+                    } else {
+                        let c_ok_wr = rf.add_block(f"coro_okw_{sid}")
+                        let c_done = rf.add_block(f"coro_okd_{sid}")
+                        let c_p1 = rf.emit(cbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                        let c_okp = rf.emit(cbb, MirInst.new(MirOp.Load, c_p1, VNONE, 8, 0, ""))
+                        let cz0 = rf.emit(cbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                        let has_okp = rf.emit(cbb, MirInst.new(MirOp.CmpNe, c_okp, cz0, 0, 0, ""))
+                        discard rf.emit(cbb, MirInst.branch(has_okp, c_ok_wr, c_done))
+
+                        let w_oka = rf.emit(c_ok_wr, MirInst.new(MirOp.PtrAddImm, local_pair, VNONE, 0, 8, ""))
+                        let w_okv = rf.emit(c_ok_wr, MirInst.new(MirOp.Load, w_oka, VNONE, 8, 0, ""))
+                        discard rf.emit(c_ok_wr, MirInst.new(MirOp.Store, c_okp, w_okv, 8, 0, ""))
+                        discard rf.emit(c_ok_wr, MirInst.jump(c_done))
+
+                        cur_bb = c_done
+                        seg_map = collections.Map[MirVReg, MirVReg].new()
+                        let d_val = rf.emit(cur_bb, MirInst.new(MirOp.Load, local_pair, VNONE, 8, 0, ""))
+                        coro_record_def(
+                            rf,
+                            cur_bb,
+                            frame_val,
+                            iid,
+                            d_val,
+                            spill_off,
+                            remat.kind,
+                            seg_map,
+                            global_stack_ssa
+                        )
+                    }
+                } else if ins.sym_name == "gantry_rt_chan_recv" {
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
+                    let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[0], 8, 0, ""))
+                    let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p1, rargs[1], 8, 0, ""))
+                    discard rf.emit(cur_bb, MirInst.jump(rbb))
+
+                    let r_p0 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    let r_ch = rf.emit(rbb, MirInst.new(MirOp.Load, r_p0, VNONE, 8, 0, ""))
+                    let r_p1 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    let r_out = rf.emit(rbb, MirInst.new(MirOp.Load, r_p1, VNONE, 8, 0, ""))
+                    discard rf.emit(rbb, MirInst.new(MirOp.Store, local_pair, r_out, 8, 0, ""))
+                    let lp1 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, local_pair, VNONE, 0, 8, ""))
+                    discard rf.emit(rbb, MirInst.new(MirOp.Store, lp1, local_ok, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sid, ""))
+                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_coro_chan_recv")
+                    ci.args = [frame_val, r_ch, local_pair, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let hit = rf.emit(rbb, ci)
+                    let z0 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+                    let ok = rf.emit(rbb, MirInst.new(MirOp.CmpNe, hit, z0, 0, 0, ""))
+                    discard rf.emit(rbb, MirInst.branch(ok, cbb, park_dst))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[MirVReg, MirVReg].new()
+                    let c_okv = rf.emit(cur_bb, MirInst.new(MirOp.Load, local_ok, VNONE, 8, 0, ""))
+                    coro_record_def(
+                        rf,
+                        cur_bb,
+                        frame_val,
+                        iid,
+                        c_okv,
+                        spill_off,
+                        remat.kind,
+                        seg_map,
+                        global_stack_ssa
+                    )
+                } else {
+                    let park_dst = coro_emit_park_target(rf, frame_val, packed, sid, bb_park, false, scr_arg1)
+                    let p0 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p0, rargs[1], 8, 0, ""))
+                    let one_sh = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_PACK_SHIFT, ""))
+                    let n_sh = rf.emit(cur_bb, MirInst.new(MirOp.Shl, rargs[2], one_sh, 0, 0, ""))
+                    let packed_nd = rf.emit(cur_bb, MirInst.new(MirOp.BitOr, n_sh, rargs[3], 0, 0, ""))
+                    let p1 = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    discard rf.emit(cur_bb, MirInst.new(MirOp.Store, p1, packed_nd, 8, 0, ""))
+                    discard rf.emit(cur_bb, MirInst.jump(rbb))
+
+                    let r_p0 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg0, ""))
+                    let r_cases = rf.emit(rbb, MirInst.new(MirOp.Load, r_p0, VNONE, 8, 0, ""))
+                    let r_p1 = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_arg1, ""))
+                    let r_pk = rf.emit(rbb, MirInst.new(MirOp.Load, r_p1, VNONE, 8, 0, ""))
+                    let sid_v = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, sid, ""))
+                    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_coro_select")
+                    ci.args = [frame_val, r_cases, r_pk, sid_v]
+                    ci.arg_w = [8, 8, 8, 8]
+                    let res = rf.emit(rbb, ci)
+                    let r_out = rf.emit(rbb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_ok, ""))
+                    discard rf.emit(rbb, MirInst.new(MirOp.Store, r_out, res, 8, 0, ""))
+                    let neg2 = rf.emit(rbb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_SELECT_RET_PARKED, ""))
+                    let parked = rf.emit(rbb, MirInst.new(MirOp.CmpEq, res, neg2, 0, 0, ""))
+                    discard rf.emit(rbb, MirInst.branch(parked, park_dst, cbb))
+
+                    cur_bb = cbb
+                    seg_map = collections.Map[MirVReg, MirVReg].new()
+                    let c_oa = rf.emit(cur_bb, MirInst.new(MirOp.PtrAddImm, frame_val, VNONE, 0, scr_ok, ""))
+                    let c_ov = rf.emit(cur_bb, MirInst.new(MirOp.Load, c_oa, VNONE, 8, 0, ""))
+                    coro_record_def(
+                        rf,
+                        cur_bb,
+                        frame_val,
+                        iid,
+                        c_ov,
+                        spill_off,
+                        remat.kind,
+                        seg_map,
+                        global_stack_ssa
+                    )
+                }
+                ki += 1
+                continue
+            }
+            if ins.op == MirOp.Jump {
+                discard rf.emit(cur_bb, MirInst.jump(orig_entry_bbs[ins.target_bb.idx()]))
+                break
+            }
+            if ins.op == MirOp.Branch {
+                let cv = coro_resolve_val(
+                    rf,
+                    src,
+                    cur_bb,
+                    frame_val,
+                    ins.a0,
+                    env_word_off,
+                    alloca_off,
+                    spill_off,
+                    remat,
+                    stack_alloca_map,
+                    global_stack_ssa,
+                    seg_map
+                )
+                discard rf.emit(
+                    cur_bb,
+                    MirInst.branch(cv, orig_entry_bbs[ins.target_bb.idx()], orig_entry_bbs[ins.false_bb.idx()])
+                )
+                break
+            }
+            if ins.op == MirOp.Ret {
+                let z0 = rf.emit(cur_bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, coro_abi.CORO_POLL_DONE, ""))
+                discard rf.emit(cur_bb, MirInst.new(MirOp.Ret, z0, VNONE, 8, 0, ""))
+                break
+            }
+            if ins.op == MirOp.Unreachable {
+                discard rf.emit(cur_bb, MirInst.new(MirOp.Unreachable, VNONE, VNONE, 0, 0, ""))
+                break
+            }
+
+            let na0 = if inst_uses_a0_val(ins.op) && ins.a0.is_valid() {
+                coro_resolve_val(
+                    rf,
+                    src,
+                    cur_bb,
+                    frame_val,
+                    ins.a0,
+                    env_word_off,
+                    alloca_off,
+                    spill_off,
+                    remat,
+                    stack_alloca_map,
+                    global_stack_ssa,
+                    seg_map
+                )
+            } else {
+                ins.a0
+            }
+            let na1 = if inst_uses_a1_val(ins.op) && ins.a1.is_valid() {
+                coro_resolve_val(
+                    rf,
+                    src,
+                    cur_bb,
+                    frame_val,
+                    ins.a1,
+                    env_word_off,
+                    alloca_off,
+                    spill_off,
+                    remat,
+                    stack_alloca_map,
+                    global_stack_ssa,
+                    seg_map
+                )
+            } else {
+                ins.a1
+            }
+            var nargs List[MirVReg] = []
+            var ai = 0
+            while ai < ins.args.len() {
+                nargs.push(
+                    coro_resolve_val(
+                        rf,
+                        src,
+                        cur_bb,
+                        frame_val,
+                        ins.args[ai],
+                        env_word_off,
+                        alloca_off,
+                        spill_off,
+                        remat,
+                        stack_alloca_map,
+                        global_stack_ssa,
+                        seg_map
+                    )
+                )
+                ai += 1
+            }
+            var copy_i = MirInst.new(ins.op, na0, na1, ins.aux, ins.int_val, ins.sym_name)
+            copy_i.args = nargs
+            copy_i.arg_w = ins.arg_w
+            let nv = rf.emit(cur_bb, copy_i)
+            if inst_produces_value(ins) {
+                coro_record_def(rf, cur_bb, frame_val, iid, nv, spill_off, remat.kind, seg_map, global_stack_ssa)
+            }
+            ki += 1
+        }
+    }
+    Ok((rf, n_susp))
+}

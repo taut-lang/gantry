@@ -1,0 +1,166 @@
+// mir/builder_expr_unary.taut — Go Unary Expression Lowering (`&`, `-`, `+`, `!`, `^`, `<-`)
+//
+// Sibling file of `mir/builder_expr.taut` (D-26 package `mir`).
+
+import layout
+import front
+
+impl MirBuilder {
+    pure fn lower_unary_expr(
+        inout self,
+        e front.ExprNode,
+        hint_ty front.GoTypeId
+    ) Result[(MirVReg, front.GoTypeId), Text]
+        ensures match result { Ok(_) => self.loop_depth >= 0, Err(_) => true }
+    {
+        let out_pair = match e.op {
+            front.TokKind.Amp => {
+                // `&T{...}` allocates static BSS during global init (writing directly into zero-initialized
+                // BSS with zero stack slot / zeroing / copy overhead!) or heap-allocates inside functions.
+                var sub_id = e.lhs
+                var psteps = 0
+                while psteps < 1024 && self.prog.file.expr_at(sub_id).kind == front.ExprKind.Paren {
+                    sub_id = self.prog.file.expr_at(sub_id).lhs
+                    psteps += 1
+                }
+                let sub = self.prog.file.expr_at(sub_id)
+                if sub.kind == front.ExprKind.CompositeLit {
+                    var done_static = false
+                    var static_res = (VNONE, front.TY_INT)
+                    if self.in_global_init {
+                        let ty = self.resolve_composite_lit_type(sub, front.GoTypeId.none())
+                        let st = self.prog.sem_type_at(ty)
+                        if st.kind == layout.GoKind.Struct {
+                            let sz = type_byte_size(self.prog, ty)
+                            let eff_sz = if sz < 8 { 8 } else { sz }
+                            let ssym = f"__gantry_static_{self.fresh_id()}"
+                            self.mod.add_global(ssym, eff_sz, 8)
+                            self.record_static_gc_root(ssym, ty, eff_sz)
+                            let h = self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, ssym))
+                            var fi = 0
+                            while fi < sub.args.len() {
+                                var f_off = 0
+                                var f_ty = front.TY_INT
+                                if fi < sub.kv_keys.len() && sub.kv_keys[fi].is_valid() {
+                                    let ke = self.prog.file.expr_at(sub.kv_keys[fi])
+                                    match self.prog.find_field_path(ty, ke.text) {
+                                        Some((off, ft)) => {
+                                            f_off = off.raw()
+                                            f_ty = ft
+                                        }
+                                        None => {}
+                                    }
+                                } else if fi < st.fields.len() {
+                                    f_off = st.fields[fi].offset.raw()
+                                    f_ty = st.fields[fi].type_id
+                                }
+                                let (fv, vty) = self.lower_expr_with_hint(sub.args[fi], f_ty)?
+                                self.store_value_coerced_off(h, f_off, f_ty, fv, vty)
+                                fi += 1
+                            }
+                            static_res = (h, self.make_ptr_sem_ty(ty))
+                            done_static = true
+                        }
+                    }
+                    if done_static {
+                        static_res
+                    } else {
+                        let (v, ty) = self.lower_expr(e.lhs)?
+                        if is_zero_sized_agg(self.prog, ty) {
+                            (self.ensure_zerobase_global(), self.make_ptr_sem_ty(ty))
+                        } else {
+                            let sz = type_byte_size(self.prog, ty)
+                            let h = if self.in_global_init {
+                                let eff_sz = if sz < 8 { 8 } else { sz }
+                                let ssym = f"__gantry_static_{self.fresh_id()}"
+                                self.mod.add_global(ssym, eff_sz, 8)
+                                self.record_static_gc_root(ssym, ty, eff_sz)
+                                self.emit(MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, ssym))
+                            } else {
+                                self.emit_heap_alloc_for_ty(sz, ty)
+                            }
+                            if is_agg_type(self.prog, ty) {
+                                self.emit_copy_agg(h, v, sz)
+                            } else {
+                                self.emit_store_w(h, v, scalar_mem_width(self.prog, ty))
+                            }
+                            (h, self.make_ptr_sem_ty(ty))
+                        }
+                    }
+                } else {
+                    let (addr, ty) = self.lower_lvalue(e.lhs)?
+                    (addr, self.make_ptr_sem_ty(ty))
+                }
+            }
+            front.TokKind.Minus => {
+                // Go Spec §Constants: constant float `-0.0` (e.g. `-zero`, `-float64(zero)`, `-1e-10000`)
+                // canonicalizes to positive `+0.0` (only runtime `-v` produces IEEE-754 `-0.0`).
+                var done_cf = false
+                var cf_res = (VNONE, front.TY_FLOAT64)
+                if !self.expr_refs_any_local_depth(e.lhs, 0) {
+                    let lhs_ty_peek = self.infer_expr_sem_type_no_emit(e.lhs)
+                    if is_float_type(self.prog, lhs_ty_peek) || is_float_type(self.prog, hint_ty) {
+                        match eval_const_float_expr(self.prog, e.lhs) {
+                            Some(fv) => {
+                                let res_f = 0.0 - fv
+                                let clean_f = if res_f == 0.0 { 0.0 } else { res_f }
+                                let eff_ty = if is_float_type(self.prog, lhs_ty_peek)
+                                    && lhs_ty_peek != front.TY_FLOAT64 {
+                                    lhs_ty_peek
+                                } else if is_float_type(self.prog, hint_ty) {
+                                    hint_ty
+                                } else if is_float_type(self.prog, lhs_ty_peek) {
+                                    lhs_ty_peek
+                                } else {
+                                    front.TY_FLOAT64
+                                }
+                                let bits64 = clean_f.to_bits().as(Int)
+                                let bits = if self.prog.sem_type_at(eff_ty).kind == layout.GoKind.Float32 {
+                                    front.f64_bits_to_f32_bits(bits64)
+                                } else {
+                                    bits64
+                                }
+                                cf_res = (self.emit_const(bits), eff_ty)
+                                done_cf = true
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if done_cf {
+                    cf_res
+                } else {
+                    let (v, ty) = self.lower_expr_with_hint(e.lhs, hint_ty)?
+                    if is_float_type(self.prog, ty) {
+                        self.lower_float_unary(e.op, v, ty)
+                    } else if is_complex_type(self.prog, ty) {
+                        self.lower_complex_unary(e.op, v, ty)
+                    } else {
+                        let raw_v = self.emit(MirInst.new(MirOp.Neg, v, VNONE, 0, 0, ""))
+                        (self.emit_narrow_int_wrap(raw_v, ty), ty)
+                    }
+                }
+            }
+            front.TokKind.Plus => self.lower_expr_with_hint(e.lhs, hint_ty)?
+            front.TokKind.Bang => {
+                let (v, bty) = self.lower_expr_with_hint(e.lhs, hint_ty)?
+                let rt = if bty.is_valid() && bty.idx() < self.prog.sem_types.len()
+                    && self.prog.sem_type_at(bty).kind == layout.GoKind.Bool { bty } else { front.TY_BOOL }
+                (self.emit(MirInst.new(MirOp.LogicNot, v, VNONE, 0, 0, "")), rt)
+            }
+            front.TokKind.Caret => {
+                let (v, ty) = self.lower_expr_with_hint(e.lhs, hint_ty)?
+                let raw_v = self.emit(MirInst.new(MirOp.BitNot, v, VNONE, 0, 0, ""))
+                (self.emit_narrow_int_wrap(raw_v, ty), ty)
+            }
+            front.TokKind.Arrow => {
+                let (v, _, ty) = self.lower_chan_recv_comma_ok(e.lhs)?
+                (v, ty)
+            }
+            // @allow(wildcard_match: subset TokKind unary-op dispatch; other tokens pass through operand)
+            _ => self.lower_expr_with_hint(e.lhs, hint_ty)?
+        }
+        if self.loop_depth < 0 { return Err("E_MIR_LOOP_DEPTH") }
+        Ok(out_pair)
+    }
+}

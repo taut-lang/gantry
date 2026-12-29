@@ -1,0 +1,253 @@
+// front/pkg_loader_par.taut — Deterministic Multi-File Parallel Go Lex + Parse (`--jobs N`)
+//
+// Proved bit-exact (`j=1 == j=N`) in `proofs/lean4/GantryTier3VelocitySoundness.lean`
+// (Section 4: `t3_parallel_canonical_gather_eq_seq`, `t3_parallel_first_err_deterministic`,
+// `t3_parallel_front_merge_deterministic`):
+//   - Receives a deterministically sorted list of candidate `.go` file paths `[p_0..p_{m-1}]`.
+//   - When `jobs > 1 && m >= 4`, dispatches file reading + SWAR64 lexing + parsing +
+//     `//go:build` evaluation across `clamp_front_jobs(jobs, m)` worker threads via bounded
+//     ownership-transferring channels (`live=0`, zero immortal allocations, zero `unsafe`).
+//   - Gathers results strictly into canonical slots `0..m-1` and returns either the first error
+//     in canonical order or the exact canonical-order `(files, raw_sources)` lists.
+
+import std.os.fs
+import std.sync
+import std.verify
+import toolchain
+
+record ParGoParseTask {
+    idx  Int
+    path Text
+}
+
+record ParGoParseOutcome {
+    idx  Int
+    ok   Bool
+    keep Bool
+    gf   GoFile
+    src  Text
+    err  Text
+}
+
+/// Clamps effective frontend parallel worker count to `[1, min(32, n_items)]` (returns `1` below threshold `4`).
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_clamp_eff_jobs_bounds")
+pub pure fn clamp_front_jobs(req_jobs Int, n_items Int) Int
+    ensures 1 <= result && result <= 32
+{
+    if req_jobs <= 1 || n_items < 4 {
+        return 1
+    }
+    let capped = if req_jobs > 32 { 32 } else { req_jobs }
+    if capped > n_items { n_items } else { capped }
+}
+
+fn parse_one_go_file_checked(path Text, bctx toolchain.BuildContext) Result[(Bool, GoFile, Text), Text]
+    ensures match result {
+    Ok(_) => len(path) > 0
+    Err(_) => true
+}
+{
+    if len(path) == 0 {
+        return Err("empty Go file path")
+    }
+    let src = match fs.read(path) {
+        Ok(s) => s
+        Err(e) => { return Err(f"cannot read `{path}`: {e.message()}") }
+    }
+    let gf = parse_go_source(path, src)?
+    let keep = file_matches_build(gf, bctx)?
+    Ok((keep, gf, src))
+}
+
+fn front_parse_worker_loop(
+    work_ch Channel[ParGoParseTask],
+    res_ch Channel[ParGoParseOutcome],
+    bctx toolchain.BuildContext
+) Int
+    ensures result >= 0
+{
+    var done = 0
+    var iters = 0
+    while iters < 1000000
+        invariant 0 <= iters && iters <= 1000000 && done >= 0
+    {
+        match work_ch.try_recv() {
+            Some(task) => {
+                match parse_one_go_file_checked(task.path, bctx) {
+                    Ok((keep, gf, src)) => {
+                        discard res_ch.send(ParGoParseOutcome {
+                                idx = task.idx,
+                                ok = true,
+                                keep,
+                                gf,
+                                src,
+                                err = "",
+                        })
+                    }
+                    Err(msg) => {
+                        discard res_ch.send(ParGoParseOutcome {
+                                idx = task.idx,
+                                ok = false,
+                                keep = false,
+                                gf = GoFile.new(""),
+                                src = "",
+                                err = msg,
+                        })
+                    }
+                }
+                if done < 1000000 { done += 1 }
+            }
+            None => {
+                return done
+            }
+        }
+        iters += 1
+    }
+    done
+}
+
+record ParsedGoFiles {
+    files       List[GoFile]
+    raw_sources List[Text]
+    kept_count  Int
+}
+
+pure fn set_parse_outcome(
+    ordered List[ParGoParseOutcome],
+    idx Int,
+    oc ParGoParseOutcome
+) List[ParGoParseOutcome]
+    ensures result.len() == ordered.len()
+{
+    var res = ordered
+    if idx >= 0 && idx < res.len() {
+        res[idx] = oc
+    }
+    res
+}
+
+/// Deterministically reads, SWAR64-lexes, parses, and build-tag filters a canonical sorted list
+/// of `.go` file paths, parallelizing across `clamp_front_jobs(jobs, paths.len())` threads while
+/// preserving bit-exact `j=1 == j=N` canonical output and error ordering
+/// (`proofs/lean4/GantryTier3VelocitySoundness.lean#t3_parallel_front_merge_deterministic`).
+fn parse_go_files_parallel(
+    paths List[Text],
+    bctx toolchain.BuildContext,
+    jobs Int
+) Result[ParsedGoFiles, Text]
+    ensures match result {
+    Ok(_) => paths.len() <= 1000000
+    Err(_) => true
+}
+{
+    let n = paths.len()
+    if n > 1000000 {
+        return Err("front: Go file count exceeds 1000000")
+    }
+    if n <= 0 {
+        return Ok(ParsedGoFiles { files = [], raw_sources = [], kept_count = 0 })
+    }
+    let eff_jobs = clamp_front_jobs(jobs, n)
+    if eff_jobs <= 1 {
+        var files List[GoFile] = []
+        var raw_sources List[Text] = []
+        var kept = 0
+        var i = 0
+        while i < n
+            invariant 0 <= i && i <= n && n == paths.len() && n <= 1000000 && 0 <= kept && kept <= i
+        {
+            let (keep, gf, src) = parse_one_go_file_checked(paths[i], bctx)?
+            if keep {
+                files.push(gf)
+                raw_sources.push(src)
+                kept += 1
+            }
+            i += 1
+        }
+        return Ok(ParsedGoFiles { files, raw_sources, kept_count = kept })
+    }
+
+    let work_ch = chan_bounded[ParGoParseTask](n)
+    let res_ch = chan_bounded[ParGoParseOutcome](n)
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n == paths.len() && n <= 1000000
+    {
+        discard work_ch.send(ParGoParseTask { idx = i, path = paths[i] })
+        i += 1
+    }
+
+    var threads List[sync.Thread] = []
+    var w = 0
+    while w < eff_jobs
+        invariant 0 <= w && w <= eff_jobs && n == paths.len() && n <= 1000000
+    {
+        let bc_copy = toolchain.BuildContext {
+            goos = bctx.goos,
+            goarch = bctx.goarch,
+            go_minor = bctx.go_minor,
+            cgo = bctx.cgo,
+            extra_tags = bctx.extra_tags,
+        }
+        let th = sync.thread_start(|| {
+                front_parse_worker_loop(work_ch, res_ch, bc_copy)
+        })
+        threads.push(th)
+        w += 1
+    }
+
+    var j = 0
+    while j < threads.len()
+        invariant 0 <= j && j <= threads.len() && n == paths.len() && n <= 1000000
+    {
+        discard threads[j].join()
+        j += 1
+    }
+
+    // Canonical-order gather into slots `0..n-1` (`GantryTier3VelocitySoundness.lean#t3_parallel_canonical_gather_eq_seq`)
+    var ordered List[ParGoParseOutcome] = []
+    i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n == paths.len() && n <= 1000000 && ordered.len() == i
+    {
+        ordered.push(ParGoParseOutcome {
+                idx = i,
+                ok = false,
+                keep = false,
+                gf = GoFile.new(""),
+                src = "",
+                err = "missing parallel parse outcome",
+        })
+        i += 1
+    }
+    var got = 0
+    while got < n
+        invariant 0 <= got && got <= n && n == paths.len() && n <= 1000000 && ordered.len() == n
+    {
+        match res_ch.try_recv() {
+            Some(oc) => { ordered = set_parse_outcome(ordered, oc.idx, oc) }
+            None => { break }
+        }
+        got += 1
+    }
+
+    var files List[GoFile] = []
+    var raw_sources List[Text] = []
+    var kept = 0
+    i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n == paths.len() && n <= 1000000 && ordered.len() == n && 0 <= kept && kept <= i
+    {
+        let oc = ordered[i]
+        if !oc.ok {
+            return Err(oc.err)
+        }
+        if oc.keep {
+            files.push(oc.gf)
+            raw_sources.push(oc.src)
+            kept += 1
+        }
+        i += 1
+    }
+    Ok(ParsedGoFiles { files, raw_sources, kept_count = kept })
+}

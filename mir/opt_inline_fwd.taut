@@ -1,0 +1,466 @@
+// mir/opt_inline_fwd.taut — GC-Aware Non-Aliased Local Slot Load/Store Forwarding
+// Split from `mir/opt_inline.taut` for modularity (`<= 1,300 LOC`) and fast Stage-3 L0 certification.
+
+import std.collections
+
+/// GC-Aware Non-Aliased Local Slot Load/Store Forwarding (`forward_local_alloca_loads`):
+/// Identifies `MirOp.Alloca` slots whose address never escapes except into the read-only
+/// non-moving `GcShadowFrame` (`gantry_rt_gc_push_frame`). Because Gantry's tricolor mark-sweep
+/// GC never moves objects or mutates shadow-frame slots, we can soundly:
+///   1. Forward single-`bb0`-store 8-byte fields across the entire function (keeping the `bb0`
+///      store intact so GC still sees the root in `gc_frame` — e.g. `e`, `metered` in `runSlotsLoop`).
+///   2. Forward intra-block `Store -> Load` (w=8) and CSE `Load -> Load` (matching width+signedness)
+///      across non-overlapping field offsets (`in`, `values.ptr`, `values.len`, `instructions.ptr/len`),
+///      exposing duplicate nil-checks (`cbz`) for immediate elimination!
+/// Skipped conservatively on functions containing `MirOp.SetJmp` (`defer`/`recover`).
+impl MirFunc {
+    pure fn forward_local_alloca_loads(inout self) Int
+        ensures result >= 0
+    {
+        self.forward_local_alloca_loads_with_ro(collections.Map[Text, Int].new())
+    }
+
+    pub pure fn forward_local_alloca_loads_with_ro(
+        inout self,
+        ro_params collections.Map[Text, Int]
+    ) Int
+        ensures result >= 0
+    {
+        let ni = self.insts.len()
+        let nb = self.blocks.len()
+        if ni == 0 || nb == 0 || self.has_eh_unwind() {
+            return 0
+        }
+        var gc_frame = VNONE
+        var i = 0
+        while i < ni invariant 0 <= i && i <= ni {
+            let ins = self.insts[i]
+            if ins.op == MirOp.SetJmp || ins.op == MirOp.LandingPad {
+                return 0
+            }
+            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_push_frame" && ins.args.len() >= 2 {
+                gc_frame = ins.args[1]
+            }
+            i += 1
+        }
+
+        // Track `Alloca` slots and `PtrAddImm` derived addresses (`base_slot[v]`, `base_off[v]`).
+        var base_slot = List.filled(ni, -1)
+        var base_off = List.filled(ni, 0)
+        var slot_ok = List.filled(ni, false)
+        var slot_clobbered = List.filled(ni, false)
+        var inst_bb = List.filled(ni, -1)
+        var bi = 0
+        while bi < nb invariant 0 <= bi && bi <= nb && inst_bb.len() == ni {
+            let bis = self.blocks[bi].insts
+            var k = 0
+            while k < bis.len() invariant 0 <= k && inst_bb.len() == ni {
+                let idx Int = bis[k].idx()
+                if idx >= 0 && idx < ni { inst_bb[idx] = bi }
+                k += 1
+            }
+            bi += 1
+        }
+
+        i = 0
+        while i < ni
+            invariant 0 <= i && i <= ni && base_slot.len() == ni && base_off.len() == ni && slot_ok.len() == ni
+        {
+            let ins = self.insts[i]
+            if ins.op == MirOp.Alloca {
+                base_slot[i] = i
+                base_off[i] = 0
+                slot_ok[i] = true
+            } else if ins.op == MirOp.PtrAddImm {
+                let a0i Int = ins.a0.idx()
+                if a0i >= 0 && a0i < i {
+                    let b0 = base_slot[a0i]
+                    let bo0 = base_off[a0i]
+                    if b0 >= 0 && ins.int_val >= 0 && bo0 >= 0 && bo0 < 65536 && bo0 + ins.int_val < 65536 {
+                        base_slot[i] = b0
+                        base_off[i] = bo0 + ins.int_val
+                    }
+                }
+            }
+            i += 1
+        }
+        let gcfi Int = gc_frame.idx()
+        if gcfi >= 0 && gcfi < ni {
+            slot_ok[gcfi] = false
+        }
+
+        // Escape & store-count scan
+        var bb0_has_pred = false
+        var single_store_bb = collections.Map[Int, Int].new()
+        var single_store_val = collections.Map[Int, MirVReg].new()
+        var any_store_cnt = collections.Map[Int, Int].new()
+        var has_non_bb0_single = false
+        i = 0
+        while i < ni
+            invariant 0 <= i && i <= ni && base_slot.len() == ni && base_off.len() == ni
+            && slot_ok.len() == ni && slot_clobbered.len() == ni && inst_bb.len() == ni
+        {
+            let ins = self.insts[i]
+            if ins.op == MirOp.Nop {
+                i += 1
+                continue
+            }
+            if ins.op.match(MirOp.Jump | MirOp.Branch | MirOp.Switch) {
+                if ins.target_bb == MirBlockId.entry() || ins.false_bb == MirBlockId.entry() {
+                    bb0_has_pred = true
+                }
+                if ins.op == MirOp.Switch {
+                    var sk = 1
+                    while sk < ins.arg_w.len() invariant 1 <= sk {
+                        if ins.arg_w[sk] == 0 { bb0_has_pred = true }
+                        sk += 2
+                    }
+                }
+            }
+            let a0i Int = ins.a0.idx()
+            let a1i Int = ins.a1.idx()
+            if ins.op == MirOp.Load {
+                // `a0` is read-only address use -> allowed!
+            } else if ins.op == MirOp.Store {
+                // `a0` is write address use -> allowed; track store count for `(slot, off)`
+                if a0i >= 0 && a0i < ni {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni && slot_ok[bs] {
+                        let off = base_off[a0i]
+                        let key = (bs << 16) | (off & 65535)
+                        let prev_any = any_store_cnt.get(key) ?? 0
+                        any_store_cnt.set(key, prev_any + 1)
+                        if ins.aux != 8 || (off & 7) != 0 {
+                            slot_clobbered[bs] = true
+                        } else if a1i >= 0 && a1i < ni && prev_any == 0 && inst_bb[i] >= 0
+                            && inst_bb[a1i] >= 0 {
+                            let sbb = inst_bb[i]
+                            single_store_bb.set(key, sbb)
+                            single_store_val.set(key, ins.a1)
+                            if sbb != 0 {
+                                has_non_bb0_single = true
+                            }
+                        } else {
+                            single_store_bb.set(key, -1)
+                        }
+                    }
+                }
+                // `a1` is stored value: allowed ONLY if storing slot pointer into `gc_frame`!
+                if a1i >= 0 && a1i < ni {
+                    let bs1 = base_slot[a1i]
+                    if bs1 >= 0 && bs1 < ni {
+                        let dst_is_gcf = a0i >= 0 && a0i < ni && gcfi >= 0 && base_slot[a0i] == gcfi
+                        if !dst_is_gcf {
+                            slot_ok[bs1] = false
+                        }
+                    }
+                }
+            } else if ins.op == MirOp.PtrAddImm {
+                // If `PtrAddImm` overflowed offset tracking, mark base slot unsafe.
+                if a0i >= 0 && a0i < ni {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni && base_slot[i] < 0 {
+                        slot_ok[bs] = false
+                    }
+                }
+            } else if ins.op == MirOp.MemCopy {
+                if a0i >= 0 && a0i < ni {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni {
+                        slot_clobbered[bs] = true
+                    }
+                }
+            } else if ins.op == MirOp.Call && ins.sym_name == "__gantry_gc_keep_alive" {
+                // Pseudo-liveness barrier erased right after GC lowering — never causes escape!
+            } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_zero_bytes" && ins.args.len() >= 1 {
+                let arg0 = ins.args[0]
+                let arg0i Int = arg0.idx()
+                if arg0i >= 0 && arg0i < ni {
+                    let bs = base_slot[arg0i]
+                    if bs >= 0 && bs < ni {
+                        slot_clobbered[bs] = true
+                    }
+                }
+                var ai = 1
+                while ai < ins.args.len() invariant 1 <= ai && base_slot.len() == ni && slot_ok.len() == ni {
+                    let av = ins.args[ai]
+                    let avi Int = av.idx()
+                    if avi >= 0 && avi < ni {
+                        let bs = base_slot[avi]
+                        if bs >= 0 && bs < ni {
+                            slot_ok[bs] = false
+                        }
+                    }
+                    ai += 1
+                }
+            } else if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                let ro_mask = ro_params.get(ins.sym_name) ?? 0
+                if a0i >= 0 && a0i < ni {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni { slot_ok[bs] = false }
+                }
+                if a1i >= 0 && a1i < ni {
+                    let bs = base_slot[a1i]
+                    if bs >= 0 && bs < ni { slot_ok[bs] = false }
+                }
+                var ai = 0
+                while ai < ins.args.len() invariant 0 <= ai && base_slot.len() == ni && slot_ok.len() == ni {
+                    let av = ins.args[ai]
+                    let avi Int = av.idx()
+                    if avi >= 0 && avi < ni {
+                        let bs = base_slot[avi]
+                        if bs >= 0 && bs < ni {
+                            let is_ro_arg = ai < 62 && ((ro_mask >> ai) & 1) != 0
+                            if !is_ro_arg {
+                                slot_ok[bs] = false
+                            }
+                        }
+                    }
+                    ai += 1
+                }
+            } else {
+                if a0i >= 0 && a0i < ni {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni { slot_ok[bs] = false }
+                }
+                if a1i >= 0 && a1i < ni {
+                    let bs = base_slot[a1i]
+                    if bs >= 0 && bs < ni { slot_ok[bs] = false }
+                }
+                var ai = 0
+                while ai < ins.args.len() invariant 0 <= ai && base_slot.len() == ni && slot_ok.len() == ni {
+                    let av = ins.args[ai]
+                    let avi Int = av.idx()
+                    if avi >= 0 && avi < ni {
+                        let bs = base_slot[avi]
+                        if bs >= 0 && bs < ni { slot_ok[bs] = false }
+                    }
+                    ai += 1
+                }
+            }
+            i += 1
+        }
+
+        var dom_idom List[Int] = []
+        var dom_in_loop List[Bool] = []
+        if has_non_bb0_single {
+            let cfg = build_gc_shadow_cfg(self)
+            dom_idom = cfg.idom
+            dom_in_loop = cfg.in_loop
+        }
+
+        var rep = List.filled(ni, VNONE)
+        var forwarded = 0
+
+        // Pass 1 & 2 combined per basic block: cross-block dominating single-store + intra-block forwarding/CSE
+        bi = 0
+        while bi < nb
+            invariant 0 <= bi && bi <= nb && self.insts.len() == ni && self.blocks.len() == nb
+            && base_slot.len() == ni && base_off.len() == ni && slot_ok.len() == ni
+            && slot_clobbered.len() == ni && inst_bb.len() == ni && rep.len() == ni && forwarded >= 0
+        {
+            let bis = self.blocks[bi].insts
+            // Per-block cache: `key = (slot << 16) | off` -> `(vreg, width, sgn_or_neg1_for_store)`
+            // Also track keys per slot so clobbers clear cleanly.
+            var cache_val = collections.Map[Int, MirVReg].new()
+            var cache_w = collections.Map[Int, Int].new()
+            var cache_sgn = collections.Map[Int, Int].new()
+            var slot_keys = collections.Map[Int, List[Int]].new()
+            var k = 0
+            while k < bis.len()
+                invariant 0 <= k && self.insts.len() == ni && rep.len() == ni && forwarded >= 0
+            {
+                let vid = bis[k]
+                let idx Int = vid.idx()
+                if idx < 0 || idx >= ni {
+                    k += 1
+                    continue
+                }
+                let ins = self.insts[idx]
+                let a0i Int = ins.a0.idx()
+                if a0i >= 0 && a0i < ni && ins.op == MirOp.Load {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni && slot_ok[bs] {
+                        let off = base_off[a0i]
+                        let key = (bs << 16) | (off & 65535)
+                        var hit = VNONE
+                        // Check cross-block single-dominating-store read-only forwarding first
+                        if ins.aux == 8 && !slot_clobbered[bs] && (any_store_cnt.get(key) ?? 0) == 1 {
+                            let sbb = single_store_bb.get(key) ?? -1
+                            if sbb >= 0 && sbb != bi {
+                                let dom_ok = if sbb == 0 {
+                                    !bb0_has_pred
+                                } else if sbb >= 0 && sbb < dom_in_loop.len() && !dom_in_loop[sbb]
+                                    && bi < dom_idom.len() {
+                                    blk_dominates(dom_idom, sbb, bi)
+                                } else {
+                                    false
+                                }
+                                if dom_ok {
+                                    match single_store_val.get(key) {
+                                        Some(sv) => {
+                                            let rsv = resolve_ssa_rep_dense(rep, sv)
+                                            let rsvi Int = rsv.idx()
+                                            let def_bb = if rsvi >= 0 && rsvi < ni {
+                                                inst_bb[rsvi]
+                                            } else {
+                                                -1
+                                            }
+                                            let def_ok = if sbb == 0 {
+                                                def_bb == 0
+                                            } else {
+                                                def_bb >= 0
+                                                    && (def_bb == sbb || (def_bb < dom_idom.len() && blk_dominates(dom_idom, def_bb, sbb)))
+                                            }
+                                            if def_ok {
+                                                hit = rsv
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                        // Otherwise check intra-block cache
+                        if hit.is_none() {
+                            match cache_val.get(key) {
+                                Some(cv) => {
+                                    let cw = cache_w.get(key) ?? 0
+                                    let csgn = cache_sgn.get(key) ?? -2
+                                    if cw == ins.aux && (csgn == ins.int_val || (ins.aux == 8 && csgn == -1)) {
+                                        hit = resolve_ssa_rep_dense(rep, cv)
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if hit.is_valid() && hit != vid {
+                            rep[idx] = hit
+                            var n = ins
+                            n.op = MirOp.Nop
+                            n.a0 = VNONE
+                            n.a1 = VNONE
+                            self.insts[idx] = n
+                            if forwarded < 1000000000 { forwarded += 1 }
+                        } else {
+                            cache_val.set(key, vid)
+                            cache_w.set(key, ins.aux)
+                            cache_sgn.set(key, ins.int_val)
+                            var kl = slot_keys.get(bs) ?? []
+                            kl.push(key)
+                            slot_keys.set(bs, kl)
+                        }
+                    }
+                } else if a0i >= 0 && a0i < ni && ins.op == MirOp.Store {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni && slot_ok[bs] {
+                        let off = base_off[a0i]
+                        let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                        let key = (bs << 16) | (off & 65535)
+                        // Invalidate any cached entry of `bs` overlapping `[off, off + sw)`
+                        match slot_keys.get(bs) {
+                            Some(kl) => {
+                                var j = 0
+                                while j < kl.len() {
+                                    let ck = kl[j]
+                                    let coff = ck & 65535
+                                    let cw = cache_w.get(ck) ?? 8
+                                    if coff < off + sw && off < coff + cw {
+                                        cache_w.set(ck, 0)
+                                    }
+                                    j += 1
+                                }
+                            }
+                            None => {}
+                        }
+                        if sw == 8 && ins.a1.is_valid() {
+                            cache_val.set(key, resolve_ssa_rep_dense(rep, ins.a1))
+                            cache_w.set(key, 8)
+                            cache_sgn.set(key, -1)
+                            var kl = slot_keys.get(bs) ?? []
+                            kl.push(key)
+                            slot_keys.set(bs, kl)
+                        }
+                    }
+                } else if a0i >= 0 && a0i < ni && ins.op == MirOp.MemCopy {
+                    let bs = base_slot[a0i]
+                    if bs >= 0 && bs < ni && slot_ok[bs] {
+                        match slot_keys.get(bs) {
+                            Some(kl) => {
+                                var j = 0
+                                while j < kl.len() {
+                                    cache_w.set(kl[j], 0)
+                                    j += 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                } else if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_zero_bytes" && ins.args.len() >= 1 {
+                    let a0 = ins.args[0]
+                    let arg0i Int = a0.idx()
+                    if arg0i >= 0 && arg0i < ni {
+                        let bs = base_slot[arg0i]
+                        if bs >= 0 && bs < ni && slot_ok[bs] {
+                            match slot_keys.get(bs) {
+                                Some(kl) => {
+                                    var j = 0
+                                    while j < kl.len() {
+                                        cache_w.set(kl[j], 0)
+                                        j += 1
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+
+        if forwarded == 0 {
+            return 0
+        }
+        i = 0
+        while i < ni invariant 0 <= i && i <= ni && self.insts.len() == ni && rep.len() == ni {
+            var ins = self.insts[i]
+            if ins.op != MirOp.Nop {
+                let a0i Int = ins.a0.idx()
+                if a0i >= 0 && a0i < ni && rep[a0i].is_valid() {
+                    ins.a0 = resolve_ssa_rep_dense(rep, ins.a0)
+                }
+                let a1i Int = ins.a1.idx()
+                if a1i >= 0 && a1i < ni && rep[a1i].is_valid() {
+                    ins.a1 = resolve_ssa_rep_dense(rep, ins.a1)
+                }
+                var ai = 0
+                while ai < ins.args.len() invariant 0 <= ai && rep.len() == ni {
+                    let av = ins.args[ai]
+                    let avi Int = av.idx()
+                    if avi >= 0 && avi < ni && rep[avi].is_valid() {
+                        ins.args[ai] = resolve_ssa_rep_dense(rep, av)
+                    }
+                    ai += 1
+                }
+                self.insts[i] = ins
+            }
+            i += 1
+        }
+        if self.gc_roots.len() > 0 {
+            var gri = 0
+            while gri < self.gc_roots.len() invariant 0 <= gri && rep.len() == ni {
+                var gr = self.gc_roots[gri]
+                let gvi Int = gr.vreg.idx()
+                if gvi >= 0 && gvi < ni && gr.is_boxed && rep[gvi].is_valid() {
+                    gr.vreg = resolve_ssa_rep_dense(rep, gr.vreg)
+                    self.gc_roots[gri] = gr
+                }
+                gri += 1
+            }
+        }
+        rewrite_bce_certs_with_dense_rep(self, rep)
+        forwarded
+    }
+}

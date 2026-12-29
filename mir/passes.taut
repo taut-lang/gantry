@@ -1,11 +1,4 @@
 // mir/passes.taut — Go-MIR Analysis, Optimization & Proof-Certificate Generation Passes
-//
-// Runs over Flat Arena Go-MIR:
-//   1. Constant Folding (pure binary arithmetic on `ConstInt` operands)
-//   2. Escape Analysis (annotates stack-safe `MirOp.Alloca` slots & emits `EscapeCert`)
-//   3. Constant-Range BCE Certificate Generation (emits `BceCert` for proved bounds)
-//   4. Independent Fail-Closed Audit via `verify_module_certs` (`mir/cert.taut`)
-
 import std.collections
 import std.os.env
 import std.os.io
@@ -23,7 +16,19 @@ pub record PassSummary {
 }
 
 impl MirModule {
-    pub fn run_passes(inout self, verify_certs Bool) Result[PassSummary, Text] {
+    pub fn run_passes(inout self, verify_certs Bool) Result[PassSummary, Text]
+        ensures match result { Ok(s) => s.coro_plain_fns >= 0 && s.coro_susp_fns >= 0, Err(_) => true }
+    {
+        let res = self.run_passes_with_jobs(verify_certs, 1)?
+        if res.coro_plain_fns < 0 || res.coro_susp_fns < 0 {
+            return Err("E_CORO_COUNTS_NEG")
+        }
+        Ok(res)
+    }
+
+    pub fn run_passes_with_jobs(inout self, verify_certs Bool, jobs Int) Result[PassSummary, Text]
+        ensures match result { Ok(s) => s.coro_plain_fns >= 0 && s.coro_susp_fns >= 0, Err(_) => true }
+    {
         let prof = (env.Env.get("GANTRY_PROFILE") ?? "") == "1"
         let tp0 = time.monotonic_ns()
         if verify_certs { discard self.verify_rt_symbols_closed()? }
@@ -33,9 +38,7 @@ impl MirModule {
         // Collect dep-split roots early so post-folding DCE never prunes dep exports.
         var early_dep_roots = collections.Set[Text].new()
         if self.dep_split_enabled {
-            if !self.dep_init_sym.is_empty() {
-                early_dep_roots.insert(self.dep_init_sym)
-            }
+            if !self.dep_init_sym.is_empty() { early_dep_roots.insert(self.dep_init_sym) }
             var dsi0 = 0
             while dsi0 < self.dep_fn_syms.len() {
                 early_dep_roots.insert(self.dep_fn_syms[dsi0])
@@ -43,8 +46,6 @@ impl MirModule {
             }
         }
         // Closed-World Negative `TypeAssert` / `type switch` Folding (`DevirtCert`):
-        // Runs ONCE right here BEFORE `opt_ssa_cfg` / `A5` / `inlining` can transform any
-        // `Store(MIR_STORE_IFACE_TAG)` so `BoxedConcreteTypes` is 100% sound & dead branches DCE immediately!
         let folded_ta = self.fold_closed_world_unboxed_type_asserts()
         if folded_ta > 0 {
             folded += folded_ta
@@ -65,9 +66,7 @@ impl MirModule {
             }
             prune_unreachable_funcs_with_roots(self, early_dep_roots)
         }
-        // Proof-Carrying Closed-World Call-Depth Elision (`CallDepthCert`) BEFORE pre-inline
-        // cleanup so recover-free indirect-call functions (`Execution.poll`, `push`, `runCall`, ...)
-        // drop `call_enter`/`call_leave` and become eligible for inlining!
+        // Proof-Carrying Closed-World Call-Depth Elision (`CallDepthCert`) BEFORE pre-inline cleanup:
         folded += self.elide_call_depth_with_certs()
         folded += self.elide_dead_prof_frames()
         let may_gc = self.compute_may_gc_funcs()
@@ -75,28 +74,13 @@ impl MirModule {
         var nocap_params = self.compute_nocapture_params()
         folded += self.elide_readonly_param_copies(may_gc, ro_params)
         let tp1 = time.monotonic_ns()
-        // Pre-inline cleanup: elide dead GC frames, merge trivial jump-only blocks BEFORE
-        // single-block escape promotion, fold constants, run Prove, devirt, and A5 multi-ret.
-        var fi = 0
-        while fi < self.funcs.len() {
-            var f = self.funcs[fi]
-            elide_dead_gc_frames(f, may_gc)
-            wrapping {
-                folded += self.fold_immutable_rodata_loads(f) + fold_constants_in_func(f) + simplify_bool_branches(f)
-                + merge_trivial_blocks(f)
-                promoted += promote_entry_ssa_locals(f) + promote_non_escaping_gc_allocs_with_nocap(f, nocap_params)
-                folded += f.run_prove_pass_with_ro(ro_params)
-            }
-            if verify_certs {
-                discard f.verify_nil_certs_live()?
-                discard f.verify_prove_bce_certs_live()?
-            }
-            wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
-            discard prune_unreachable_blocks(f)
-            wrapping { folded += merge_trivial_blocks(f) }
-            self.funcs[fi] = f
-            fi += 1
+        // Pre-inline cleanup: borrow-free placeholder-swap + deterministic parallel sweep (`--jobs`)!
+        let (pre_fd, pre_pr) = run_mir_pre_sweep(self, may_gc, ro_params, nocap_params, verify_certs, jobs)?
+        wrapping {
+            folded += pre_fd
+            promoted += pre_pr
         }
+        var fi = 0
         let tp2 = time.monotonic_ns()
         // Proof-Carrying Devirtualization (`去虚化`) BEFORE inlining so monomorphic calls inline!
         let pre_devirt = self.devirtualize_calls()
@@ -238,51 +222,20 @@ impl MirModule {
         }
         let tp4 = time.monotonic_ns()
         wrapping { folded += inlined }
-        // Post-inline optimization sweep: runs full `Prove` + folding on functions modified by
-        // inlining / keep-alive erasure, and tail-rec / mask cleanup across all functions.
-        fi = 0
-        while fi < self.funcs.len() {
-            var f = self.funcs[fi]
-            let prev_ni = pre_inl_lens.get(f.name) ?? -1
-            let is_dirty = inlined > 0 && (prev_ni != f.insts.len() || dirty_names.contains(f.name))
-            if is_dirty {
-                var p1 = 0
-                wrapping {
-                    promoted += promote_entry_ssa_locals(f) + promote_non_escaping_gc_allocs_with_nocap(f, nocap_params)
-                    p1 = f.run_prove_pass_with_ro(ro_params)
-                    folded += fold_constants_in_func(f) + simplify_bool_branches(f) + p1
-                }
-                if verify_certs {
-                    discard f.verify_nil_certs_live()?
-                    discard f.verify_prove_bce_certs_live()?
-                }
-                wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
-                discard prune_unreachable_blocks(f)
-                let pr2 = promote_entry_ssa_locals(f)
-                wrapping {
-                    folded += merge_trivial_blocks(f)
-                    promoted += pr2
-                }
-                if p1 > 0 || pr2 > 0 {
-                    wrapping {
-                        folded += fold_constants_in_func(f) + simplify_bool_branches(f) + f.run_prove_pass_with_ro(ro_params)
-                    }
-                    if verify_certs {
-                        discard f.verify_nil_certs_live()?
-                        discard f.verify_prove_bce_certs_live()?
-                    }
-                    wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
-                    discard prune_unreachable_blocks(f)
-                    wrapping { folded += merge_trivial_blocks(f) }
-                }
-            }
-            wrapping {
-                folded += f.prune_dead_bool_casts() + f.recognize_bit_rotates() + f.elide_dead_demanded_masks()
-                + widen_unsigned_narrow_allocas(f) + f.unroll_small_counted_loops() + f.elim_tail_recursion()
-            }
-            discard f.kill_dead_gc_roots_before_calls()
-            self.funcs[fi] = f
-            fi += 1
+        // Post-inline optimization sweep: borrow-free placeholder-swap + deterministic parallel (`--jobs`)!
+        let (post_fd, post_pr) = run_mir_post_sweep(
+            self,
+            inlined,
+            pre_inl_lens,
+            dirty_names,
+            ro_params,
+            nocap_params,
+            verify_certs,
+            jobs
+        )?
+        wrapping {
+            folded += post_fd
+            promoted += post_pr
         }
         wrapping { promoted += self.promote_non_escaping_small_maps(nocap_params) }
         let tp5 = time.monotonic_ns()
@@ -370,7 +323,15 @@ impl MirModule {
         }
         // IPA Pure-Leaf C-callback zero-guard specialization & static syscall elision before `lower_c_boundary_fences`.
         let cb_opt = self.optimize_c_boundary_guards()
-        wrapping { folded += cb_opt.stripped_cb_guards + cb_opt.elided_syscalls }
+        wrapping { folded += cb_opt.stripped_cb_guards + cb_opt.elided_syscalls + cb_opt.elided_enter_c }
+        if prof {
+            io.eprintln(
+                f"[prof] coro_ipa: plain={coro_rep.plain_fns} static_param={coro_rep.static_param_fns} may_suspend={coro_rep.may_suspend_fns} param_inst={coro_rep.param_instantiated} iface_res={coro_rep.iface_resolved} global_res={coro_rep.global_fn_resolved} resume_fns={coro_low.lowered_fns}"
+            )
+            io.eprintln(
+                f"[prof] cboundary: pure_leaf={cb_opt.pure_leaf_cbs} cold_sunk={cb_opt.cold_sunk_cbs} stripped={cb_opt.stripped_cb_guards} elided_sys={cb_opt.elided_syscalls} elided_enter_c={cb_opt.elided_enter_c}"
+            )
+        }
         discard self.lower_c_boundary_fences()
         // Intra-procedural local-panic direct-unwind devirtualization (`panic_raise` inside an
         // `eh_lpad`-protected block -> nounwind `panic_push_local` + direct `Jump(drain_bb)`).
@@ -388,93 +349,8 @@ impl MirModule {
             None
         }
         let tp6 = time.monotonic_ns()
-        var any_fwd = false
-        fi = 0
-        while fi < self.funcs.len() {
-            var f = self.funcs[fi]
-            let fwd = f.forward_local_alloca_loads_with_ro(ro_params)
-            if fwd > 0 {
-                let pr_post = f.run_prove_pass_with_ro(ro_params)
-                any_fwd = true
-                wrapping {
-                    folded += fwd + pr_post
-                    folded += fold_constants_in_func(f)
-                    folded += simplify_bool_branches(f)
-                }
-                if verify_certs {
-                    discard f.verify_nil_certs_live()?
-                    discard f.verify_prove_bce_certs_live()?
-                }
-                discard prune_unreachable_blocks(f)
-                wrapping { folded += merge_trivial_blocks(f) }
-            }
-            // Wave 8 Outer-Guarded & Counted-Loop IV Slice BCE Propagation (collapses inner-loop
-            // BCE chains into straight-line blocks BEFORE Load CSE & Endian Load Combining!)
-            let obce = wrapping { f.elide_outer_guarded_slice_bces() + f.elide_counted_loop_iv_bces() }
-            if obce > 0 {
-                wrapping {
-                    folded += obce
-                    folded += simplify_bool_branches(f)
-                }
-                discard prune_unreachable_blocks(f)
-                wrapping { folded += merge_trivial_blocks(f) }
-            }
-            let cfg_t1 = f.tail_duplicate_tiny_latches()
-            let cfg_t2 = f.thread_empty_jump_blocks()
-            let cfg_t3 = if cfg_t2 > 0 { f.tail_duplicate_tiny_latches() } else { 0 }
-            let cfg_t4 = f.rotate_pure_loop_backedges()
-            let cfg_t = wrapping { cfg_t1 + cfg_t2 + cfg_t3 + cfg_t4 }
-            if cfg_t > 0 {
-                wrapping { folded += cfg_t }
-                discard prune_unreachable_blocks(f)
-                wrapping { folded += merge_trivial_blocks(f) }
-            }
-            wrapping { folded += f.strength_reduce_loop_elem_ptrs() }
-            // Wave 2C Late Proof-Carrying Optimization Sweep:
-            //   1. Dominator-tree pure GVN/CSE (`dom_pure_cse`)
-            //   2. Proof-Carrying Dominated Redundant Load Forwarding (`LoadCseCert`)
-            //   3. Proof-Carrying Dead Safe Load Elimination (`DeadLoadCert`)
-            //   4. Certificate-preserving pure dead-instruction elimination (`prune_dead_pure_insts`)
-            let cse1 = f.dom_pure_cse()
-            let lcse = f.pco_load_cse()
-            if lcse > 0 {
-                let pr_lcse = prove_nil_and_bce_in_func(f)
-                if pr_lcse > 0 {
-                    wrapping { folded += pr_lcse }
-                    if verify_certs {
-                        discard f.verify_nil_certs_live()?
-                        discard f.verify_prove_bce_certs_live()?
-                    }
-                    discard prune_unreachable_blocks(f)
-                    wrapping { folded += merge_trivial_blocks(f) }
-                }
-                let ibce_lcse = f.elide_counted_loop_iv_bces()
-                if ibce_lcse > 0 {
-                    wrapping {
-                        folded += ibce_lcse
-                        folded += simplify_bool_branches(f)
-                    }
-                    if verify_certs {
-                        discard f.verify_prove_bce_certs_live()?
-                    }
-                    discard prune_unreachable_blocks(f)
-                    wrapping { folded += merge_trivial_blocks(f) }
-                }
-            }
-            let cld = wrapping {
-                f.combine_endian_byte_loads() + f.combine_endian_byte_stores() + f.combine_div_rem_pairs()
-            }
-            let cse2 = if lcse > 0 || cld > 0 { f.dom_pure_cse() } else { 0 }
-            let hsym = f.hoist_loop_symaddrs()
-            let radd = f.rebalance_add_chains()
-            let dld = f.pco_dead_safe_loads()
-            let dce = f.prune_dead_pure_insts()
-            let i32m = f.annotate_i32_alu_chains()
-            wrapping { folded += cse1 + lcse + cld + cse2 + hsym + radd + dld + dce + i32m }
-            analyze_escape_in_func(f)
-            self.funcs[fi] = f
-            fi += 1
-        }
+        let (pco_fd, any_fwd) = run_mir_pco_sweep(self, ro_params, verify_certs, jobs)?
+        wrapping { folded += pco_fd }
         let tp7 = time.monotonic_ns()
         let report = if verify_certs {
             let rep = self.verify_certs()?
@@ -525,6 +401,9 @@ impl MirModule {
                 f"[prof] passes: setup={ms(tp0, tp1):.1f} pre={ms(tp1, tp2):.1f} devirt+mret={ms(tp2, tp3):.1f} inline={ms(tp3, tp4):.1f} post={ms(tp4, tp5):.1f} coro+gc={ms(tp5, tp6):.1f} pco={ms(tp6, tp7):.1f} certs={ms(tp7, tp8):.1f}ms"
             )
         }
+        if coro_rep.plain_fns < 0 || coro_rep.may_suspend_fns < 0 {
+            return Err("E_CORO_STATS: negative coroutine count")
+        }
         Ok(PassSummary {
                 folded_consts = folded,
                 promoted_locals = promoted,
@@ -536,13 +415,17 @@ impl MirModule {
         })
     }
 
-    pub fn run_passes_main_only(
+    fn run_passes_main_only(
         inout self,
         snap DepMirSnapshot,
         verify_certs Bool
-    ) Result[PassSummary, Text] {
+    ) Result[PassSummary, Text]
+        ensures match result { Ok(s) => s.coro_plain_fns >= 0 && s.coro_susp_fns >= 0, Err(_) => true }
+    {
         discard self.apply_external_multiret_rewrites(snap.dep_mret_exports)?
-        self.run_passes(verify_certs)
+        let s = self.run_passes(verify_certs)?
+        if s.coro_plain_fns < 0 || s.coro_susp_fns < 0 { return Err("E_CORO_COUNT") }
+        Ok(s)
     }
 }
 
@@ -579,13 +462,14 @@ pure fn is_cmp_op(op MirOp) Bool {
     }
 }
 
-/// Resolve transitive SSA replacement chains (`v1 -> v2 -> v3`) in O(depth) via dense table.
 pure fn resolve_ssa_rep_dense(rep List[MirVReg], id MirVReg) MirVReg {
     var cur = id
     var steps = 0
     let n = rep.len()
-    while steps < 64 && cur.is_valid() && cur.idx() < n {
-        let nx = rep[cur.idx()]
+    while steps < 64 {
+        let ci = cur.idx()
+        if ci < 0 || ci >= n { break }
+        let nx = rep[ci]
         if nx.is_valid() && nx != cur {
             cur = nx
             steps += 1
@@ -596,51 +480,42 @@ pure fn resolve_ssa_rep_dense(rep List[MirVReg], id MirVReg) MirVReg {
     cur
 }
 
-/// Rewrites `BceCert`, `DevirtCert`, `NilCert`, and `ProveBceCert` vreg references through dense SSA replacement table `rep`.
 pure fn rewrite_bce_certs_with_dense_rep(inout f MirFunc, rep List[MirVReg]) {
     let n = rep.len()
-    if n == 0 {
-        return
-    }
+    if n == 0 { return }
     var bi = 0
     while bi < f.bce_certs.len() {
         var bc = f.bce_certs[bi]
-        if bc.inst_id.is_valid() && bc.inst_id.idx() < n && rep[bc.inst_id.idx()].is_valid() {
-            bc.inst_id = resolve_ssa_rep_dense(rep, bc.inst_id)
-        }
-        if bc.idx_vreg.is_valid() && bc.idx_vreg.idx() < n && rep[bc.idx_vreg.idx()].is_valid() {
-            bc.idx_vreg = resolve_ssa_rep_dense(rep, bc.idx_vreg)
-        }
+        let i0 = bc.inst_id.idx()
+        if i0 >= 0 && i0 < n && rep[i0].is_valid() { bc.inst_id = resolve_ssa_rep_dense(rep, bc.inst_id) }
+        let i1 = bc.idx_vreg.idx()
+        if i1 >= 0 && i1 < n && rep[i1].is_valid() { bc.idx_vreg = resolve_ssa_rep_dense(rep, bc.idx_vreg) }
         f.bce_certs[bi] = bc
         bi += 1
     }
     bi = 0
     while bi < f.devirt_certs.len() {
         var dc = f.devirt_certs[bi]
-        if dc.tag_vreg.is_valid() && dc.tag_vreg.idx() < n && rep[dc.tag_vreg.idx()].is_valid() {
-            dc.tag_vreg = resolve_ssa_rep_dense(rep, dc.tag_vreg)
-        }
+        let i0 = dc.tag_vreg.idx()
+        if i0 >= 0 && i0 < n && rep[i0].is_valid() { dc.tag_vreg = resolve_ssa_rep_dense(rep, dc.tag_vreg) }
         f.devirt_certs[bi] = dc
         bi += 1
     }
     bi = 0
     while bi < f.nil_certs.len() {
         var nc = f.nil_certs[bi]
-        if nc.ptr_vreg.is_valid() && nc.ptr_vreg.idx() < n && rep[nc.ptr_vreg.idx()].is_valid() {
-            nc.ptr_vreg = resolve_ssa_rep_dense(rep, nc.ptr_vreg)
-        }
+        let i0 = nc.ptr_vreg.idx()
+        if i0 >= 0 && i0 < n && rep[i0].is_valid() { nc.ptr_vreg = resolve_ssa_rep_dense(rep, nc.ptr_vreg) }
         f.nil_certs[bi] = nc
         bi += 1
     }
     bi = 0
     while bi < f.prove_bce_certs.len() {
         var pc = f.prove_bce_certs[bi]
-        if pc.idx_vreg.is_valid() && pc.idx_vreg.idx() < n && rep[pc.idx_vreg.idx()].is_valid() {
-            pc.idx_vreg = resolve_ssa_rep_dense(rep, pc.idx_vreg)
-        }
-        if pc.len_vreg.is_valid() && pc.len_vreg.idx() < n && rep[pc.len_vreg.idx()].is_valid() {
-            pc.len_vreg = resolve_ssa_rep_dense(rep, pc.len_vreg)
-        }
+        let i0 = pc.idx_vreg.idx()
+        if i0 >= 0 && i0 < n && rep[i0].is_valid() { pc.idx_vreg = resolve_ssa_rep_dense(rep, pc.idx_vreg) }
+        let i1 = pc.len_vreg.idx()
+        if i1 >= 0 && i1 < n && rep[i1].is_valid() { pc.len_vreg = resolve_ssa_rep_dense(rep, pc.len_vreg) }
         f.prove_bce_certs[bi] = pc
         bi += 1
     }
@@ -727,11 +602,14 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
     if f.blocks.len() == 0 || ni == 0 {
         return 0
     }
-    // Map each instruction -> `(block_idx, pos_in_block)` in one dense linear pass
+    // Map each instruction -> `(block_idx, pos_in_block)` and record CFG single-predecessor links
+    let nb = f.blocks.len()
     var inst_blk = List.filled(ni, -1)
     var inst_pos = List.filled(ni, -1)
+    var pred_cnt = List.filled(nb, 0)
+    var single_pred = List.filled(nb, -1)
     var b_idx = 0
-    while b_idx < f.blocks.len() {
+    while b_idx < nb {
         let bis = f.blocks[b_idx].insts
         var p = 0
         while p < bis.len() {
@@ -739,6 +617,38 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
             if idx >= 0 && idx < ni {
                 inst_blk[idx] = b_idx
                 inst_pos[idx] = p
+                let pins = f.insts[idx]
+                if pins.op.match(MirOp.Jump | MirOp.Branch | MirOp.Switch) {
+                    let tb = pins.target_bb.idx()
+                    if tb >= 0 && tb < nb {
+                        pred_cnt[tb] = pred_cnt[tb].wrapping_add(1)
+                        single_pred[tb] = b_idx
+                    }
+                    let fb = pins.false_bb.idx()
+                    if fb >= 0 && fb < nb {
+                        pred_cnt[fb] = pred_cnt[fb].wrapping_add(1)
+                        single_pred[fb] = b_idx
+                    }
+                    if pins.op == MirOp.Switch {
+                        var si = 1
+                        while si < pins.arg_w.len() {
+                            let stb = pins.arg_w[si]
+                            if stb >= 0 && stb < nb {
+                                pred_cnt[stb] = pred_cnt[stb].wrapping_add(1)
+                                single_pred[stb] = b_idx
+                            }
+                            si += 2
+                        }
+                    }
+                } else if pins.false_bb.is_valid() {
+                    let uwb = pins.false_bb.idx()
+                    if uwb >= 0 && uwb < nb {
+                        pred_cnt[uwb] = pred_cnt[uwb].wrapping_add(1)
+                        single_pred[uwb] = b_idx
+                    }
+                } else if pins.op == MirOp.LandingPad {
+                    pred_cnt[b_idx] = pred_cnt[b_idx].wrapping_add(2)
+                }
             }
             p += 1
         }
@@ -763,10 +673,11 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
 
     var addr_taken = List.filled(ni, false)
     var store_cnt = List.filled(ni, 0)
-    var store_inst = List.filled(ni, VNONE)
-    var store_val = List.filled(ni, VNONE)
+    var store_inst List[MirVReg] = List.filled(ni, VNONE)
+    var store_val List[MirVReg] = List.filled(ni, VNONE)
     var load_cnt = List.filled(ni, 0)
     var load_signed = List.filled(ni, false)
+    var load_unsigned = List.filled(ni, false)
     var load_blk = List.filled(ni, -1)       // -1 = none, -2 = multiple blocks
     var first_load_pos = List.filled(ni, -1)
     var first_bb0_load = List.filled(ni, -1)
@@ -784,6 +695,8 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                     } else {
                         if ins.int_val != 0 {
                             load_signed[a0i] = true
+                        } else {
+                            load_unsigned[a0i] = true
                         }
                         load_cnt[a0i] += 1
                         let lb = inst_blk[i]
@@ -867,7 +780,7 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
 
     var dead_allocas = List.filled(ni, false)
     var dead_stores = List.filled(ni, false)
-    var prom_alloca_val = List.filled(ni, VNONE)
+    var prom_alloca_val List[MirVReg] = List.filled(ni, VNONE)
     var promoted = 0
 
     i = 0
@@ -884,7 +797,7 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                     promoted += 1
                 } else if store_cnt[i] == 1 && sw == 8 && store_val[i].is_valid() {
                     // Write-only 8B GC-rooting slot: promote cleanly to an `SsaWord` root on `store_val[i]`.
-                    let sti = store_inst[i].idx()
+                    let sti Int = store_inst[i].idx()
                     if sti >= 0 && sti < ni {
                         dead_allocas[i] = true
                         dead_stores[sti] = true
@@ -894,7 +807,7 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                 }
             } else if store_cnt[i] == 1 {
                 let st_id = store_inst[i]
-                let sti = st_id.idx()
+                let sti Int = st_id.idx()
                 let val_id = store_val[i]
                 let width_ok = if sw == 8 {
                     true
@@ -904,10 +817,15 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                         || (vi.op == MirOp.ConstInt && vi.int_val >= 0 && vi.int_val <= 4294967295)
                         || (vi.op == MirOp.BitAnd && vi.a1.is_valid() && vi.a1.idx() < ni
                         && f.inst_at(vi.a1).op == MirOp.ConstInt && f.inst_at(vi.a1).int_val == 4294967295)
+                } else if sw == 4 && load_signed[i] && !load_unsigned[i] && val_id.is_valid() && val_id.idx() < ni {
+                    // Formally proved bit-exact in `GantryTier3VelocitySoundness.lean#t3_signed_i32_alloca_promote_bit_exact`!
+                    let vi = f.inst_at(val_id)
+                    (vi.op == MirOp.Load && vi.aux == 4 && vi.int_val != 0)
+                        || (vi.op == MirOp.ConstInt && vi.int_val >= -2147483648 && vi.int_val <= 2147483647)
                 } else {
                     false
                 }
-                if width_ok && sti >= 0 && sti < ni && val_id.is_valid() {
+                if width_ok && val_id.is_valid() && sti >= 0 && sti < ni {
                     let sb = inst_blk[sti]
                     let sp = inst_pos[sti]
                     let lb = load_blk[i]
@@ -915,6 +833,24 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
                         first_bb0_load[i] < 0 || first_bb0_load[i] > sp
                     } else if sb > 0 && lb == sb {
                         first_load_pos[i] >= 0 && first_load_pos[i] > sp
+                    } else if sb > 0 && lb > 0 && lb < nb && sb < nb {
+                        // Single-predecessor strict-dominance chain (`sb -> ... -> lb`):
+                        // `load_blk[i] == lb >= 0` guarantees ALL loads are in `lb != sb`,
+                        // and `pred_cnt[cur] == 1` along `lb -> ... -> sb` proves `sb` strictly dominates `lb`!
+                        var dom_ok = false
+                        var cur_b = lb
+                        var hops = 0
+                        while hops < 8 && cur_b > 0 && cur_b < nb && pred_cnt[cur_b] == 1 {
+                            let pb = single_pred[cur_b]
+                            if pb == sb {
+                                dom_ok = true
+                                break
+                            }
+                            if pb < 0 || pb == cur_b { break }
+                            cur_b = pb
+                            hops += 1
+                        }
+                        dom_ok
                     } else {
                         false
                     }
@@ -1015,9 +951,8 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
         var eci = 0
         while eci < f.esc_certs.len() {
             let ec = f.esc_certs[eci]
-            if ec.alloca_inst_id.is_valid() && ec.alloca_inst_id.idx() < ni
-                && !dead_allocas[ec.alloca_inst_id.idx()]
-            {
+            let eai Int = ec.alloca_inst_id.idx()
+            if ec.alloca_inst_id.is_valid() && eai >= 0 && eai < dead_allocas.len() && !dead_allocas[eai] {
                 kept_esc.push(ec)
             }
             eci += 1
@@ -1033,8 +968,8 @@ pure fn promote_entry_ssa_locals(inout f MirFunc) Int {
         var ri = 0
         while ri < f.gc_roots.len() {
             let r = f.gc_roots[ri]
-            if r.vreg.is_valid() && r.vreg.idx() < ni {
-                let ridx = r.vreg.idx()
+            let ridx Int = r.vreg.idx()
+            if r.vreg.is_valid() && ridx >= 0 && ridx < dead_allocas.len() && ridx < prom_alloca_val.len() {
                 if !r.is_boxed && dead_allocas[ridx] {
                     let pv = prom_alloca_val[ridx]
                     if pv.is_valid() {
@@ -1084,59 +1019,59 @@ pure fn fold_constants_in_func(inout f MirFunc) Int {
         if ins.op == MirOp.ConstInt {
             has_const[i] = true
             const_val[i] = ins.int_val
-        } else if ins.op.is_pure() && ins.a0.is_valid() && ins.a0.idx() < ni
-            && ins.a1.is_valid() && ins.a1.idx() < ni
-            && has_const[ins.a0.idx()] && has_const[ins.a1.idx()] {
-            let va = const_val[ins.a0.idx()]
-            let vb = const_val[ins.a1.idx()]
-            let res = match ins.op {
-                MirOp.Add => Some(va.wrapping_add(vb))
-                MirOp.Sub => Some(va.wrapping_sub(vb))
-                MirOp.Mul => Some(va.wrapping_mul(vb))
-                MirOp.BitAnd => Some(va & vb)
-                MirOp.BitOr => Some(va | vb)
-                MirOp.BitXor => Some(va ^ vb)
-                MirOp.Shl => if vb >= 0 && vb < 64 { Some(wrapping { va << vb }) } else { None }
-                MirOp.LShr => if vb >= 0 && vb < 64 {
-                    Some(wrapping { ((va.as(UInt64)) >> (vb.as(UInt64))).as(Int) })
-                } else {
-                    None
+        } else if ins.op.is_pure() {
+            let a0i = ins.a0.idx()
+            let a1i = ins.a1.idx()
+            if a0i >= 0 && a0i < ni && a1i >= 0 && a1i < ni && has_const[a0i] && has_const[a1i] {
+                let va = const_val[a0i]
+                let vb = const_val[a1i]
+                let res = match ins.op {
+                    MirOp.Add => Some(va.wrapping_add(vb))
+                    MirOp.Sub => Some(va.wrapping_sub(vb))
+                    MirOp.Mul => Some(va.wrapping_mul(vb))
+                    MirOp.BitAnd => Some(va & vb)
+                    MirOp.BitOr => Some(va | vb)
+                    MirOp.BitXor => Some(va ^ vb)
+                    MirOp.Shl => if vb >= 0 && vb < 64 { Some(wrapping { va << vb }) } else { None }
+                    MirOp.LShr => if vb >= 0 && vb < 64 {
+                        Some(wrapping { ((va.as(UInt64)) >> (vb.as(UInt64))).as(Int) })
+                    } else { None }
+                    MirOp.AShr => if vb >= 0 && vb < 64 { Some(va >> vb) } else { None }
+                    MirOp.CmpEq => Some(if va == vb { 1 } else { 0 })
+                    MirOp.CmpNe => Some(if va != vb { 1 } else { 0 })
+                    MirOp.CmpSlt => Some(if va < vb { 1 } else { 0 })
+                    MirOp.CmpSle => Some(if va <= vb { 1 } else { 0 })
+                    MirOp.CmpSgt => Some(if va > vb { 1 } else { 0 })
+                    MirOp.CmpSge => Some(if va >= vb { 1 } else { 0 })
+                    MirOp.CmpUlt => Some(if wrapping { (va.as(UInt64)) < (vb.as(UInt64)) } { 1 } else { 0 })
+                    MirOp.CmpUle => Some(if wrapping { (va.as(UInt64)) <= (vb.as(UInt64)) } { 1 } else { 0 })
+                    MirOp.CmpUgt => Some(if wrapping { (va.as(UInt64)) > (vb.as(UInt64)) } { 1 } else { 0 })
+                    MirOp.CmpUge => Some(if wrapping { (va.as(UInt64)) >= (vb.as(UInt64)) } { 1 } else { 0 })
+                    MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param
+                        | MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem | MirOp.Neg | MirOp.BitNot
+                        | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv | MirOp.FNeg | MirOp.LogicNot
+                        | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe | MirOp.FCmpGt
+                        | MirOp.FCmpGe | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.Alloca
+                        | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store | MirOp.MemCopy
+                        | MirOp.FPToUI | MirOp.FExt | MirOp.FTrunc | MirOp.Call | MirOp.CallIndirect
+                        | MirOp.SetJmp | MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd
+                        | MirOp.AtomicXchg | MirOp.AtomicCas | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump
+                        | MirOp.Branch | MirOp.Ret | MirOp.Unreachable | MirOp.Switch | MirOp.LandingPad => None
                 }
-                MirOp.AShr => if vb >= 0 && vb < 64 { Some(va >> vb) } else { None }
-                MirOp.CmpEq => Some(if va == vb { 1 } else { 0 })
-                MirOp.CmpNe => Some(if va != vb { 1 } else { 0 })
-                MirOp.CmpSlt => Some(if va < vb { 1 } else { 0 })
-                MirOp.CmpSle => Some(if va <= vb { 1 } else { 0 })
-                MirOp.CmpSgt => Some(if va > vb { 1 } else { 0 })
-                MirOp.CmpSge => Some(if va >= vb { 1 } else { 0 })
-                MirOp.CmpUlt => Some(if wrapping { (va.as(UInt64)) < (vb.as(UInt64)) } { 1 } else { 0 })
-                MirOp.CmpUle => Some(if wrapping { (va.as(UInt64)) <= (vb.as(UInt64)) } { 1 } else { 0 })
-                MirOp.CmpUgt => Some(if wrapping { (va.as(UInt64)) > (vb.as(UInt64)) } { 1 } else { 0 })
-                MirOp.CmpUge => Some(if wrapping { (va.as(UInt64)) >= (vb.as(UInt64)) } { 1 } else { 0 })
-                MirOp.Nop | MirOp.ConstInt | MirOp.ConstStr | MirOp.SymAddr | MirOp.Param
-                    | MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem | MirOp.Neg | MirOp.BitNot
-                    | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv | MirOp.FNeg | MirOp.LogicNot
-                    | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe | MirOp.FCmpGt
-                    | MirOp.FCmpGe | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.Alloca
-                    | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store | MirOp.MemCopy
-                    | MirOp.FPToUI | MirOp.FExt | MirOp.FTrunc | MirOp.Call | MirOp.CallIndirect
-                    | MirOp.SetJmp | MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd
-                    | MirOp.AtomicXchg | MirOp.AtomicCas | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump
-                    | MirOp.Branch | MirOp.Ret | MirOp.Unreachable | MirOp.Switch | MirOp.LandingPad => None
-            }
-            match res {
-                Some(v) => {
-                    var rep = ins
-                    rep.op = MirOp.ConstInt
-                    rep.int_val = v
-                    rep.a0 = VNONE
-                    rep.a1 = VNONE
-                    f.insts[i] = rep
-                    has_const[i] = true
-                    const_val[i] = v
-                    folded += 1
+                match res {
+                    Some(v) => {
+                        var rep = ins
+                        rep.op = MirOp.ConstInt
+                        rep.int_val = v
+                        rep.a0 = VNONE
+                        rep.a1 = VNONE
+                        f.insts[i] = rep
+                        has_const[i] = true
+                        const_val[i] = v
+                        folded += 1
+                    }
+                    None => {}
                 }
-                None => {}
             }
         }
         i += 1
@@ -1152,74 +1087,73 @@ pure fn check_vreg_def_dominates(
     use_id MirVReg,
     v MirVReg
 ) Result[Bool, Text] {
-    if !v.is_valid() {
-        return Ok(true)
-    }
-    let ni = cfg.ni
-    if v.idx() >= ni {
+    if !v.is_valid() { return Ok(true) }
+    let ni = f.insts.len()
+    let vi = v.idx()
+    if vi < 0 || vi >= ni || cfg.inst_bb.len() != ni || cfg.inst_pos.len() != ni {
         return Err(f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} references out-of-range %v{v.raw()}")
     }
-    let def_ins = f.inst_at(v)
+    let def_ins = f.insts[vi]
     if def_ins.op == MirOp.Nop {
         return Err(f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses erased Nop %v{v.raw()}")
     }
-    // `Alloca` is always hoisted to entry `bb0` in both `kir_emit` and `kbc_emit`
-    if def_ins.op == MirOp.Alloca {
-        return Ok(true)
-    }
-    let def_bb = cfg.inst_bb[v.idx()]
+    if def_ins.op == MirOp.Alloca { return Ok(true) }
+    let def_bb = cfg.inst_bb[vi]
     if def_bb < 0 {
         return Err(f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses unreachable/unemitted %v{v.raw()}")
     }
     if def_bb == use_bb {
-        if cfg.inst_pos[v.idx()] >= use_pos {
-            return Err(
-                f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses %v{v.raw()} defined later in same block"
-            )
+        if cfg.inst_pos[vi] >= use_pos {
+            return Err(f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses %v{v.raw()} defined later in same block")
         }
         return Ok(true)
     }
     if !blk_dominates(cfg.idom, def_bb, use_bb) {
-        return Err(
-            f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses %v{v.raw()} from non-dominating bb{def_bb}"
-        )
+        return Err(f"E_MIR_VREG_DEF: @{f.name} bb{use_bb} %v{use_id.raw()} uses %v{v.raw()} from non-dominating bb{def_bb}")
     }
     Ok(true)
 }
 
 impl MirFunc {
-    /// Formal SSA def-before-use & dominance verifier: guarantees every reachable live instruction's
-    /// vreg operands (`a0`, `a1`, `args`) refer to a live, non-`Nop` definition that dominates the use.
-    pub pure fn verify_vreg_defs(self) Result[Int, Text] {
+    pub pure fn verify_vreg_defs(self) Result[Int, Text]
+        ensures match result { Ok(n) => n >= 0, Err(_) => true }
+    {
         let ni = self.insts.len()
-        if ni == 0 || self.blocks.len() == 0 {
-            return Ok(0)
-        }
+        let nb = self.blocks.len()
+        if ni == 0 || nb == 0 { return Ok(0) }
         let cfg = build_gc_shadow_cfg(self)
         discard self.verify_rpo(cfg.rpo)?
+        if cfg.active_end.len() != nb { return Err(f"E_MIR_CFG: active_end mismatch in @{self.name}") }
         var checked = 0
         var ri = 0
-        while ri < cfg.rpo.len() {
+        while ri < cfg.rpo.len()
+            invariant 0 <= ri && ri <= cfg.rpo.len() && 0 <= checked && checked <= 100000000
+        {
             let bb = cfg.rpo[ri]
-            let bis = self.blocks[bb].insts
-            let aend = cfg.active_end[bb]
-            var k = 0
-            while k < aend {
-                let iid = bis[k]
-                if iid.is_valid() && iid.idx() < ni {
-                    let ins = self.inst_at(iid)
-                    if ins.op != MirOp.Nop && ins.op != MirOp.Alloca {
-                        discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.a0)?
-                        discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.a1)?
-                        var ai = 0
-                        while ai < ins.args.len() {
-                            discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.args[ai])?
-                            ai += 1
+            if bb >= 0 && bb < nb {
+                let bis = self.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                let lim = if aend < 0 { 0 } else if aend < bis.len() { aend } else { bis.len() }
+                var k = 0
+                while k < lim && k < bis.len()
+                    invariant 0 <= k && 0 <= checked && checked <= 100000000
+                {
+                    let idi = bis[k].idx()
+                    if idi >= 0 && idi < ni {
+                        let ins = self.insts[idi]
+                        if ins.op != MirOp.Nop && ins.op != MirOp.Alloca {
+                            discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.a0)?
+                            discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.a1)?
+                            var ai = 0
+                            while ai < ins.args.len() {
+                                discard check_vreg_def_dominates(self, cfg, bb, k, ins.id, ins.args[ai])?
+                                ai += 1
+                            }
+                            if checked < 100000000 { checked += 1 }
                         }
-                        checked += 1
                     }
+                    k += 1
                 }
-                k += 1
             }
             ri += 1
         }
@@ -1228,7 +1162,9 @@ impl MirFunc {
 }
 
 impl MirModule {
-    pub pure fn verify_vreg_defs(self) Result[Int, Text] {
+    pub pure fn verify_vreg_defs(self) Result[Int, Text]
+        ensures match result { Ok(n) => n >= 0, Err(_) => true }
+    {
         var arity = collections.Map[Text, Int].new()
         var ei = 0
         while ei < self.externs.len() {
@@ -1245,9 +1181,12 @@ impl MirModule {
         }
         var total = 0
         fi = 0
-        while fi < self.funcs.len() {
+        while fi < self.funcs.len()
+            invariant 0 <= fi && fi <= self.funcs.len() && total >= 0
+        {
             let f = self.funcs[fi]
-            total += f.verify_vreg_defs()?
+            let added = f.verify_vreg_defs()?
+            if added > 0 { total += added }
             let ni = f.insts.len()
             var ii = 0
             while ii < ni {
@@ -1276,16 +1215,17 @@ pure fn analyze_escape_in_func(inout f MirFunc) {
     var existing = List.filled(ni, false)
     var ei = 0
     while ei < f.esc_certs.len() {
-        let aid = f.esc_certs[ei].alloca_inst_id
-        if aid.is_valid() && aid.idx() < ni {
-            existing[aid.idx()] = true
+        let aid = f.esc_certs[ei].alloca_inst_id.idx()
+        if aid >= 0 && aid < existing.len() {
+            existing[aid] = true
         }
         ei += 1
     }
     var i = 0
     while i < ni {
         let ins = f.insts[i]
-        if ins.op == MirOp.Alloca && !escaped[i] && !existing[i] && escape_stack_size_valid(ins.int_val) {
+        if ins.op == MirOp.Alloca && i < escaped.len() && !escaped[i] && !existing[i]
+            && escape_stack_size_valid(ins.int_val) {
             f.esc_certs.push(EscapeCert {
                     alloca_inst_id = ins.id,
                     byte_size = ins.int_val,

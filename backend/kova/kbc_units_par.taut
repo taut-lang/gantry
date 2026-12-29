@@ -1,0 +1,444 @@
+// backend/kova/kbc_units_par.taut — Deterministic Parallel Per-Unit `.kbc` Encoder (`--jobs N`)
+//
+// Proved bit-exact (`j=1 == j=N`) in `proofs/lean4/GantryTier3VelocitySoundness.lean`
+// (Section 4: `t3_parallel_kbc_units_byte_exact`, `t3_parallel_canonical_gather_eq_seq`,
+// `t3_clamp_eff_jobs_bounds`):
+//   - Uses the exact same canonical package sharding as `emit_kbc_units`.
+//   - Encodes all self-contained code units (`include_shared_data == false`) in parallel across
+//     `clamp_kbc_jobs(jobs, n_code_units)` worker threads, passing each task ONLY its own slice
+//     of `MirFunc`s (zero full-module copy, zero immortal `Frozen` allocations, `live=0`!).
+//   - Reassembles `List[KbcUnit]` in strict canonical unit order `0..K-1`, producing 100%
+//     bit-for-bit identical `.kbc` byte streams for every `-j` setting (`j=1 == j=4 == j=N`)!
+
+import std.collections
+import std.sync
+import std.verify
+import layout
+import mir
+
+/// Clamps effective parallel KBC unit encoder workers to `[1, min(32, n_units)]` (1 below threshold `4`).
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_clamp_eff_jobs_bounds")
+pub pure fn clamp_kbc_jobs(req_jobs Int, n_units Int) Int
+    ensures 1 <= result && result <= 32
+{
+    if req_jobs <= 1 || n_units < 4 {
+        return 1
+    }
+    let capped = if req_jobs > 32 { 32 } else { req_jobs }
+    if capped > n_units { n_units } else { capped }
+}
+
+record ParKbcCodeTask {
+    slot_idx      Int
+    uname         Text
+    unit_funcs    List[mir.MirFunc]
+    target        layout.TargetSpec
+    emit_v2_facts Bool
+}
+
+record ParKbcCodeOutcome {
+    slot_idx Int
+    ok       Bool
+    unit     KbcUnit
+    err      Text
+}
+
+pure fn build_code_unit_from_slice(
+    uname Text,
+    unit_funcs List[mir.MirFunc],
+    target layout.TargetSpec,
+    all_sigs collections.Map[Text, KbcFnSig],
+    str_val_by_sym collections.Map[Text, Text],
+    emit_v2_facts Bool
+) Result[KbcUnit, Text]
+    ensures match result {
+    Ok(_) => uname.len() > 0
+    Err(_) => true
+}
+{
+    if uname.len() == 0 {
+        return Err("kbc_units_par: empty unit name")
+    }
+    var sub_m = mir.MirModule.new(uname, target)
+    sub_m.funcs = unit_funcs
+    var local_idx List[Int] = []
+    var i = 0
+    while i < sub_m.funcs.len()
+        invariant 0 <= i && i <= sub_m.funcs.len() && local_idx.len() == i
+    {
+        local_idx.push(i)
+        i += 1
+    }
+    let empty_ds = collections.Set[Text].new()
+    let unit = build_kbc_unit(
+        uname,
+        sub_m,
+        local_idx,
+        false,
+        false,
+        true,
+        false,
+        0,
+        empty_ds,
+        all_sigs,
+        str_val_by_sym,
+        emit_v2_facts
+    )?
+    Ok(unit)
+}
+
+fn kbc_encode_worker_loop(
+    work_ch Channel[ParKbcCodeTask],
+    res_ch Channel[ParKbcCodeOutcome],
+    all_sigs collections.Map[Text, KbcFnSig],
+    str_val_by_sym collections.Map[Text, Text]
+) Int
+    ensures result >= 0
+{
+    var done = 0
+    var iters = 0
+    while iters < 1000000
+        invariant 0 <= iters && iters <= 1000000 && done >= 0
+    {
+        match work_ch.try_recv() {
+            Some(task) => {
+                match build_code_unit_from_slice(
+                    task.uname,
+                    task.unit_funcs,
+                    task.target,
+                    all_sigs,
+                    str_val_by_sym,
+                    task.emit_v2_facts
+                ) {
+                    Ok(u) => {
+                        discard res_ch.send(ParKbcCodeOutcome { slot_idx = task.slot_idx, ok = true, unit = u, err = "" })
+                    }
+                    Err(msg) => {
+                        let empty_u = KbcUnit { name = "", kbc = Bytes.new(0), fn_count = 0, has_sjlj = false }
+                        discard res_ch.send(ParKbcCodeOutcome { slot_idx = task.slot_idx, ok = false, unit = empty_u, err = msg })
+                    }
+                }
+                if done < 1000000 { done += 1 }
+            }
+            None => { return done }
+        }
+        iters += 1
+    }
+    done
+}
+
+pure fn collect_sharded_code_tasks(
+    m mir.MirModule,
+    pkg_order List[Text],
+    pkg_fn_lists List[List[Int]],
+    fn_cap Int,
+    inst_cap Int,
+    emit_v2_facts Bool
+) List[ParKbcCodeTask] {
+    var tasks List[ParKbcCodeTask] = []
+    var pi = 0
+    while pi < pkg_order.len() && pi < pkg_fn_lists.len()
+        invariant 0 <= pi && pi <= pkg_order.len() && pi <= pkg_fn_lists.len()
+    {
+        let pkg_key = pkg_order[pi]
+        let fns = pkg_fn_lists[pi]
+        var shard List[mir.MirFunc] = []
+        var shard_insts = 0
+        var shard_idx = 0
+        var j = 0
+        while j < fns.len()
+            invariant 0 <= j && j <= fns.len()
+        {
+            let fidx = fns[j]
+            if fidx >= 0 && fidx < m.funcs.len() {
+                let f = m.funcs[fidx]
+                let n_ins = f.insts.len()
+                if shard.len() > 0 && (shard.len() >= fn_cap || shard_insts.wrapping_add(n_ins) > inst_cap) {
+                    let uname = if shard_idx == 0 { pkg_key } else { f"{pkg_key}_s{shard_idx}" }
+                    tasks.push(ParKbcCodeTask {
+                            slot_idx = tasks.len(),
+                            uname,
+                            unit_funcs = shard,
+                            target = m.target,
+                            emit_v2_facts,
+                    })
+                    shard = []
+                    shard_insts = 0
+                    shard_idx = shard_idx.wrapping_add(1)
+                }
+                shard.push(f)
+                shard_insts = shard_insts.wrapping_add(n_ins)
+            }
+            j += 1
+        }
+        if shard.len() > 0 {
+            let uname = if shard_idx == 0 { pkg_key } else { f"{pkg_key}_s{shard_idx}" }
+            tasks.push(ParKbcCodeTask {
+                    slot_idx = tasks.len(),
+                    uname,
+                    unit_funcs = shard,
+                    target = m.target,
+                    emit_v2_facts,
+            })
+        }
+        pi += 1
+    }
+    tasks
+}
+
+pure fn set_kbc_outcome(
+    ordered List[ParKbcCodeOutcome],
+    idx Int,
+    oc ParKbcCodeOutcome
+) List[ParKbcCodeOutcome]
+    ensures result.len() == ordered.len()
+{
+    var res = ordered
+    if idx >= 0 && idx < res.len() {
+        res[idx] = oc
+    }
+    res
+}
+
+/// Parallel `.kbc` unit encoder (`proofs/lean4/GantryTier3VelocitySoundness.lean#t3_parallel_kbc_units_byte_exact`).
+fn encode_code_tasks_parallel(
+    tasks List[ParKbcCodeTask],
+    all_sigs collections.Map[Text, KbcFnSig],
+    str_val_by_sym collections.Map[Text, Text],
+    jobs Int
+) Result[List[KbcUnit], Text]
+    ensures match result {
+    Ok(_) => tasks.len() <= 1000000
+    Err(_) => true
+}
+{
+    let nt = tasks.len()
+    if nt > 1000000 {
+        return Err("kbc_units_par: task count exceeds 1000000")
+    }
+    if nt == 0 {
+        var empty_out List[KbcUnit] = []
+        return Ok(empty_out)
+    }
+    let eff_jobs = clamp_kbc_jobs(jobs, nt)
+    if eff_jobs <= 1 {
+        var out List[KbcUnit] = []
+        var i = 0
+        while i < nt
+            invariant 0 <= i && i <= nt && nt == len(tasks) && nt > 0 && len(out) == i
+        {
+            let t = tasks[i]
+            let u = build_code_unit_from_slice(
+                t.uname, t.unit_funcs, t.target, all_sigs, str_val_by_sym, t.emit_v2_facts
+            )?
+            out.push(u)
+            i += 1
+        }
+        return Ok(out)
+    }
+
+    let work_ch = chan_bounded[ParKbcCodeTask](nt)
+    let res_ch = chan_bounded[ParKbcCodeOutcome](nt)
+    var i = 0
+    while i < nt
+        invariant 0 <= i && i <= nt && nt == len(tasks) && nt > 0
+    {
+        discard work_ch.send(tasks[i])
+        i += 1
+    }
+
+    var threads List[sync.Thread] = []
+    var w = 0
+    while w < eff_jobs
+        invariant 0 <= w && w <= eff_jobs && nt == len(tasks) && nt > 0
+    {
+        let sigs_c = all_sigs
+        let strs_c = str_val_by_sym
+        let th = sync.thread_start(|| {
+                kbc_encode_worker_loop(work_ch, res_ch, sigs_c, strs_c)
+        })
+        threads.push(th)
+        w += 1
+    }
+    var j = 0
+    while j < len(threads)
+        invariant 0 <= j && j <= len(threads) && nt == len(tasks) && nt > 0
+    {
+        discard threads[j].join()
+        j += 1
+    }
+
+    let empty_u = KbcUnit { name = "", kbc = Bytes.new(0), fn_count = 0, has_sjlj = false }
+    var ordered List[ParKbcCodeOutcome] = []
+    i = 0
+    while i < nt
+        invariant 0 <= i && i <= nt && nt == len(tasks) && nt > 0 && len(ordered) == i
+    {
+        ordered.push(ParKbcCodeOutcome { slot_idx = i, ok = false, unit = empty_u, err = "missing KBC unit outcome" })
+        i += 1
+    }
+    var got = 0
+    while got < nt
+        invariant 0 <= got && got <= nt && nt == len(tasks) && nt > 0 && len(ordered) == nt
+    {
+        match res_ch.try_recv() {
+            Some(oc) => { ordered = set_kbc_outcome(ordered, oc.slot_idx, oc) }
+            None => { break }
+        }
+        got += 1
+    }
+
+    var out List[KbcUnit] = []
+    i = 0
+    while i < nt
+        invariant 0 <= i && i <= nt && nt == len(tasks) && nt > 0 && len(ordered) == nt && len(out) == i
+    {
+        let oc = ordered[i]
+        if !oc.ok {
+            return Err(oc.err)
+        }
+        out.push(oc.unit)
+        i += 1
+    }
+    Ok(out)
+}
+
+/// Deterministic parallel `.kbc` unit partitioner & encoder (`j=1 == j=N` bit-exact!).
+pub fn emit_kbc_units_parallel(
+    m mir.MirModule,
+    max_fns_per_unit Int,
+    max_insts_per_unit Int,
+    emit_v2_facts Bool,
+    jobs Int
+) Result[List[KbcUnit], Text]
+    ensures match result {
+    Ok(_) => m.funcs.len() <= 1000000
+    Err(_) => true
+}
+{
+    if m.funcs.len() > 1000000 {
+        return Err("kbc_units_par: function count exceeds 1000000")
+    }
+    if jobs <= 1 {
+        let us = emit_kbc_units(m, max_fns_per_unit, max_insts_per_unit, emit_v2_facts)?
+        return Ok(us)
+    }
+    let all_sigs = build_all_fn_sigs(m)
+    var str_val_by_sym = collections.Map[Text, Text].new()
+    var si = 0
+    while si < m.strings.len()
+        invariant 0 <= si && si <= m.strings.len()
+    {
+        str_val_by_sym.set(m.strings[si].sym_name, m.strings[si].value)
+        si += 1
+    }
+    let fn_cap = if max_fns_per_unit > 0 { max_fns_per_unit } else { 48 }
+    let inst_cap = if max_insts_per_unit > 0 { max_insts_per_unit } else { 24000 }
+
+    if m.dep_split_enabled {
+        var dep_fn_set = collections.Set[Text].new()
+        var dfi = 0
+        while dfi < m.dep_fn_syms.len()
+            invariant 0 <= dfi && dfi <= m.dep_fn_syms.len()
+        {
+            dep_fn_set.insert(m.dep_fn_syms[dfi])
+            dfi += 1
+        }
+        var dep_data_set = collections.Set[Text].new()
+        var ddi = 0
+        while ddi < m.dep_data_syms.len()
+            invariant 0 <= ddi && ddi <= m.dep_data_syms.len()
+        {
+            dep_data_set.insert(m.dep_data_syms[ddi])
+            ddi += 1
+        }
+        var dep_pkg_order List[Text] = []
+        var dep_pkg_to_bucket = collections.Map[Text, Int].new()
+        var dep_pkg_fn_lists List[List[Int]] = []
+        var main_fn_indices List[Int] = []
+        var fi = 0
+        while fi < m.funcs.len()
+            invariant 0 <= fi && fi <= m.funcs.len()
+        {
+            let fnm = m.funcs[fi].name
+            if dep_fn_set.contains(fnm) {
+                let raw_key = if m.funcs[fi].noinline {
+                    f"__noinline_{fnm}"
+                } else {
+                    extract_pkg_unit_key(fnm)
+                }
+                let key = if raw_key == "__main__" { "__dep_synth__" } else { raw_key }
+                match dep_pkg_to_bucket.get(key) {
+                    Some(bi) if bi >= 0 && bi < dep_pkg_fn_lists.len() => { dep_pkg_fn_lists[bi].push(fi) }
+                    _ => {
+                        let bi = dep_pkg_order.len()
+                        dep_pkg_order.push(key)
+                        dep_pkg_to_bucket.set(key, bi)
+                        dep_pkg_fn_lists.push([fi])
+                    }
+                }
+            } else {
+                main_fn_indices.push(fi)
+            }
+            fi += 1
+        }
+
+        let u0 = build_kbc_unit(
+            "__gantry_dep_data_rt", m, [], true, true, true, false, 1, dep_data_set, all_sigs, str_val_by_sym
+        )?
+        let code_tasks = collect_sharded_code_tasks(m, dep_pkg_order, dep_pkg_fn_lists, fn_cap, inst_cap, emit_v2_facts)
+        let code_units = encode_code_tasks_parallel(code_tasks, all_sigs, str_val_by_sym, jobs)?
+        let u_main = build_kbc_unit(
+            "__main__", m, main_fn_indices, true, true, true, false, 2, dep_data_set, all_sigs, str_val_by_sym, emit_v2_facts
+        )?
+        var units List[KbcUnit] = [u0]
+        var ci = 0
+        while ci < code_units.len()
+            invariant 0 <= ci && ci <= code_units.len()
+        {
+            units.push(code_units[ci])
+            ci += 1
+        }
+        units.push(u_main)
+        return Ok(units)
+    }
+
+    let empty_ds = collections.Set[Text].new()
+    var pkg_order List[Text] = []
+    var pkg_to_bucket = collections.Map[Text, Int].new()
+    var pkg_fn_lists List[List[Int]] = []
+    var fi = 0
+    while fi < m.funcs.len()
+        invariant 0 <= fi && fi <= m.funcs.len()
+    {
+        let key = if m.funcs[fi].noinline {
+            f"__noinline_{m.funcs[fi].name}"
+        } else {
+            extract_pkg_unit_key(m.funcs[fi].name)
+        }
+        match pkg_to_bucket.get(key) {
+            Some(bi) if bi >= 0 && bi < pkg_fn_lists.len() => { pkg_fn_lists[bi].push(fi) }
+            _ => {
+                let bi = pkg_order.len()
+                pkg_order.push(key)
+                pkg_to_bucket.set(key, bi)
+                pkg_fn_lists.push([fi])
+            }
+        }
+        fi += 1
+    }
+    let u0 = build_kbc_unit(
+        "__gantry_data_rt", m, [], true, true, true, false, 0, empty_ds, all_sigs, str_val_by_sym
+    )?
+    let code_tasks = collect_sharded_code_tasks(m, pkg_order, pkg_fn_lists, fn_cap, inst_cap, emit_v2_facts)
+    let code_units = encode_code_tasks_parallel(code_tasks, all_sigs, str_val_by_sym, jobs)?
+    var units List[KbcUnit] = [u0]
+    var ci = 0
+    while ci < code_units.len()
+        invariant 0 <= ci && ci <= code_units.len()
+    {
+        units.push(code_units[ci])
+        ci += 1
+    }
+    Ok(units)
+}

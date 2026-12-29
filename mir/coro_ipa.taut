@@ -1,0 +1,763 @@
+// mir/coro_ipa.taut — Structural High-Precision 2-Component `MaySuspend` IPA
+//
+// Sibling module of `mir/coro.taut` (D-26 package `mir`), formally proved zero-false-negative
+// in `proofs/lean4/GantryTier3VelocitySoundness.lean` (Section 3):
+//   1. 2-component product lattice `(base_eff, cb_mask)` per function:
+//        - `base_eff in {Plain=0, StaticParam=1, MaySuspend=2}`: suspend effect excluding the
+//          function's own parameterized callback calls.
+//        - `cb_mask` (62-bit mask): parameter indices `p` invoked indirectly (directly or
+//          transitively via multi-level forwarding `wrap(cb) -> apply(cb) -> cb()`).
+//   2. Sound call-site transfer (`t3_ipa_higher_order_base_maysuspend_never_lost`):
+//        ALWAYS joins `callee.base_eff` first (closing any false-negative gap when a higher-order
+//        function invokes both `cb()` and a direct `MaySuspend` helper!), THEN instantiates each
+//        callback parameter `p` in `callee.cb_mask` against the call site's actual argument
+//        (resolving `SymAddr`, funcval `.rodata` relocs, single-writer `Alloca`s, and forwarded params).
+//   3. Non-escaping immutable package-level `func` globals & closed-world concrete interface
+//      receiver resolution (`gantry_rt_itab_register` `(tag, mh) -> impl` and `mh -> [impls...]`).
+
+import std.collections
+import std.verify
+import kernels
+
+const CB_ARG_KNOWN_FN  Int = 0
+const CB_ARG_PARAM_FWD Int = 1
+const CB_ARG_DYNAMIC   Int = 2
+
+record CoroItabIndex {
+    tag_mh_to_sym    collections.Map[Text, Text]
+    mh_to_syms       collections.Map[Int, List[Text]]
+    has_dynamic_itab Bool
+    closed_world_ok  Bool
+}
+
+record CbProvInfo {
+    param_of List[Int]
+    sym_of   List[Text]
+}
+
+record FuncIndirectSummary {
+    cb_mask       Int
+    has_unparam   Bool
+    direct_extras List[Int]
+    param_of      List[Int]
+    sym_of        List[Text]
+    iface_delta   Int
+    global_delta  Int
+}
+
+pure fn fill_int_vec(n Int, v Int) List[Int]
+    requires n >= 0
+    ensures result.len() == n
+{
+    var out List[Int] = []
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && out.len() == i
+    {
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+pure fn fill_text_vec(n Int, v Text) List[Text]
+    requires n >= 0
+    ensures result.len() == n
+{
+    var out List[Text] = []
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && out.len() == i
+    {
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+pure fn fill_bool_vec(n Int, v Bool) List[Bool]
+    requires n >= 0
+    ensures result.len() == n
+{
+    var out List[Bool] = []
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && out.len() == i
+    {
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+record StructuralIpaResult {
+    effects             List[CoroEffect]
+    base_effects        List[Int]
+    cb_masks            List[Int]
+    param_instantiated  Int
+    iface_resolved      Int
+    global_fn_resolved  Int
+}
+
+/// Finalized external effect of a function summary when called without argument instantiation.
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_fn_summary_full_eff_ge_base")
+pub pure fn coro_ipa_full_eff(base_eff Int, cb_mask Int) Int
+    ensures 0 <= result && result <= 2
+{
+    let b = clamp_coro_eff(base_eff)
+    if cb_mask == 0 {
+        b
+    } else {
+        kernels.coro_effect_join(b, CORO_EFF_STATIC_PARAM)
+    }
+}
+
+/// Sound call-site base-effect transfer: ALWAYS preserves `callee_base` (0 false negatives!),
+/// then joins instantiated callback effect (`KnownFn` -> `arg_eff`, `ParamFwd` -> `Plain`,
+/// `Dynamic` -> `StaticParam`).
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_ipa_higher_order_base_maysuspend_never_lost")
+pub pure fn coro_ipa_transfer_base(
+    caller_base Int,
+    callee_base Int,
+    has_cb Bool,
+    arg_kind Int,
+    arg_eff Int
+) Int
+    ensures 0 <= result && result <= 2
+{
+    let b1 = kernels.coro_effect_join(clamp_coro_eff(caller_base), clamp_coro_eff(callee_base))
+    if !has_cb {
+        return b1
+    }
+    if arg_kind == CB_ARG_KNOWN_FN {
+        kernels.coro_effect_join(b1, clamp_coro_eff(arg_eff))
+    } else if arg_kind == CB_ARG_PARAM_FWD {
+        b1
+    } else {
+        kernels.coro_effect_join(b1, CORO_EFF_STATIC_PARAM)
+    }
+}
+
+/// Collects closed-world interface method registrations from `gantry_rt_itab_register(st, tag, mh, impl_sym)`.
+pure fn collect_closed_world_itab_index(m MirModule) CoroItabIndex {
+    var tag_mh = collections.Map[Text, Text].new()
+    var mh_map = collections.Map[Int, List[Text]].new()
+    var has_main = false
+    var has_dyn = false
+    var fi = 0
+    while fi < m.funcs.len()
+        invariant 0 <= fi && fi <= m.funcs.len()
+    {
+        let f = m.funcs[fi]
+        if f.name == "main" {
+            has_main = true
+        }
+        let ni = f.insts.len()
+        var ii = 0
+        while ii < ni
+            invariant 0 <= ii && ii <= ni
+        {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Call {
+                if ins.sym_name.match("gantry_rt_plugin_open" | "gantry_rt_plugin_lookup") {
+                    has_dyn = true
+                } else if ins.sym_name == "gantry_rt_itab_register" && ins.args.len() >= 4 {
+                    let ti = ins.args[1].idx()
+                    let mi = ins.args[2].idx()
+                    let si = ins.args[3].idx()
+                    if ti >= 0 && ti < ni && mi >= 0 && mi < ni && si >= 0 && si < ni {
+                        let t_ins = f.insts[ti]
+                        let m_ins = f.insts[mi]
+                        let s_ins = f.insts[si]
+                        if t_ins.op == MirOp.ConstInt && m_ins.op == MirOp.ConstInt
+                            && s_ins.op == MirOp.SymAddr && !s_ins.sym_name.is_empty()
+                        {
+                            let tag_v = t_ins.int_val
+                            let mh_v = m_ins.int_val
+                            let sym = s_ins.sym_name
+                            tag_mh.set(f"{tag_v}:{mh_v}", sym)
+                            match mh_map.get(mh_v) {
+                                Some(prev) => {
+                                    var dup = false
+                                    var pi = 0
+                                    while pi < prev.len()
+                                        invariant 0 <= pi && pi <= prev.len()
+                                    {
+                                        if prev[pi] == sym {
+                                            dup = true
+                                            break
+                                        }
+                                        pi += 1
+                                    }
+                                    if !dup {
+                                        var nxt = prev
+                                        nxt.push(sym)
+                                        mh_map.set(mh_v, nxt)
+                                    }
+                                }
+                                None => {
+                                    mh_map.set(mh_v, [sym])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+    CoroItabIndex {
+        tag_mh_to_sym = tag_mh,
+        mh_to_syms = mh_map,
+        has_dynamic_itab = has_dyn,
+        closed_world_ok = has_main && m.dep_extern_abis.len() == 0 && !has_dyn,
+    }
+}
+
+/// Traces `Param(p)`, direct `SymAddr`/funcval provenance, and single-writer non-escaping local
+/// `Alloca` propagation inside `f` (handling standard Go MIR `Store(alloca, Param(p)) -> Load`).
+pure fn trace_func_cb_provenance(
+    f MirFunc,
+    funcval_targets collections.Map[Text, Text],
+    imm_globals collections.Set[Text]
+) CbProvInfo
+    ensures result.param_of.len() == f.insts.len() && result.sym_of.len() == f.insts.len()
+{
+    let ni = f.insts.len()
+    var param_of = fill_int_vec(ni, -1)
+    var sym_of = fill_text_vec(ni, "")
+    var alloca_store_cnt = fill_int_vec(ni, 0)
+    var alloca_store_val = fill_int_vec(ni, -1)
+    var alloca_call_cnt = fill_int_vec(ni, 0)
+    var alloca_load_cnt = fill_int_vec(ni, 0)
+    var alloca_escaped = fill_bool_vec(ni, false)
+
+    // Pass 1: seed direct Param / SymAddr / immutable-rodata loads and count Alloca stores/calls
+    var ii = 0
+    while ii < ni
+        invariant 0 <= ii && ii <= ni && param_of.len() == ni && sym_of.len() == ni
+        && alloca_store_cnt.len() == ni && alloca_store_val.len() == ni
+        && alloca_call_cnt.len() == ni && alloca_load_cnt.len() == ni && alloca_escaped.len() == ni
+    {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.Param && ins.int_val >= 0 && ins.int_val < 62 {
+            param_of[ii] = ins.int_val
+        } else if ins.op == MirOp.SymAddr && !ins.sym_name.is_empty() {
+            match funcval_targets.get(ins.sym_name) {
+                Some(tgt) => { sym_of[ii] = tgt }
+                None => { sym_of[ii] = ins.sym_name }
+            }
+        } else if ins.op == MirOp.Load {
+            let a0i = ins.a0.idx()
+            if a0i >= 0 && a0i < ni && f.insts[a0i].op == MirOp.Alloca {
+                alloca_load_cnt[a0i] = alloca_load_cnt[a0i].wrapping_add(1)
+            }
+        } else if ins.op == MirOp.Store {
+            let a0i = ins.a0.idx()
+            let a1i = ins.a1.idx()
+            if a0i >= 0 && a0i < ni && f.insts[a0i].op == MirOp.Alloca {
+                alloca_store_cnt[a0i] = alloca_store_cnt[a0i].wrapping_add(1)
+                if alloca_store_cnt[a0i] == 1 {
+                    alloca_store_val[a0i] = a1i
+                }
+            }
+            if a1i >= 0 && a1i < ni && f.insts[a1i].op == MirOp.Alloca {
+                alloca_escaped[a1i] = true
+            }
+        } else if ins.op == MirOp.PtrAddImm {
+            let a0i = ins.a0.idx()
+            if a0i >= 0 && a0i < ni && f.insts[a0i].op == MirOp.Alloca {
+                // Offset +8 of a 16-byte Go closure box `{code_ptr, env_ptr}` is strictly disjoint
+                // from offset +0 (`code_ptr`); any other offset marks the alloca escaped.
+                if !(f.insts[a0i].int_val == 16 && ins.int_val == 8) {
+                    alloca_escaped[a0i] = true
+                }
+            }
+        } else if ins.op == MirOp.Call {
+            var ai = 0
+            while ai < ins.args.len()
+                invariant 0 <= ai && ai <= ins.args.len()
+                && alloca_call_cnt.len() == ni && alloca_escaped.len() == ni
+            {
+                let avi = ins.args[ai].idx()
+                if avi >= 0 && avi < ni && f.insts[avi].op == MirOp.Alloca {
+                    alloca_call_cnt[avi] = alloca_call_cnt[avi].wrapping_add(1)
+                    if alloca_call_cnt[avi] > 1 {
+                        alloca_escaped[avi] = true
+                    }
+                }
+                ai += 1
+            }
+        } else if ins.op.match(MirOp.CallIndirect | MirOp.PtrAdd | MirOp.MemCopy) {
+            let a0i = ins.a0.idx()
+            if a0i >= 0 && a0i < ni && f.insts[a0i].op == MirOp.Alloca {
+                alloca_escaped[a0i] = true
+            }
+            let a1i = ins.a1.idx()
+            if a1i >= 0 && a1i < ni && f.insts[a1i].op == MirOp.Alloca {
+                alloca_escaped[a1i] = true
+            }
+            var ai = 0
+            while ai < ins.args.len()
+                invariant 0 <= ai && ai <= ins.args.len() && alloca_escaped.len() == ni
+            {
+                let avi = ins.args[ai].idx()
+                if avi >= 0 && avi < ni && f.insts[avi].op == MirOp.Alloca {
+                    alloca_escaped[avi] = true
+                }
+                ai += 1
+            }
+        }
+        ii += 1
+    }
+
+    // Pass 2 (3 bounded hops): propagate through single-writer local Alloca, single-call 16B
+    // closure boxes `{code_ptr, env_ptr}`, and funcval `Load(*ptr)`
+    var pass = 0
+    while pass < 3
+        invariant 0 <= pass && pass <= 3 && param_of.len() == ni && sym_of.len() == ni
+    {
+        ii = 0
+        while ii < ni
+            invariant 0 <= ii && ii <= ni && param_of.len() == ni && sym_of.len() == ni
+        {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Alloca && ins.int_val == 16 && !alloca_escaped[ii]
+                && alloca_store_cnt[ii] == 1 && alloca_call_cnt[ii] == 1 && alloca_load_cnt[ii] == 0
+            {
+                let svi = alloca_store_val[ii]
+                if svi >= 0 && svi < ni {
+                    if param_of[ii] < 0 && param_of[svi] >= 0 {
+                        param_of[ii] = param_of[svi]
+                    }
+                    if sym_of[ii].is_empty() && !sym_of[svi].is_empty() {
+                        sym_of[ii] = sym_of[svi]
+                    }
+                }
+            } else if ins.op == MirOp.Load {
+                let a0i = ins.a0.idx()
+                if a0i >= 0 && a0i < ni {
+                    let src_ins = f.insts[a0i]
+                    if src_ins.op == MirOp.Alloca && !alloca_escaped[a0i]
+                        && alloca_store_cnt[a0i] == 1 && alloca_call_cnt[a0i] == 0
+                    {
+                        let svi = alloca_store_val[a0i]
+                        if svi >= 0 && svi < ni {
+                            if param_of[ii] < 0 && param_of[svi] >= 0 {
+                                param_of[ii] = param_of[svi]
+                            }
+                            if sym_of[ii].is_empty() && !sym_of[svi].is_empty() {
+                                sym_of[ii] = sym_of[svi]
+                            }
+                        }
+                    } else if src_ins.op == MirOp.SymAddr && imm_globals.contains(src_ins.sym_name) {
+                        // Load from immutable global funcval slot (`Load(SymAddr(@sclos))`)
+                        if sym_of[ii].is_empty() {
+                            match funcval_targets.get(src_ins.sym_name) {
+                                Some(tgt) => { sym_of[ii] = tgt }
+                                None => {}
+                            }
+                        }
+                    } else {
+                        if param_of[ii] < 0 && param_of[a0i] >= 0 {
+                            param_of[ii] = param_of[a0i]
+                        }
+                        if sym_of[ii].is_empty() && !sym_of[a0i].is_empty() {
+                            sym_of[ii] = sym_of[a0i]
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+        pass += 1
+    }
+
+    CbProvInfo { param_of, sym_of }
+}
+
+/// Inspects `fn_ptr` of a `CallIndirect` to detect `gantry_rt_itab_lookup(st, tag_v, ConstInt(mh))`
+/// (both direct calls and `emit_itab_lookup_fast`'s 2-store `res_slot` diamond).
+/// Returns `(is_itab, concrete_tag_or_zero, mh)`.
+pure fn match_coro_itab_call_target(f MirFunc, fn_ptr MirVReg) (Bool, Int, Int) {
+    let ni = f.insts.len()
+    let fpi = fn_ptr.idx()
+    if fpi < 0 || fpi >= ni {
+        return (false, 0, 0)
+    }
+    let ins = f.insts[fpi]
+    if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_itab_lookup" && ins.args.len() >= 3 {
+        let mi = ins.args[2].idx()
+        if mi >= 0 && mi < ni && f.insts[mi].op == MirOp.ConstInt {
+            let ti = ins.args[1].idx()
+            let ctag = if ti >= 0 && ti < ni && f.insts[ti].op == MirOp.ConstInt {
+                f.insts[ti].int_val
+            } else {
+                0
+            }
+            return (true, ctag, f.insts[mi].int_val)
+        }
+    }
+    // `emit_itab_lookup_fast` diamond: `Load(res_slot)` where one store writes `gantry_rt_itab_lookup`
+    if ins.op == MirOp.Load && ins.aux == 8 {
+        let ai = ins.a0.idx()
+        if ai >= 0 && ai < ni && f.insts[ai].op == MirOp.Alloca {
+            var k = 0
+            while k < ni
+                invariant 0 <= k && k <= ni
+            {
+                let sins = f.insts[k]
+                if sins.op == MirOp.Store && sins.a0.idx() == ai {
+                    let svi = sins.a1.idx()
+                    if svi >= 0 && svi < ni {
+                        let sv = f.insts[svi]
+                        if sv.op == MirOp.Call && sv.sym_name == "gantry_rt_itab_lookup" && sv.args.len() >= 3 {
+                            let mi = sv.args[2].idx()
+                            if mi >= 0 && mi < ni && f.insts[mi].op == MirOp.ConstInt {
+                                let ti = sv.args[1].idx()
+                                let ctag = if ti >= 0 && ti < ni && f.insts[ti].op == MirOp.ConstInt {
+                                    f.insts[ti].int_val
+                                } else {
+                                    0
+                                }
+                                return (true, ctag, f.insts[mi].int_val)
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    (false, 0, 0)
+}
+
+/// Analyzes every `CallIndirect` in `f` using multi-level `Param`/Alloca provenance,
+/// immutable global funcvals, and closed-world concrete/polymorphic interface dispatch.
+pure fn analyze_func_indirects_ex(
+    f MirFunc,
+    sym_idx collections.Map[Text, MirFuncId],
+    funcval_targets collections.Map[Text, Text],
+    imm_globals collections.Set[Text],
+    itab CoroItabIndex
+) FuncIndirectSummary
+    ensures result.iface_delta >= 0 && result.global_delta >= 0
+{
+    let ni = f.insts.len()
+    let prov = trace_func_cb_provenance(f, funcval_targets, imm_globals)
+    let param_of = prov.param_of
+    let sym_of = prov.sym_of
+    var cb_mask = 0
+    var has_unparam = false
+    var extras List[Int] = []
+    var iface_delta = 0
+    var global_delta = 0
+    var ii = 0
+    while ii < ni
+        invariant 0 <= ii && ii <= ni && param_of.len() == ni && sym_of.len() == ni
+        && iface_delta >= 0 && global_delta >= 0
+    {
+        let ins = f.insts[ii]
+        if ins.op == MirOp.CallIndirect && ins.int_val == 0 {
+            let a0i = ins.a0.idx()
+            let p = if a0i >= 0 && a0i < ni { param_of[a0i] } else { -1 }
+            let resolved_sym = if a0i >= 0 && a0i < ni { sym_of[a0i] } else { "" }
+            if p >= 0 && p < 62 {
+                cb_mask = cb_mask | (1 << p)
+            } else if !resolved_sym.is_empty() {
+                match sym_idx.get(resolved_sym) {
+                    Some(ci) => {
+                        extras.push(ci.idx())
+                        if global_delta < 1000000000 { global_delta += 1 }
+                    }
+                    None => { has_unparam = true }
+                }
+            } else {
+                let (is_it, ctag, mh) = match_coro_itab_call_target(f, ins.a0)
+                if is_it && ctag != 0 {
+                    match itab.tag_mh_to_sym.get(f"{ctag}:{mh}") {
+                        Some(isym) => {
+                            match sym_idx.get(isym) {
+                                Some(ci) => {
+                                    extras.push(ci.idx())
+                                    if iface_delta < 1000000000 { iface_delta += 1 }
+                                }
+                                None => { has_unparam = true }
+                            }
+                        }
+                        None => { has_unparam = true }
+                    }
+                } else if is_it && itab.closed_world_ok {
+                    match itab.mh_to_syms.get(mh) {
+                        Some(isyms) if isyms.len() > 0 => {
+                            var all_known = true
+                            var k = 0
+                            while k < isyms.len()
+                                invariant 0 <= k && k <= isyms.len()
+                            {
+                                match sym_idx.get(isyms[k]) {
+                                    Some(ci) => { extras.push(ci.idx()) }
+                                    None => { all_known = false }
+                                }
+                                k += 1
+                            }
+                            if all_known {
+                                if iface_delta < 1000000000 { iface_delta += 1 }
+                            } else {
+                                has_unparam = true
+                            }
+                        }
+                        _ => { has_unparam = true }
+                    }
+                } else {
+                    has_unparam = true
+                }
+            }
+        }
+        ii += 1
+    }
+    FuncIndirectSummary {
+        cb_mask,
+        has_unparam,
+        direct_extras = extras,
+        param_of,
+        sym_of,
+        iface_delta,
+        global_delta,
+    }
+}
+
+pure fn get_int_or(xs List[Int], idx Int, def Int) Int {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { def }
+}
+
+pure fn get_text_or(xs List[Text], idx Int, def Text) Text {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { def }
+}
+
+/// Runs the sound monotone 2-component structural `MaySuspend` IPA fixpoint across `m`.
+pure fn solve_structural_maysuspend_ipa(
+    m MirModule,
+    sym_idx collections.Map[Text, MirFuncId],
+    funcval_targets collections.Map[Text, Text],
+    direct_susp List[Int]
+) StructuralIpaResult
+    ensures result.effects.len() == m.funcs.len()
+    && result.param_instantiated >= 0 && result.iface_resolved >= 0 && result.global_fn_resolved >= 0
+{
+    let nf = m.funcs.len()
+    let imm_globals = m.compute_immutable_globals()
+    let itab = collect_closed_world_itab_index(m)
+
+    var base_eff = fill_int_vec(nf, CORO_EFF_PLAIN)
+    var cb_masks = fill_int_vec(nf, 0)
+    var param_of_all List[List[Int]] = []
+    var sym_of_all List[List[Text]] = []
+    var extra_edges List[List[Int]] = []
+    var iface_resolved = 0
+    var global_fn_resolved = 0
+
+    var i = 0
+    while i < nf
+        invariant 0 <= i && i <= nf && base_eff.len() == nf && cb_masks.len() == nf
+        && param_of_all.len() == i && sym_of_all.len() == i && extra_edges.len() == i
+        && iface_resolved >= 0 && global_fn_resolved >= 0
+    {
+        let f = m.funcs[i]
+        let sum = analyze_func_indirects_ex(
+            f,
+            sym_idx,
+            funcval_targets,
+            imm_globals,
+            itab
+        )
+        let id = sum.iface_delta
+        if id > 0 && iface_resolved <= 1000000000 - id {
+            iface_resolved += id
+        }
+        let gd = sum.global_delta
+        if gd > 0 && global_fn_resolved <= 1000000000 - gd {
+            global_fn_resolved += gd
+        }
+        cb_masks[i] = sum.cb_mask
+        let ds = get_int_or(direct_susp, i, 0)
+        base_eff[i] = if ds > 0 {
+            CORO_EFF_MAY_SUSPEND
+        } else if sum.has_unparam {
+            CORO_EFF_STATIC_PARAM
+        } else {
+            CORO_EFF_PLAIN
+        }
+        param_of_all.push(sum.param_of)
+        sym_of_all.push(sum.sym_of)
+        extra_edges.push(sum.direct_extras)
+        i += 1
+    }
+
+    // Joint monotone fixpoint over `(base_eff[i], cb_masks[i])`
+    var changed = true
+    var rounds = 0
+    let max_rounds = if nf > 250000 { 1000008 } else { nf * 4 + 8 }
+    while changed && rounds < max_rounds
+        invariant 0 <= rounds && rounds <= max_rounds && nf == m.funcs.len()
+        && base_eff.len() == nf && cb_masks.len() == nf
+        && param_of_all.len() == nf && sym_of_all.len() == nf && extra_edges.len() == nf
+        && iface_resolved >= 0 && global_fn_resolved >= 0
+    {
+        changed = false
+        rounds += 1
+        i = 0
+        while i < nf
+            invariant 0 <= i && i <= nf && nf == m.funcs.len()
+            && base_eff.len() == nf && cb_masks.len() == nf
+            && param_of_all.len() == nf && sym_of_all.len() == nf && extra_edges.len() == nf
+            && iface_resolved >= 0 && global_fn_resolved >= 0
+        {
+            var cur_b = base_eff[i]
+            var cur_m = cb_masks[i]
+            // 1. Resolved indirect edges (immutable globals & closed-world interface targets)
+            let exs = extra_edges[i]
+            var ei = 0
+            while ei < exs.len()
+                invariant 0 <= ei && ei <= exs.len()
+            {
+                let ci = exs[ei]
+                if ci >= 0 && ci < nf {
+                    let c_full = coro_ipa_full_eff(
+                        get_int_or(base_eff, ci, CORO_EFF_PLAIN),
+                        get_int_or(cb_masks, ci, 0)
+                    )
+                    cur_b = kernels.coro_effect_join(clamp_coro_eff(cur_b), c_full)
+                }
+                ei += 1
+            }
+            // 2. Direct call sites with sound `callee.base_eff` propagation + callback instantiation
+            let f = m.funcs[i]
+            let p_of = param_of_all[i]
+            let s_of = sym_of_all[i]
+            var ii = 0
+            while ii < f.insts.len()
+                invariant 0 <= ii && ii <= f.insts.len()
+            {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                    match sym_idx.get(ins.sym_name) {
+                        Some(cid) => {
+                            let cidx = cid.idx()
+                            if cidx >= 0 && cidx < nf {
+                                let c_base = get_int_or(base_eff, cidx, CORO_EFF_PLAIN)
+                                let c_mask = get_int_or(cb_masks, cidx, 0)
+                                // ALWAYS join callee's base effect (zero false negatives!)
+                                cur_b = coro_ipa_transfer_base(cur_b, c_base, false, CB_ARG_DYNAMIC, CORO_EFF_PLAIN)
+                                if c_mask != 0 {
+                                    var p = 0
+                                    while p < 62
+                                        invariant 0 <= p && p <= 62
+                                    {
+                                        if (c_mask & (1 << p)) != 0 {
+                                            if p >= ins.args.len() {
+                                                cur_b = coro_ipa_transfer_base(
+                                                    cur_b, c_base, true, CB_ARG_DYNAMIC, CORO_EFF_PLAIN
+                                                )
+                                            } else {
+                                                let avi = ins.args[p].idx()
+                                                let fwd_q = get_int_or(p_of, avi, -1)
+                                                let arg_sym = get_text_or(s_of, avi, "")
+                                                if fwd_q >= 0 && fwd_q < 62 {
+                                                    cur_m = cur_m | (1 << fwd_q)
+                                                } else if !arg_sym.is_empty() {
+                                                    match sym_idx.get(arg_sym) {
+                                                        Some(hi) => {
+                                                            let hidx = hi.idx()
+                                                            if hidx >= 0 && hidx < nf {
+                                                                let h_full = coro_ipa_full_eff(
+                                                                    get_int_or(base_eff, hidx, CORO_EFF_PLAIN),
+                                                                    get_int_or(cb_masks, hidx, 0)
+                                                                )
+                                                                cur_b = coro_ipa_transfer_base(
+                                                                    cur_b, c_base, true, CB_ARG_KNOWN_FN, h_full
+                                                                )
+                                                            } else {
+                                                                cur_b = coro_ipa_transfer_base(
+                                                                    cur_b, c_base, true, CB_ARG_DYNAMIC, CORO_EFF_PLAIN
+                                                                )
+                                                            }
+                                                        }
+                                                        None => {
+                                                            cur_b = coro_ipa_transfer_base(
+                                                                cur_b, c_base, true, CB_ARG_DYNAMIC, CORO_EFF_PLAIN
+                                                            )
+                                                        }
+                                                    }
+                                                } else {
+                                                    cur_b = coro_ipa_transfer_base(
+                                                        cur_b, c_base, true, CB_ARG_DYNAMIC, CORO_EFF_PLAIN
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        p += 1
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                ii += 1
+            }
+            if cur_b != base_eff[i] || cur_m != cb_masks[i] {
+                base_eff[i] = cur_b
+                cb_masks[i] = cur_m
+                changed = true
+            }
+            i += 1
+        }
+    }
+
+    // Count precisely instantiated callback call sites (where callee had cb_mask != 0 and caller stayed Plain)
+    var param_inst = 0
+    var effects List[CoroEffect] = []
+    i = 0
+    while i < nf
+        invariant 0 <= i && i <= nf && nf == m.funcs.len()
+        && base_eff.len() == nf && cb_masks.len() == nf
+        && effects.len() == i && param_inst >= 0
+        && iface_resolved >= 0 && global_fn_resolved >= 0
+    {
+        let fe = coro_ipa_full_eff(base_eff[i], cb_masks[i])
+        effects.push(CoroEffect.from_int(fe) ?? CoroEffect.MaySuspend)
+        if fe == CORO_EFF_PLAIN {
+            let f = m.funcs[i]
+            var ii = 0
+            while ii < f.insts.len()
+                invariant 0 <= ii && ii <= f.insts.len() && param_inst >= 0
+            {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                    match sym_idx.get(ins.sym_name) {
+                        Some(cid) => {
+                            let cidx = cid.idx()
+                            if get_int_or(cb_masks, cidx, 0) != 0 && param_inst < 1000000000 {
+                                param_inst += 1
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                ii += 1
+            }
+        }
+        i += 1
+    }
+
+    StructuralIpaResult {
+        effects,
+        base_effects = base_eff,
+        cb_masks,
+        param_instantiated = param_inst,
+        iface_resolved,
+        global_fn_resolved,
+    }
+}
