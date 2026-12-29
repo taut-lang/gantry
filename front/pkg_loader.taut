@@ -244,7 +244,8 @@ pure fn push_unique_pkg_prefix_path(inout list List[(Text, Text)], pfx Text, imp
 fn load_pkg_dir_files(
     dir Text,
     bctx toolchain.BuildContext,
-    is_stdlib_pkg Bool
+    is_stdlib_pkg Bool,
+    jobs Int = 1
 ) Result[(List[GoFile], List[Text], List[AsmSourceFile]), Text]
     ensures match result {
     Ok(_) => len(dir) > 0
@@ -318,8 +319,7 @@ fn load_pkg_dir_files(
         }
     }
 
-    var files List[GoFile] = []
-    var raw_sources List[Text] = []
+    var cand_go_paths List[Text] = []
     var asm_collected List[AsmSourceFile] = []
     var i = 0
     while i < len(entries)
@@ -337,16 +337,7 @@ fn load_pkg_dir_files(
         if eff_bctx.matches_go_filename(name) {
             let full = f"{dir}/{name}"
             if fs.is_file(full) {
-                let src = match fs.read(full) {
-                    Ok(s) => s
-                    Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
-                }
-                let gf = parse_go_source(full, src)?
-                let keep = file_matches_build(gf, eff_bctx)?
-                if keep {
-                    files.push(gf)
-                    raw_sources.push(src)
-                }
+                cand_go_paths.push(full)
             }
         } else if (!is_stdlib_pkg || !use_purego_generic) && eff_bctx.matches_asm_filename(name) {
             let full = f"{dir}/{name}"
@@ -368,9 +359,13 @@ fn load_pkg_dir_files(
         }
         i += 1
     }
+    let parsed_p = parse_go_files_parallel(cand_go_paths, eff_bctx, jobs)?
+    var files = parsed_p.files
+    var raw_sources = parsed_p.raw_sources
     if len(files) == 0 && is_stdlib_pkg {
         // Fallback for `//go:build gc`-only stdlib packages (e.g. `internal/goroot`)
         eff_bctx.extra_tags.push("gc")
+        var fb_paths List[Text] = []
         i = 0
         while i < len(entries)
             invariant 0 <= i && i <= len(entries)
@@ -379,19 +374,14 @@ fn load_pkg_dir_files(
             if eff_bctx.matches_go_filename(name) {
                 let full = f"{dir}/{name}"
                 if fs.is_file(full) {
-                    let src = match fs.read(full) {
-                        Ok(s) => s
-                        Err(e) => { return Err(f"cannot read `{full}`: {e.message()}") }
-                    }
-                    let gf = parse_go_source(full, src)?
-                    if file_matches_build(gf, eff_bctx)? {
-                        files.push(gf)
-                        raw_sources.push(src)
-                    }
+                    fb_paths.push(full)
                 }
             }
             i += 1
         }
+        let fb_parsed = parse_go_files_parallel(fb_paths, eff_bctx, jobs)?
+        files = fb_parsed.files
+        raw_sources = fb_parsed.raw_sources
     }
     if len(files) == 0 {
         return Err(f"no buildable `.go` files in `{dir}` for {eff_bctx.goos}/{eff_bctx.goarch}")
@@ -528,7 +518,8 @@ fn resolve_file_imports(
     inout init_seq Int,
     inout combined GoFile,
     inout total_files Int,
-    inout total_pkgs Int
+    inout total_pkgs Int,
+    jobs Int = 1
 ) Result[(collections.Map[Text, Text], List[Text]), Text]
     ensures match result {
     Ok(_) => true
@@ -670,6 +661,7 @@ fn resolve_file_imports(
                     combined,
                     total_files,
                     total_pkgs,
+                    jobs,
                 )?
                 visiting.remove(sub_dir)
                 visited.insert(sub_dir)
@@ -699,7 +691,8 @@ fn load_package_recursive(
     inout init_seq Int,
     inout combined GoFile,
     inout total_files Int,
-    inout total_pkgs Int
+    inout total_pkgs Int,
+    jobs Int = 1
 ) Result[Bool, Text]
     ensures match result {
     Ok(_) => len(target_path) > 0
@@ -728,7 +721,7 @@ fn load_package_recursive(
         pkg_files.push(gf)
         raw_sources.push(src)
     } else {
-        let (fs_list, rs_list, afs) = load_pkg_dir_files(target_path, bctx, is_stdlib_pkg)?
+        let (fs_list, rs_list, afs) = load_pkg_dir_files(target_path, bctx, is_stdlib_pkg, jobs)?
         pkg_files = fs_list
         raw_sources = rs_list
         asm_files = afs
@@ -782,8 +775,13 @@ fn load_package_recursive(
     // Collect package-scoped top-level declarations across all files BEFORE rewriting each file
     // with its OWN file-scoped import alias map (so e.g. file A importing `encoding/binary` and
     // file B importing `mod/internal/binary` never collide!).
+    // Cache `ext_td_map` & `non_struct_comp_types` across files when `combined.type_decls` is unchanged
+    // (eliminates O(F * T) quadratic rebuild on large multi-file Go stdlib packages!).
     let (own_types, own_vals_fns) = collect_own_pkg_decls_files(pkg_files)
     var cur_pkg = GoFile.new(target_path)
+    var cached_tdecl_len = -1
+    var non_struct_comp_types = collections.Set[Text].new()
+    var ext_td_map = collections.Map[Text, AstTypeId].new()
     var fi = 0
     while fi < len(pkg_files)
         invariant 0 <= fi && fi <= len(pkg_files)
@@ -807,6 +805,7 @@ fn load_package_recursive(
             combined,
             total_files,
             total_pkgs,
+            jobs,
         )?
         if is_root_pkg {
             var rii = 0
@@ -827,17 +826,20 @@ fn load_package_recursive(
             }
         }
         let (dot_type_map, dot_val_map) = collect_dot_imports(dot_prefixes, combined)
-        let non_struct_comp_types = collect_non_struct_comp_types(pkg_files, own_prefix, combined)
-        var ext_td_map = collections.Map[Text, AstTypeId].new()
-        var etdi = 0
-        while etdi < len(combined.type_decls)
-            invariant 0 <= etdi && etdi <= len(combined.type_decls)
-        {
-            let td = combined.type_decls[etdi]
-            if td.is_top_level && !td.name.is_empty() {
-                ext_td_map.set(td.name, td.type_id)
+        if len(combined.type_decls) != cached_tdecl_len {
+            cached_tdecl_len = len(combined.type_decls)
+            non_struct_comp_types = collect_non_struct_comp_types(pkg_files, own_prefix, combined)
+            ext_td_map = collections.Map[Text, AstTypeId].new()
+            var etdi = 0
+            while etdi < len(combined.type_decls)
+                invariant 0 <= etdi && etdi <= len(combined.type_decls)
+            {
+                let td = combined.type_decls[etdi]
+                if td.is_top_level && !td.name.is_empty() {
+                    ext_td_map.set(td.name, td.type_id)
+                }
+                etdi += 1
             }
-            etdi += 1
         }
         rewrite_file_symbols_ex(
             gf,
@@ -991,6 +993,24 @@ pub fn load_and_check_go_package_with_stdlib(
     if len(raw_path) == 0 {
         return Err("empty Go input path")
     }
+    let res = load_and_check_go_package_with_jobs(raw_path, target, explicit_stdlib, 1)?
+    Ok(res)
+}
+
+pub fn load_and_check_go_package_with_jobs(
+    raw_path Text,
+    target layout.TargetSpec,
+    explicit_stdlib Text,
+    jobs Int
+) Result[(CheckedProgram, Int, Int), Text]
+    ensures match result {
+    Ok(_) => len(raw_path) > 0
+    Err(_) => true
+}
+{
+    if len(raw_path) == 0 {
+        return Err("empty Go input path")
+    }
     var clean = raw_path
     var ssteps = 0
     while clean.len() > 1 && clean.ends_with("/") && ssteps < 4096
@@ -1085,6 +1105,7 @@ pub fn load_and_check_go_package_with_stdlib(
         combined,
         total_files,
         total_pkgs,
+        jobs,
     )?
     visiting.remove(clean)
     visited.insert(clean)

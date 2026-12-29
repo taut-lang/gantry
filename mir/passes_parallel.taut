@@ -1,0 +1,724 @@
+// mir/passes_parallel.taut — Borrow-Free Placeholder-Swap & Deterministic Parallel MIR Sweeps (`--jobs N`)
+//
+// Proved bit-exact (`j=1 == j=N`) in `proofs/lean4/GantryTier3VelocitySoundness.lean`
+// (Section 4: `t3_parallel_canonical_gather_eq_seq`, `t3_parallel_first_err_deterministic`,
+// `t3_placeholder_swap_equiv`, `t3_clamp_eff_jobs_bounds`):
+//   - Eliminates Perceus CoW clones of `MirFunc.{insts,blocks}` during single-threaded sweeps
+//     via placeholder-swap (`var f = m.funcs[fi]; m.funcs[fi] = dummy; ...; m.funcs[fi] = f`).
+//   - Parallelizes independent per-function MIR optimization sweeps (`pre`, `post`, `pco`) across
+//     `clamp_mir_jobs(jobs, nf)` threads via ownership-transferring bounded channels (`live=0`,
+//     zero immortal allocations, zero `unsafe`) with strict canonical-order `0..nf-1` gather.
+
+import std.collections
+import std.sync
+import std.verify
+import layout
+
+/// Clamps effective parallel MIR worker count to `[1, min(32, n_fns)]` (returns `1` below threshold `16`).
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_clamp_eff_jobs_bounds")
+pub pure fn clamp_mir_jobs(req_jobs Int, n_fns Int) Int
+    ensures 1 <= result && result <= 32
+{
+    if req_jobs <= 1 || n_fns < 16 {
+        return 1
+    }
+    let capped = if req_jobs > 32 { 32 } else { req_jobs }
+    if capped > n_fns { n_fns } else { capped }
+}
+
+/// Zero-instruction placeholder `MirFunc` used to vacate `m.funcs[fi]` so `RC(f.insts) == 1`
+/// during in-place mutation (`GantryTier3VelocitySoundness.lean#t3_placeholder_swap_equiv`).
+pure fn empty_placeholder_func() MirFunc {
+    MirFunc.new("", layout.CallConv.Go, 0, 0)
+}
+
+record ParPreTask {
+    idx Int
+    f   MirFunc
+}
+
+record ParPreOutcome {
+    idx      Int
+    ok       Bool
+    f        MirFunc
+    folded   Int
+    promoted Int
+    err      Text
+}
+
+record ParPostTask {
+    idx      Int
+    is_dirty Bool
+    f        MirFunc
+}
+
+record ParPcoTask {
+    idx Int
+    f   MirFunc
+}
+
+record ParPcoOutcome {
+    idx     Int
+    ok      Bool
+    f       MirFunc
+    folded  Int
+    any_fwd Bool
+    err     Text
+}
+
+pure fn run_func_pre_pipeline(
+    inout f MirFunc,
+    may_gc collections.Set[Text],
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool
+) Result[(Int, Int), Text] {
+    var folded = 0
+    var promoted = 0
+    elide_dead_gc_frames(f, may_gc)
+    wrapping {
+        folded += fold_constants_in_func(f) + simplify_bool_branches(f) + merge_trivial_blocks(f)
+        promoted += promote_entry_ssa_locals(f) + promote_non_escaping_gc_allocs_with_nocap(f, nocap_params)
+        folded += f.run_prove_pass_with_ro(ro_params)
+    }
+    if verify_certs {
+        discard f.verify_nil_certs_live()?
+        discard f.verify_prove_bce_certs_live()?
+    }
+    wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
+    discard prune_unreachable_blocks(f)
+    wrapping { folded += merge_trivial_blocks(f) }
+    Ok((folded, promoted))
+}
+
+pure fn run_func_post_pipeline(
+    inout f MirFunc,
+    is_dirty Bool,
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool
+) Result[(Int, Int), Text] {
+    var folded = 0
+    var promoted = 0
+    if is_dirty {
+        var p1 = 0
+        wrapping {
+            promoted += promote_entry_ssa_locals(f) + promote_non_escaping_gc_allocs_with_nocap(f, nocap_params)
+            p1 = f.run_prove_pass_with_ro(ro_params)
+            folded += fold_constants_in_func(f) + simplify_bool_branches(f) + p1
+        }
+        if verify_certs {
+            discard f.verify_nil_certs_live()?
+            discard f.verify_prove_bce_certs_live()?
+        }
+        wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
+        discard prune_unreachable_blocks(f)
+        let pr2 = promote_entry_ssa_locals(f)
+        wrapping {
+            folded += merge_trivial_blocks(f)
+            promoted += pr2
+        }
+        if p1 > 0 || pr2 > 0 {
+            wrapping {
+                folded += fold_constants_in_func(f) + simplify_bool_branches(f) + f.run_prove_pass_with_ro(ro_params)
+            }
+            if verify_certs {
+                discard f.verify_nil_certs_live()?
+                discard f.verify_prove_bce_certs_live()?
+            }
+            wrapping { folded += fold_constants_in_func(f) + simplify_bool_branches(f) }
+            discard prune_unreachable_blocks(f)
+            wrapping { folded += merge_trivial_blocks(f) }
+        }
+    }
+    wrapping {
+        folded += f.prune_dead_bool_casts() + f.recognize_bit_rotates() + f.elide_dead_demanded_masks()
+        + widen_unsigned_narrow_allocas(f) + f.unroll_small_counted_loops() + f.elim_tail_recursion()
+    }
+    discard f.kill_dead_gc_roots_before_calls()
+    Ok((folded, promoted))
+}
+
+pure fn run_func_pco_pipeline(
+    inout f MirFunc,
+    ro_params collections.Map[Text, Int],
+    verify_certs Bool
+) Result[(Int, Bool), Text] {
+    var folded = 0
+    var any_fwd = false
+    let fwd = f.forward_local_alloca_loads_with_ro(ro_params)
+    if fwd > 0 {
+        let pr_post = f.run_prove_pass_with_ro(ro_params)
+        any_fwd = true
+        wrapping {
+            folded += fwd + pr_post
+            folded += fold_constants_in_func(f)
+            folded += simplify_bool_branches(f)
+        }
+        if verify_certs {
+            discard f.verify_nil_certs_live()?
+            discard f.verify_prove_bce_certs_live()?
+        }
+        discard prune_unreachable_blocks(f)
+        wrapping { folded += merge_trivial_blocks(f) }
+    }
+    let obce = wrapping { f.elide_outer_guarded_slice_bces() + f.elide_counted_loop_iv_bces() }
+    if obce > 0 {
+        wrapping {
+            folded += obce
+            folded += simplify_bool_branches(f)
+        }
+        discard prune_unreachable_blocks(f)
+        wrapping { folded += merge_trivial_blocks(f) }
+    }
+    let cfg_t1 = f.tail_duplicate_tiny_latches()
+    let cfg_t2 = f.thread_empty_jump_blocks()
+    let cfg_t3 = if cfg_t2 > 0 { f.tail_duplicate_tiny_latches() } else { 0 }
+    let cfg_t4 = f.rotate_pure_loop_backedges()
+    let cfg_t = wrapping { cfg_t1 + cfg_t2 + cfg_t3 + cfg_t4 }
+    if cfg_t > 0 {
+        wrapping { folded += cfg_t }
+        discard prune_unreachable_blocks(f)
+        wrapping { folded += merge_trivial_blocks(f) }
+    }
+    wrapping { folded += f.strength_reduce_loop_elem_ptrs() }
+    let cse1 = f.dom_pure_cse()
+    let lcse = f.pco_load_cse()
+    if lcse > 0 {
+        let pr_lcse = prove_nil_and_bce_in_func(f)
+        if pr_lcse > 0 {
+            wrapping { folded += pr_lcse }
+            if verify_certs {
+                discard f.verify_nil_certs_live()?
+                discard f.verify_prove_bce_certs_live()?
+            }
+            discard prune_unreachable_blocks(f)
+            wrapping { folded += merge_trivial_blocks(f) }
+        }
+        let ibce_lcse = f.elide_counted_loop_iv_bces()
+        if ibce_lcse > 0 {
+            wrapping {
+                folded += ibce_lcse
+                folded += simplify_bool_branches(f)
+            }
+            if verify_certs {
+                discard f.verify_prove_bce_certs_live()?
+            }
+            discard prune_unreachable_blocks(f)
+            wrapping { folded += merge_trivial_blocks(f) }
+        }
+    }
+    let cld = wrapping {
+        f.combine_endian_byte_loads() + f.combine_endian_byte_stores() + f.combine_div_rem_pairs()
+    }
+    let cse2 = if lcse > 0 || cld > 0 { f.dom_pure_cse() } else { 0 }
+    let hsym = f.hoist_loop_symaddrs()
+    let radd = f.rebalance_add_chains()
+    let dld = f.pco_dead_safe_loads()
+    let dce = f.prune_dead_pure_insts()
+    let i32m = f.annotate_i32_alu_chains()
+    wrapping { folded += cse1 + lcse + cld + cse2 + hsym + radd + dld + dce + i32m }
+    analyze_escape_in_func(f)
+    Ok((folded, any_fwd))
+}
+
+fn mir_pre_worker_loop(
+    work_ch Channel[ParPreTask],
+    res_ch Channel[ParPreOutcome],
+    may_gc collections.Set[Text],
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool
+) Int
+    ensures result >= 0
+{
+    var done = 0
+    var iters = 0
+    while iters < 1000000
+        invariant 0 <= iters && iters <= 1000000 && done >= 0
+    {
+        match work_ch.try_recv() {
+            Some(task) => {
+                var f = task.f
+                match run_func_pre_pipeline(f, may_gc, ro_params, nocap_params, verify_certs) {
+                    Ok((fd, pr)) => {
+                        discard res_ch.send(ParPreOutcome { idx = task.idx, ok = true, f, folded = fd, promoted = pr, err = "" })
+                    }
+                    Err(msg) => {
+                        discard res_ch.send(ParPreOutcome { idx = task.idx, ok = false, f, folded = 0, promoted = 0, err = msg })
+                    }
+                }
+                if done < 1000000 { done += 1 }
+            }
+            None => { return done }
+        }
+        iters += 1
+    }
+    done
+}
+
+fn mir_post_worker_loop(
+    work_ch Channel[ParPostTask],
+    res_ch Channel[ParPreOutcome],
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool
+) Int
+    ensures result >= 0
+{
+    var done = 0
+    var iters = 0
+    while iters < 1000000
+        invariant 0 <= iters && iters <= 1000000 && done >= 0
+    {
+        match work_ch.try_recv() {
+            Some(task) => {
+                var f = task.f
+                match run_func_post_pipeline(f, task.is_dirty, ro_params, nocap_params, verify_certs) {
+                    Ok((fd, pr)) => {
+                        discard res_ch.send(ParPreOutcome { idx = task.idx, ok = true, f, folded = fd, promoted = pr, err = "" })
+                    }
+                    Err(msg) => {
+                        discard res_ch.send(ParPreOutcome { idx = task.idx, ok = false, f, folded = 0, promoted = 0, err = msg })
+                    }
+                }
+                if done < 1000000 { done += 1 }
+            }
+            None => { return done }
+        }
+        iters += 1
+    }
+    done
+}
+
+fn mir_pco_worker_loop(
+    work_ch Channel[ParPcoTask],
+    res_ch Channel[ParPcoOutcome],
+    ro_params collections.Map[Text, Int],
+    verify_certs Bool
+) Int
+    ensures result >= 0
+{
+    var done = 0
+    var iters = 0
+    while iters < 1000000
+        invariant 0 <= iters && iters <= 1000000 && done >= 0
+    {
+        match work_ch.try_recv() {
+            Some(task) => {
+                var f = task.f
+                match run_func_pco_pipeline(f, ro_params, verify_certs) {
+                    Ok((fd, af)) => {
+                        discard res_ch.send(ParPcoOutcome { idx = task.idx, ok = true, f, folded = fd, any_fwd = af, err = "" })
+                    }
+                    Err(msg) => {
+                        discard res_ch.send(ParPcoOutcome { idx = task.idx, ok = false, f, folded = 0, any_fwd = false, err = msg })
+                    }
+                }
+                if done < 1000000 { done += 1 }
+            }
+            None => { return done }
+        }
+        iters += 1
+    }
+    done
+}
+
+pure fn set_mir_func_at(xs List[MirFunc], idx Int, v MirFunc) List[MirFunc]
+    ensures result.len() == xs.len()
+{
+    var res = xs
+    if idx >= 0 && idx < res.len() { res[idx] = v }
+    res
+}
+
+pure fn set_bool_at(xs List[Bool], idx Int, v Bool) List[Bool]
+    ensures result.len() == xs.len()
+{
+    var res = xs
+    if idx >= 0 && idx < res.len() { res[idx] = v }
+    res
+}
+
+pure fn set_text_at(xs List[Text], idx Int, v Text) List[Text]
+    ensures result.len() == xs.len()
+{
+    var res = xs
+    if idx >= 0 && idx < res.len() { res[idx] = v }
+    res
+}
+
+pure fn set_int_at(xs List[Int], idx Int, v Int) List[Int]
+    ensures result.len() == xs.len()
+{
+    var res = xs
+    if idx >= 0 && idx < res.len() { res[idx] = v }
+    res
+}
+
+/// Deterministic parallel + borrow-free placeholder-swap pre-inline sweep (`0..nf-1` canonical order;
+/// `proofs/lean4/GantryTier3VelocitySoundness.lean#t3_parallel_canonical_gather_eq_seq`).
+fn run_mir_pre_sweep(
+    inout m MirModule,
+    may_gc collections.Set[Text],
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool,
+    jobs Int
+) Result[(Int, Int), Text]
+    ensures match result {
+    Ok(_) => m.funcs.len() <= 1000000
+    Err(_) => true
+}
+{
+    let nf = m.funcs.len()
+    if nf > 1000000 { return Err("mir: function count exceeds 1000000") }
+    if nf == 0 { return Ok((0, 0)) }
+    // Fold immutable rodata loads first via borrow-free placeholder-swap (reads `m.rodata` only)
+    var ro_folded = 0
+    var fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+    {
+        var f = m.funcs[fi]
+        m.funcs[fi] = empty_placeholder_func()
+        wrapping { ro_folded += m.fold_immutable_rodata_loads(f) }
+        m.funcs[fi] = f
+        fi += 1
+    }
+    let eff_jobs = clamp_mir_jobs(jobs, nf)
+    if eff_jobs <= 1 {
+        var folded = ro_folded
+        var promoted = 0
+        fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+        {
+            var f = m.funcs[fi]
+            m.funcs[fi] = empty_placeholder_func()
+            let (fd, pr) = match run_func_pre_pipeline(f, may_gc, ro_params, nocap_params, verify_certs) {
+                Ok(v) => v
+                Err(e) => {
+                    m.funcs[fi] = f
+                    return Err(e)
+                }
+            }
+            m.funcs[fi] = f
+            wrapping {
+                folded += fd
+                promoted += pr
+            }
+            fi += 1
+        }
+        return Ok((folded, promoted))
+    }
+
+    let work_ch = chan_bounded[ParPreTask](nf)
+    let res_ch = chan_bounded[ParPreOutcome](nf)
+    fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+    {
+        let f = m.funcs[fi]
+        m.funcs[fi] = empty_placeholder_func()
+        discard work_ch.send(ParPreTask { idx = fi, f })
+        fi += 1
+    }
+
+    var threads List[sync.Thread] = []
+    var w = 0
+    while w < eff_jobs
+        invariant 0 <= w && w <= eff_jobs && m.funcs.len() == nf && nf > 0
+    {
+        let mg_c = may_gc
+        let ro_c = ro_params
+        let nc_c = nocap_params
+        let th = sync.thread_start(|| {
+                mir_pre_worker_loop(work_ch, res_ch, mg_c, ro_c, nc_c, verify_certs)
+        })
+        threads.push(th)
+        w += 1
+    }
+    var j = 0
+    while j < threads.len()
+        invariant 0 <= j && j <= threads.len() && m.funcs.len() == nf && nf > 0
+    {
+        discard threads[j].join()
+        j += 1
+    }
+
+    var ok_flags = fill_bool_vec(nf, false)
+    var errs = fill_text_vec(nf, "")
+    var folded_arr = fill_int_vec(nf, 0)
+    var prom_arr = fill_int_vec(nf, 0)
+    var got = 0
+    while got < nf
+        invariant 0 <= got && got <= nf && nf > 0
+        && ok_flags.len() == nf && errs.len() == nf && folded_arr.len() == nf && prom_arr.len() == nf
+    {
+        match res_ch.try_recv() {
+            Some(oc) => {
+                m.funcs = set_mir_func_at(m.funcs, oc.idx, oc.f)
+                ok_flags = set_bool_at(ok_flags, oc.idx, oc.ok)
+                errs = set_text_at(errs, oc.idx, oc.err)
+                folded_arr = set_int_at(folded_arr, oc.idx, oc.folded)
+                prom_arr = set_int_at(prom_arr, oc.idx, oc.promoted)
+            }
+            None => { break }
+        }
+        got += 1
+    }
+    if m.funcs.len() > 1000000 { return Err("mir: function count exceeds 1000000") }
+    var folded = ro_folded
+    var promoted = 0
+    fi = 0
+    while fi < nf && fi < ok_flags.len() && fi < errs.len() && fi < folded_arr.len() && fi < prom_arr.len()
+        invariant 0 <= fi && fi <= nf && m.funcs.len() <= 1000000 && nf > 0
+    {
+        if !ok_flags[fi] {
+            return Err(errs[fi])
+        }
+        let fd = folded_arr[fi]
+        let pr = prom_arr[fi]
+        folded = folded.wrapping_add(fd)
+        promoted = promoted.wrapping_add(pr)
+        fi += 1
+    }
+    Ok((folded, promoted))
+}
+
+/// Deterministic parallel + borrow-free placeholder-swap post-inline sweep (`0..nf-1` canonical order;
+/// `proofs/lean4/GantryTier3VelocitySoundness.lean#t3_parallel_canonical_gather_eq_seq`).
+fn run_mir_post_sweep(
+    inout m MirModule,
+    inlined Int,
+    pre_inl_lens collections.Map[Text, Int],
+    dirty_names collections.Set[Text],
+    ro_params collections.Map[Text, Int],
+    nocap_params collections.Map[Text, Int],
+    verify_certs Bool,
+    jobs Int
+) Result[(Int, Int), Text]
+    ensures match result {
+    Ok(_) => m.funcs.len() <= 1000000
+    Err(_) => true
+}
+{
+    let nf = m.funcs.len()
+    if nf > 1000000 { return Err("mir: function count exceeds 1000000") }
+    if nf == 0 { return Ok((0, 0)) }
+    let eff_jobs = clamp_mir_jobs(jobs, nf)
+    if eff_jobs <= 1 {
+        var folded = 0
+        var promoted = 0
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+        {
+            var f = m.funcs[fi]
+            m.funcs[fi] = empty_placeholder_func()
+            let prev_ni = pre_inl_lens.get(f.name) ?? -1
+            let is_dirty = inlined > 0 && (prev_ni != f.insts.len() || dirty_names.contains(f.name))
+            let (fd, pr) = match run_func_post_pipeline(f, is_dirty, ro_params, nocap_params, verify_certs) {
+                Ok(v) => v
+                Err(e) => {
+                    m.funcs[fi] = f
+                    return Err(e)
+                }
+            }
+            m.funcs[fi] = f
+            wrapping {
+                folded += fd
+                promoted += pr
+            }
+            fi += 1
+        }
+        return Ok((folded, promoted))
+    }
+
+    let work_ch = chan_bounded[ParPostTask](nf)
+    let res_ch = chan_bounded[ParPreOutcome](nf)
+    var fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+    {
+        let f = m.funcs[fi]
+        m.funcs[fi] = empty_placeholder_func()
+        let prev_ni = pre_inl_lens.get(f.name) ?? -1
+        let is_dirty = inlined > 0 && (prev_ni != f.insts.len() || dirty_names.contains(f.name))
+        discard work_ch.send(ParPostTask { idx = fi, is_dirty, f })
+        fi += 1
+    }
+
+    var threads List[sync.Thread] = []
+    var w = 0
+    while w < eff_jobs
+        invariant 0 <= w && w <= eff_jobs && m.funcs.len() == nf && nf > 0
+    {
+        let ro_c = ro_params
+        let nc_c = nocap_params
+        let th = sync.thread_start(|| {
+                mir_post_worker_loop(work_ch, res_ch, ro_c, nc_c, verify_certs)
+        })
+        threads.push(th)
+        w += 1
+    }
+    var j = 0
+    while j < threads.len()
+        invariant 0 <= j && j <= threads.len() && m.funcs.len() == nf && nf > 0
+    {
+        discard threads[j].join()
+        j += 1
+    }
+
+    var ok_flags = fill_bool_vec(nf, false)
+    var errs = fill_text_vec(nf, "")
+    var folded_arr = fill_int_vec(nf, 0)
+    var prom_arr = fill_int_vec(nf, 0)
+    var got = 0
+    while got < nf
+        invariant 0 <= got && got <= nf && nf > 0
+        && ok_flags.len() == nf && errs.len() == nf && folded_arr.len() == nf && prom_arr.len() == nf
+    {
+        match res_ch.try_recv() {
+            Some(oc) => {
+                m.funcs = set_mir_func_at(m.funcs, oc.idx, oc.f)
+                ok_flags = set_bool_at(ok_flags, oc.idx, oc.ok)
+                errs = set_text_at(errs, oc.idx, oc.err)
+                folded_arr = set_int_at(folded_arr, oc.idx, oc.folded)
+                prom_arr = set_int_at(prom_arr, oc.idx, oc.promoted)
+            }
+            None => { break }
+        }
+        got += 1
+    }
+    if m.funcs.len() > 1000000 { return Err("mir: function count exceeds 1000000") }
+    var folded = 0
+    var promoted = 0
+    fi = 0
+    while fi < nf && fi < ok_flags.len() && fi < errs.len() && fi < folded_arr.len() && fi < prom_arr.len()
+        invariant 0 <= fi && fi <= nf && m.funcs.len() <= 1000000 && nf > 0
+    {
+        if !ok_flags[fi] {
+            return Err(errs[fi])
+        }
+        let fd = folded_arr[fi]
+        let pr = prom_arr[fi]
+        folded = folded.wrapping_add(fd)
+        promoted = promoted.wrapping_add(pr)
+        fi += 1
+    }
+    Ok((folded, promoted))
+}
+
+/// Deterministic parallel + borrow-free placeholder-swap PCO sweep (`0..nf-1` canonical order;
+/// `proofs/lean4/GantryTier3VelocitySoundness.lean#t3_parallel_canonical_gather_eq_seq`).
+fn run_mir_pco_sweep(
+    inout m MirModule,
+    ro_params collections.Map[Text, Int],
+    verify_certs Bool,
+    jobs Int
+) Result[(Int, Bool), Text]
+    ensures match result {
+    Ok(_) => m.funcs.len() <= 1000000
+    Err(_) => true
+}
+{
+    let nf = m.funcs.len()
+    if nf > 1000000 { return Err("mir: function count exceeds 1000000") }
+    if nf == 0 { return Ok((0, false)) }
+    let eff_jobs = clamp_mir_jobs(jobs, nf)
+    if eff_jobs <= 1 {
+        var folded = 0
+        var any_fwd = false
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+        {
+            var f = m.funcs[fi]
+            m.funcs[fi] = empty_placeholder_func()
+            let (fd, af) = match run_func_pco_pipeline(f, ro_params, verify_certs) {
+                Ok(v) => v
+                Err(e) => {
+                    m.funcs[fi] = f
+                    return Err(e)
+                }
+            }
+            m.funcs[fi] = f
+            wrapping { folded += fd }
+            if af { any_fwd = true }
+            fi += 1
+        }
+        return Ok((folded, any_fwd))
+    }
+
+    let work_ch = chan_bounded[ParPcoTask](nf)
+    let res_ch = chan_bounded[ParPcoOutcome](nf)
+    var fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf && m.funcs.len() == nf && nf > 0
+    {
+        let f = m.funcs[fi]
+        m.funcs[fi] = empty_placeholder_func()
+        discard work_ch.send(ParPcoTask { idx = fi, f })
+        fi += 1
+    }
+
+    var threads List[sync.Thread] = []
+    var w = 0
+    while w < eff_jobs
+        invariant 0 <= w && w <= eff_jobs && m.funcs.len() == nf && nf > 0
+    {
+        let ro_c = ro_params
+        let th = sync.thread_start(|| {
+                mir_pco_worker_loop(work_ch, res_ch, ro_c, verify_certs)
+        })
+        threads.push(th)
+        w += 1
+    }
+    var j = 0
+    while j < threads.len()
+        invariant 0 <= j && j <= threads.len() && m.funcs.len() == nf && nf > 0
+    {
+        discard threads[j].join()
+        j += 1
+    }
+
+    var ok_flags = fill_bool_vec(nf, false)
+    var errs = fill_text_vec(nf, "")
+    var folded_arr = fill_int_vec(nf, 0)
+    var fwd_arr = fill_bool_vec(nf, false)
+    var got = 0
+    while got < nf
+        invariant 0 <= got && got <= nf && nf > 0
+        && ok_flags.len() == nf && errs.len() == nf && folded_arr.len() == nf && fwd_arr.len() == nf
+    {
+        match res_ch.try_recv() {
+            Some(oc) => {
+                m.funcs = set_mir_func_at(m.funcs, oc.idx, oc.f)
+                ok_flags = set_bool_at(ok_flags, oc.idx, oc.ok)
+                errs = set_text_at(errs, oc.idx, oc.err)
+                folded_arr = set_int_at(folded_arr, oc.idx, oc.folded)
+                fwd_arr = set_bool_at(fwd_arr, oc.idx, oc.any_fwd)
+            }
+            None => { break }
+        }
+        got += 1
+    }
+    if m.funcs.len() > 1000000 { return Err("mir: function count exceeds 1000000") }
+    var folded = 0
+    var any_fwd = false
+    fi = 0
+    while fi < nf && fi < ok_flags.len() && fi < errs.len() && fi < folded_arr.len() && fi < fwd_arr.len()
+        invariant 0 <= fi && fi <= nf && m.funcs.len() <= 1000000 && nf > 0
+    {
+        if !ok_flags[fi] {
+            return Err(errs[fi])
+        }
+        let fd = folded_arr[fi]
+        folded = folded.wrapping_add(fd)
+        if fwd_arr[fi] { any_fwd = true }
+        fi += 1
+    }
+    Ok((folded, any_fwd))
+}

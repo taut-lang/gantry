@@ -26,11 +26,26 @@ pub record CBoundaryOptStats {
     pub stripped_cb_guards  Int
     pub elided_syscalls     Int
     pub injected_conc_init  Bool
+    pub elided_enter_c      Int = 0
 }
 
 @verify.lean("proofs/lean4/GantryCBoundaryProofs.lean#elide_syscall_fence_iff")
 pub pure fn can_elide_syscall_fence(uses_go_spawn Bool, has_nonleaf_c_callback Bool) Bool {
     !uses_go_spawn && !has_nonleaf_c_callback
+}
+
+/// Statically elides `gantry_rt_enter_c`/`gantry_rt_exit_c` whenever either:
+///   1. The wrapped C symbol is a provably non-callback leaf (`is_no_cfence_c_sym`), OR
+///   2. Whole-program reachability proves zero non-leaf C callbacks (`!has_nonleaf_cb`),
+///      making `gantry_rt_callback_enter` (the sole reader of `nonblk_c_depth`) unreachable!
+@verify.lean("proofs/lean4/GantryTier3VelocitySoundness.lean#t3_elide_enter_c_leaf_always_safe")
+pub pure fn can_elide_enter_c(
+    has_main Bool,
+    dep_split Bool,
+    has_nonleaf_cb Bool,
+    is_no_cfence_leaf Bool
+) Bool {
+    is_no_cfence_leaf || (has_main && !dep_split && !has_nonleaf_cb)
 }
 
 /// Canonical set of cold noreturn runtime panic helpers eligible for Tier-2 Cold-Panic Sinking.
@@ -451,6 +466,7 @@ impl MirModule {
     pub pure fn optimize_c_boundary_guards(inout self) CBoundaryOptStats
         ensures result.pure_leaf_cbs >= 0 && result.cold_sunk_cbs >= 0
         && result.stripped_cb_guards >= 0 && result.elided_syscalls >= 0
+        && result.elided_enter_c >= 0
     {
         let nf = self.funcs.len()
         if nf == 0 {
@@ -460,6 +476,7 @@ impl MirModule {
                 stripped_cb_guards = 0,
                 elided_syscalls = 0,
                 injected_conc_init = false,
+                elided_enter_c = 0,
             }
         }
         var defined = collections.Map[Text, Int].new()
@@ -571,13 +588,29 @@ impl MirModule {
         }
 
         // 4. Whole-program static syscall elision (ONLY on complete programs with `main`
-        //    and `!dep_split_enabled` so library/incremental units never prematurely elide!)
+        //    and `dep_extern_abis.len() == 0`; on `dep_split_enabled` builds, skip `dep_fn_syms`
+        //    so cached `dep_unit.o` remains reusable across future `main`s that may spawn goroutines!)
+        var dep_fn_set = collections.Set[Text].new()
+        if self.dep_split_enabled {
+            var dsi = 0
+            while dsi < self.dep_fn_syms.len()
+                invariant 0 <= dsi && dsi <= self.dep_fn_syms.len()
+            {
+                dep_fn_set.insert(self.dep_fn_syms[dsi])
+                dsi += 1
+            }
+        }
+        let is_inc_main_only = self.dep_extern_abis.len() > 0
         var elided_syscalls = 0
-        if has_main_entry && !self.dep_split_enabled && can_elide_syscall_fence(uses_go_spawn, has_nonleaf_cb) {
+        if has_main_entry && !is_inc_main_only && can_elide_syscall_fence(uses_go_spawn, has_nonleaf_cb) {
             fi = 0
             while fi < nf
                 invariant 0 <= fi && fi <= nf && self.funcs.len() == nf && elided_syscalls >= 0
             {
+                if self.dep_split_enabled && dep_fn_set.contains(self.funcs[fi].name) {
+                    fi += 1
+                    continue
+                }
                 var f = self.funcs[fi]
                 var chg = false
                 var ii = 0
@@ -606,6 +639,93 @@ impl MirModule {
             }
         }
 
+        // 4b. Static `enter_c`/`exit_c` elision:
+        //     - Whole-program when `!has_nonleaf_cb` (`callback_enter` unreachable -> `nonblk_c_depth` dead!)
+        //     - Per-call-site whenever `[enter_c, Call(leaf_sym), exit_c]` wraps a provably non-callback
+        //       libc/POSIX/libm leaf (`is_no_cfence_c_sym`), even if other callbacks exist in the binary!
+        var elided_enter_c = 0
+        let elide_all_enter_c = can_elide_enter_c(has_main_entry, is_inc_main_only, has_nonleaf_cb, false)
+        fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && self.funcs.len() == nf && elided_enter_c >= 0
+        {
+            var f = self.funcs[fi]
+            var chg = false
+            let can_elide_fn_all = elide_all_enter_c && !(self.dep_split_enabled && dep_fn_set.contains(f.name))
+            if can_elide_fn_all {
+                var ii = 0
+                while ii < f.insts.len()
+                    invariant 0 <= ii && ii <= f.insts.len() && elided_enter_c >= 0
+                {
+                    var ins = f.insts[ii]
+                    if ins.op == MirOp.Call
+                        && (ins.sym_name == "gantry_rt_enter_c" || ins.sym_name == "gantry_rt_exit_c") {
+                        ins.op = MirOp.Nop
+                        ins.a0 = VNONE
+                        ins.a1 = VNONE
+                        ins.args = []
+                        ins.arg_w = []
+                        ins.sym_name = ""
+                        f.insts[ii] = ins
+                        if elided_enter_c < 1000000000 { elided_enter_c += 1 }
+                        chg = true
+                    }
+                    ii += 1
+                }
+            } else {
+                var bi = 0
+                while bi < f.blocks.len()
+                    invariant 0 <= bi && bi <= f.blocks.len() && elided_enter_c >= 0
+                {
+                    let bis = f.blocks[bi].insts
+                    var k = 0
+                    while k + 2 < bis.len()
+                        invariant 0 <= k && k <= bis.len() && elided_enter_c >= 0
+                    {
+                        let i0 = bis[k].idx()
+                        let i1 = bis[k + 1].idx()
+                        let i2 = bis[k + 2].idx()
+                        if i0 >= 0 && i0 < f.insts.len() && i1 >= 0 && i1 < f.insts.len()
+                            && i2 >= 0 && i2 < f.insts.len() {
+                            let c0 = f.insts[i0]
+                            let c1 = f.insts[i1]
+                            let c2 = f.insts[i2]
+                            if c0.op == MirOp.Call && c0.sym_name == "gantry_rt_enter_c"
+                                && c1.op == MirOp.Call && is_no_cfence_c_sym(c1.sym_name)
+                                && c2.op == MirOp.Call && c2.sym_name == "gantry_rt_exit_c" {
+                                var n0 = c0
+                                n0.op = MirOp.Nop
+                                n0.a0 = VNONE
+                                n0.a1 = VNONE
+                                n0.args = []
+                                n0.arg_w = []
+                                n0.sym_name = ""
+                                f.insts[i0] = n0
+                                var n2 = c2
+                                n2.op = MirOp.Nop
+                                n2.a0 = VNONE
+                                n2.a1 = VNONE
+                                n2.args = []
+                                n2.arg_w = []
+                                n2.sym_name = ""
+                                f.insts[i2] = n2
+                                if elided_enter_c < 999999998 { elided_enter_c += 2 }
+                                chg = true
+                                k += 3
+                                continue
+                            }
+                        }
+                        k += 1
+                    }
+                    bi += 1
+                }
+            }
+            if chg {
+                self.funcs[fi] = f
+            }
+            fi += 1
+        }
+
         // 5. Guarantee `conc_init` runs in `main()` whenever any non-leaf C callback exists
         //    (so pure-C pthreads can lazily attach & synchronize with STW GC even without `go`!)
         var injected_conc = false
@@ -619,6 +739,7 @@ impl MirModule {
             stripped_cb_guards,
             elided_syscalls,
             injected_conc_init = injected_conc,
+            elided_enter_c,
         }
     }
 }
