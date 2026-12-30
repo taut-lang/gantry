@@ -998,6 +998,42 @@ theorem e2e_recycled_poisoned_chunk_dual_safety
       simp [heq]
 
 -- ============================================================================
+-- 5b. DEF-331: Exact Requested-Size MemProfile Accounting for Medium Bins
+-- ============================================================================
+
+/-- Red-Formal counterexample (`DEF-331`): accounting a 17 KiB (`17408B`) allocation
+    with its power-of-2 medium bucket size (`medBinBytes 5 = 32768`) inflates
+    `MemProfile` by `1.88x`, breaching Go's `heapsampling.go` `±10%` bound! -/
+theorem rf_med_bin_bucket_inflates_heapsampling :
+    medChunkBinInt 17408 = 5 ∧
+    medBinBytes 5 = 32768 ∧
+    medBinBytes 5 * 10 > 17408 * 11 := by
+  decide
+
+/-- Green-Formal (`DEF-331`): pinned kernel `med_profile_acct_bytes` accounts
+    exact requested `eff_sz` for all 7 medium bins (`0..6`) and `alloc_payload` otherwise. -/
+def medProfileAcctBytes (medBin effSz allocPayload : Int) : Int :=
+  if 0 ≤ medBin ∧ medBin < 7 then effSz else allocPayload
+
+theorem med_profile_acct_bytes_exact (medBin effSz allocPayload : Int) :
+    medProfileAcctBytes medBin effSz allocPayload =
+      if 0 ≤ medBin ∧ medBin < 7 then effSz else allocPayload := rfl
+
+theorem med_profile_acct_med_bin_equals_requested (sz allocPayload : Int)
+    (hlo : 513 ≤ sz) (hhi : sz ≤ 65536) :
+    medProfileAcctBytes (medChunkBinInt sz) sz allocPayload = sz := by
+  have hbin : 0 ≤ medChunkBinInt sz ∧ medChunkBinInt sz < 7 := by
+    dsimp only [medChunkBinInt]
+    repeat' split <;> omega
+  simp [medProfileAcctBytes, hbin]
+
+theorem med_profile_alloc_free_conserved (sz allocPayload : Int)
+    (hlo : 513 ≤ sz) (hhi : sz ≤ 65536) :
+    medProfileAcctBytes (medChunkBinInt sz) sz allocPayload - sz = 0 := by
+  rw [med_profile_acct_med_bin_equals_requested sz allocPayload hlo hhi]
+  omega
+
+-- ============================================================================
 -- 6. Axiom Audit (`[propext, Classical.choice, Quot.sound]` ONLY — ZERO `sorry`)
 -- ============================================================================
 
@@ -1059,6 +1095,10 @@ theorem e2e_recycled_poisoned_chunk_dual_safety
 #print axioms med_chunk_bin_boundaries_exact
 #print axioms med_header_class_inverse_exact
 #print axioms e2e_recycled_poisoned_chunk_dual_safety
+#print axioms rf_med_bin_bucket_inflates_heapsampling
+#print axioms med_profile_acct_bytes_exact
+#print axioms med_profile_acct_med_bin_equals_requested
+#print axioms med_profile_alloc_free_conserved
 
 end GantryTlabUninitSoundness
 

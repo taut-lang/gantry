@@ -1007,6 +1007,51 @@ theorem prefix_reslice_3index_header_store_elision_exact (m : WordMem) (base hi 
 -- 5. Live Lean 4.36.0 Axiom Audit Directives (72/72 Theorems, Standard Axioms Only)
 -- ============================================================================
 
+-- ============================================================================
+-- 7. DEF-332: Precise `always_live_range` Gate for Load-Forwarded Call Buffers
+-- ============================================================================
+
+def naiveRangeAlwaysLive (addrStored hasSetjmp : Bool) (loadCnt storeCnt : Int) : Bool :=
+  addrStored || hasSetjmp || (decide (loadCnt = 0) && decide (storeCnt > 0))
+
+def rangeAllocaIsAlwaysLive (addrStored hasSetjmp : Bool) (loadCnt storeCnt : Int)
+    (hasReader : Bool) : Bool :=
+  addrStored || hasSetjmp || (decide (loadCnt = 0) && decide (storeCnt > 0) && !hasReader)
+
+/-- Red-Formal counterexample (`DEF-332`, `stackobj3.go`): when load-forwarding removes
+    the sole `Load` from a call-consumed argument buffer (`loadCnt = 0, storeCnt = 1,
+    hasReader = true, addrStored = false, hasSetjmp = false`), the naive `is_wo` gate
+    falsely pins the slot in `always_live_range`, leaking liveness across `call @go_f`. -/
+theorem rf_naive_is_wo_pins_forwarded_call_arg :
+    naiveRangeAlwaysLive false false 0 1 = true ∧
+    rangeAllocaIsAlwaysLive false false 0 1 true = false := by
+  decide
+
+/-- Green-Formal (`DEF-332`): exact characterization of `range_alloca_is_always_live`. -/
+theorem range_alloca_always_live_exact (addrStored hasSetjmp : Bool)
+    (loadCnt storeCnt : Int) (hasReader : Bool) :
+    rangeAllocaIsAlwaysLive addrStored hasSetjmp loadCnt storeCnt hasReader =
+      (addrStored || hasSetjmp || (decide (loadCnt = 0) && decide (storeCnt > 0) && !hasReader)) := rfl
+
+/-- Any call-consumed non-escaping buffer (`hasReader = true`, `!addrStored`, `!hasSetjmp`)
+    is governed by exact backward CFG liveness, never pinned across the consuming Go call. -/
+theorem range_alloca_call_consumed_not_always_live (loadCnt storeCnt : Int) :
+    rangeAllocaIsAlwaysLive false false loadCnt storeCnt true = false := by
+  simp [rangeAllocaIsAlwaysLive]
+
+/-- Soundness preservation: `addr_stored`, `has_setjmp`, and genuinely unreferenced
+    write-only rooting anchors (`loadCnt = 0, storeCnt > 0, hasReader = false`) ALWAYS
+    remain pinned in `always_live_range`. -/
+theorem range_alloca_addr_stored_or_anchor_stays_always_live
+    (addrStored hasSetjmp hasReader : Bool) (loadCnt storeCnt : Int)
+    (h : addrStored = true ∨ hasSetjmp = true ∨
+         (loadCnt = 0 ∧ storeCnt > 0 ∧ hasReader = false)) :
+    rangeAllocaIsAlwaysLive addrStored hasSetjmp loadCnt storeCnt hasReader = true := by
+  rcases h with h1 | h2 | ⟨hl, hs, hr⟩
+  · simp [rangeAllocaIsAlwaysLive, h1]
+  · simp [rangeAllocaIsAlwaysLive, h2]
+  · simp [rangeAllocaIsAlwaysLive, hl, hr, decide_eq_true hs]
+
 #print axioms rf_coro_missing_state0_guard_reexecutes_entry
 #print axioms rf_coro_uninit_ptr_slot_clobber_before_gc
 #print axioms rf_coro_sync_owned_pushed_to_ring_races
@@ -1079,3 +1124,7 @@ theorem prefix_reslice_3index_header_store_elision_exact (m : WordMem) (base hi 
 #print axioms elide_unchanged_word_store_exact
 #print axioms prefix_reslice_header_store_elision_exact
 #print axioms prefix_reslice_3index_header_store_elision_exact
+#print axioms rf_naive_is_wo_pins_forwarded_call_arg
+#print axioms range_alloca_always_live_exact
+#print axioms range_alloca_call_consumed_not_always_live
+#print axioms range_alloca_addr_stored_or_anchor_stays_always_live
