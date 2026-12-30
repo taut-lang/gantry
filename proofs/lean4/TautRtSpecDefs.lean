@@ -481,6 +481,11 @@ theorem tautPack_shr_hi_lo (tag payload : Int) (s w : Nat)
 
 def TLAB_HDR_BYTES : Int := 32
 def TLAB_SLAB_BYTES : Int := 65536
+def MED_MIN_BYTES : Int := 513
+def MED_MAX_BYTES : Int := 65536
+def MED_NUM_BINS : Int := 7
+def MED_MAX_BYTES_PER_THREAD : Int := 524288
+def MED_CENTRAL_MAX_BYTES : Int := 1048576
 def KernelCapBound := { value : Int // ((0 ≤ value) ∧ (value ≤ 1073741824)) }
 
 def pack_gc_header (color : Int) (noscan : Int) (size_class : Int) (obj_size : Int) : Int :=
@@ -666,5 +671,101 @@ def atomic_effective_addr_aligned (base : Int) (field_off : Int) (width : Int) :
 -- Taut Obligation: atomic_effective_addr_aligned::ensures_0 [ensures] sha256=64548d55952dd6be
 theorem taut_obl_atomic_effective_addr_aligned_ensures_0 (base : Int) (field_off : Int) (width : Int) (h_ref_base : ((0 ≤ base) ∧ (base ≤ 4611686018427387903))) (h_ref_field_off : ((0 ≤ field_off) ∧ (field_off ≤ 1073741824))) (h_req_0 : ((width = 4) ∨ (width = 8))) : (let result := (atomic_effective_addr_aligned base field_off width); (result = (((base + field_off) % width) == 0))) := by
   first | rfl | (dsimp only [atomic_effective_addr_aligned]; rfl)
+
+def med_chunk_bin (size : Int) : Int :=
+  (if ((size < 513) ∨ (size > 65536)) then (-1) else (if (size ≤ 1024) then 0 else (if (size ≤ 2048) then 1 else (if (size ≤ 4096) then 2 else (if (size ≤ 8192) then 3 else (if (size ≤ 16384) then 4 else (if (size ≤ 32768) then 5 else 6)))))))
+
+-- Taut Obligation: med_chunk_bin::ensures_0 [ensures] sha256=f79647046b06d0e9
+theorem taut_obl_med_chunk_bin_ensures_0 (size : Int) : (let result := (med_chunk_bin size); (((-1) ≤ result) ∧ (result < 7))) := by
+  dsimp only [med_chunk_bin] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: med_chunk_bin::ensures_1 [ensures] sha256=f48d99b462c40c1f
+theorem taut_obl_med_chunk_bin_ensures_1 (size : Int) : (let result := (med_chunk_bin size); (((decide (size < 513)) || (decide (size > 65536))) = (result == (-1)))) := by
+  dsimp only [med_chunk_bin] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def med_bin_bytes (bin : Int) : Int :=
+  (if (bin = 0) then 1024 else (if (bin = 1) then 2048 else (if (bin = 2) then 4096 else (if (bin = 3) then 8192 else (if (bin = 4) then 16384 else (if (bin = 5) then 32768 else 65536))))))
+
+-- Taut Obligation: med_bin_bytes::ensures_0 [ensures] sha256=8804c6272fe3f53e
+theorem taut_obl_med_bin_bytes_ensures_0 (bin : Int) (h_ref_bin : ((0 ≤ bin) ∧ (bin < 7))) : (let result := (med_bin_bytes bin); (((1024 ≤ result) ∧ (result ≤ 65536)) ∧ ((result % 16) = 0))) := by
+  dsimp only [med_bin_bytes] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def med_bin_max_count (bin : Int) : Int :=
+  (if (bin = 0) then 128 else (if (bin = 1) then 128 else (if (bin = 2) then 128 else (if (bin = 3) then 64 else (if (bin = 4) then 32 else (if (bin = 5) then 16 else 8))))))
+
+-- Taut Obligation: med_bin_max_count::ensures_0 [ensures] sha256=4b42d642385eb9e0
+theorem taut_obl_med_bin_max_count_ensures_0 (bin : Int) (h_ref_bin : ((0 ≤ bin) ∧ (bin < 7))) : (let result := (med_bin_max_count bin); ((8 ≤ result) ∧ (result ≤ 128))) := by
+  dsimp only [med_bin_max_count] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def med_central_max_count (bin : Int) : Int :=
+  ((med_bin_max_count bin) * 2)
+
+-- Taut Obligation: med_central_max_count::ensures_0 [ensures] sha256=01a1de8bf295aa74
+theorem taut_obl_med_central_max_count_ensures_0 (bin : Int) (h_ref_bin : ((0 ≤ bin) ∧ (bin < 7))) : (let result := (med_central_max_count bin); ((16 ≤ result) ∧ (result ≤ 256))) := by
+  dsimp only [med_central_max_count] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | dsimp only [med_bin_max_count] at * | intro _h | trivial)
+
+def med_cache_can_push (bin : Int) (cur_cnt : Int) (cur_bytes : Int) : Bool :=
+  ((decide (cur_cnt < (med_bin_max_count bin))) && (decide (cur_bytes ≤ (524288 - (med_bin_bytes bin)))))
+
+-- Taut Obligation: med_cache_can_push::ensures_0 [ensures] sha256=c02f90e2c76a459b
+theorem taut_obl_med_cache_can_push_ensures_0 (bin : Int) (cur_cnt : Int) (cur_bytes : Int) (h_ref_bin : ((0 ≤ bin) ∧ (bin < 7))) (h_ref_cur_cnt : ((0 ≤ cur_cnt) ∧ (cur_cnt ≤ 128))) (h_ref_cur_bytes : ((0 ≤ cur_bytes) ∧ (cur_bytes ≤ 524288))) : (let result := (med_cache_can_push bin cur_cnt cur_bytes); (result = ((decide (cur_cnt < (med_bin_max_count bin))) && (decide (cur_bytes ≤ (524288 - (med_bin_bytes bin))))))) := by
+  first | rfl | (dsimp only [med_cache_can_push]; rfl)
+
+def med_header_class (bin : Int) : Int :=
+  (bin + 6)
+
+-- Taut Obligation: med_header_class::ensures_0 [ensures] sha256=fb0c8d2731a5484a
+theorem taut_obl_med_header_class_ensures_0 (bin : Int) (h_ref_bin : ((0 ≤ bin) ∧ (bin < 7))) : (let result := (med_header_class bin); (((6 ≤ result) ∧ (result ≤ 12)) ∧ (result = (bin + 6)))) := by
+  dsimp only [med_header_class] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def gc_can_skip_zero (ptr_mask : Int) (noscan_mode : Int) : Bool :=
+  ((ptr_mask == 0) && (noscan_mode == 2))
+
+-- Taut Obligation: gc_can_skip_zero::ensures_0 [ensures] sha256=5922f694ec72b74a
+theorem taut_obl_gc_can_skip_zero_ensures_0 (ptr_mask : Int) (noscan_mode : Int) : (let result := (gc_can_skip_zero ptr_mask noscan_mode); (result = ((ptr_mask == 0) && (noscan_mode == 2)))) := by
+  first | rfl | (dsimp only [gc_can_skip_zero]; rfl)
+
+def gc_safe_noscan_bit (ptr_mask : Int) (noscan_mode : Int) : Int :=
+  (if ((ptr_mask = 0) ∧ (noscan_mode ≠ 0)) then 1 else 0)
+
+-- Taut Obligation: gc_safe_noscan_bit::ensures_0 [ensures] sha256=d4c4d004b1b96bf9
+theorem taut_obl_gc_safe_noscan_bit_ensures_0 (ptr_mask : Int) (noscan_mode : Int) : (let result := (gc_safe_noscan_bit ptr_mask noscan_mode); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [gc_safe_noscan_bit] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: gc_safe_noscan_bit::ensures_1 [ensures] sha256=a72d4eb9b8d63122
+theorem taut_obl_gc_safe_noscan_bit_ensures_1 (ptr_mask : Int) (noscan_mode : Int) : (let result := (gc_safe_noscan_bit ptr_mask noscan_mode); ((ptr_mask = 0) ∨ (result = 0))) := by
+  dsimp only [gc_safe_noscan_bit] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def gc_uninit_tail_zero_len (written : Int) (alloc_cap : Int) : Int :=
+  (if (written ≤ alloc_cap) then (alloc_cap - written) else 0)
+
+-- Taut Obligation: gc_uninit_tail_zero_len::ensures_0 [ensures] sha256=ddafd63ea439aa9f
+theorem taut_obl_gc_uninit_tail_zero_len_ensures_0 (written : Int) (alloc_cap : Int) (h_ref_written : ((0 ≤ written) ∧ (written ≤ 536870912))) (h_ref_alloc_cap : ((0 ≤ alloc_cap) ∧ (alloc_cap ≤ 536870912))) : (let result := (gc_uninit_tail_zero_len written alloc_cap); (result = (if (written ≤ alloc_cap) then (alloc_cap - written) else 0))) := by
+  first | rfl | (dsimp only [gc_uninit_tail_zero_len]; rfl)
+
+-- Taut Obligation: gc_uninit_tail_zero_len::ensures_1 [ensures] sha256=bd563ebfbf46f2f5
+theorem taut_obl_gc_uninit_tail_zero_len_ensures_1 (written : Int) (alloc_cap : Int) (h_ref_written : ((0 ≤ written) ∧ (written ≤ 536870912))) (h_ref_alloc_cap : ((0 ≤ alloc_cap) ∧ (alloc_cap ≤ 536870912))) : (let result := (gc_uninit_tail_zero_len written alloc_cap); ((0 ≤ result) ∧ (result ≤ alloc_cap))) := by
+  dsimp only [gc_uninit_tail_zero_len] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def med_profile_acct_bytes (med_bin : Int) (eff_sz : Int) (alloc_payload : Int) : Int :=
+  (if ((med_bin ≥ 0) ∧ (med_bin < 7)) then eff_sz else alloc_payload)
+
+-- Taut Obligation: med_profile_acct_bytes::ensures_0 [ensures] sha256=94fe4a0181e39ae0
+theorem taut_obl_med_profile_acct_bytes_ensures_0 (med_bin : Int) (eff_sz : Int) (alloc_payload : Int) (h_ref_eff_sz : ((0 ≤ eff_sz) ∧ (eff_sz ≤ 536870912))) (h_ref_alloc_payload : ((0 ≤ alloc_payload) ∧ (alloc_payload ≤ 536870912))) : (let result := (med_profile_acct_bytes med_bin eff_sz alloc_payload); (result = (if ((med_bin ≥ 0) ∧ (med_bin < 7)) then eff_sz else alloc_payload))) := by
+  first | rfl | (dsimp only [med_profile_acct_bytes]; rfl)
+
+-- Taut Obligation: med_profile_acct_bytes::ensures_1 [ensures] sha256=422ebdfd900110c5
+theorem taut_obl_med_profile_acct_bytes_ensures_1 (med_bin : Int) (eff_sz : Int) (alloc_payload : Int) (h_ref_eff_sz : ((0 ≤ eff_sz) ∧ (eff_sz ≤ 536870912))) (h_ref_alloc_payload : ((0 ≤ alloc_payload) ∧ (alloc_payload ≤ 536870912))) : (let result := (med_profile_acct_bytes med_bin eff_sz alloc_payload); ((0 ≤ result) ∧ (result ≤ 536870912))) := by
+  dsimp only [med_profile_acct_bytes] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 end rt_kernels

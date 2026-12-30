@@ -509,10 +509,14 @@ def CORO_META_STATE_SHIFT : Int := 0
 def CORO_META_STATE_MASK : Int := 65535
 def CORO_META_QUEUED_SHIFT : Int := 16
 def CORO_META_QUEUED_MASK : Int := 1
+def CORO_META_SYNC_OWNED_SHIFT : Int := 19
+def CORO_META_SYNC_OWNED_MASK : Int := 1
+def CORO_META_SYNC_OWNED_BIT : Int := 524288
 def CORO_META_FRAME_SZ_SHIFT : Int := 32
 def CORO_META_FRAME_SZ_MASK : Int := 131071
 def CORO_META_CLEAR_STATE_MASK : Int := (-65536)
 def CORO_META_CLEAR_QUEUED_MASK : Int := (-65537)
+def CORO_META_CLEAR_SYNC_MASK : Int := (-524289)
 
 structure CoroFrameHeader where
   resume_fn : Int
@@ -649,5 +653,26 @@ def rt_coro_unpack_select_has_default (packed_n_def : Int) : Int :=
 -- Taut Obligation: rt_coro_unpack_select_has_default::ensures_0 [ensures] sha256=c347f1caecefd88a
 theorem taut_obl_rt_coro_unpack_select_has_default_ensures_0 (packed_n_def : Int) : (let result := (rt_coro_unpack_select_has_default packed_n_def); (result = (tautBand packed_n_def CORO_SELECT_DEFAULT_MASK))) := by
   first | rfl | (dsimp only [rt_coro_unpack_select_has_default]; rfl)
+
+def rt_coro_unpack_sync_owned («meta» : Int) : Int :=
+  (tautBand (tautShr «meta» CORO_META_SYNC_OWNED_SHIFT) CORO_META_SYNC_OWNED_MASK)
+
+-- Taut Obligation: rt_coro_unpack_sync_owned::ensures_0 [ensures] sha256=5ad5b2b16540a6d4
+theorem taut_obl_rt_coro_unpack_sync_owned_ensures_0 («meta» : Int) : (let result := (rt_coro_unpack_sync_owned «meta»); (result = (tautBand (tautShr «meta» CORO_META_SYNC_OWNED_SHIFT) CORO_META_SYNC_OWNED_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_sync_owned]; rfl)
+
+def rt_coro_meta_with_sync_owned («meta» : Int) (owned : Int) : Int :=
+  (tautBor (tautBand «meta» CORO_META_CLEAR_SYNC_MASK) (tautShl owned CORO_META_SYNC_OWNED_SHIFT))
+
+-- Taut Obligation: rt_coro_meta_with_sync_owned::ensures_0 [ensures] sha256=62dc6aa6609a4d89
+theorem taut_obl_rt_coro_meta_with_sync_owned_ensures_0 («meta» : Int) (owned : Int) (h_ref_owned : ((0 ≤ owned) ∧ (owned ≤ CORO_META_SYNC_OWNED_MASK))) : (let result := (rt_coro_meta_with_sync_owned «meta» owned); (result = (tautBor (tautBand «meta» CORO_META_CLEAR_SYNC_MASK) (tautShl owned CORO_META_SYNC_OWNED_SHIFT)))) := by
+  first | rfl | (dsimp only [rt_coro_meta_with_sync_owned]; rfl)
+
+def coro_dispatch_state_valid (state_id : Int) (n_susp : Int) : Bool :=
+  ((((decide (n_susp ≥ 1)) && (decide (n_susp ≤ CORO_META_STATE_MASK))) && (decide (state_id ≥ 0))) && (decide (state_id ≤ n_susp)))
+
+-- Taut Obligation: coro_dispatch_state_valid::ensures_0 [ensures] sha256=21dae7b5991973f6
+theorem taut_obl_coro_dispatch_state_valid_ensures_0 (state_id : Int) (n_susp : Int) : (let result := (coro_dispatch_state_valid state_id n_susp); (result = ((((decide (n_susp ≥ 1)) && (decide (n_susp ≤ CORO_META_STATE_MASK))) && (decide (state_id ≥ 0))) && (decide (state_id ≤ n_susp))))) := by
+  first | rfl | (dsimp only [coro_dispatch_state_valid]; rfl)
 
 end coro_abi

@@ -150,11 +150,14 @@ impl RtStateHandle {
         if gc_raw == 0 { return false }
         let gc = GcStateHandle.from_int(gc_raw)
         let mc = McachePtr.from_raw(pctx.as_int().wrapping_add(PTX_OFF_MCACHE))
+        let med = MedCachePtr.from_raw(pctx.as_int().wrapping_add(PTX_OFF_MED_CACHE))
         let mtx = gc.mutex_at(GCS_OFF_MTX)
         mtx.lock()
         discard mc.sync_cursors()
         discard mc.flush_stats_locked(gc)
         discard mc.clear_slabs()
+        discard med.sync_live_locked(gc)
+        discard med.drain_free_to_central_locked(gc)
         mtx.unlock()
         true
     }
@@ -168,6 +171,7 @@ fn gc_mcache_sync_all_for_gc(state RtStateHandle, gc GcStateHandle) Bool
     let main_mc = gc.main_mcache()
     discard main_mc.sync_cursors()
     discard main_mc.flush_stats_locked(gc)
+    discard gc_med_sync_all_live_for_gc(state, gc)
     var ptbl = state.atomic_load_i64(RT_OFF_PTHREAD_TBL)
     while ptbl != 0
         invariant true
@@ -539,6 +543,7 @@ impl RtStateHandle {
 /// Returns the effective automatic GC trigger in physical allocated bytes (`>= GC_AUTO_MIN_TRIG`,
 /// scaling at 2× physical live heap so small live heaps stay low-RSS without thrashing).
 @inline
+@inline
 fn gc_eff_auto_trig(gc GcStateHandle) Int
     ensures result >= GC_AUTO_MIN_TRIG
 {
@@ -602,14 +607,22 @@ impl RtStateHandle {
         let eff_sz = if size <= 0 { 1 } else { size }
         let mt = self.read_i64(RT_OFF_MT_EVER) != 0
         let mc = rt_mcache_resolve_slow(self, gc)
-        let sc = gc_size_class(eff_sz)
-        let alloc_payload = if rt_gc_is_pooled_class(sc) && sc >= 0 && sc < GC_NUM_CLASSES {
+        let med = rt_med_cache_resolve_slow(self, gc)
+        let med_bin = rt_kernels.med_chunk_bin(eff_sz)
+        let sc = if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            rt_kernels.med_header_class(med_bin)
+        } else {
+            gc_size_class(eff_sz)
+        }
+        let alloc_payload = if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            rt_kernels.med_bin_bytes(med_bin)
+        } else if rt_gc_is_pooled_class(sc) && sc >= 0 && sc < GC_NUM_CLASSES {
             gc_class_bytes(GcSizeClass.from(sc).raw())
         } else {
             eff_sz
         }
-        let noscan_bit = if noscan != 0 { 1 } else { 0 }
-        let skip_zero = noscan == 2
+        let noscan_bit = rt_kernels.gc_safe_noscan_bit(ptr_mask, noscan)
+        let skip_zero = rt_kernels.gc_can_skip_zero(ptr_mask, noscan)
         let clamped_sz = if eff_sz <= 4194303 { eff_sz } else { 4194303 }
         let hdr_bits = pack_gc_header(GC_WHITE, noscan_bit, sc, clamped_sz).as(Int)
 
@@ -632,25 +645,8 @@ impl RtStateHandle {
                 discard rt_zero_words_aligned(h.payload().as_int(), eff_sz)
             }
         } else {
-            // Medium (1024..4096B) & Large (> 4096B) objects: freelist or malloc + tracked on `all_head`
-            if sc >= 0 && sc < GC_NUM_CLASSES {
-                let cls = GcSizeClass.from(sc)
-                let soff = cls.slot_off()
-                let fl_off = GCS_OFF_FL_HEADS + soff
-                let fl_head = GcHeaderPtr.from_int(gc.read_i64(fl_off))
-                if !fl_head.is_null() {
-                    hdr_raw = fl_head.as_int()
-                    let fl_next = fl_head.read_i64(GCO_OFF_NEXT)
-                    gc.write_i64(fl_off, fl_next)
-                    let cnt_off = GCS_OFF_FL_CNTS + soff
-                    let fc = gc.read_i64(cnt_off)
-                    if fc > 0 {
-                        gc.write_i64(cnt_off, fc.wrapping_sub(1))
-                    }
-                    if !skip_zero {
-                        discard rt_zero_bytes(fl_head.payload().as_int(), eff_sz)
-                    }
-                }
+            if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+                hdr_raw = gc_med_alloc_slow_locked(gc, med, med_bin, eff_sz, skip_zero).as_int()
             }
             if hdr_raw == 0 {
                 let total_sz = GC_HDR_SIZE.wrapping_add(alloc_payload)
@@ -668,13 +664,20 @@ impl RtStateHandle {
 
         let hdr = GcHeaderPtr.from_int(hdr_raw)
         let payload = hdr.payload()
-        let phys_bytes = GC_HDR_SIZE.wrapping_add(alloc_payload)
+        let acct_sz = if eff_sz <= 536870912 && alloc_payload >= 0 && alloc_payload <= 536870912 {
+            rt_kernels.med_profile_acct_bytes(med_bin, eff_sz, alloc_payload)
+        } else if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            eff_sz
+        } else {
+            alloc_payload
+        }
+        let phys_bytes = GC_HDR_SIZE.wrapping_add(acct_sz)
         gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(eff_sz))
         gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
         gc.write_i64(GCS_OFF_SINCE_GC, gc.read_i64(GCS_OFF_SINCE_GC).wrapping_add(phys_bytes))
         let mpr = self.read_i64(RT_OFF_MEM_PROF_RATE)
         if mpr > 0 {
-            discard self.prof_record_alloc(hdr, alloc_payload, mpr)
+            discard self.prof_record_alloc(hdr, acct_sz, mpr)
         }
         if mt { mtx.unlock() }
         payload.as_int()
@@ -700,20 +703,28 @@ impl RtStateHandle {
         let gc = self.gc_init()
         let mt = self.read_i64(RT_OFF_MT_EVER) != 0
         let mc = rt_mcache_resolve_slow(self, gc)
+        let med = rt_med_cache_resolve_slow(self, gc)
         discard gc_mcache_flush_stats_for_check(gc, mc, mt)
         let since = gc.read_i64(GCS_OFF_SINCE_GC)
         let eff_trig = gc_eff_auto_trig(gc)
         if since >= eff_trig && gc.read_i64(GCS_OFF_NO_GC) <= 0 {
             discard self.gc_maybe_collect(eff_sz)
         }
-        let sc = gc_size_class(eff_sz)
-        let alloc_payload = if rt_gc_is_pooled_class(sc) && sc >= 0 && sc < GC_NUM_CLASSES {
+        let med_bin = rt_kernels.med_chunk_bin(eff_sz)
+        let sc = if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            rt_kernels.med_header_class(med_bin)
+        } else {
+            gc_size_class(eff_sz)
+        }
+        let alloc_payload = if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            rt_kernels.med_bin_bytes(med_bin)
+        } else if rt_gc_is_pooled_class(sc) && sc >= 0 && sc < GC_NUM_CLASSES {
             gc_class_bytes(GcSizeClass.from(sc).raw())
         } else {
             eff_sz
         }
-        let noscan_bit = if noscan != 0 { 1 } else { 0 }
-        let skip_zero = noscan == 2
+        let noscan_bit = rt_kernels.gc_safe_noscan_bit(ptr_mask, noscan)
+        let skip_zero = rt_kernels.gc_can_skip_zero(ptr_mask, noscan)
         let clamped_sz = if eff_sz <= 4194303 { eff_sz } else { 4194303 }
         let hdr_bits = pack_gc_header(GC_WHITE, noscan_bit, sc, clamped_sz).as(Int)
 
@@ -735,20 +746,8 @@ impl RtStateHandle {
                 discard rt_zero_words_aligned(h.payload().as_int(), eff_sz)
             }
         } else {
-            if sc >= 0 && sc < GC_NUM_CLASSES {
-                let soff = GcSizeClass.from(sc).slot_off()
-                let fl_off = GCS_OFF_FL_HEADS + soff
-                let fhead = GcHeaderPtr.from_int(gc.read_i64(fl_off))
-                if !fhead.is_null() {
-                    hdr_raw = fhead.as_int()
-                    gc.write_i64(fl_off, fhead.read_i64(GCO_OFF_NEXT))
-                    let cnt_off = GCS_OFF_FL_CNTS + soff
-                    let fc = gc.read_i64(cnt_off)
-                    if fc > 0 { gc.write_i64(cnt_off, fc.wrapping_sub(1)) }
-                    if !skip_zero {
-                        discard rt_zero_words_aligned(fhead.payload().as_int(), eff_sz)
-                    }
-                }
+            if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+                hdr_raw = gc_med_alloc_slow_locked(gc, med, med_bin, eff_sz, skip_zero).as_int()
             }
             if hdr_raw == 0 {
                 let raw_sz = GC_HDR_SIZE.wrapping_add(alloc_payload)
@@ -765,13 +764,20 @@ impl RtStateHandle {
 
         let hdr = GcHeaderPtr.from_int(hdr_raw)
         let payload = hdr.payload()
-        let phys_bytes = GC_HDR_SIZE.wrapping_add(alloc_payload)
+        let acct_sz = if eff_sz <= 536870912 && alloc_payload >= 0 && alloc_payload <= 536870912 {
+            rt_kernels.med_profile_acct_bytes(med_bin, eff_sz, alloc_payload)
+        } else if med_bin >= 0 && med_bin < rt_kernels.MED_NUM_BINS {
+            eff_sz
+        } else {
+            alloc_payload
+        }
+        let phys_bytes = GC_HDR_SIZE.wrapping_add(acct_sz)
         gc.write_i64(GCS_OFF_TOTAL, gc.read_i64(GCS_OFF_TOTAL).wrapping_add(eff_sz))
         gc.write_i64(GCS_OFF_MALLOCS, gc.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
         gc.write_i64(GCS_OFF_SINCE_GC, gc.read_i64(GCS_OFF_SINCE_GC).wrapping_add(phys_bytes))
         let mpr = self.read_i64(RT_OFF_MEM_PROF_RATE)
         if mpr > 0 {
-            discard self.prof_record_alloc(hdr, alloc_payload, mpr)
+            discard self.prof_record_alloc(hdr, acct_sz, mpr)
         }
         if mt { mtx.unlock() }
         payload.as_int()
@@ -825,12 +831,13 @@ fn gc_mcache_bump_fast(
         if hdr_u == 0usize { return 0 }
         let hdrn = NonNullAddr.from(hdr_u)
         let payload = hdr_raw.wrapping_add(32)
-        let noscan_bit = if noscan != 0 { 1 } else { 0 }
+        let noscan_bit = rt_kernels.gc_safe_noscan_bit(ptr_mask, noscan)
+        let skip_zero = rt_kernels.gc_can_skip_zero(ptr_mask, noscan)
         let hdr_bits = (noscan_bit << 2) | (sc << 3) | (size << 10)
         hdrn.write_i64(GCO_OFF_SIZE, size)
         hdrn.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
         hdrn.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
-        if noscan != 2 && ((mcn.read_i64(MC_OFF_DIRTY) >> sc) & 1) != 0 {
+        if !skip_zero && ((mcn.read_i64(MC_OFF_DIRTY) >> sc) & 1) != 0 {
             let pu = payload.wrapping_as(USize)
             if pu != 0usize {
                 let pn = NonNullAddr.from(pu)
@@ -887,6 +894,24 @@ impl RtStateHandle {
                     }
                 }
             }
+        } else if size > 512 && size <= rt_kernels.MED_MAX_BYTES && !self.is_null() {
+            let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
+            if gc_raw != 0 && self.read_i64(RT_OFF_MEM_PROF_RATE) == 0 {
+                let gc = GcStateHandle.from_int(gc_raw)
+                if self.read_i64(RT_OFF_MT_EVER) == 0 {
+                    let p = gc_med_alloc_fast(
+                        gc, gc.main_mcache(), gc.main_med_cache(), size, ptr_mask, noscan, true
+                    )
+                    if p != 0 { return p }
+                } else if self.atomic_load_i64(RT_OFF_GC_STW_REQ) == 0 {
+                    var mc = McachePtr.null()
+                    let med = rt_med_cache_fast_lookup_mt(self, gc, mc)
+                    if !med.is_null() {
+                        let p = gc_med_alloc_fast(gc, mc, med, size, ptr_mask, noscan, false)
+                        if p != 0 { return p }
+                    }
+                }
+            }
         }
         self.gc_alloc_nogc_slow(size, ptr_mask, noscan)
     }
@@ -921,6 +946,28 @@ impl RtStateHandle {
                     let mc = rt_mcache_fast_lookup_mt(self, gc)
                     if !mc.is_null() && mc.read_i64(MC_OFF_STAT_SINCE) < MCACHE_FLUSH_BYTES {
                         let p = gc_mcache_bump_fast(gc, mc, size, ptr_mask, noscan, false)
+                        if p != 0 { return p }
+                    }
+                }
+            }
+        } else if size > 512 && size <= rt_kernels.MED_MAX_BYTES && !self.is_null() {
+            let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
+            if gc_raw != 0 && self.read_i64(RT_OFF_MEM_PROF_RATE) == 0 {
+                let gc = GcStateHandle.from_int(gc_raw)
+                if self.read_i64(RT_OFF_MT_EVER) == 0 {
+                    let since = gc.read_i64(GCS_OFF_SINCE_GC)
+                    let eff_trig = gc_eff_auto_trig(gc)
+                    if since < eff_trig {
+                        let p = gc_med_alloc_fast(
+                            gc, gc.main_mcache(), gc.main_med_cache(), size, ptr_mask, noscan, true
+                        )
+                        if p != 0 { return p }
+                    }
+                } else if self.atomic_load_i64(RT_OFF_GC_STW_REQ) == 0 {
+                    var mc = McachePtr.null()
+                    let med = rt_med_cache_fast_lookup_mt(self, gc, mc)
+                    if !med.is_null() && !mc.is_null() && mc.read_i64(MC_OFF_STAT_SINCE) < MCACHE_FLUSH_BYTES {
+                        let p = gc_med_alloc_fast(gc, mc, med, size, ptr_mask, noscan, false)
                         if p != 0 { return p }
                     }
                 }

@@ -1,0 +1,342 @@
+// mir/opt_dstack_sink.taut — Defer-Stack (`defer_mark`) Dead Elimination & Dominator Sinking (`gantry#56`)
+//
+// Removes eager `gantry_rt_defer_mark` / `gantry_rt_defer_pop_above` overhead from fast-return paths:
+//   1. Dead loop-defer pruning: when optimization/branch-folding eliminates all reachable
+//      `gantry_rt_defer_push` calls in a function, elides the now-dead `gantry_rt_defer_mark`
+//      and `gantry_rt_defer_pop_above` pair completely.
+//   2. Dominator sinking: when `gantry_rt_defer_mark` sits in `bb0` but every reachable
+//      `gantry_rt_defer_push` and every use of the mark token is strictly dominated by a deeper
+//      non-loop block `sink_bb > 0`, sinks `gantry_rt_defer_mark` to the top of `sink_bb` so early
+//      fast-return paths execute 0 defer-stack runtime calls.
+
+import std.verify
+
+/// Fail-closed gate for eliding a `gantry_rt_defer_mark`/`gantry_rt_defer_pop_above` pair
+/// (mirrors `GantrySingleBodyCoroWbSoundness.lean#dead_defer_mark_elision_sound`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#dead_defer_loop_zero_pops")
+pub pure fn can_elide_dead_defer_mark(
+    has_defer_push Bool,
+    has_indirect_defer_call Bool,
+    pop_uses_only_mark Bool
+) Bool
+    ensures result == (!has_defer_push && !has_indirect_defer_call && pop_uses_only_mark)
+{
+    !has_defer_push && !has_indirect_defer_call && pop_uses_only_mark
+}
+
+/// Fail-closed gate for sinking `gantry_rt_defer_mark` from `mark_bb == 0` into `sink_bb > 0`
+/// (mirrors `GantrySingleBodyCoroWbSoundness.lean#defer_mark_sink_sound`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#sunk_dom_push_requires_positive_nonloop_dom")
+pub pure fn can_sink_defer_mark_to_dom(
+    mark_bb Int,
+    sink_bb Int,
+    sink_in_loop Bool,
+    all_uses_dominated Bool,
+    no_push_before_sink Bool
+) Bool
+    ensures result == (mark_bb == 0 && sink_bb > 0 && !sink_in_loop && all_uses_dominated && no_push_before_sink)
+{
+    mark_bb == 0 && sink_bb > 0 && !sink_in_loop && all_uses_dominated && no_push_before_sink
+}
+
+/// Checks whether instruction `v` is defined in a block dominating `target_bb` (or in `bb0`).
+pure fn dstack_val_doms_bb(cfg GcShadowCfg, v MirVReg, target_bb Int) Bool {
+    let vi = v.idx()
+    if vi < 0 || vi >= cfg.inst_bb.len() {
+        return false
+    }
+    let dbb = cfg.inst_bb[vi]
+    dbb >= 0 && blk_dominates(cfg.idom, dbb, target_bb)
+}
+
+impl MirFunc {
+    /// Eliminates dead `defer_mark`/`defer_pop_above` pairs and sinks live `defer_mark` calls
+    /// to the deepest non-loop dominator of all `defer_push` and `defer_mark` uses.
+    pub pure fn optimize_defer_stack_sinking(inout self) Int
+        ensures result >= 0
+    {
+        let ni = self.insts.len()
+        let nb = self.blocks.len()
+        if ni == 0 || nb == 0 {
+            return 0
+        }
+        var mark_ids List[Int] = []
+        var ii = 0
+        while ii < ni
+            invariant 0 <= ii && ii <= ni
+        {
+            let ins = self.insts[ii]
+            if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_defer_mark" {
+                mark_ids.push(ii)
+            }
+            ii += 1
+        }
+        if mark_ids.len() != 1 {
+            return 0
+        }
+        let mark_idx = mark_ids[0]
+        if mark_idx < 0 || mark_idx >= ni {
+            return 0
+        }
+        let mark_v = MirVReg.from(mark_idx)
+        let cfg = build_gc_shadow_cfg(self)
+        if cfg.inst_bb.len() != ni
+            || cfg.reach.len() != nb
+            || cfg.in_loop.len() != nb
+            || cfg.active_end.len() != nb
+            || cfg.idom.len() != nb
+            || cfg.rpo_num.len() != nb
+        {
+            return 0
+        }
+        let mark_bb = cfg.inst_bb[mark_idx]
+        if mark_bb < 0 || mark_bb >= nb || !cfg.reach[mark_bb] {
+            return 0
+        }
+
+        // Scan all reachable instructions for `defer_push`, uses of `mark_v`, and `defer_pop_above`.
+        var has_push = false
+        var push_bbs List[Int] = []
+        var use_bbs List[Int] = []
+        var pop_ids List[Int] = []
+        var only_pop_uses = true
+        var ri = 0
+        while ri < cfg.rpo.len()
+            invariant 0 <= ri && ri <= cfg.rpo.len()
+        {
+            let bb = cfg.rpo[ri]
+            if bb >= 0 && bb < nb {
+                let bis = self.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                var k = 0
+                while k < aend && k < bis.len()
+                    invariant 0 <= k && k <= bis.len()
+                {
+                    let iid = bis[k]
+                    let idx = iid.idx()
+                    if idx >= 0 && idx < ni {
+                        let ins = self.insts[idx]
+                        if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_defer_push" {
+                            has_push = true
+                            push_bbs.push(bb)
+                        }
+                        var uses_mark = ins.a0 == mark_v || ins.a1 == mark_v
+                        var ai = 0
+                        while ai < ins.args.len()
+                            invariant 0 <= ai && ai <= ins.args.len()
+                        {
+                            if ins.args[ai] == mark_v {
+                                uses_mark = true
+                            }
+                            ai += 1
+                        }
+                        if uses_mark {
+                            use_bbs.push(bb)
+                            if ins.op == MirOp.Call
+                                && ins.sym_name == "gantry_rt_defer_pop_above"
+                                && ins.args.len() >= 2
+                                && ins.args[1] == mark_v
+                                && ins.args[0] != mark_v
+                            {
+                                pop_ids.push(idx)
+                            } else {
+                                only_pop_uses = false
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            ri += 1
+        }
+
+        // 1. Dead `defer_mark` / `defer_pop_above` elimination when 0 `defer_push` exist anywhere
+        //    AND no indirect/range-over-func call can push defers onto this function's defer stack!
+        //    Scan ALL `0..ni` instructions (including EH landingpads and unreachable blocks) so
+        //    every `defer_pop_above` using `mark_v` is rewritten to `ConstInt(0)` (keeping SSA valid
+        //    for loop conditions `CmpNe(pop_res, 0)` while eliminating all runtime calls).
+        var all_has_push = has_push
+        var has_indirect_defer_call = false
+        var all_pop_ids List[Int] = []
+        var all_only_pop_uses = only_pop_uses
+        var u_idx = 0
+        while u_idx < ni
+            invariant 0 <= u_idx && u_idx <= ni
+        {
+            let uins = self.insts[u_idx]
+            if uins.op != MirOp.Nop {
+                if uins.op == MirOp.Call && uins.sym_name == "gantry_rt_defer_push" {
+                    all_has_push = true
+                }
+                if uins.op == MirOp.CallIndirect
+                    || (uins.op == MirOp.SymAddr && uins.sym_name.starts_with("__gantry_rangefunc_yield_"))
+                {
+                    has_indirect_defer_call = true
+                }
+                var u_uses_mark = uins.a0 == mark_v || uins.a1 == mark_v
+                for _, av in uins.args {
+                    if av == mark_v { u_uses_mark = true }
+                }
+                if u_uses_mark {
+                    if uins.op == MirOp.Call
+                        && uins.sym_name == "gantry_rt_defer_pop_above"
+                        && uins.args.len() >= 2
+                        && uins.args[1] == mark_v
+                        && uins.args[0] != mark_v
+                    {
+                        all_pop_ids.push(u_idx)
+                    } else {
+                        all_only_pop_uses = false
+                    }
+                }
+            }
+            u_idx += 1
+        }
+        if can_elide_dead_defer_mark(all_has_push, has_indirect_defer_call, all_only_pop_uses) {
+            var m_nop = self.insts[mark_idx]
+            m_nop.op = MirOp.Nop
+            m_nop.a0 = VNONE
+            m_nop.a1 = VNONE
+            m_nop.args = []
+            m_nop.arg_w = []
+            m_nop.sym_name = ""
+            self.insts[mark_idx] = m_nop
+            var elided = 1
+            var pi = 0
+            while pi < all_pop_ids.len()
+                invariant 0 <= pi && pi <= all_pop_ids.len() && 1 <= elided && elided <= 1000000000
+            {
+                let pidx = all_pop_ids[pi]
+                if pidx >= 0 && pidx < ni {
+                    var p_zero = self.insts[pidx]
+                    p_zero.op = MirOp.ConstInt
+                    p_zero.a0 = VNONE
+                    p_zero.a1 = VNONE
+                    p_zero.aux = 0
+                    p_zero.int_val = 0
+                    p_zero.args = []
+                    p_zero.arg_w = []
+                    p_zero.sym_name = ""
+                    self.insts[pidx] = p_zero
+                    if elided < 1000000000 { elided += 1 }
+                }
+                pi += 1
+            }
+            return elided
+        }
+
+        // 2. Dominator sinking: sink `gantry_rt_defer_mark` from `bb0` into deepest non-loop common
+        //    dominator `sink_bb > 0` of all reachable `defer_push` and `mark_v` uses.
+        if mark_bb != 0 || !has_push || has_indirect_defer_call || push_bbs.len() == 0 || use_bbs.len() == 0 {
+            return 0
+        }
+        var sink_bb = push_bbs[0]
+        var pbi = 1
+        while pbi < push_bbs.len()
+            invariant 1 <= pbi && pbi <= push_bbs.len()
+        {
+            sink_bb = dom_intersect(cfg.idom, cfg.rpo_num, sink_bb, push_bbs[pbi])
+            pbi += 1
+        }
+        var ubi = 0
+        while ubi < use_bbs.len()
+            invariant 0 <= ubi && ubi <= use_bbs.len()
+        {
+            sink_bb = dom_intersect(cfg.idom, cfg.rpo_num, sink_bb, use_bbs[ubi])
+            ubi += 1
+        }
+        var guard = 0
+        while sink_bb > 0 && sink_bb < nb && cfg.in_loop[sink_bb] && guard < 4096
+            invariant 0 <= guard && guard <= 4096
+        {
+            let nx = cfg.idom[sink_bb]
+            if nx < 0 || nx == sink_bb {
+                sink_bb = 0
+                break
+            }
+            sink_bb = nx
+            guard += 1
+        }
+        if sink_bb <= 0 || sink_bb >= nb || cfg.in_loop[sink_bb] {
+            return 0
+        }
+        // Verify all operands of `defer_mark` dominate `sink_bb` and every push/use is dominated.
+        let mins = self.insts[mark_idx]
+        var args_ok = true
+        var ai2 = 0
+        while ai2 < mins.args.len()
+            invariant 0 <= ai2 && ai2 <= mins.args.len()
+        {
+            if !dstack_val_doms_bb(cfg, mins.args[ai2], sink_bb) {
+                args_ok = false
+                break
+            }
+            ai2 += 1
+        }
+        if !args_ok {
+            return 0
+        }
+        var all_dom = true
+        pbi = 0
+        while pbi < push_bbs.len()
+            invariant 0 <= pbi && pbi <= push_bbs.len()
+        {
+            if !blk_dominates(cfg.idom, sink_bb, push_bbs[pbi]) {
+                all_dom = false
+                break
+            }
+            pbi += 1
+        }
+        ubi = 0
+        while ubi < use_bbs.len() && all_dom
+            invariant 0 <= ubi && ubi <= use_bbs.len()
+        {
+            if !blk_dominates(cfg.idom, sink_bb, use_bbs[ubi]) {
+                all_dom = false
+                break
+            }
+            ubi += 1
+        }
+        if !can_sink_defer_mark_to_dom(mark_bb, sink_bb, cfg.in_loop[sink_bb], all_dom, all_dom) {
+            return 0
+        }
+        // Move `mark_v` out of `bb0` and prepend it to `sink_bb` (after any leading `LandingPad`).
+        var new_b0 List[MirVReg] = []
+        var removed = false
+        for _, id0 in self.blocks[0].insts {
+            if id0 == mark_v && !removed {
+                removed = true
+            } else {
+                new_b0.push(id0)
+            }
+        }
+        if !removed {
+            return 0
+        }
+        self.blocks[0].insts = new_b0
+        var new_sb List[MirVReg] = []
+        var inserted = false
+        for _, ids in self.blocks[sink_bb].insts {
+            if !inserted {
+                let sidx = ids.idx()
+                let is_lpad = sidx >= 0 && sidx < ni && self.insts[sidx].op == MirOp.LandingPad
+                if is_lpad {
+                    new_sb.push(ids)
+                    continue
+                }
+                new_sb.push(mark_v)
+                inserted = true
+            }
+            new_sb.push(ids)
+        }
+        if !inserted {
+            new_sb.push(mark_v)
+        }
+        self.blocks[sink_bb].insts = new_sb
+        1
+    }
+}
