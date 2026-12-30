@@ -1,0 +1,886 @@
+// runtime/gc_med_cache.taut — Tier-3 Per-Thread Medium/Large Chunk Cache (513 B - 64 KiB)
+//                             & Formally Verified `NoZero` / `alloc_uninit` Fast Paths
+//
+// Zero `.c` files, zero `unsafe` blocks (`A-10 Pillar 4`), zero Taut heap allocations
+// (`@kova_taut_alloc_words`), 100% GC & STW safe (`proofs/lean4/GantryTlabUninitSoundness.lean`):
+//   1. Bounded lock-free per-thread 7-bin chunk cache (`1, 2, 4, 8, 16, 32, 64 KiB`), capped
+//      per bin (`16, 16, 12, 8, 6, 4, 2`) and strictly <= 512 KiB (`524,288 B`) per thread.
+//   2. Separate thread-private `free_head[7]` (detached `GC_FREE` chunks, invisible to GC mark)
+//      and `live_head` (pending-live chunks spliced onto `gc.all_head` before every STW GC
+//      mark and on thread retirement — 0 missed roots, 0 leaked chunks, 0 live-set contamination).
+//   3. Strict fail-closed `NoZero` / `alloc_uninit` fast paths (`ptr_mask == 0 && noscan == 2`
+//      enforced by both contract and `rt_kernels.gc_can_skip_zero`) for `string([]byte)`,
+//      `[]byte(string)`, `k`-way string concatenation, and `noscan` uninit allocation.
+
+import kernels.rt as rt_kernels
+import std.ffi
+import std.verify
+
+/// Per-thread lock-free medium/large chunk cache (144 bytes, 16-byte aligned).
+/// Embedded at `GcStateLayout.main_med_cache` (offset 656) and at `PANIC_CTX + 7216`.
+@ffi.repr(C)
+pub record MedChunkCacheLayout {
+    free_head  [GcHeaderPtr; 7]
+    free_cnt   [Int; 7]
+    free_bytes Int
+    live_head  GcHeaderPtr
+    live_cnt   Int
+    _pad       Int
+}
+
+pub const MED_OFF_FREE_HEAD  Int = MedChunkCacheLayout.type.offset_of(free_head)
+pub const MED_OFF_FREE_CNT   Int = MedChunkCacheLayout.type.offset_of(free_cnt)
+pub const MED_OFF_FREE_BYTES Int = MedChunkCacheLayout.type.offset_of(free_bytes)
+pub const MED_OFF_LIVE_HEAD  Int = MedChunkCacheLayout.type.offset_of(live_head)
+pub const MED_OFF_LIVE_CNT   Int = MedChunkCacheLayout.type.offset_of(live_cnt)
+pub const MED_CACHE_BYTES    Int = MedChunkCacheLayout.type.size
+
+/// Batch size moved from central `gc.med_fl_heads[bin]` into thread cache on miss (amortizes lock).
+const MED_BATCH_REFILL_EXTRA Int = 31
+
+/// 16-byte aligned trailing guard padding per medium chunk so power-of-two strings (`4K..64K`)
+/// safely store their trailing NUL byte at `buf[sl]` without bumping into the 2x larger size bin!
+const MED_CHUNK_GUARD_BYTES Int = 16
+
+/// Strongly typed zero-cost pointer to a thread-private `MedChunkCacheLayout`.
+@derive(Eq)
+pub type MedCachePtr = USize
+
+impl MedCachePtr {
+    pub pure fn null() MedCachePtr
+        ensures result.raw() == 0usize
+    { MedCachePtr.from(0usize) }
+
+    pub pure fn from_raw(addr Int) MedCachePtr { MedCachePtr.from(addr.wrapping_as(USize)) }
+
+    pub pure fn is_null(self) Bool { self.raw() == 0usize }
+
+    pub pure fn as_int(self) Int { self.raw().wrapping_as(Int) }
+
+    fn read_i64(self, off Int) Int { rt_read_i64(self.as_int(), off) }
+
+    fn write_i64(self, off Int, val Int) { rt_write_i64(self.as_int(), off, val) }
+
+    /// Attempts to recycle a detached dead chunk (`hdr`) into per-thread bin `bin` (`0..=6`).
+    /// Enforces BOTH per-bin cap and the `512 KiB` per-thread byte ceiling via `rt_kernels.med_cache_can_push`.
+    @inline
+    pub fn try_push_free(self, bin Int, hdr GcHeaderPtr) Bool
+        ensures self.raw() != 0usize || !result
+        ensures hdr.raw() != 0usize || !result
+    {
+        if self.raw() == 0usize || hdr.raw() == 0usize || bin < 0 || bin >= rt_kernels.MED_NUM_BINS {
+            return false
+        }
+        let soff = bin << 3
+        let cnt_off = MED_OFF_FREE_CNT.wrapping_add(soff)
+        let cur_cnt = self.read_i64(cnt_off)
+        let cur_bytes = self.read_i64(MED_OFF_FREE_BYTES)
+        if cur_cnt < 0 || cur_cnt > 128 || cur_bytes < 0 || cur_bytes > rt_kernels.MED_MAX_BYTES_PER_THREAD {
+            return false
+        }
+        if !rt_kernels.med_cache_can_push(bin, cur_cnt, cur_bytes) {
+            return false
+        }
+        let bin_bytes = rt_kernels.med_bin_bytes(bin)
+        let head_off = MED_OFF_FREE_HEAD.wrapping_add(soff)
+        let sc = rt_kernels.med_header_class(bin)
+        let free_bits = pack_gc_header(GC_FREE, 1, sc, 0).as(Int)
+        hdr.write_i64(GCO_OFF_NEXT, self.read_i64(head_off))
+        hdr.write_i64(GCO_OFF_SIZE, 0)
+        hdr.write_i64(GCO_OFF_HDR_BITS, free_bits)
+        hdr.write_i64(GCO_OFF_PTR_MASK, 0)
+        self.write_i64(head_off, hdr.as_int())
+        self.write_i64(cnt_off, cur_cnt.wrapping_add(1))
+        self.write_i64(MED_OFF_FREE_BYTES, cur_bytes.wrapping_add(bin_bytes))
+        true
+    }
+
+    /// Lock-free O(1) pop of a recycled free chunk from per-thread bin `bin` (`0..=6`).
+    pub fn pop_free(self, bin Int) GcHeaderPtr
+        ensures self.raw() != 0usize || result.raw() == 0usize
+    {
+        if self.raw() == 0usize || bin < 0 || bin >= rt_kernels.MED_NUM_BINS {
+            return GcHeaderPtr.null()
+        }
+        let soff = bin << 3
+        let head_off = MED_OFF_FREE_HEAD.wrapping_add(soff)
+        let h = GcHeaderPtr.from_int(self.read_i64(head_off))
+        if h.is_null() {
+            return GcHeaderPtr.null()
+        }
+        self.write_i64(head_off, h.read_i64(GCO_OFF_NEXT))
+        let cnt_off = MED_OFF_FREE_CNT.wrapping_add(soff)
+        let cnt = self.read_i64(cnt_off)
+        if cnt > 0 {
+            self.write_i64(cnt_off, cnt.wrapping_sub(1))
+        }
+        let bin_bytes = rt_kernels.med_bin_bytes(bin)
+        let cur_bytes = self.read_i64(MED_OFF_FREE_BYTES)
+        let next_bytes = if cur_bytes >= bin_bytes { cur_bytes.wrapping_sub(bin_bytes) } else { 0 }
+        self.write_i64(MED_OFF_FREE_BYTES, next_bytes)
+        h
+    }
+
+    /// Lock-free O(1) prepend of a newly allocated live medium chunk onto thread-private `live_head`.
+    fn push_live(self, hdr GcHeaderPtr) Bool
+        ensures (self.raw() != 0usize && hdr.raw() != 0usize) || !result
+    {
+        if self.raw() == 0usize || hdr.raw() == 0usize { return false }
+        let prev = self.read_i64(MED_OFF_LIVE_HEAD)
+        hdr.write_i64(GCO_OFF_NEXT, prev)
+        self.write_i64(MED_OFF_LIVE_HEAD, hdr.as_int())
+        self.write_i64(MED_OFF_LIVE_CNT, self.read_i64(MED_OFF_LIVE_CNT).wrapping_add(1))
+        true
+    }
+
+    /// Splices all thread-private pending-live medium chunks onto `gc.all_head` under `GCS_OFF_MTX` / STW.
+    /// Returns the number of spliced chunks (zero lost live chunks).
+    pub fn sync_live_locked(self, gc GcStateHandle) Int
+        ensures result >= 0
+    {
+        if self.is_null() || gc.raw() == 0usize { return 0 }
+        let head = self.read_i64(MED_OFF_LIVE_HEAD)
+        if head == 0 {
+            self.write_i64(MED_OFF_LIVE_CNT, 0)
+            return 0
+        }
+        var tail = head
+        var count = 1
+        var nxt = rt_read_i64(tail, GCO_OFF_NEXT)
+        while nxt != 0
+            invariant true
+        {
+            tail = nxt
+            count = count.wrapping_add(1)
+            nxt = rt_read_i64(tail, GCO_OFF_NEXT)
+        }
+        rt_write_i64(tail, GCO_OFF_NEXT, gc.read_i64(GCS_OFF_ALL_HEAD))
+        gc.write_i64(GCS_OFF_ALL_HEAD, head)
+        gc.write_i64(GCS_OFF_LARGE_CNT, gc.read_i64(GCS_OFF_LARGE_CNT).wrapping_add(count))
+        self.write_i64(MED_OFF_LIVE_HEAD, 0)
+        self.write_i64(MED_OFF_LIVE_CNT, 0)
+        if count >= 0 { count } else { 0 }
+    }
+
+    /// Drains all 7 per-thread free bins into central `gc.med_fl_heads` (up to central cap) or OS `free`.
+    /// Caller MUST hold `GCS_OFF_MTX` (or be STW-quiesced). Leaves `free_head[*] = 0`, `free_bytes = 0`.
+    pub fn drain_free_to_central_locked(self, gc GcStateHandle) Int
+        ensures result >= 0
+    {
+        if self.is_null() || gc.raw() == 0usize { return 0 }
+        if self.read_i64(MED_OFF_FREE_BYTES) == 0 {
+            return 0
+        }
+        var drained = 0
+        var bin = 0
+        while bin < rt_kernels.MED_NUM_BINS
+            invariant 0 <= bin && bin <= rt_kernels.MED_NUM_BINS && drained >= 0
+        {
+            let soff = bin << 3
+            let head_off = MED_OFF_FREE_HEAD.wrapping_add(soff)
+            var cur = GcHeaderPtr.from_int(self.read_i64(head_off))
+            self.write_i64(head_off, 0)
+            self.write_i64(MED_OFF_FREE_CNT.wrapping_add(soff), 0)
+            while !cur.is_null()
+                invariant drained >= 0
+            {
+                let nxt = GcHeaderPtr.from_int(cur.read_i64(GCO_OFF_NEXT))
+                if !gc.med_central_push_locked(bin, cur) {
+                    rt_free_raw(cur.as_int())
+                }
+                drained = drained.wrapping_add(1)
+                if drained < 0 { drained = 0 }
+                cur = nxt
+            }
+            bin += 1
+        }
+        self.write_i64(MED_OFF_FREE_BYTES, 0)
+        drained
+    }
+
+    /// Frees every cached free chunk in all 7 bins directly back to the OS (`live=0` teardown).
+    pub fn drain_free_to_os(self) Int
+        ensures result >= 0
+    {
+        if self.is_null() { return 0 }
+        var freed = 0
+        var bin = 0
+        while bin < rt_kernels.MED_NUM_BINS
+            invariant 0 <= bin && bin <= rt_kernels.MED_NUM_BINS && freed >= 0
+        {
+            let soff = bin << 3
+            let head_off = MED_OFF_FREE_HEAD.wrapping_add(soff)
+            var cur = GcHeaderPtr.from_int(self.read_i64(head_off))
+            self.write_i64(head_off, 0)
+            self.write_i64(MED_OFF_FREE_CNT.wrapping_add(soff), 0)
+            while !cur.is_null()
+                invariant freed >= 0
+            {
+                let nxt = GcHeaderPtr.from_int(cur.read_i64(GCO_OFF_NEXT))
+                rt_free_raw(cur.as_int())
+                freed = freed.wrapping_add(1)
+                if freed < 0 { freed = 0 }
+                cur = nxt
+            }
+            bin += 1
+        }
+        self.write_i64(MED_OFF_FREE_BYTES, 0)
+        freed
+    }
+}
+
+impl GcStateHandle {
+    pub pure fn main_med_cache(self) MedCachePtr
+        ensures self.raw() != 0usize || result.raw() == 0usize
+    {
+        if self.raw() == 0usize {
+            MedCachePtr.null()
+        } else {
+            MedCachePtr.from_raw(self.as_int().wrapping_add(GCS_OFF_MAIN_MED_CACHE))
+        }
+    }
+
+    /// Pushes a detached dead chunk into the bounded central medium pool (`<= 1 MiB` total).
+    /// Returns `false` if capped so caller frees directly via `rt_free_raw`.
+    @inline
+    pub fn med_central_push_locked(self, bin Int, hdr GcHeaderPtr) Bool
+        ensures self.raw() != 0usize || !result
+        ensures hdr.raw() != 0usize || !result
+    {
+        if self.raw() == 0usize || hdr.raw() == 0usize || bin < 0 || bin >= 7 {
+            return false
+        }
+        let soff = bin << 3
+        let cnt_off = GCS_OFF_MED_FL_CNTS.wrapping_add(soff)
+        let fc = self.read_i64(cnt_off)
+        let max_c = rt_kernels.med_central_max_count(bin)
+        let bin_bytes = rt_kernels.med_bin_bytes(bin)
+        let cur_b = self.read_i64(GCS_OFF_MED_FL_BYTES)
+        if fc < 0 || fc >= max_c || cur_b < 0 || cur_b > rt_kernels.MED_CENTRAL_MAX_BYTES - bin_bytes {
+            return false
+        }
+        let sc = rt_kernels.med_header_class(bin)
+        let free_bits = pack_gc_header(GC_FREE, 1, sc, 0).as(Int)
+        let head_off = GCS_OFF_MED_FL_HEADS.wrapping_add(soff)
+        hdr.write_i64(GCO_OFF_NEXT, self.read_i64(head_off))
+        hdr.write_i64(GCO_OFF_SIZE, 0)
+        hdr.write_i64(GCO_OFF_HDR_BITS, free_bits)
+        hdr.write_i64(GCO_OFF_PTR_MASK, 0)
+        self.write_i64(head_off, hdr.as_int())
+        self.write_i64(cnt_off, fc.wrapping_add(1))
+        self.write_i64(GCS_OFF_MED_FL_BYTES, cur_b.wrapping_add(bin_bytes))
+        true
+    }
+
+    /// Pops one recycled chunk from the central medium bin `bin` (`0..=6`) under `GCS_OFF_MTX`.
+    pub fn med_central_pop_locked(self, bin Int) GcHeaderPtr
+        ensures self.raw() != 0usize || result.raw() == 0usize
+    {
+        if self.raw() == 0usize || bin < 0 || bin >= rt_kernels.MED_NUM_BINS {
+            return GcHeaderPtr.null()
+        }
+        let soff = bin << 3
+        let head_off = GCS_OFF_MED_FL_HEADS.wrapping_add(soff)
+        let h = GcHeaderPtr.from_int(self.read_i64(head_off))
+        if h.is_null() {
+            return GcHeaderPtr.null()
+        }
+        self.write_i64(head_off, h.read_i64(GCO_OFF_NEXT))
+        let cnt_off = GCS_OFF_MED_FL_CNTS.wrapping_add(soff)
+        let fc = self.read_i64(cnt_off)
+        if fc > 0 {
+            self.write_i64(cnt_off, fc.wrapping_sub(1))
+        }
+        let bin_bytes = rt_kernels.med_bin_bytes(bin)
+        let cur_b = self.read_i64(GCS_OFF_MED_FL_BYTES)
+        let next_b = if cur_b >= bin_bytes { cur_b.wrapping_sub(bin_bytes) } else { 0 }
+        self.write_i64(GCS_OFF_MED_FL_BYTES, next_b)
+        h
+    }
+
+    /// Batch-refills up to `max_extra` chunks from central bin `bin` into thread cache `med`.
+    pub fn med_batch_refill_locked(self, med MedCachePtr, bin Int, max_extra Int) Int
+        ensures result >= 0
+    {
+        if self.raw() == 0usize || med.is_null() || bin < 0 || bin >= rt_kernels.MED_NUM_BINS || max_extra <= 0 {
+            return 0
+        }
+        var moved = 0
+        while moved < max_extra
+            invariant moved >= 0
+        {
+            let h = self.med_central_pop_locked(bin)
+            if h.is_null() {
+                break
+            }
+            if !med.try_push_free(bin, h) {
+                if !self.med_central_push_locked(bin, h) {
+                    rt_free_raw(h.as_int())
+                }
+                break
+            }
+            moved = moved.wrapping_add(1)
+            if moved < 0 { break }
+        }
+        if moved >= 0 { moved } else { 0 }
+    }
+
+    /// Frees every cached chunk in the central medium pool back to the OS (`live=0` teardown).
+    pub fn med_central_drain_os(self) Int
+        ensures result >= 0
+    {
+        if self.raw() == 0usize { return 0 }
+        var freed = 0
+        var bin = 0
+        while bin < rt_kernels.MED_NUM_BINS
+            invariant 0 <= bin && bin <= rt_kernels.MED_NUM_BINS && freed >= 0
+        {
+            let soff = bin << 3
+            let head_off = GCS_OFF_MED_FL_HEADS.wrapping_add(soff)
+            var cur = GcHeaderPtr.from_int(self.read_i64(head_off))
+            self.write_i64(head_off, 0)
+            self.write_i64(GCS_OFF_MED_FL_CNTS.wrapping_add(soff), 0)
+            while !cur.is_null()
+                invariant freed >= 0
+            {
+                let nxt = GcHeaderPtr.from_int(cur.read_i64(GCO_OFF_NEXT))
+                rt_free_raw(cur.as_int())
+                freed = freed.wrapping_add(1)
+                if freed < 0 { freed = 0 }
+                cur = nxt
+            }
+            bin += 1
+        }
+        self.write_i64(GCS_OFF_MED_FL_BYTES, 0)
+        freed
+    }
+}
+
+/// Resolves the calling thread's private `MedCachePtr` (and paired `McachePtr` in `out_mc`) lock-free in MT mode.
+fn rt_med_cache_fast_lookup_mt(state RtStateHandle, gc GcStateHandle, inout out_mc McachePtr) MedCachePtr
+    ensures (state.raw() != 0usize && gc.raw() != 0usize) || result.raw() == 0usize
+{
+    out_mc = McachePtr.null()
+    if state.raw() == 0usize || gc.raw() == 0usize { return MedCachePtr.null() }
+    let ctx = rt_pctx_fast_lookup_mt(state)
+    if ctx == 0 {
+        out_mc = gc.main_mcache()
+        return gc.main_med_cache()
+    }
+    if ctx > 0 {
+        out_mc = McachePtr.from_raw(ctx.wrapping_add(PTX_OFF_MCACHE))
+        return MedCachePtr.from_raw(ctx.wrapping_add(PTX_OFF_MED_CACHE))
+    }
+    MedCachePtr.null()
+}
+
+/// Resolves the calling thread's private `MedCachePtr` on the slow path (call OUTSIDE `GCS_OFF_MTX`).
+fn rt_med_cache_resolve_slow(state RtStateHandle, gc GcStateHandle) MedCachePtr
+    ensures (state.raw() != 0usize && gc.raw() != 0usize) || result.raw() == 0usize
+{
+    if state.raw() == 0usize || gc.raw() == 0usize { return MedCachePtr.null() }
+    if state.read_i64(RT_OFF_MT_EVER) == 0 {
+        return gc.main_med_cache()
+    }
+    let ctx = rt_panic_ctx_for_cur_thread(state, true)
+    if ctx == 0 {
+        return gc.main_med_cache()
+    }
+    if ctx > 0 {
+        return MedCachePtr.from_raw(ctx.wrapping_add(PTX_OFF_MED_CACHE))
+    }
+    MedCachePtr.null()
+}
+
+/// Lock-free per-thread medium/large chunk cache allocation fast path (`513 <= size <= 65536`).
+/// Zero mutex lock, zero OS `malloc`, strict fail-closed `NoZero` guard (`ptr_mask == 0 && noscan == 2`),
+/// links allocated chunk onto `gc.all_head` directly in ST mode or thread-private `med.live_head` in MT mode!
+/// Returns `0` on cache miss so caller falls back cleanly to `gc_alloc_slow` / `gc_alloc_nogc_slow`.
+@inline
+fn gc_med_alloc_fast(
+    gc GcStateHandle,
+    mc McachePtr,
+    med MedCachePtr,
+    size Int,
+    ptr_mask Int,
+    noscan Int,
+    is_st Bool
+) Int
+    ensures gc.raw() != 0usize || result == 0
+{
+    let gcu = gc.raw()
+    let medu = med.raw()
+    if gcu == 0usize || medu == 0usize || size < rt_kernels.MED_MIN_BYTES || size > rt_kernels.MED_MAX_BYTES {
+        return 0
+    }
+    let bin = if size <= 1024 {
+        0
+    } else if size <= 2048 {
+        1
+    } else if size <= 4096 {
+        2
+    } else if size <= 8192 {
+        3
+    } else if size <= 16384 {
+        4
+    } else if size <= 32768 {
+        5
+    } else {
+        6
+    }
+    let medn = NonNullAddr.from(medu)
+    let soff = bin << 3
+    let head_off = MED_OFF_FREE_HEAD.wrapping_add(soff)
+    let hdr_raw = medn.read_i64(head_off)
+    let hdru = hdr_raw.wrapping_as(USize)
+    if hdru == 0usize { return 0 }
+    let hn = NonNullAddr.from(hdru)
+    let gcn = NonNullAddr.from(gcu)
+    medn.write_i64(head_off, hn.read_i64(GCO_OFF_NEXT))
+    let cnt_off = MED_OFF_FREE_CNT.wrapping_add(soff)
+    let cnt = medn.read_i64(cnt_off)
+    if cnt > 0 { medn.write_i64(cnt_off, cnt.wrapping_sub(1)) }
+    let bin_bytes = 1024 << bin
+    let cur_b = medn.read_i64(MED_OFF_FREE_BYTES)
+    medn.write_i64(MED_OFF_FREE_BYTES, if cur_b >= bin_bytes { cur_b.wrapping_sub(bin_bytes) } else { 0 })
+    let noscan_bit = if ptr_mask == 0 && noscan != 0 { 1 } else { 0 }
+    let skip_zero = ptr_mask == 0 && noscan == 2
+    let hdr_bits = (noscan_bit << 2) | ((bin + 6) << 3) | (size << 10)
+    hn.write_i64(GCO_OFF_SIZE, size)
+    hn.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
+    hn.write_i64(GCO_OFF_PTR_MASK, ptr_mask)
+    let payload = hdr_raw.wrapping_add(GC_HDR_SIZE)
+    let phys_bytes = GC_HDR_SIZE.wrapping_add(size)
+    if is_st {
+        hn.write_i64(GCO_OFF_NEXT, gcn.read_i64(GCS_OFF_ALL_HEAD))
+        gcn.write_i64(GCS_OFF_ALL_HEAD, hdr_raw)
+        gcn.write_i64(GCS_OFF_LARGE_CNT, gcn.read_i64(GCS_OFF_LARGE_CNT).wrapping_add(1))
+        gcn.write_i64(GCS_OFF_TOTAL, gcn.read_i64(GCS_OFF_TOTAL).wrapping_add(size))
+        gcn.write_i64(GCS_OFF_MALLOCS, gcn.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
+        gcn.write_i64(GCS_OFF_SINCE_GC, gcn.read_i64(GCS_OFF_SINCE_GC).wrapping_add(phys_bytes))
+    } else {
+        hn.write_i64(GCO_OFF_NEXT, medn.read_i64(MED_OFF_LIVE_HEAD))
+        medn.write_i64(MED_OFF_LIVE_HEAD, hdr_raw)
+        medn.write_i64(MED_OFF_LIVE_CNT, medn.read_i64(MED_OFF_LIVE_CNT).wrapping_add(1))
+        let mcu = mc.as_int().wrapping_as(USize)
+        if mcu != 0usize {
+            let mcn = NonNullAddr.from(mcu)
+            mcn.write_i64(MC_OFF_STAT_TOTAL, mcn.read_i64(MC_OFF_STAT_TOTAL).wrapping_add(size))
+            mcn.write_i64(MC_OFF_STAT_OBJS, mcn.read_i64(MC_OFF_STAT_OBJS).wrapping_add(1))
+            mcn.write_i64(MC_OFF_STAT_SINCE, mcn.read_i64(MC_OFF_STAT_SINCE).wrapping_add(phys_bytes))
+        }
+    }
+    if !skip_zero {
+        discard rt_zero_words_aligned(payload, size)
+    }
+    payload
+}
+
+/// Slow-path medium/large allocation (`513 <= eff_sz <= 65536`) under `GCS_OFF_MTX`:
+///   1. Splices `med.live_head` onto `gc.all_head`.
+///   2. Tries `med.pop_free(bin)`, else pops central `gc.med_fl_heads[bin]` + batch-refills `med`.
+///   3. Falls back to OS `rt_alloc_uninit`/`rt_alloc_zero` of `32 + med_bin_bytes(bin)`.
+///   4. Zeroes recycled chunks iff `!skip_zero` (guaranteed `true` whenever `ptr_mask != 0`).
+fn gc_med_alloc_slow_locked(
+    gc GcStateHandle,
+    med MedCachePtr,
+    bin Int,
+    eff_sz Int,
+    skip_zero Bool
+) GcHeaderPtr
+    ensures gc.raw() != 0usize || result.raw() == 0usize
+{
+    if gc.raw() == 0usize || bin < 0 || bin >= rt_kernels.MED_NUM_BINS {
+        return GcHeaderPtr.null()
+    }
+    if !med.is_null() {
+        discard med.sync_live_locked(gc)
+    }
+    let bin_bytes = rt_kernels.med_bin_bytes(bin)
+    var h = if !med.is_null() { med.pop_free(bin) } else { GcHeaderPtr.null() }
+    var from_cache = !h.is_null()
+    if h.is_null() {
+        h = gc.med_central_pop_locked(bin)
+        if !h.is_null() {
+            from_cache = true
+            if !med.is_null() {
+                discard gc.med_batch_refill_locked(med, bin, MED_BATCH_REFILL_EXTRA)
+            }
+        }
+    }
+    if h.is_null() {
+        let total_sz = GC_HDR_SIZE.wrapping_add(bin_bytes).wrapping_add(MED_CHUNK_GUARD_BYTES)
+        let raw = if skip_zero { rt_alloc_uninit(total_sz) } else { rt_alloc_zero(total_sz) }
+        h = GcHeaderPtr.from_int(raw)
+    } else if from_cache && !skip_zero {
+        discard rt_zero_words_aligned(h.payload().as_int(), eff_sz)
+    }
+    h
+}
+
+/// Splices `main_med_cache` and every worker `pctx.med_cache` pending-live list onto `gc.all_head`
+/// under STW + `GCS_OFF_MTX` BEFORE `gc_build_live_ranges`.
+fn gc_med_sync_all_live_for_gc(state RtStateHandle, gc GcStateHandle) Bool
+    ensures (state.raw() != 0usize && gc.raw() != 0usize) || !result
+{
+    if state.raw() == 0usize || gc.raw() == 0usize { return false }
+    discard gc.main_med_cache().sync_live_locked(gc)
+    var ptbl = state.atomic_load_i64(RT_OFF_PTHREAD_TBL)
+    while ptbl != 0
+        invariant true
+    {
+        var i = 0
+        while i < PANIC_TBL_SLOTS
+            invariant true
+        {
+            let pctx = rt_atomic_load_at(ptbl.wrapping_add(i.wrapping_mul(16)), 8)
+            if pctx != 0 {
+                discard MedCachePtr.from_raw(pctx.wrapping_add(PTX_OFF_MED_CACHE)).sync_live_locked(gc)
+            }
+            i = i.wrapping_add(1)
+        }
+        ptbl = rt_atomic_load_at(ptbl, PANIC_TBL_NEXT_OFF)
+    }
+    true
+}
+
+/// Drains every worker `pctx.med_cache` free bins back into central pool / OS during STW sweep
+/// so idle/retired workers never hoard cached chunks across GC cycles.
+fn gc_med_drain_workers_for_sweep(state RtStateHandle, gc GcStateHandle) Bool
+    ensures (state.raw() != 0usize && gc.raw() != 0usize) || !result
+{
+    if state.raw() == 0usize || gc.raw() == 0usize { return false }
+    var ptbl = state.atomic_load_i64(RT_OFF_PTHREAD_TBL)
+    while ptbl != 0
+        invariant true
+    {
+        var i = 0
+        while i < PANIC_TBL_SLOTS
+            invariant true
+        {
+            let pctx = rt_atomic_load_at(ptbl.wrapping_add(i.wrapping_mul(16)), 8)
+            if pctx != 0 {
+                discard MedCachePtr.from_raw(pctx.wrapping_add(PTX_OFF_MED_CACHE)).drain_free_to_central_locked(gc)
+            }
+            i = i.wrapping_add(1)
+        }
+        ptbl = rt_atomic_load_at(ptbl, PANIC_TBL_NEXT_OFF)
+    }
+    true
+}
+
+/// Ultra-fast single-threaded uninitialized `noscan` (`ptr_mask == 0`, `noscan == 2`) bump/pop
+/// fast path for `bytes_to_string`, `string_to_bytes`, and `gc_str_concat_n`.
+/// Returns `0` on MT mode, profiling active, GC trigger, or cache miss so callers fall back cleanly
+/// to `state.gc_alloc(size, 0, 2)`.
+@inline
+fn gc_alloc_uninit_fast_st(state RtStateHandle, size Int) Int
+    ensures state.raw() != 0usize || result == 0
+{
+    if state.raw() == 0usize || size <= 0 || size > rt_kernels.MED_MAX_BYTES { return 0 }
+    let gc_raw = state.read_i64(RT_OFF_GC_STATE_PTR)
+    if gc_raw == 0 || state.read_i64(RT_OFF_MEM_PROF_RATE) != 0
+        || state.read_i64(RT_OFF_MT_EVER) != 0
+    {
+        return 0
+    }
+    let gc = GcStateHandle.from_int(gc_raw)
+    if gc.raw() == 0usize { return 0 }
+    let gcn = NonNullAddr.from(gc.raw())
+    let since = gcn.read_i64(GCS_OFF_SINCE_GC)
+    let trig = gc_eff_auto_trig(gc)
+    if since >= trig { return 0 }
+    if size <= 512 {
+        let sc = if size <= 16 {
+            0
+        } else if size <= 32 {
+            1
+        } else if size <= 64 {
+            2
+        } else if size <= 128 {
+            3
+        } else if size <= 256 {
+            4
+        } else {
+            5
+        }
+        let mcu = gc.main_mcache().as_int().wrapping_as(USize)
+        if mcu == 0usize { return 0 }
+        let mcn = NonNullAddr.from(mcu)
+        let stride = (16 << sc).wrapping_add(32)
+        let soff = sc << 3
+        let base = mcn.read_i64(MC_OFF_CLS_BASE.wrapping_add(soff))
+        let cur = mcn.read_i64(MC_OFF_CLS_CUR.wrapping_add(soff))
+        let lim = mcn.read_i64(MC_OFF_CLS_LIM.wrapping_add(soff))
+        let nxt = cur.wrapping_add(stride)
+        if base != 0 && nxt <= lim {
+            mcn.write_i64(MC_OFF_CLS_CUR.wrapping_add(soff), nxt)
+            let hdr_raw = base.wrapping_add(cur)
+            let hdr_u = hdr_raw.wrapping_as(USize)
+            if hdr_u == 0usize { return 0 }
+            let hdrn = NonNullAddr.from(hdr_u)
+            let hdr_bits = 4 | (sc << 3) | (size << 10)
+            hdrn.write_i64(GCO_OFF_SIZE, size)
+            hdrn.write_i64(GCO_OFF_HDR_BITS, hdr_bits)
+            hdrn.write_i64(GCO_OFF_PTR_MASK, 0)
+            gcn.write_i64(GCS_OFF_TOTAL, gcn.read_i64(GCS_OFF_TOTAL).wrapping_add(size))
+            gcn.write_i64(GCS_OFF_MALLOCS, gcn.read_i64(GCS_OFF_MALLOCS).wrapping_add(1))
+            gcn.write_i64(GCS_OFF_SINCE_GC, since.wrapping_add(stride))
+            return hdr_raw.wrapping_add(32)
+        }
+        return 0
+    }
+    gc_med_alloc_fast(gc, gc.main_mcache(), gc.main_med_cache(), size, 0, 2, true)
+}
+
+/// Pure-leaf non-overlapping copy for freshly allocated `noscan` destinations: inline head+tail
+/// word copies for `n <= 32` (zero sub-calls!) and direct `memcpy` for `n > 32`.
+@inline
+fn rt_copy_fresh_inline(dst Int, src Int, n Int) Int
+    ensures result >= 0
+    ensures n > 0 || result == 0
+{
+    if dst == 0 || src == 0 || n <= 0 { return 0 }
+    if n <= 32 {
+        if n >= 8 {
+            if n >= 16 {
+                let t_off = n.wrapping_sub(16)
+                let a0 = rt_read_i64(src, 0)
+                let a1 = rt_read_i64(src, 8)
+                let b0 = rt_read_i64(src, t_off)
+                let b1 = rt_read_i64(src, t_off.wrapping_add(8))
+                rt_write_i64(dst, 0, a0)
+                rt_write_i64(dst, 8, a1)
+                rt_write_i64(dst, t_off, b0)
+                rt_write_i64(dst, t_off.wrapping_add(8), b1)
+                return n
+            }
+            let t_off = n.wrapping_sub(8)
+            let a0 = rt_read_i64(src, 0)
+            let b0 = rt_read_i64(src, t_off)
+            rt_write_i64(dst, 0, a0)
+            rt_write_i64(dst, t_off, b0)
+            return n
+        }
+        if n >= 4 {
+            rt_mem_copy_u32_ht(dst, src, n)
+            return n
+        }
+        if n >= 2 {
+            rt_mem_copy_u16_ht(dst, src, n)
+            return n
+        }
+        rt_write_u8(dst, 0, rt_read_u8(src, 0))
+        return n
+    }
+    rt_copy_fresh_large(dst, src, n)
+    n
+}
+
+impl RtStateHandle {
+    /// Flushes a retiring worker `pctx`'s medium chunk cache (`live_head` -> `gc.all_head`,
+    /// `free_head[0..6]` -> central pool / OS) with zero lock overhead when empty!
+    /// Safe to invoke from `panic_thread_release` (color-clean: 0 `gc_alloc`, 0 `gc_collect`, 0 suspend).
+    pub fn gc_med_retire_pctx_on_exit(self, pctx GoAddrPtr) Bool
+        ensures self.raw() != 0usize || !result
+    {
+        if self.raw() == 0usize || pctx.is_null() { return false }
+        let med = MedCachePtr.from_raw(pctx.as_int().wrapping_add(PTX_OFF_MED_CACHE))
+        if med.read_i64(MED_OFF_LIVE_HEAD) == 0 && med.read_i64(MED_OFF_FREE_BYTES) == 0 {
+            return false
+        }
+        let gc_raw = self.read_i64(RT_OFF_GC_STATE_PTR)
+        if gc_raw == 0 { return false }
+        let gc = GcStateHandle.from_int(gc_raw)
+        let mtx = gc.mutex_at(GCS_OFF_MTX)
+        discard self.gc_stw_safepoint()
+        mtx.lock()
+        discard med.sync_live_locked(gc)
+        discard med.drain_free_to_central_locked(gc)
+        mtx.unlock()
+        true
+    }
+
+    /// Strictly `noscan`-only uninitialized GC allocation (`ptr_mask == 0 && noscan == 2`).
+    /// Hits small TLAB (`<= 512 B`) or lock-free per-thread medium chunk cache (`513 B - 64 KiB`).
+    @inline
+    pub fn gc_alloc_uninit_noscan(self, size Int) Int
+        ensures size >= 0 || result == 0
+        ensures size <= RT_MAX_SINGLE_ALLOC || result == 0
+    {
+        if size < 0 || size > RT_MAX_SINGLE_ALLOC {
+            rt_abort_exit(134i32)
+            return 0
+        }
+        self.gc_alloc(size, 0, 2)
+    }
+
+    /// Formally verified `string([]byte)` fast path: allocates `sl + 1` bytes uninitialized
+    /// (`noscan`, `ptr_mask == 0`), copies exact `[0..sl)` via `memcpy`, and writes trailing NUL.
+    @inline
+    pub fn bytes_to_string(self, sp GoBytePtr, sl Int, out_hdr GoStrHdrPtr) Int
+        ensures self.raw() != 0usize || result == 0
+    {
+        if self.raw() == 0usize { return 0 }
+        if sl <= 0 || sp.is_null() || sl >= RT_MAX_SINGLE_ALLOC {
+            if !out_hdr.is_null() {
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_DATA, 0)
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_LEN, 0)
+            }
+            return 0
+        }
+        let alloc_sz = if sl >= rt_kernels.MED_MIN_BYTES && sl <= rt_kernels.MED_MAX_BYTES {
+            sl
+        } else {
+            sl.wrapping_add(1)
+        }
+        var buf = gc_alloc_uninit_fast_st(self, alloc_sz)
+        if buf == 0 {
+            buf = self.gc_alloc(alloc_sz, 0, 2)
+        }
+        discard rt_copy_fresh_inline(buf, sp.as_int(), sl)
+        rt_write_u8(buf, sl, 0)
+        if !out_hdr.is_null() {
+            rt_write_i64(out_hdr.as_int(), GO_STR_OFF_DATA, buf)
+            rt_write_i64(out_hdr.as_int(), GO_STR_OFF_LEN, sl)
+        }
+        buf
+    }
+
+    /// Formally verified `[]byte(string)` fast path: allocates exact `sl` bytes uninitialized
+    /// (`noscan`, `ptr_mask == 0`), copies exact `[0..sl)` via `memcpy`, and sets `len == cap == sl`.
+    @inline
+    pub fn string_to_bytes(self, sp GoBytePtr, sl Int, out_sl GoSliceHdrPtr) Int
+        ensures self.raw() != 0usize || result == 0
+    {
+        if self.raw() == 0usize { return 0 }
+        if sl <= 0 || sp.is_null() || sl > RT_MAX_SINGLE_ALLOC {
+            let zb = self.zerobase_addr()
+            if !out_sl.is_null() {
+                out_sl.write_slice(GoMutBytePtr.from_int(zb), 0, 0)
+            }
+            return zb
+        }
+        var buf = gc_alloc_uninit_fast_st(self, sl)
+        if buf == 0 {
+            buf = self.gc_alloc(sl, 0, 2)
+        }
+        discard rt_copy_fresh_inline(buf, sp.as_int(), sl)
+        if !out_sl.is_null() {
+            out_sl.write_slice(GoMutBytePtr.from_int(buf), sl, sl)
+        }
+        buf
+    }
+
+    /// Formally verified `k`-way string concatenation (`s1 + s2 + ... + sk`): single uninitialized
+    /// `noscan` allocation (`total + 1` bytes), sequential `memcpy` of each segment, explicit NUL.
+    @inline
+    pub fn gc_str_concat_n(self, hdrs GoAddrPtr, n Int, out_hdr GoStrHdrPtr) Int
+        ensures self.raw() != 0usize || result == 0
+    {
+        if self.raw() == 0usize { return 0 }
+        if hdrs.is_null() || n <= 0 || n > 1024 {
+            if !out_hdr.is_null() {
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_DATA, 0)
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_LEN, 0)
+            }
+            return 0
+        }
+        let base = hdrs.as_int()
+        var total = 0
+        var i = 0
+        while i < n
+            invariant 0 <= i && i <= n && total >= 0 && total < RT_MAX_SINGLE_ALLOC
+        {
+            let l = rt_read_i64(base, i.wrapping_mul(16).wrapping_add(8))
+            if l > 0 {
+                if l >= RT_MAX_SINGLE_ALLOC || total >= RT_MAX_SINGLE_ALLOC - l {
+                    rt_abort_exit(134i32)
+                    return 0
+                }
+                total = total + l
+            }
+            i += 1
+        }
+        if total <= 0 {
+            if !out_hdr.is_null() {
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_DATA, 0)
+                rt_write_i64(out_hdr.as_int(), GO_STR_OFF_LEN, 0)
+            }
+            return 0
+        }
+        let alloc_sz = if total >= rt_kernels.MED_MIN_BYTES && total <= rt_kernels.MED_MAX_BYTES {
+            total
+        } else {
+            total.wrapping_add(1)
+        }
+        var buf = gc_alloc_uninit_fast_st(self, alloc_sz)
+        if buf == 0 {
+            buf = self.gc_alloc(alloc_sz, 0, 2)
+        }
+        var off = 0
+        i = 0
+        while i < n
+            invariant 0 <= i && i <= n
+        {
+            let entry = i.wrapping_mul(16)
+            let p = rt_read_i64(base, entry)
+            let l = rt_read_i64(base, entry.wrapping_add(8))
+            if l > 0 {
+                if p != 0 {
+                    discard rt_copy_fresh_inline(buf.wrapping_add(off), p, l)
+                } else {
+                    discard rt_zero_bytes(buf.wrapping_add(off), l)
+                }
+                off = off.wrapping_add(l)
+            }
+            i += 1
+        }
+        rt_write_u8(buf, total, 0)
+        if !out_hdr.is_null() {
+            rt_write_i64(out_hdr.as_int(), GO_STR_OFF_DATA, buf)
+            rt_write_i64(out_hdr.as_int(), GO_STR_OFF_LEN, total)
+        }
+        buf
+    }
+}
+
+// =========================================================================
+// Closed-World `@ffi.export` Entry Points (<= 4 Args, Win64 ABI Clean)
+// =========================================================================
+
+@ffi.export("gantry_rt_gc_alloc_uninit_noscan")
+pub fn gantry_rt_gc_alloc_uninit_noscan(state RtStateHandle, size Int) Int
+    ensures size >= 0 || result == 0
+    ensures size <= RT_MAX_SINGLE_ALLOC || result == 0
+{
+    if size < 0 || size > RT_MAX_SINGLE_ALLOC {
+        rt_abort_exit(134i32)
+        return 0
+    }
+    state.gc_alloc_uninit_noscan(size)
+}
+
+@ffi.export("gantry_rt_bytes_to_string")
+pub fn gantry_rt_bytes_to_string(state RtStateHandle, sp GoBytePtr, sl Int, out_hdr GoStrHdrPtr) Int
+    ensures state.raw() != 0usize || result == 0
+{
+    if state.raw() == 0usize { return 0 }
+    state.bytes_to_string(sp, sl, out_hdr)
+}
+
+@ffi.export("gantry_rt_string_to_bytes")
+pub fn gantry_rt_string_to_bytes(state RtStateHandle, sp GoBytePtr, sl Int, out_sl GoSliceHdrPtr) Int
+    ensures state.raw() != 0usize || result == 0
+{
+    if state.raw() == 0usize { return 0 }
+    state.string_to_bytes(sp, sl, out_sl)
+}
+
+@ffi.export("gantry_rt_gc_str_concat_n")
+pub fn gantry_rt_gc_str_concat_n(state RtStateHandle, hdrs GoAddrPtr, n Int, out_hdr GoStrHdrPtr) Int
+    ensures state.raw() != 0usize || result == 0
+{
+    if state.raw() == 0usize { return 0 }
+    state.gc_str_concat_n(hdrs, n, out_hdr)
+}

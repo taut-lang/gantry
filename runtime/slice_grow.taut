@@ -182,8 +182,10 @@ pub fn rt_slice_copy(dst GoMutBytePtr, dst_len Int, src GoBytePtr, src_len Int, 
 
 /// GC-managed 4-arg slice growth (`hdr_ptr` holds `{old_ptr, old_len, old_cap}`, updated in-place).
 /// `elem_info = (elem_size << 1) | noscan`. Strictly 4 params for Win64 ABI register parity.
+/// When `overwrite_new == true && noscan != 0`, caller guarantees it immediately writes `[old_len..new_len)`
+/// before any read/safepoint, so only spare capacity `[new_len * esz .. byte_sz)` is zeroed!
 impl RtStateHandle {
-    pub fn gc_slice_grow(self, hdr GoSliceHdrPtr, new_len Int, elem_info Int) Int
+    fn gc_slice_grow_impl(self, hdr GoSliceHdrPtr, new_len Int, elem_info Int, overwrite_new Bool) Int
         ensures self.raw() != 0usize || result == 0
     {
         if self.raw() == 0usize { return 0 }
@@ -215,7 +217,18 @@ impl RtStateHandle {
             } else {
                 256
             }
-            let new_ptr = self.gc_alloc(alloc_cap, 0, 1)
+            let new_ptr = if overwrite_new {
+                let p = self.gc_alloc(alloc_cap, 0, 2)
+                if nl >= 0 && nl <= 536870912 && alloc_cap >= 0 && alloc_cap <= 536870912 && nl <= alloc_cap {
+                    let tail_z = rt_kernels.gc_uninit_tail_zero_len(nl, alloc_cap)
+                    if tail_z > 0 {
+                        discard rt_zero_bytes(p.wrapping_add(nl), tail_z)
+                    }
+                }
+                p
+            } else {
+                self.gc_alloc(alloc_cap, 0, 1)
+            }
             rt_write_i64(hdr_raw, 0, new_ptr)
             rt_write_i64(hdr_raw, 8, nl)
             rt_write_i64(hdr_raw, 16, alloc_cap)
@@ -233,10 +246,13 @@ impl RtStateHandle {
             }
         }
         let raw_bytes = alloc_cap.wrapping_mul(esz)
-        // Round slice capacity up to the paid-for GC size class (matches Go `runtime.growslice`
-        // `roundupsize`), eliminating redundant small-slice reallocations at zero extra memory cost!
-        if raw_bytes <= 4096 {
-            let cls_bytes = if raw_bytes <= 16 {
+        // Round slice capacity up to the paid-for GC TLAB / medium chunk bin (<= 64 KiB,
+        // matches Go `runtime.growslice` `roundupsize`), eliminating redundant reallocations at 0 extra cost!
+        if raw_bytes > 0 && raw_bytes <= rt_kernels.MED_MAX_BYTES {
+            let mbin = rt_kernels.med_chunk_bin(raw_bytes)
+            let cls_bytes = if mbin >= 0 && mbin < 7 {
+                rt_kernels.med_bin_bytes(mbin)
+            } else if raw_bytes <= 16 {
                 16
             } else if raw_bytes <= 32 {
                 32
@@ -246,14 +262,8 @@ impl RtStateHandle {
                 128
             } else if raw_bytes <= 256 {
                 256
-            } else if raw_bytes <= 512 {
-                512
-            } else if raw_bytes <= 1024 {
-                1024
-            } else if raw_bytes <= 2048 {
-                2048
             } else {
-                4096
+                512
             }
             let rounded_cap = if esz == 1 {
                 cls_bytes
@@ -276,18 +286,35 @@ impl RtStateHandle {
             0
         }
         // Always zero-initialize spare capacity so reslicing into `s[:cap(s)]` never observes
-        // uninitialized heap memory. When copying old elements into a `noscan` slice, skip
-        // zeroing the overwritten prefix and zero only `[copy_bytes, byte_sz)`.
-        let alloc_mode = if noscan != 0 {
-            if copy_bytes > 0 { 2 } else { 1 }
+        // uninitialized heap memory. For `noscan`:
+        //   - `overwrite_new`: caller immediately overwrites `[copy_bytes, nl_bytes)` -> zero ONLY `[nl_bytes, byte_sz)`.
+        //   - normal copy: skip zeroing `[0, copy_bytes)` and zero `[copy_bytes, byte_sz)`.
+        let use_uninit = noscan != 0 && (overwrite_new || copy_bytes > 0)
+        let alloc_mode = if use_uninit {
+            2
+        } else if noscan != 0 {
+            1
         } else {
             0
         }
         let new_ptr = self.gc_alloc(byte_sz, pmask, alloc_mode)
         if copy_bytes > 0 {
             discard rt_copy_fresh(new_ptr, old_ptr, copy_bytes)
-            if noscan != 0 && copy_bytes < byte_sz {
-                discard rt_zero_bytes(new_ptr.wrapping_add(copy_bytes), byte_sz.wrapping_sub(copy_bytes))
+        }
+        if use_uninit && byte_sz >= 0 && byte_sz <= 536870912 {
+            let written_raw = if overwrite_new { nl.wrapping_mul(esz) } else { copy_bytes }
+            let written = if written_raw < 0 {
+                0
+            } else if written_raw > byte_sz {
+                byte_sz
+            } else {
+                written_raw
+            }
+            if written >= 0 && written <= 536870912 && written <= byte_sz {
+                let tail_z = rt_kernels.gc_uninit_tail_zero_len(written, byte_sz)
+                if tail_z > 0 {
+                    discard rt_zero_bytes(new_ptr.wrapping_add(written), tail_z)
+                }
             }
         }
         rt_write_i64(hdr_raw, 0, new_ptr)
@@ -295,4 +322,29 @@ impl RtStateHandle {
         rt_write_i64(hdr_raw, 16, alloc_cap)
         new_ptr
     }
+
+    pub fn gc_slice_grow(self, hdr GoSliceHdrPtr, new_len Int, elem_info Int) Int
+        ensures self.raw() != 0usize || result == 0
+    {
+        if self.raw() == 0usize { return 0 }
+        self.gc_slice_grow_impl(hdr, new_len, elem_info, false)
+    }
+
+    pub fn gc_slice_grow_uninit(self, hdr GoSliceHdrPtr, new_len Int, elem_info Int) Int
+        ensures self.raw() != 0usize || result == 0
+    {
+        if self.raw() == 0usize { return 0 }
+        self.gc_slice_grow_impl(hdr, new_len, elem_info, true)
+    }
+}
+
+/// Strictly-guarded `noscan` slice grow for `append(dst, src...)` / `slices.Clone` / `strings.Builder`:
+/// skips zeroing `[old_len..new_len)` (immediately overwritten by caller) while ALWAYS zeroing
+/// spare capacity `[new_len..cap)` and failing closed to full zero-init for pointer-bearing elements!
+@ffi.export("gantry_rt_gc_slice_grow_uninit")
+pub fn gantry_rt_gc_slice_grow_uninit(state RtStateHandle, hdr GoSliceHdrPtr, new_len Int, elem_info Int) Int
+    ensures state.raw() != 0usize || result == 0
+{
+    if state.raw() == 0usize { return 0 }
+    state.gc_slice_grow_uninit(hdr, new_len, elem_info)
 }

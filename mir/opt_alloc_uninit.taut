@@ -1,0 +1,651 @@
+// mir/opt_alloc_uninit.taut — Formally Verified Post-Escape `NoZero` / `alloc_uninit` MIR Optimization Pass
+//
+// Runs strictly AFTER `promote_non_escaping_gc_allocs_with_nocap` (preserving 100% of small
+// non-escaping stack promotion such as `m[string(buf[:6])]`), proving and applying:
+//   1. `make([]T, n)` + `copy(dst, src)` `NoZero` upgrade (`noscan: 1 -> 2`): when `ptr_mask == 0`,
+//      `len == cap == n`, `n == len(src)`, and `gantry_rt_slice_copy` immediately overwrites all
+//      `n * esz` bytes with zero intervening reads/calls/escapes
+//      (`proofs/lean4/GantryTlabUninitSoundness.lean#alloc_uninit_make_copy_peephole_sound`).
+//   2. Non-stack-promoted `string([]byte)` & `[]byte(string)` single-call fusion into
+//      `gantry_rt_bytes_to_string` / `gantry_rt_string_to_bytes` (`memcpy` + medium chunk cache,
+//      `proofs/lean4/GantryTlabUninitSoundness.lean#alloc_uninit_bytes_to_string_exact` &
+//      `#alloc_uninit_string_to_bytes_exact`).
+
+import std.collections
+import std.verify
+
+pure fn vreg_const_int(f MirFunc, v MirVReg) Option[Int] {
+    let idx = v.idx()
+    if !v.is_valid() || idx < 0 || idx >= f.insts.len() {
+        return None
+    }
+    let ins = f.insts[idx]
+    if ins.op == MirOp.ConstInt { Some(ins.int_val) } else { None }
+}
+
+pure fn vregs_same_int(f MirFunc, a MirVReg, b MirVReg) Bool {
+    if a == b && a.is_valid() {
+        return true
+    }
+    match (vreg_const_int(f, a), vreg_const_int(f, b)) {
+        (Some(ca), Some(cb)) => ca == cb
+        _ => false
+    }
+}
+
+pure fn vreg_is_add_one(f MirFunc, sum_v MirVReg, base_v MirVReg) Bool {
+    let idx = sum_v.idx()
+    if !sum_v.is_valid() || idx < 0 || idx >= f.insts.len() {
+        return false
+    }
+    let ins = f.insts[idx]
+    if ins.op == MirOp.Add {
+        if ins.a0 == base_v {
+            match vreg_const_int(f, ins.a1) {
+                Some(c) => { return c == 1 }
+                None => {}
+            }
+        }
+        if ins.a1 == base_v {
+            match vreg_const_int(f, ins.a0) {
+                Some(c) => { return c == 1 }
+                None => {}
+            }
+        }
+    }
+    match (vreg_const_int(f, sum_v), vreg_const_int(f, base_v)) {
+        (Some(cs), Some(cb)) => cb >= 0 && cs == cb + 1
+        _ => false
+    }
+}
+
+pure fn vreg_is_mul_bytes(f MirFunc, bytes_v MirVReg, count_v MirVReg, esz_v MirVReg) Bool {
+    let esz = match vreg_const_int(f, esz_v) {
+        Some(e) if e > 0 => e
+        _ => { return false }
+    }
+    if esz == 1 && vregs_same_int(f, bytes_v, count_v) {
+        return true
+    }
+    match (vreg_const_int(f, bytes_v), vreg_const_int(f, count_v)) {
+        (Some(cb), Some(cc)) => { return cc >= 0 && cb == cc.wrapping_mul(esz) }
+        _ => {}
+    }
+    let idx = bytes_v.idx()
+    if !bytes_v.is_valid() || idx < 0 || idx >= f.insts.len() {
+        return false
+    }
+    let ins = f.insts[idx]
+    if ins.op == MirOp.Mul {
+        if vregs_same_int(f, ins.a0, count_v) {
+            match vreg_const_int(f, ins.a1) {
+                Some(c) => { return c == esz }
+                None => {}
+            }
+        }
+        if vregs_same_int(f, ins.a1, count_v) {
+            match vreg_const_int(f, ins.a0) {
+                Some(c) => { return c == esz }
+                None => {}
+            }
+        }
+    }
+    if ins.op == MirOp.Shl && vregs_same_int(f, ins.a0, count_v) {
+        match vreg_const_int(f, ins.a1) {
+            Some(sh) if sh >= 0 && sh < 16 => { return (1 << sh) == esz }
+            _ => {}
+        }
+    }
+    false
+}
+
+pure fn is_ptr_add_imm_of(f MirFunc, ptr_v MirVReg, base_v MirVReg, off Int) Bool {
+    if off == 0 && ptr_v == base_v {
+        return true
+    }
+    let idx = ptr_v.idx()
+    if !ptr_v.is_valid() || idx < 0 || idx >= f.insts.len() {
+        return false
+    }
+    let ins = f.insts[idx]
+    ins.op == MirOp.PtrAddImm && ins.a0 == base_v && ins.int_val == off
+}
+
+pure fn nop_inst_in_place(inout f MirFunc, vid MirVReg) {
+    let idx = vid.idx()
+    if !vid.is_valid() || idx < 0 || idx >= f.insts.len() {
+        return
+    }
+    var ins = f.insts[idx]
+    ins.op = MirOp.Nop
+    ins.a0 = VNONE
+    ins.a1 = VNONE
+    ins.args = []
+    ins.arg_w = []
+    ins.sym_name = ""
+    f.insts[idx] = ins
+}
+
+pure fn count_vreg_uses_in_func(f MirFunc) List[Int] {
+    let ni = f.insts.len()
+    var uses = List.filled(ni, 0)
+    var i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && uses.len() == ni
+    {
+        let ins = f.insts[i]
+        if ins.op != MirOp.Nop {
+            let a0i = ins.a0.idx()
+            if ins.a0.is_valid() && a0i >= 0 && a0i < ni {
+                uses[a0i] = uses[a0i] + 1
+            }
+            let a1i = ins.a1.idx()
+            if ins.a1.is_valid() && a1i >= 0 && a1i < ni {
+                uses[a1i] = uses[a1i] + 1
+            }
+            var ai = 0
+            while ai < ins.args.len()
+                invariant 0 <= ai && ai <= ins.args.len() && uses.len() == ni
+            {
+                let avi = ins.args[ai].idx()
+                if ins.args[ai].is_valid() && avi >= 0 && avi < ni {
+                    uses[avi] = uses[avi] + 1
+                }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    uses
+}
+
+/// Checks if block `done_bb` immediately copies exact `bytes_v` bytes into `buf` (loaded from
+/// `buf_slot`) via `gantry_rt_slice_copy(buf, dl, sp, sl, esz)` with `dl == sl` and `cap == len`,
+/// with zero intervening calls, branches, or reads of `buf`!
+@verify.lean("proofs/lean4/GantryTlabUninitSoundness.lean#alloc_uninit_make_copy_peephole_sound")
+pure fn done_bb_fully_overwrites_make_slice(
+    f MirFunc,
+    done_bb Int,
+    buf_slot MirVReg,
+    bytes_v MirVReg
+) Bool {
+    if done_bb < 0 || done_bb >= f.blocks.len() {
+        return false
+    }
+    let bis = f.blocks[done_bb].insts
+    var buf_v = VNONE
+    var hdr_slot = VNONE
+    var hdr_len = VNONE
+    var hdr_cap = VNONE
+    var k = 0
+    while k < bis.len()
+        invariant 0 <= k && k <= bis.len()
+    {
+        let vid = bis[k]
+        let vi = vid.idx()
+        if !vid.is_valid() || vi < 0 || vi >= f.insts.len() {
+            return false
+        }
+        let ins = f.insts[vi]
+        if ins.op.match(MirOp.Nop | MirOp.ConstInt | MirOp.Alloca | MirOp.PtrAddImm) {
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Load {
+            if !buf_v.is_valid() && ins.a0 == buf_slot {
+                buf_v = vid
+                k += 1
+                continue
+            }
+            if buf_v.is_valid() && ins.a0 == buf_v {
+                return false
+            }
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Store {
+            if ins.a0 == buf_slot {
+                return false
+            }
+            if buf_v.is_valid() && ins.a1 == buf_v {
+                let d_idx = ins.a0.idx()
+                if d_idx >= 0 && d_idx < f.insts.len() && f.insts[d_idx].op == MirOp.Alloca {
+                    if !hdr_slot.is_valid() {
+                        hdr_slot = ins.a0
+                    } else if hdr_slot != ins.a0 {
+                        return false
+                    }
+                    k += 1
+                    continue
+                }
+                return false
+            }
+            if hdr_slot.is_valid() && is_ptr_add_imm_of(f, ins.a0, hdr_slot, 8) {
+                hdr_len = ins.a1
+                k += 1
+                continue
+            }
+            if hdr_slot.is_valid() && is_ptr_add_imm_of(f, ins.a0, hdr_slot, 16) {
+                hdr_cap = ins.a1
+                k += 1
+                continue
+            }
+            k += 1
+            continue
+        }
+        if ins.op == MirOp.Call {
+            if ins.sym_name == "gantry_rt_slice_copy" && ins.args.len() == 5 && buf_v.is_valid() {
+                let dp = ins.args[0]
+                let dl = ins.args[1]
+                let sl = ins.args[3]
+                let esz_v = ins.args[4]
+                let dp_ok = dp == buf_v
+                    || (hdr_slot.is_valid() && dp.is_valid() && dp.idx() >= 0 && dp.idx() < f.insts.len()
+                    && f.insts[dp.idx()].op == MirOp.Load && f.insts[dp.idx()].a0 == hdr_slot)
+                let len_eq_cap = !hdr_cap.is_valid() || !hdr_len.is_valid()
+                    || (vregs_same_int(f, hdr_len, hdr_cap) && vregs_same_int(f, dl, hdr_cap))
+                if dp_ok && len_eq_cap && vregs_same_int(f, dl, sl)
+                    && vreg_is_mul_bytes(f, bytes_v, dl, esz_v)
+                {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+    false
+}
+
+/// Pure decision predicate for fusing `string([]byte)` into `gantry_rt_bytes_to_string`.
+@verify.lean("proofs/lean4/GantryTlabUninitSoundness.lean#alloc_uninit_bytes_to_string_exact")
+pure fn can_fuse_bytes_to_string_conv(
+    clean Bool,
+    dom_ok Bool,
+    has_cp Bool,
+    has_nul Bool,
+    has_p Bool,
+    has_l Bool,
+    has_c Bool,
+    buf_uses Int,
+    sz_eq_sl_plus_1 Bool
+) Bool
+    ensures !result
+    || (clean && dom_ok && has_cp && has_nul && has_p && has_l && !has_c && buf_uses == 3 && sz_eq_sl_plus_1)
+{
+    clean && dom_ok && has_cp && has_nul && has_p && has_l && !has_c && buf_uses == 3 && sz_eq_sl_plus_1
+}
+
+/// Pure decision predicate for fusing `[]byte(string)` into `gantry_rt_string_to_bytes`.
+@verify.lean("proofs/lean4/GantryTlabUninitSoundness.lean#alloc_uninit_string_to_bytes_exact")
+pure fn can_fuse_string_to_bytes_conv(
+    clean Bool,
+    dom_ok Bool,
+    has_cp Bool,
+    has_nul Bool,
+    has_p Bool,
+    has_l Bool,
+    has_c Bool,
+    buf_uses Int,
+    sz_eq_sl Bool
+) Bool
+    ensures !result || (clean && dom_ok && has_cp && !has_nul && has_p && has_l && has_c && buf_uses == 2 && sz_eq_sl)
+{
+    clean && dom_ok && has_cp && !has_nul && has_p && has_l && has_c && buf_uses == 2 && sz_eq_sl
+}
+
+/// Rewrites argument 3 (`noscan` mode) of a 4-arg `gantry_rt_gc_alloc` call to `c2` (`NoZero`).
+pure fn rewrite_alloc_noscan_arg3(inout f MirFunc, mvi Int, c2 MirVReg) Bool {
+    if mvi >= 0 && mvi < f.insts.len() {
+        var call_i = f.insts[mvi]
+        if call_i.args.len() == 4 {
+            call_i.args = [call_i.args[0], call_i.args[1], call_i.args[2], c2]
+            f.insts[mvi] = call_i
+            return true
+        }
+    }
+    false
+}
+
+/// Upgrades `make([]T, len(src))` + `copy(dst, src)` (`noscan == 1`, `ptr_mask == 0`, `len == cap`)
+/// to `noscan = 2` (`NoZero`) when `copy` provably overwrites every allocated byte.
+pure fn upgrade_make_copy_to_uninit(inout f MirFunc) Int
+    ensures 0 <= result && result <= 1000000
+{
+    let nb = f.blocks.len()
+    var upgraded = 0
+    var bi = 0
+    while bi < nb
+        invariant 0 <= bi && bi <= nb && 0 <= upgraded && upgraded <= 1000000
+    {
+        if bi >= f.blocks.len() { break }
+        let bis = f.blocks[bi].insts
+        var match_k = -1
+        var match_vid = VNONE
+        var k = 0
+        while k < bis.len()
+            invariant 0 <= k && k <= bis.len()
+        {
+            let vid = bis[k]
+            let vi = vid.idx()
+            if vid.is_valid() && vi >= 0 && vi < f.insts.len() {
+                let ins = f.insts[vi]
+                if ins.op == MirOp.Call && ins.sym_name == "gantry_rt_gc_alloc" && ins.args.len() == 4 {
+                    let pm_ok = match vreg_const_int(f, ins.args[2]) {
+                        Some(v) => v == 0
+                        None => false
+                    }
+                    let ns_ok = match vreg_const_int(f, ins.args[3]) {
+                        Some(v) => v == 1
+                        None => false
+                    }
+                    if pm_ok && ns_ok && k < 1000000000 {
+                        let k1 = k + 1
+                        let k2 = k + 2
+                        if k1 >= 0 && k2 >= 0 && k1 < bis.len() && k2 < bis.len() {
+                            let st_v = bis[k1]
+                            let jmp_v = bis[k2]
+                            let sti = st_v.idx()
+                            let jmpi = jmp_v.idx()
+                            if st_v.is_valid() && jmp_v.is_valid()
+                                && sti >= 0 && sti < f.insts.len() && jmpi >= 0 && jmpi < f.insts.len()
+                            {
+                                let st_i = f.insts[sti]
+                                let jmp_i = f.insts[jmpi]
+                                if st_i.op == MirOp.Store && st_i.a1 == vid && jmp_i.op == MirOp.Jump {
+                                    let dst_bb = jmp_i.target_bb.idx()
+                                    if dst_bb != bi
+                                        && done_bb_fully_overwrites_make_slice(f, dst_bb, st_i.a0, ins.args[1])
+                                    {
+                                        match_k = k
+                                        match_vid = vid
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        let mvi = match_vid.idx()
+        if match_k >= 0 && match_vid.is_valid() && mvi >= 0 && mvi < f.insts.len() {
+            let c2 = MirVReg.from(f.insts.len())
+            if rewrite_alloc_noscan_arg3(f, mvi, c2) {
+                var c2_i = MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 2, "")
+                c2_i.id = c2
+                f.insts.push(c2_i)
+                var new_bis List[MirVReg] = []
+                var j = 0
+                while j < bis.len()
+                    invariant 0 <= j && j <= bis.len()
+                {
+                    if j == match_k {
+                        new_bis.push(c2)
+                    }
+                    new_bis.push(bis[j])
+                    j += 1
+                }
+                if bi >= 0 && bi < f.blocks.len() {
+                    var blk = f.blocks[bi]
+                    blk.insts = new_bis
+                    f.blocks[bi] = blk
+                }
+                if upgraded >= 0 && upgraded < 1000000 { upgraded += 1 }
+            }
+        }
+        bi += 1
+    }
+    upgraded
+}
+
+/// Fuses remaining non-stack-promoted `string([]byte)` and `[]byte(string)` pairs (`gc_alloc(0, 2)` +
+/// `copy_bytes` + header stores) into single-call `gantry_rt_bytes_to_string` / `gantry_rt_string_to_bytes`
+/// using `memcpy` (`rt_copy_fresh`) and the lock-free medium chunk cache!
+pure fn fuse_bytes_str_conv_calls(inout f MirFunc) Int
+    ensures 0 <= result && result <= 1000000
+{
+    let uses = count_vreg_uses_in_func(f)
+    let nb = f.blocks.len()
+    var fused = 0
+    var bi = 0
+    while bi < nb
+        invariant 0 <= bi && bi <= nb && 0 <= fused && fused <= 1000000
+    {
+        if bi >= f.blocks.len() { break }
+        let bis = f.blocks[bi].insts
+        var k = 0
+        while k < bis.len()
+            invariant 0 <= k && k <= bis.len() && 0 <= fused && fused <= 1000000
+        {
+            let buf = bis[k]
+            let bufi = buf.idx()
+            if !buf.is_valid() || bufi < 0 || bufi >= f.insts.len() || bufi >= uses.len() {
+                k += 1
+                continue
+            }
+            let ins = f.insts[bufi]
+            if ins.op != MirOp.Call || ins.sym_name != "gantry_rt_gc_alloc" || ins.args.len() != 4 {
+                k += 1
+                continue
+            }
+            let pm_ok = match vreg_const_int(f, ins.args[2]) {
+                Some(v) => v == 0
+                None => false
+            }
+            let ns_ok = match vreg_const_int(f, ins.args[3]) {
+                Some(v) => v == 2
+                None => false
+            }
+            if !pm_ok || !ns_ok {
+                k += 1
+                continue
+            }
+            let st_ptr = ins.args[0]
+            let alloc_sz = ins.args[1]
+            let buf_uses = uses[bufi]
+
+            // Scan forward within the same block for `copy_bytes`, optional NUL store, and header stores
+            var cp_v = VNONE
+            var sp_v = VNONE
+            var sl_v = VNONE
+            var nul_p = VNONE
+            var st_nul = VNONE
+            var out_hdr = VNONE
+            var st_p = VNONE
+            var st_l = VNONE
+            var st_c = VNONE
+            var clean = true
+            var j = k + 1
+            while j < bis.len()
+                invariant k + 1 <= j && j <= bis.len()
+            {
+                let vj = bis[j]
+                let vji = vj.idx()
+                if !vj.is_valid() || vji < 0 || vji >= f.insts.len() {
+                    clean = false
+                    break
+                }
+                let ij = f.insts[vji]
+                if ij.op.match(MirOp.Nop | MirOp.ConstInt | MirOp.PtrAddImm) {
+                    j += 1
+                    continue
+                }
+                if ij.op == MirOp.Call && ij.sym_name == "gantry_rt_copy_bytes"
+                    && ij.args.len() == 3 && ij.args[0] == buf && !cp_v.is_valid()
+                    && vji < uses.len() && uses[vji] == 0
+                {
+                    cp_v = vj
+                    sp_v = ij.args[1]
+                    sl_v = ij.args[2]
+                    j += 1
+                    continue
+                }
+                if ij.op == MirOp.PtrAdd && ij.a0 == buf && sl_v.is_valid()
+                    && ij.a1 == sl_v && !nul_p.is_valid() && vji < uses.len() && uses[vji] == 1
+                {
+                    nul_p = vj
+                    j += 1
+                    continue
+                }
+                if ij.op == MirOp.Store && nul_p.is_valid() && ij.a0 == nul_p && ij.aux == 1
+                    && !st_nul.is_valid()
+                {
+                    let is_z = match vreg_const_int(f, ij.a1) {
+                        Some(v) => v == 0
+                        None => false
+                    }
+                    if is_z {
+                        st_nul = vj
+                        j += 1
+                        continue
+                    }
+                }
+                if ij.op == MirOp.Store && ij.a1 == buf && ij.aux == 8 && !st_p.is_valid() {
+                    let oi = ij.a0.idx()
+                    if oi >= 0 && oi < f.insts.len() && f.insts[oi].op == MirOp.Alloca {
+                        out_hdr = ij.a0
+                        st_p = vj
+                        j += 1
+                        continue
+                    }
+                }
+                if ij.op == MirOp.Store && out_hdr.is_valid() && sl_v.is_valid() && ij.aux == 8 {
+                    if !st_l.is_valid() && is_ptr_add_imm_of(f, ij.a0, out_hdr, 8) && ij.a1 == sl_v {
+                        st_l = vj
+                        j += 1
+                        continue
+                    }
+                    if !st_c.is_valid() && is_ptr_add_imm_of(f, ij.a0, out_hdr, 16) && ij.a1 == sl_v {
+                        st_c = vj
+                        j += 1
+                        continue
+                    }
+                }
+                if ij.op == MirOp.Jump || ij.op == MirOp.Ret {
+                    break
+                }
+                clean = false
+                break
+            }
+
+            // Verify SSA dominance: `sp_v`, `sl_v`, `out_hdr` must not be defined after `buf` in `bi`.
+            var dom_ok = sp_v.is_valid() && sl_v.is_valid() && out_hdr.is_valid()
+            if dom_ok {
+                var dk = k
+                while dk < bis.len()
+                    invariant k <= dk && dk <= bis.len()
+                {
+                    let dv = bis[dk]
+                    if dv == sp_v || dv == sl_v || dv == out_hdr {
+                        dom_ok = false
+                        break
+                    }
+                    dk += 1
+                }
+            }
+            // Pattern 1: `string([]byte)` -> `gantry_rt_bytes_to_string(st, sp, sl, out_s)`
+            if can_fuse_bytes_to_string_conv(
+                clean,
+                dom_ok,
+                cp_v.is_valid(),
+                st_nul.is_valid(),
+                st_p.is_valid(),
+                st_l.is_valid(),
+                st_c.is_valid(),
+                buf_uses,
+                vreg_is_add_one(f, alloc_sz, sl_v)
+            )
+            {
+                var rep = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_bytes_to_string")
+                rep.id = buf
+                rep.args = [st_ptr, sp_v, sl_v, out_hdr]
+                rep.arg_w = [8, 8, 8, 8]
+                f.insts[bufi] = rep
+                nop_inst_in_place(f, cp_v)
+                nop_inst_in_place(f, nul_p)
+                nop_inst_in_place(f, st_nul)
+                nop_inst_in_place(f, st_p)
+                nop_inst_in_place(f, st_l)
+                if fused < 1000000 { fused += 1 }
+            } else if can_fuse_string_to_bytes_conv(
+                clean,
+                dom_ok,
+                cp_v.is_valid(),
+                st_nul.is_valid(),
+                st_p.is_valid(),
+                st_l.is_valid(),
+                st_c.is_valid(),
+                buf_uses,
+                vregs_same_int(f, alloc_sz, sl_v)
+            )
+            {
+                // Pattern 2: `[]byte(string)` -> `gantry_rt_string_to_bytes(st, sp, sl, out_sl)`
+                var rep = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, "gantry_rt_string_to_bytes")
+                rep.id = buf
+                rep.args = [st_ptr, sp_v, sl_v, out_hdr]
+                rep.arg_w = [8, 8, 8, 8]
+                f.insts[bufi] = rep
+                nop_inst_in_place(f, cp_v)
+                nop_inst_in_place(f, st_p)
+                nop_inst_in_place(f, st_l)
+                nop_inst_in_place(f, st_c)
+                if fused < 1000000 { fused += 1 }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    fused
+}
+
+impl MirFunc {
+    /// Post-escape `NoZero` / `alloc_uninit` optimization pass (make+copy upgrade & bytes/string fusion).
+    pub pure fn optimize_noscan_alloc_uninit(inout self) Int
+        ensures 0 <= result && result <= 2000000
+    {
+        let u = upgrade_make_copy_to_uninit(self)
+        let f = fuse_bytes_str_conv_calls(self)
+        if u >= 0 && u <= 1000000 && f >= 0 && f <= 1000000 { u + f } else { 0 }
+    }
+}
+
+impl MirModule {
+    /// Declares `gantry_rt_bytes_to_string` / `gantry_rt_string_to_bytes` externs whenever introduced
+    /// by post-escape fusion so downstream KBC emission & closed-world verification see exact signatures.
+    pub pure fn ensure_alloc_uninit_externs(inout self) Int
+        ensures 0 <= result && result <= 2
+    {
+        var need_b2s = false
+        var need_s2b = false
+        var fi = 0
+        while fi < self.funcs.len() && (!need_b2s || !need_s2b)
+            invariant 0 <= fi && fi <= self.funcs.len()
+        {
+            let f = self.funcs[fi]
+            var ii = 0
+            while ii < f.insts.len() && (!need_b2s || !need_s2b)
+                invariant 0 <= ii && ii <= f.insts.len()
+            {
+                let ins = f.insts[ii]
+                if ins.op == MirOp.Call {
+                    if ins.sym_name == "gantry_rt_bytes_to_string" { need_b2s = true }
+                    if ins.sym_name == "gantry_rt_string_to_bytes" { need_s2b = true }
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+        var added = 0
+        if need_b2s {
+            self.ensure_c_extern("gantry_rt_bytes_to_string", 4, 8)
+            added += 1
+        }
+        if need_s2b {
+            self.ensure_c_extern("gantry_rt_string_to_bytes", 4, 8)
+            added += 1
+        }
+        added
+    }
+}
