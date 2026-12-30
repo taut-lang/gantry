@@ -32,6 +32,15 @@ pub record RtColorSummary {
     pub lock_fns_audited Int
 }
 
+pub record RtContractAuditSummary {
+    pub kir_rt_exports       Int
+    pub reg_symbols          Int
+    pub no_alloc_checked     Int
+    pub no_safepoint_checked Int
+    pub no_suspend_checked   Int
+    pub no_unwind_checked    Int
+}
+
 record KirCallGraph {
     fn_names        List[Text]
     fn_id           collections.Map[Text, Int]
@@ -792,5 +801,428 @@ pure fn run_rt_5color_self_test() Result[Bool, Text] {
         return Err(f"E_RT_5COLOR_SELFTEST: expected 1 audited lock fn in positive control, got {n_ok}")
     }
 
+    discard run_rt_contract_gate_self_test()?
+    Ok(true)
+}
+
+// =========================================================================
+// Closed-World Multi-Dimensional `rt_symbols` Contract Audit Against Compiled KIR (`gantry#56`)
+// =========================================================================
+
+pure fn is_unwind_ext_callee(sym Text) Bool {
+    sym.match("_Unwind_RaiseException" | "longjmp" | "_longjmp" | "siglongjmp")
+}
+
+pure fn parse_rt_symbols_registry(rt_sym_src Text, min_syms Int) Result[collections.Map[Text, Text], Text] {
+    let cls_body = extract_func_body(rt_sym_src, "fn classify_rt_helper(")
+    if cls_body.is_empty() {
+        return Err("E_RT_CONTRACT_PARSE: missing `classify_rt_helper` in mir/rt_symbols.taut")
+    }
+    if cls_body.contains("starts_with(\"gantry_rt_atomic_\")") {
+        return Err("E_RT_CONTRACT_WILDCARD: forbidden `gantry_rt_atomic_` prefix wildcard in classify_rt_helper")
+    }
+    if !cls_body.contains("RtHelperClass.UnregisteredRt") {
+        return Err("E_RT_CONTRACT_NO_FAILCLOSED: missing `RtHelperClass.UnregisteredRt` fail-closed branch")
+    }
+    var reg = collections.Map[Text, Text].new()
+    var pending List[Text] = []
+    let lines = cls_body.split("\n")
+    for _, raw_ln in lines {
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with("//") { continue }
+        var arrow = -1
+        var k = 0
+        while k + 1 < ln.len()
+            invariant 0 <= k && k <= ln.len()
+        {
+            if ln.byte_at(k).as(Int) == 61 && ln.byte_at(k + 1).as(Int) == 62 {
+                arrow = k
+                break
+            }
+            k += 1
+        }
+        let lhs = if arrow >= 0 { ln[0..arrow] } else { ln }
+        let lhsn = lhs.len()
+        var q = 0
+        while q < lhsn
+            invariant 0 <= q
+        {
+            if lhs.byte_at(q).as(Int) == 34 {
+                var e = q + 1
+                while e < lhsn && lhs.byte_at(e).as(Int) != 34
+                    invariant 0 <= e && e <= lhsn
+                {
+                    e += 1
+                }
+                if e < lhsn {
+                    let s = lhs[q + 1..e]
+                    if s.starts_with("gantry_rt_") {
+                        pending.push(s)
+                    }
+                    q = if e + 1 >= 0 && e + 1 <= lhsn { e + 1 } else { lhsn }
+                } else {
+                    break
+                }
+            } else {
+                q += 1
+            }
+        }
+        let search_txt = if arrow >= 0 { ln[arrow + 2..ln.len()] } else { ln }
+        let pfx = "RtHelperClass."
+        let pl = pfx.len()
+        let stn = search_txt.len()
+        var p = 0
+        while pl > 0 && p + pl <= stn
+            invariant 0 <= p && p <= stn
+        {
+            if search_txt[p..p + pl] == pfx {
+                var e = p + pl
+                while e < stn && is_kir_ident_byte(search_txt.byte_at(e).as(Int))
+                    invariant 0 <= e && e <= stn
+                {
+                    e += 1
+                }
+                let cls_name = search_txt[p + pl..e]
+                if cls_name != "UnregisteredRt" {
+                    for _, sym in pending {
+                        reg.set(sym, cls_name)
+                    }
+                }
+                pending = []
+                break
+            }
+            p += 1
+        }
+    }
+    if reg.len() < min_syms {
+        return Err(f"E_RT_CONTRACT_PARSE: parsed too few ({reg.len()}) registered runtime symbols (min {min_syms})")
+    }
+    Ok(reg)
+}
+
+pure fn parse_fn_excluded_rt_syms(rt_sym_src Text, fn_sig Text) collections.Set[Text] {
+    var out = collections.Set[Text].new()
+    let body = extract_func_body(rt_sym_src, fn_sig)
+    if body.is_empty() { return out }
+    let n = body.len()
+    let pat = "!= \""
+    let pl = pat.len()
+    var i = 0
+    while pl > 0 && i + pl <= n && i < n
+        invariant 0 <= i
+    {
+        if body[i..i + pl] == pat {
+            var e = i + pl
+            while e < n && body.byte_at(e).as(Int) != 34
+                invariant 0 <= e && e <= n
+            {
+                e += 1
+            }
+            if e < n {
+                let s = body[i + pl..e]
+                if s.starts_with("gantry_rt_") {
+                    out.insert(s)
+                }
+                i = if e + 1 >= 0 && e + 1 <= n { e + 1 } else { n }
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pure fn class_claims_no_alloc(cls Text) Bool {
+    cls.match(
+        "NonGcMetadata" | "CallDepth" | "GcFrame" | "NonGcMem" | "NonGcCoroLeaf"
+        | "NonGcGeneral" | "DeferPanicFrame" | "SetJmp" | "DeferPushOrRecover"
+    )
+}
+
+pure fn class_claims_no_safepoint(cls Text) Bool {
+    class_claims_no_alloc(cls) || cls.match("RetBufNoGc" | "AllocNoGc")
+}
+
+pure fn class_claims_no_unwind(cls Text) Bool {
+    class_claims_no_safepoint(cls)
+}
+
+pure fn class_claims_no_suspend(cls Text) Bool {
+    class_claims_no_safepoint(cls)
+        || cls.match("CoroSafeNoSuspend" | "GcAllocPrim" | "PanicRaise" | "PanicAlloc" | "PanicRterr")
+}
+
+pure fn compute_kir_contract_effects(g KirCallGraph, root Int) (Bool, Bool, Bool, Bool, Bool, Bool) {
+    let nf = g.fn_names.len()
+    if root < 0 || root >= nf {
+        return (false, false, false, false, false, false)
+    }
+    var vis = List.filled(nf, false)
+    vis[root] = true
+    var q List[Int] = [root]
+    var head = 0
+    var gc_collect = false
+    var gc_alloc = false
+    var gc_alloc_nogc = false
+    var unwind = false
+    var indirect = false
+    while head < q.len()
+        invariant 0 <= head && vis.len() == nf
+    {
+        let u = q[head]
+        head += 1
+        if u < 0 || u >= nf || u >= g.has_indirect.len() || u >= g.ext_callees.len() || u >= g.adj.len() {
+            continue
+        }
+        let nm = g.fn_names[u]
+        if g.has_indirect[u] { indirect = true }
+        if is_gc_collect_sym(nm) { gc_collect = true }
+        if nm.contains("gc_alloc_nogc") {
+            gc_alloc_nogc = true
+        } else if is_gc_alloc_sym(nm) {
+            gc_alloc = true
+        }
+        let exts = g.ext_callees[u]
+        var xi = 0
+        while xi < exts.len()
+            invariant 0 <= xi && xi <= exts.len()
+        {
+            if is_unwind_ext_callee(exts[xi]) { unwind = true }
+            xi += 1
+        }
+        let es = g.adj[u]
+        var ei = 0
+        while ei < es.len()
+            invariant 0 <= ei && ei <= es.len() && vis.len() == nf
+        {
+            let v = es[ei]
+            if v >= 0 && v < nf && !vis[v] {
+                vis[v] = true
+                q.push(v)
+            }
+            ei += 1
+        }
+    }
+
+    // Pass 2: coroutine/sync/I/O suspend reachability (excluding GC STW pause wait inside `gc_stw_safepoint`/`gc_collect`)
+    var vis2 = List.filled(nf, false)
+    vis2[root] = true
+    var q2 List[Int] = [root]
+    var h2 = 0
+    var suspend = false
+    while h2 < q2.len()
+        invariant 0 <= h2 && vis2.len() == nf
+    {
+        let u = q2[h2]
+        h2 += 1
+        if u < 0 || u >= nf || u >= g.ext_callees.len() || u >= g.adj.len() {
+            continue
+        }
+        let nm = g.fn_names[u]
+        if nm.contains("gc_stw_safepoint") || is_gc_collect_sym(nm) {
+            continue
+        }
+        if is_coro_switch_sym(nm) { suspend = true }
+        let exts = g.ext_callees[u]
+        var xi = 0
+        while xi < exts.len()
+            invariant 0 <= xi && xi <= exts.len()
+        {
+            if is_blocking_ext_callee(exts[xi]) { suspend = true }
+            xi += 1
+        }
+        let es = g.adj[u]
+        var ei = 0
+        while ei < es.len()
+            invariant 0 <= ei && ei <= es.len() && vis2.len() == nf
+        {
+            let v = es[ei]
+            if v >= 0 && v < nf && !vis2[v] {
+                vis2[v] = true
+                q2.push(v)
+            }
+            ei += 1
+        }
+    }
+    (gc_collect, gc_alloc, gc_alloc_nogc, unwind, suspend, indirect)
+}
+
+pub pure fn audit_rt_contracts_against_kir_ex(
+    kir_text Text,
+    rt_sym_src Text,
+    min_syms Int
+) Result[RtContractAuditSummary, Text]
+    ensures match result {
+    Ok(s) => s.kir_rt_exports >= 0 && s.reg_symbols >= 0
+    Err(_) => true
+}
+{
+    if kir_text.len() == 0 {
+        return Err("E_RT_CONTRACT_AUDIT: empty runtime KIR")
+    }
+    let g = parse_kir_call_graph(kir_text)?
+    let reg = parse_rt_symbols_registry(rt_sym_src, min_syms)?
+    let no_alloc_excl = parse_fn_excluded_rt_syms(rt_sym_src, "fn rt_helper_is_no_alloc(")
+    let no_susp_excl = parse_fn_excluded_rt_syms(rt_sym_src, "fn rt_helper_is_no_suspend(")
+    let no_unw_excl = parse_fn_excluded_rt_syms(rt_sym_src, "fn is_nounwind_rt_helper(")
+
+    var rt_cnt = 0
+    var na_cnt = 0
+    var nsp_cnt = 0
+    var nsusp_cnt = 0
+    var nunw_cnt = 0
+    let nf = g.fn_names.len()
+    var fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf && rt_cnt >= 0 && na_cnt >= 0 && nsp_cnt >= 0
+        && nsusp_cnt >= 0 && nunw_cnt >= 0
+    {
+        let nm = g.fn_names[fi]
+        if nm.starts_with("gantry_rt_") {
+            rt_cnt += 1
+            let cls = match reg.get(nm) {
+                Some(c) => c
+                None => {
+                    return Err(
+                        f"E_RT_CONTRACT_UNREGISTERED: compiled runtime export @{nm} is not registered in mir/rt_symbols.taut"
+                    )
+                }
+            }
+            let claims_no_alloc = class_claims_no_alloc(cls) && !no_alloc_excl.contains(nm)
+            let claims_no_sp = class_claims_no_safepoint(cls)
+            let claims_no_susp = class_claims_no_suspend(cls) && !no_susp_excl.contains(nm)
+            let claims_no_unw = class_claims_no_unwind(cls) && !no_unw_excl.contains(nm)
+            let (gc_c, gc_a, gc_an, unw, susp, ind) = compute_kir_contract_effects(g, fi)
+            if claims_no_alloc {
+                na_cnt += 1
+                if gc_c || gc_a || gc_an {
+                    return Err(
+                        f"E_RT_CONTRACT_NO_ALLOC: @{nm} (class {cls}) claims no_alloc=true but reaches GC alloc/collect in KIR"
+                    )
+                }
+            }
+            if claims_no_sp {
+                nsp_cnt += 1
+                if gc_c || ind {
+                    return Err(
+                        f"E_RT_CONTRACT_NO_SAFEPOINT: @{nm} (class {cls}) claims no_safepoint=true but reaches gc_collect/call_indirect in KIR"
+                    )
+                }
+            }
+            if claims_no_susp {
+                nsusp_cnt += 1
+                if susp {
+                    return Err(
+                        f"E_RT_CONTRACT_NO_SUSPEND: @{nm} (class {cls}) claims no_suspend=true but reaches coro/blocking wait in KIR"
+                    )
+                }
+            }
+            if claims_no_unw {
+                nunw_cnt += 1
+                if unw {
+                    return Err(
+                        f"E_RT_CONTRACT_NO_UNWIND: @{nm} (class {cls}) claims no_unwind=true but reaches _Unwind_RaiseException/longjmp in KIR"
+                    )
+                }
+            }
+        }
+        fi += 1
+    }
+    Ok(RtContractAuditSummary {
+            kir_rt_exports = rt_cnt,
+            reg_symbols = reg.len(),
+            no_alloc_checked = na_cnt,
+            no_safepoint_checked = nsp_cnt,
+            no_suspend_checked = nsusp_cnt,
+            no_unwind_checked = nunw_cnt,
+    })
+}
+
+pub pure fn audit_rt_contracts_against_kir(
+    kir_text Text,
+    rt_sym_src Text
+) Result[RtContractAuditSummary, Text]
+    ensures match result {
+    Ok(_) => kir_text.len() > 0
+    Err(_) => true
+}
+{
+    if kir_text.len() == 0 {
+        return Err("E_RT_CONTRACT_AUDIT: empty runtime KIR")
+    }
+    let s = audit_rt_contracts_against_kir_ex(kir_text, rt_sym_src, 100)?
+    Ok(s)
+}
+
+pure fn run_rt_contract_gate_self_test() Result[Bool, Text] {
+    let mini_reg = "pub pure fn classify_rt_helper(sym Text) RtHelperClass {\n  match sym {\n    \"gantry_rt_str_eq\" => RtHelperClass.NonGcGeneral\n    _ => if sym.starts_with(\"gantry_rt_\") { RtHelperClass.UnregisteredRt } else { RtHelperClass.General }\n  }\n}\npub pure fn rt_helper_is_no_alloc(sym Text) Bool { true }\npub pure fn rt_helper_is_no_suspend(sym Text) Bool { true }\npub pure fn is_nounwind_rt_helper(sym Text) Bool { true }\n"
+
+    // 1. Negative control: unregistered `gantry_rt_unknown_test_sym` in KIR MUST fail closed!
+    let bad_unreg = "fn @gantry_rt_unknown_test_sym(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(bad_unreg, mini_reg, 1) {
+        Ok(_) => { return Err("E_RT_CONTRACT_SELFTEST: failed to reject unregistered gantry_rt_* export") }
+        Err(msg) => {
+            if !msg.contains("E_RT_CONTRACT_UNREGISTERED") {
+                return Err(f"E_RT_CONTRACT_SELFTEST: wrong unregistered error: {msg}")
+            }
+        }
+    }
+
+    // 2. Negative control: claiming `no_alloc=true` while calling `gc_alloc` MUST fail closed!
+    let bad_alloc = "fn @gantry_rt_str_eq(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %p = call.i64 @taut_fn___m__RtStateHandle__gc_alloc(%v0)\n  ret %p\n}\nfn @taut_fn___m__RtStateHandle__gc_alloc(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(bad_alloc, mini_reg, 1) {
+        Ok(_) => { return Err("E_RT_CONTRACT_SELFTEST: failed to reject false no_alloc claim") }
+        Err(msg) => {
+            if !msg.contains("E_RT_CONTRACT_NO_ALLOC") {
+                return Err(f"E_RT_CONTRACT_SELFTEST: wrong no_alloc error: {msg}")
+            }
+        }
+    }
+
+    // 3. Negative control: claiming `no_unwind=true` while calling `_Unwind_RaiseException` MUST fail closed!
+    let bad_unw = "fn @gantry_rt_str_eq(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  call.void @_Unwind_RaiseException(%v0)\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(bad_unw, mini_reg, 1) {
+        Ok(_) => { return Err("E_RT_CONTRACT_SELFTEST: failed to reject false no_unwind claim") }
+        Err(msg) => {
+            if !msg.contains("E_RT_CONTRACT_NO_UNWIND") {
+                return Err(f"E_RT_CONTRACT_SELFTEST: wrong no_unwind error: {msg}")
+            }
+        }
+    }
+
+    // 4. Negative control: claiming `no_suspend=true` while calling `pthread_cond_wait` MUST fail closed!
+    let bad_susp = "fn @gantry_rt_str_eq(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  call.void @pthread_cond_wait(%v0)\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(bad_susp, mini_reg, 1) {
+        Ok(_) => { return Err("E_RT_CONTRACT_SELFTEST: failed to reject false no_suspend claim") }
+        Err(msg) => {
+            if !msg.contains("E_RT_CONTRACT_NO_SUSPEND") {
+                return Err(f"E_RT_CONTRACT_SELFTEST: wrong no_suspend error: {msg}")
+            }
+        }
+    }
+
+    // 5. Negative control: claiming `no_safepoint=true` while calling `call_indirect` MUST fail closed!
+    let bad_sp = "fn @gantry_rt_str_eq(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  call_indirect.void %v0()\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(bad_sp, mini_reg, 1) {
+        Ok(_) => { return Err("E_RT_CONTRACT_SELFTEST: failed to reject false no_safepoint claim") }
+        Err(msg) => {
+            if !msg.contains("E_RT_CONTRACT_NO_SAFEPOINT") {
+                return Err(f"E_RT_CONTRACT_SELFTEST: wrong no_safepoint error: {msg}")
+            }
+        }
+    }
+
+    // 6. Positive control: clean registered leaf helper MUST pass!
+    let good_kir = "fn @gantry_rt_str_eq(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  ret %v0\n}\n"
+    match audit_rt_contracts_against_kir_ex(good_kir, mini_reg, 1) {
+        Ok(s) => {
+            if s.kir_rt_exports != 1 || s.no_alloc_checked != 1 || s.no_unwind_checked != 1 {
+                return Err("E_RT_CONTRACT_SELFTEST: unexpected positive control summary counts")
+            }
+        }
+        Err(msg) => { return Err(f"E_RT_CONTRACT_SELFTEST: clean positive control failed: {msg}") }
+    }
     Ok(true)
 }
