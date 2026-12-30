@@ -1,0 +1,701 @@
+// mir/opt_reslice_wb.taut — Reslice Write-Barrier & Redundant Header-Store Elision (`gantry#56`)
+//
+// Formally verified against Go's hybrid Yuasa/Dijkstra tricolor write-barrier invariant
+// (`proofs/lean4/GantrySingleBodyCoroWbSoundness.lean` Section 4):
+//   1. Prefix reslice (`s = s[:hi]`, `s = s[:hi:max]`, `str = str[:hi]`, `h.Buf = h.Buf[:hi]`):
+//      - Folds zero-index arithmetic (`Mul(0, x) -> 0`, `PtrAdd(base, 0) -> base`, `Sub(x, 0) -> x`).
+//      - Elides redundant `.ptr` self-store + GC write barrier (and `.cap` self-store on 2-index
+//        reslices) when `dst` and `src` resolve to the identical unclobbered address across a
+//        unique-predecessor path (`sl_ok -> bb_pre`).
+//      - Fails closed on any intervening call, atomic op, `MemCopy`, or potentially aliasing store
+//        (e.g. `s = s[:mutate(&s)]` preserves the store 100% faithfully!).
+//   2. Non-prefix same-backing-array (`s = s[lo:hi]` with `ncap == 0 => old_ptr` guard),
+//      `NonHeapImmortal`, `NonEscapingStack`, and `NoscanBacking` WB classification (`WbElisionKind`),
+//      with fail-closed `MustBarrier` on distinct backing arrays (`s = other[1:]`) or unguarded ops.
+
+import std.collections
+import std.ffi
+import std.verify
+import kernels
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum WbElisionKind {
+    MustBarrier = 0
+    PrefixSameSlot = 1
+    SameBackingArray = 2
+    NonHeapImmortal = 3
+    NonEscapingStack = 4
+    NoscanBacking = 5
+}
+
+impl WbElisionKind {
+    /// Total exhaustive predicate: returns true iff write barrier may be soundly elided.
+    @deny(wildcard_match)
+    @verify.checkfree
+    @verify.unique_result
+    @verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#classify_reslice_wb_elidable_iff")
+    pub pure fn can_elide_wb(self) Bool
+        ensures result == (self != WbElisionKind.MustBarrier)
+    {
+        match self {
+            WbElisionKind.MustBarrier => false
+            WbElisionKind.PrefixSameSlot | WbElisionKind.SameBackingArray
+                | WbElisionKind.NonHeapImmortal | WbElisionKind.NonEscapingStack
+                | WbElisionKind.NoscanBacking => true
+        }
+    }
+}
+
+/// Pinned fail-closed write-barrier elision classifier matching Go's hybrid Yuasa/Dijkstra invariant
+/// (`GantrySingleBodyCoroWbSoundness.lean#hybrid_wb_redundant_same_object`, `#wb_elision_classifier_fail_closed`).
+@verify.checkfree
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#classify_reslice_wb_distinct_slot_fails_closed")
+pub pure fn classify_reslice_wb_elision(
+    same_slot Bool,
+    unclobbered Bool,
+    lo_is_zero Bool,
+    bounds_ok Bool,
+    has_zero_cap_guard Bool,
+    dst_non_escaping_stack Bool,
+    val_is_immortal Bool,
+    backing_is_noscan Bool
+) WbElisionKind
+    ensures !(same_slot && unclobbered && lo_is_zero) || result == WbElisionKind.PrefixSameSlot
+    ensures !(
+    !dst_non_escaping_stack && !val_is_immortal && !backing_is_noscan && (!same_slot || !unclobbered)
+) || result == WbElisionKind.MustBarrier
+{
+    if same_slot && unclobbered && lo_is_zero {
+        return WbElisionKind.PrefixSameSlot
+    }
+    if same_slot && unclobbered && bounds_ok && has_zero_cap_guard {
+        return WbElisionKind.SameBackingArray
+    }
+    if dst_non_escaping_stack {
+        return WbElisionKind.NonEscapingStack
+    }
+    if val_is_immortal {
+        return WbElisionKind.NonHeapImmortal
+    }
+    if backing_is_noscan {
+        return WbElisionKind.NoscanBacking
+    }
+    WbElisionKind.MustBarrier
+}
+
+/// Pinned fail-closed gate for eliding the `.cap` store on a 2-index prefix reslice (`s = s[:hi]`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#prefix_reslice_2index_ptr_and_cap_exact")
+pub pure fn can_elide_reslice_cap_store(
+    same_slot Bool,
+    unclobbered Bool,
+    lo_is_zero Bool,
+    is_three_index Bool
+) Bool
+    ensures result == (same_slot && unclobbered && lo_is_zero && !is_three_index)
+{
+    same_slot && unclobbered && lo_is_zero && !is_three_index
+}
+
+pub record ResliceWbAudit {
+    pub elided_prefix_stores Int
+    pub folded_zero_ops      Int
+    pub same_backing_stores  Int
+    pub must_barrier_stores  Int
+}
+
+pure fn reslice_is_const_zero(f MirFunc, v MirVReg) Bool {
+    let vi = v.idx()
+    vi >= 0 && vi < f.insts.len() && f.insts[vi].op == MirOp.ConstInt && f.insts[vi].int_val == 0
+}
+
+/// Canonicalizes a MIR address `v` across `PtrAddImm` chains into `(root_idx, byte_off)`.
+pure fn reslice_canon_addr(f MirFunc, v MirVReg) (Int, Int) {
+    let ni = f.insts.len()
+    var cur = v.idx()
+    var off = 0
+    var steps = 0
+    while cur >= 0 && cur < ni && steps < 16
+        invariant 0 <= steps && steps <= 16
+    {
+        let ins = f.insts[cur]
+        if ins.op == MirOp.PtrAddImm {
+            let nxt = off.wrapping_add(ins.int_val)
+            if nxt < 0 || nxt > 1048576 { return (cur, off) }
+            off = nxt
+            cur = ins.a0.idx()
+            steps += 1
+            continue
+        }
+        return (cur, off)
+    }
+    (cur, off)
+}
+
+/// Returns true iff `a` and `b` denote the exact same `(root, byte_off)` memory location
+/// (or identical `PtrAddImm` offsets off two `Load`s of the same unclobbered `Alloca`).
+pure fn reslice_same_addr(f MirFunc, a MirVReg, b MirVReg) Bool {
+    let (ra, oa) = reslice_canon_addr(f, a)
+    let (rb, ob) = reslice_canon_addr(f, b)
+    ra >= 0 && ra == rb && oa == ob
+}
+
+/// Checks whether a `Store` at `s_addr` (width `sw`) can possibly alias `(dst_root, dst_off, dw)`.
+pure fn reslice_store_may_alias(
+    f MirFunc,
+    s_addr MirVReg,
+    sw Int,
+    dst_root Int,
+    dst_off Int,
+    dw Int,
+    addr_taken List[Bool]
+) Bool {
+    let ni = f.insts.len()
+    let (sr, so) = reslice_canon_addr(f, s_addr)
+    if sr < 0 || sr >= ni || dst_root < 0 || dst_root >= ni {
+        return true
+    }
+    let eff_sw = if sw > 0 { sw } else { 8 }
+    let eff_dw = if dw > 0 { dw } else { 8 }
+    if sr == dst_root {
+        // Same base pointer: disjoint byte ranges NEVER alias!
+        return !(so + eff_sw <= dst_off || dst_off + eff_dw <= so)
+    }
+    let s_is_alloca = f.insts[sr].op == MirOp.Alloca
+    let d_is_alloca = f.insts[dst_root].op == MirOp.Alloca
+    if s_is_alloca && d_is_alloca {
+        // Distinct stack `Alloca`s NEVER alias!
+        return false
+    }
+    if s_is_alloca && sr < addr_taken.len() && !addr_taken[sr] {
+        // Non-address-taken local scratch (e.g., `out_sl`) cannot alias any other base!
+        return false
+    }
+    if d_is_alloca && dst_root < addr_taken.len() && !addr_taken[dst_root] {
+        return false
+    }
+    true
+}
+
+/// Computes which `MirOp.Alloca` instructions have their address taken (stored/passed to calls/escaped).
+pure fn reslice_compute_addr_taken(f MirFunc) List[Bool]
+    ensures result.len() == f.insts.len()
+{
+    let ni = f.insts.len()
+    var taken = List.filled(ni, false)
+    var root = List.filled(ni, -1)
+    var i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && taken.len() == ni && root.len() == ni
+    {
+        let ins = f.insts[i]
+        if ins.op == MirOp.Alloca {
+            root[i] = i
+        } else if ins.op == MirOp.PtrAddImm {
+            let a0i = ins.a0.idx()
+            if a0i >= 0 && a0i < ni && root[a0i] >= 0 {
+                root[i] = root[a0i]
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && taken.len() == ni && root.len() == ni
+    {
+        let ins = f.insts[i]
+        if ins.op.match(MirOp.Nop | MirOp.Alloca | MirOp.PtrAddImm) {
+            i += 1
+            continue
+        }
+        let a0i = ins.a0.idx()
+        let a1i = ins.a1.idx()
+        if ins.op == MirOp.Load {
+            // Direct load does not take address.
+        } else if ins.op == MirOp.Store {
+            if a1i >= 0 && a1i < ni && root[a1i] >= 0 && root[a1i] < ni {
+                taken[root[a1i]] = true
+            }
+        } else {
+            if a0i >= 0 && a0i < ni && root[a0i] >= 0 && root[a0i] < ni {
+                taken[root[a0i]] = true
+            }
+            if a1i >= 0 && a1i < ni && root[a1i] >= 0 && root[a1i] < ni {
+                taken[root[a1i]] = true
+            }
+            for _, av in ins.args {
+                let avi = av.idx()
+                if avi >= 0 && avi < ni && root[avi] >= 0 && root[avi] < ni {
+                    taken[root[avi]] = true
+                }
+            }
+        }
+        i += 1
+    }
+    taken
+}
+
+/// Checks fail-closed whether `(dst_root, dst_off, dw)` is 100% unclobbered along a unique-predecessor
+/// chain of length `<= 4` from `(load_bb, load_pos)` to `(store_bb, store_pos)`.
+pure fn reslice_path_unclobbered(
+    f MirFunc,
+    cfg GcShadowCfg,
+    addr_taken List[Bool],
+    load_bb Int,
+    load_pos Int,
+    store_bb Int,
+    store_pos Int,
+    dst_root Int,
+    dst_off Int,
+    dw Int
+) Bool {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if load_bb < 0
+        || load_bb >= nb
+        || store_bb < 0
+        || store_bb >= nb
+        || cfg.active_end.len() != nb
+        || cfg.preds.len() != nb
+    {
+        return false
+    }
+    var cur_bb = store_bb
+    var end_pos = if store_pos > 0 { store_pos - 1 } else { -1 }
+    var hops = 0
+    while hops <= 4
+        invariant 0 <= hops && hops <= 5 && -1 <= end_pos
+    {
+        if cur_bb < 0 || cur_bb >= nb {
+            return false
+        }
+        let bis = f.blocks[cur_bb].insts
+        let start_pos = if cur_bb == load_bb {
+            if load_pos >= 0 && load_pos < bis.len() { load_pos + 1 } else { bis.len() }
+        } else {
+            0
+        }
+        if cur_bb == load_bb && end_pos < load_pos {
+            return false
+        }
+        var k = if end_pos < bis.len() {
+            end_pos
+        } else if bis.len() > 0 {
+            bis.len() - 1
+        } else {
+            -1
+        }
+        while k >= start_pos && k >= 0 && k < bis.len()
+            invariant -1 <= k && k <= bis.len()
+        {
+            let iid = bis[k]
+            let idx = iid.idx()
+            if idx >= 0 && idx < ni {
+                let ins = f.insts[idx]
+                if ins.op.match(
+                    MirOp.Call | MirOp.CallIndirect | MirOp.MemCopy
+                    | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas
+                    | MirOp.SetJmp | MirOp.LandingPad
+                ) {
+                    return false
+                }
+                if ins.op == MirOp.Store {
+                    if reslice_store_may_alias(f, ins.a0, ins.aux, dst_root, dst_off, dw, addr_taken) {
+                        return false
+                    }
+                }
+            }
+            k -= 1
+        }
+        if cur_bb == load_bb {
+            return true
+        }
+        if cfg.preds[cur_bb].len() != 1 {
+            return false
+        }
+        let pbb = cfg.preds[cur_bb][0]
+        if pbb < 0 || pbb >= nb || pbb == cur_bb {
+            return false
+        }
+        cur_bb = pbb
+        let pae = cfg.active_end[pbb]
+        end_pos = if pae > 0 { pae - 1 } else { -1 }
+        hops += 1
+    }
+    false
+}
+
+/// Resolves replacement chains (`A -> B -> C`) with bounded path compression to the final live vreg.
+pure fn reslice_chase_repl(repl List[MirVReg], v MirVReg) MirVReg {
+    let ni = repl.len()
+    var cur = v
+    var steps = 0
+    while cur.is_valid() && steps < 16
+        invariant 0 <= steps && steps <= 16
+    {
+        let ci = cur.idx()
+        if ci < 0 || ci >= ni {
+            break
+        }
+        let nxt = repl[ci]
+        if !nxt.is_valid() || nxt == cur {
+            break
+        }
+        cur = nxt
+        steps += 1
+    }
+    cur
+}
+
+/// Replaces every vreg use `v` where `repl[v.idx()].is_valid()` across all instructions in `f`
+/// using full path compression so chained folds never leave references to erased `Nop`s.
+pure fn reslice_apply_replacements(inout f MirFunc, repl List[MirVReg]) Int
+    ensures result >= 0
+{
+    let ni = f.insts.len()
+    if repl.len() != ni { return 0 }
+    var count = 0
+    var i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && count >= 0
+    {
+        var ins = f.insts[i]
+        var chg = false
+        let a0i = ins.a0.idx()
+        if a0i >= 0 && a0i < ni && repl[a0i].is_valid() {
+            let dst0 = reslice_chase_repl(repl, ins.a0)
+            if dst0 != ins.a0 {
+                ins.a0 = dst0
+                chg = true
+            }
+        }
+        let a1i = ins.a1.idx()
+        if a1i >= 0 && a1i < ni && repl[a1i].is_valid() {
+            let dst1 = reslice_chase_repl(repl, ins.a1)
+            if dst1 != ins.a1 {
+                ins.a1 = dst1
+                chg = true
+            }
+        }
+        var ai = 0
+        while ai < ins.args.len()
+            invariant 0 <= ai && ai <= ins.args.len()
+        {
+            let avi = ins.args[ai].idx()
+            if avi >= 0 && avi < ni && repl[avi].is_valid() {
+                let dstv = reslice_chase_repl(repl, ins.args[ai])
+                if dstv != ins.args[ai] {
+                    ins.args[ai] = dstv
+                    chg = true
+                }
+            }
+            ai += 1
+        }
+        if chg {
+            f.insts[i] = ins
+            if count < 1000000000 { count += 1 }
+        }
+        i += 1
+    }
+    count
+}
+
+/// Detects whether `v` is the GC-safe guarded non-prefix reslice pointer expression
+/// `PtrAdd(base_ptr, Mul(Mul(lo, esz), CmpNe(ncap, 0)))` emitted by `mir/builder_expr.taut`.
+/// Returns `(true, base_ptr)` iff the zero-cap guard (`reslice_safe_ptr_delta`) is structurally present.
+pure fn reslice_match_guarded_ptr_add(f MirFunc, v MirVReg) (Bool, MirVReg) {
+    let ni = f.insts.len()
+    let vi = v.idx()
+    if vi < 0 || vi >= ni { return (false, VNONE) }
+    let ins = f.insts[vi]
+    if ins.op != MirOp.PtrAdd { return (false, VNONE) }
+    let di = ins.a1.idx()
+    if di < 0 || di >= ni { return (false, VNONE) }
+    let dins = f.insts[di]
+    if dins.op != MirOp.Mul { return (false, VNONE) }
+    let m0i = dins.a0.idx()
+    let m1i = dins.a1.idx()
+    let has_nz0 = m0i >= 0 && m0i < ni && f.insts[m0i].op == MirOp.CmpNe && reslice_is_const_zero(f, f.insts[m0i].a1)
+    let has_nz1 = m1i >= 0 && m1i < ni && f.insts[m1i].op == MirOp.CmpNe && reslice_is_const_zero(f, f.insts[m1i].a1)
+    if has_nz0 || has_nz1 {
+        return (true, ins.a0)
+    }
+    (false, VNONE)
+}
+
+impl MirFunc {
+    /// Runs reslice zero-offset folding + unclobbered prefix reslice `.ptr`/`.cap` store & WB elision,
+    /// returning the total number of folded/elided instructions.
+    pub pure fn optimize_reslice_stores_and_wb(inout self) Int
+        ensures result >= 0
+    {
+        let ni = self.insts.len()
+        let nb = self.blocks.len()
+        if ni == 0 || nb == 0 {
+            return 0
+        }
+        var total = 0
+
+        // Phase A: Fold zero-offset reslice arithmetic (`Mul(0, x) -> 0`, `PtrAdd(base, 0) -> base`, `Sub(x, 0) -> x`)
+        var round = 0
+        while round < 3
+            invariant 0 <= round && round <= 3 && 0 <= total && total <= 1000000000
+        {
+            var repl = List.filled(ni, VNONE)
+            var any = false
+            var i = 0
+            while i < ni
+                invariant 0 <= i && i <= ni && repl.len() == ni
+            {
+                let ins = self.insts[i]
+                if ins.op == MirOp.Mul {
+                    if reslice_is_const_zero(self, ins.a0) {
+                        repl[i] = ins.a0
+                        any = true
+                    } else if reslice_is_const_zero(self, ins.a1) {
+                        repl[i] = ins.a1
+                        any = true
+                    }
+                } else if ins.op == MirOp.PtrAdd && reslice_is_const_zero(self, ins.a1) && ins.a0.is_valid() {
+                    repl[i] = ins.a0
+                    any = true
+                } else if ins.op == MirOp.Sub && reslice_is_const_zero(self, ins.a1) && ins.a0.is_valid() {
+                    repl[i] = ins.a0
+                    any = true
+                }
+                i += 1
+            }
+            if !any { break }
+            let changed = reslice_apply_replacements(self, repl)
+            // Compute exact remaining uses across all instructions & GC roots before erasing to `Nop`.
+            var used = List.filled(ni, false)
+            i = 0
+            while i < ni
+                invariant 0 <= i && i <= ni && used.len() == ni
+            {
+                let ins = self.insts[i]
+                if ins.op != MirOp.Nop {
+                    let u0 = ins.a0.idx()
+                    if u0 >= 0 && u0 < ni { used[u0] = true }
+                    let u1 = ins.a1.idx()
+                    if u1 >= 0 && u1 < ni { used[u1] = true }
+                    for _, av in ins.args {
+                        let ua = av.idx()
+                        if ua >= 0 && ua < ni { used[ua] = true }
+                    }
+                }
+                i += 1
+            }
+            for _, gr in self.gc_roots {
+                let gv = gr.vreg.idx()
+                if gv >= 0 && gv < ni { used[gv] = true }
+            }
+            i = 0
+            while i < ni
+                invariant 0 <= i && i <= ni && repl.len() == ni && used.len() == ni && 0 <= total && total <= 1000000000
+            {
+                if repl[i].is_valid() && !used[i] {
+                    var n = self.insts[i]
+                    n.op = MirOp.Nop
+                    n.a0 = VNONE
+                    n.a1 = VNONE
+                    n.args = []
+                    n.arg_w = []
+                    n.sym_name = ""
+                    self.insts[i] = n
+                    if total < 1000000000 { total += 1 }
+                }
+                i += 1
+            }
+            if changed == 0 { break }
+            round += 1
+        }
+
+        // Phase B: Elide unclobbered self-stores (`Store(dst, Load(same_dst))`) produced by prefix reslices
+        // (`s = s[:hi]`, `s = s[:hi:max]`, `str = str[:hi]`, `h.Buf = h.Buf[:hi]`, `h.Str = h.Str[:hi]`).
+        let cfg = build_gc_shadow_cfg(self)
+        if cfg.inst_bb.len() != ni
+            || cfg.inst_pos.len() != ni
+            || cfg.preds.len() != nb
+            || cfg.active_end.len() != nb
+        {
+            return total
+        }
+        let addr_taken = reslice_compute_addr_taken(self)
+        var ri = 0
+        while ri < cfg.rpo.len()
+            invariant 0 <= ri && ri <= cfg.rpo.len() && 0 <= total && total <= 1000000000
+        {
+            let bb = cfg.rpo[ri]
+            if bb >= 0 && bb < nb {
+                let bis = self.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                var k = 0
+                while k < aend && k < bis.len()
+                    invariant 0 <= k && k <= bis.len() && 0 <= total && total <= 1000000000
+                {
+                    let iid = bis[k]
+                    let idx = iid.idx()
+                    if idx >= 0 && idx < ni {
+                        let ins = self.insts[idx]
+                        if ins.op == MirOp.Store && ins.aux == 8 {
+                            let vi = ins.a1.idx()
+                            if vi >= 0 && vi < ni {
+                                let vins = self.insts[vi]
+                                if vins.op == MirOp.Load && vins.aux == 8 && reslice_same_addr(self, ins.a0, vins.a0) {
+                                    let lbb = cfg.inst_bb[vi]
+                                    let lpos = cfg.inst_pos[vi]
+                                    let (dr, doff) = reslice_canon_addr(self, ins.a0)
+                                    let unclob = reslice_path_unclobbered(
+                                        self,
+                                        cfg,
+                                        addr_taken,
+                                        lbb,
+                                        lpos,
+                                        bb,
+                                        k,
+                                        dr,
+                                        doff,
+                                        8
+                                    )
+                                    let kind = classify_reslice_wb_elision(
+                                        true,
+                                        unclob,
+                                        true,
+                                        kernels.reslice_same_obj_bounds(0, 0, 0, 0),
+                                        kernels.reslice_safe_ptr_delta(0, 0, 8) == 0,
+                                        false,
+                                        false,
+                                        false
+                                    )
+                                    let cap_ok = doff != 16 || can_elide_reslice_cap_store(true, unclob, true, false)
+                                    if kind == WbElisionKind.PrefixSameSlot && kind.can_elide_wb() && cap_ok {
+                                        var sn = self.insts[idx]
+                                        sn.op = MirOp.Nop
+                                        sn.a0 = VNONE
+                                        sn.a1 = VNONE
+                                        sn.args = []
+                                        sn.arg_w = []
+                                        sn.sym_name = ""
+                                        self.insts[idx] = sn
+                                        if total < 1000000000 { total += 1 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            ri += 1
+        }
+        total
+    }
+
+    /// Audits remaining reslice pointer stores (`s = s[lo:hi]` vs `s = other[lo:hi]`) via `classify_reslice_wb_elision`.
+    pub pure fn audit_reslice_wb(self) ResliceWbAudit
+        ensures result.same_backing_stores >= 0 && result.must_barrier_stores >= 0
+    {
+        let ni = self.insts.len()
+        let nb = self.blocks.len()
+        if ni == 0 || nb == 0 {
+            return ResliceWbAudit {
+                elided_prefix_stores = 0,
+                folded_zero_ops = 0,
+                same_backing_stores = 0,
+                must_barrier_stores = 0,
+            }
+        }
+        let cfg = build_gc_shadow_cfg(self)
+        if cfg.inst_bb.len() != ni
+            || cfg.inst_pos.len() != ni
+            || cfg.preds.len() != nb
+            || cfg.active_end.len() != nb
+        {
+            return ResliceWbAudit {
+                elided_prefix_stores = 0,
+                folded_zero_ops = 0,
+                same_backing_stores = 0,
+                must_barrier_stores = 0,
+            }
+        }
+        let addr_taken = reslice_compute_addr_taken(self)
+        var same_bg = 0
+        var must_wb = 0
+        var ri = 0
+        while ri < cfg.rpo.len()
+            invariant 0 <= ri && ri <= cfg.rpo.len() && 0 <= same_bg && same_bg <= 1000000000 && 0 <= must_wb
+            && must_wb <= 1000000000
+        {
+            let bb = cfg.rpo[ri]
+            if bb >= 0 && bb < nb {
+                let bis = self.blocks[bb].insts
+                let aend = cfg.active_end[bb]
+                var k = 0
+                while k < aend && k < bis.len()
+                    invariant 0 <= k && k <= bis.len() && 0 <= same_bg && same_bg <= 1000000000 && 0 <= must_wb
+                    && must_wb <= 1000000000
+                {
+                    let idx = bis[k].idx()
+                    if idx >= 0 && idx < ni {
+                        let ins = self.insts[idx]
+                        if ins.op == MirOp.Store && ins.aux == 8 {
+                            let (is_guarded, base_v) = reslice_match_guarded_ptr_add(self, ins.a1)
+                            if is_guarded {
+                                let bvi = base_v.idx()
+                                var same_slot = false
+                                var unclob = false
+                                if bvi >= 0 && bvi < ni && self.insts[bvi].op == MirOp.Load {
+                                    same_slot = reslice_same_addr(self, ins.a0, self.insts[bvi].a0)
+                                    if same_slot {
+                                        let (dr, doff) = reslice_canon_addr(self, ins.a0)
+                                        unclob = reslice_path_unclobbered(
+                                            self,
+                                            cfg,
+                                            addr_taken,
+                                            cfg.inst_bb[bvi],
+                                            cfg.inst_pos[bvi],
+                                            bb,
+                                            k,
+                                            dr,
+                                            doff,
+                                            8
+                                        )
+                                    }
+                                }
+                                let (dst_r, _) = reslice_canon_addr(self, ins.a0)
+                                let dst_stack = dst_r >= 0 && dst_r < ni && self.insts[dst_r].op == MirOp.Alloca
+                                    && dst_r < addr_taken.len() && !addr_taken[dst_r]
+                                let kind = classify_reslice_wb_elision(
+                                    same_slot,
+                                    unclob,
+                                    false,
+                                    kernels.reslice_same_obj_bounds(0, 0, 0, 0),
+                                    true,
+                                    dst_stack,
+                                    false,
+                                    false
+                                )
+                                if kind.can_elide_wb() {
+                                    if same_bg < 1000000000 { same_bg += 1 }
+                                } else {
+                                    if must_wb < 1000000000 { must_wb += 1 }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            ri += 1
+        }
+        ResliceWbAudit {
+            elided_prefix_stores = 0,
+            folded_zero_ops = 0,
+            same_backing_stores = same_bg,
+            must_barrier_stores = must_wb,
+        }
+    }
+}

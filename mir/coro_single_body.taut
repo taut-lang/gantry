@@ -1,0 +1,277 @@
+// mir/coro_single_body.taut — Single-Body Coroutine Lowering (`single_body`, `gantry#56`)
+//
+// Eliminates dual `F` + `F__coro_resume_d` codegen duplication when a stackless-lowered
+// suspending function `F` also has synchronous callers (or address-taken `SymAddr` references):
+//   1. `should_use_single_body_coro` (pinned + Lean 4 verified): fail-closed eligibility gate
+//      requiring zero EH/setjmp/defer, void return, `<= 16` scalar/pointer params, Go calling conv,
+//      and a non-trivial body (`>= 24` non-Nop insts) with `>= 1` suspend point.
+//   2. `single_body_dispatch_target`: fail-closed dispatch validator (`0 -> entry`, `1..=K -> retry`,
+//      out-of-range -> `-1` / `bb_park`, NEVER silent fallthrough to `bb0`).
+//   3. `rewrite_sync_func_to_single_body_wrapper`: replaces `@F`'s duplicate body with a tiny
+//      ~10-instruction synchronous wrapper packing `Param(0..k-1)` into a stack `env_buf` (with
+//      a conservative `MirGcRoot` when `k > 0`) and calling `gantry_rt_coro_run_sync`.
+
+import std.collections
+import std.verify
+import kernels.coro as coro_abi
+import layout
+
+/// Fail-closed single-body eligibility decision (mirrors `GantrySingleBodyCoroWbSoundness.lean#shouldUseSingleBody`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#should_use_single_body_rejects_eh_or_setjmp")
+pub pure fn should_use_single_body_coro(
+    non_nop_insts Int,
+    n_susp Int,
+    has_sync_caller Bool,
+    has_eh_or_setjmp Bool,
+    param_count Int,
+    ret_w Int,
+    ret_w_list_len Int,
+    is_cabi Bool,
+    is_main_or_init Bool
+) Bool
+    ensures result == (
+    !has_eh_or_setjmp && !is_cabi && !is_main_or_init && has_sync_caller
+    && ret_w == 0 && ret_w_list_len == 0 && 0 <= param_count && param_count <= 16
+    && n_susp >= 1 && n_susp <= coro_abi.CORO_META_STATE_MASK && non_nop_insts >= 24
+)
+{
+    if has_eh_or_setjmp || is_cabi || is_main_or_init || !has_sync_caller {
+        return false
+    }
+    if ret_w != 0 || ret_w_list_len != 0 {
+        return false
+    }
+    if param_count < 0 || param_count > 16 {
+        return false
+    }
+    n_susp >= 1 && n_susp <= coro_abi.CORO_META_STATE_MASK && non_nop_insts >= 24
+}
+
+/// Fail-closed single-body dispatch resolver (`0` = initial entry, `1..=n_susp` = resume, else `-1` = park).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#single_body_dispatch_oob_fails_closed")
+pub pure fn single_body_dispatch_target(state_id Int, n_susp Int) Int
+    ensures result == (if coro_abi.coro_dispatch_state_valid(state_id, n_susp) { state_id } else { -1 })
+{
+    if !coro_abi.coro_dispatch_state_valid(state_id, n_susp) {
+        return -1
+    }
+    state_id
+}
+
+/// Counts live non-Nop instructions in `f` and checks for any EH/setjmp/defer/float-param hazard.
+pure fn single_body_scan_func(f MirFunc) (Int, Bool)
+    ensures result.0 >= 0
+{
+    var non_nop = 0
+    var has_hazard = f.has_eh_unwind()
+    var pi = 0
+    while pi < f.param_w.len()
+        invariant 0 <= pi && pi <= f.param_w.len()
+    {
+        let pw = f.param_w[pi]
+        // Float ABI widths (10 = f32, 11 = f64) or oversized widths fail closed.
+        if pw <= 0 || pw > 8 {
+            has_hazard = true
+        }
+        pi += 1
+    }
+    var ii = 0
+    while ii < f.insts.len()
+        invariant 0 <= ii && ii <= f.insts.len() && non_nop >= 0
+    {
+        let ins = f.insts[ii]
+        if ins.op != MirOp.Nop {
+            if non_nop < 1000000000 { non_nop += 1 }
+        }
+        if ins.op.match(MirOp.SetJmp | MirOp.LandingPad) {
+            has_hazard = true
+        } else if ins.op == MirOp.Call
+            && ins.sym_name.match(
+            "gantry_rt_defer_push"
+            | "gantry_rt_defer_mark"
+            | "gantry_rt_defer_pop_above"
+            | "gantry_rt_panic_recover"
+            | "gantry_rt_panic_push_jmp"
+            | "gantry_rt_eh_lpad_enter"
+        )
+        {
+            has_hazard = true
+        }
+        ii += 1
+    }
+    (non_nop, has_hazard)
+}
+
+/// Checks whether `target_sym` is referenced outside dead `__gantry_go_thunk_*` wrappers
+/// (i.e. has at least one direct synchronous caller or `SymAddr` funcval reference).
+pure fn coro_has_live_sync_caller(
+    funcs List[MirFunc],
+    target_sym Text,
+    rewritten_thunks collections.Set[Text]
+) Bool {
+    var fi = 0
+    while fi < funcs.len()
+        invariant 0 <= fi && fi <= funcs.len()
+    {
+        let f = funcs[fi]
+        if f.name != target_sym && !rewritten_thunks.contains(f.name) {
+            var ii = 0
+            while ii < f.insts.len()
+                invariant 0 <= ii && ii <= f.insts.len()
+            {
+                let ins = f.insts[ii]
+                if (ins.op == MirOp.Call || ins.op == MirOp.SymAddr) && ins.sym_name == target_sym {
+                    return true
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
+/// Returns true when `name` is a protected entry/init/runtime symbol that must keep its original body.
+pure fn single_body_is_protected_sym(name Text) Bool {
+    name.match("main" | "go_main" | "go_init")
+        || name.ends_with("__init")
+        || name.starts_with("gantry_rt_")
+        || name.starts_with("__gantry_")
+}
+
+/// Rewrites `f` in-place into a thin synchronous wrapper invoking `gantry_rt_coro_run_sync` on the
+/// single lowered coroutine body `resume_sym`, preserving exact `CallConv.Go` ABI and GC roots.
+pure fn rewrite_sync_func_to_single_body_wrapper(
+    inout f MirFunc,
+    resume_sym Text,
+    frame_bytes Int
+) Bool {
+    if resume_sym.is_empty() || !coro_abi.coro_frame_bytes_valid(frame_bytes) {
+        return false
+    }
+    let pc = f.param_count
+    if pc < 0 || pc > 16 || f.ret_w != 0 || f.ret_ws.len() != 0 {
+        return false
+    }
+    var wf = MirFunc.new(f.name, f.cc, pc, 0)
+    wf.param_w = f.param_w
+    let bb = wf.add_block("sb_sync_entry")
+    let env_v = if pc == 0 {
+        wf.emit(bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, 0, ""))
+    } else {
+        let env_bytes = pc * 8
+        let buf = wf.emit(bb, MirInst.new(MirOp.Alloca, VNONE, VNONE, 8, env_bytes, ""))
+        var pi = 0
+        while pi < pc
+            invariant 0 <= pi && pi <= pc
+        {
+            let pw = if pi < f.param_w.len() && f.param_w[pi] > 0 && f.param_w[pi] <= 8 {
+                f.param_w[pi]
+            } else {
+                8
+            }
+            let pv = wf.emit(bb, MirInst.new(MirOp.Param, VNONE, VNONE, pw, pi, ""))
+            let dst = if pi == 0 {
+                buf
+            } else {
+                wf.emit(bb, MirInst.new(MirOp.PtrAddImm, buf, VNONE, 0, pi * 8, ""))
+            }
+            discard wf.emit(bb, MirInst.new(MirOp.Store, dst, pv, 8, 0, ""))
+            pi += 1
+        }
+        // Conservatively root all `pc` parameter words in `env_buf` across `gantry_rt_coro_run_sync`
+        // so STW GC always sees every live pointer parameter passed synchronously!
+        wf.gc_roots.push(MirGcRoot {
+                vreg = buf,
+                byte_size = env_bytes,
+                ptr_mask = -1,
+                is_boxed = false,
+        })
+        buf
+    }
+    let st_ptr = wf.emit(bb, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, "gantry_rt_state"))
+    let raddr = wf.emit(bb, MirInst.new(MirOp.SymAddr, VNONE, VNONE, 0, 0, resume_sym))
+    let fb_v = wf.emit(bb, MirInst.new(MirOp.ConstInt, VNONE, VNONE, 0, frame_bytes, ""))
+    var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, "gantry_rt_coro_run_sync")
+    ci.args = [st_ptr, raddr, env_v, fb_v]
+    ci.arg_w = [8, 8, 8, 8]
+    discard wf.emit(bb, ci)
+    discard wf.emit(bb, MirInst.new(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+    f = wf
+    true
+}
+
+/// Applies single-body synchronous wrapper rewriting for all lowered direct (`env_off == 0`)
+/// stackless coroutines that still have live synchronous callers in `m`.
+pure fn apply_single_body_coro_rewrites(
+    inout m MirModule,
+    sym_idx collections.Map[Text, MirFuncId],
+    lowered_direct List[(Text, Text, Int, Int)],
+    rewritten_thunks collections.Set[Text]
+) Int
+    ensures result >= 0
+{
+    var rewritten = 0
+    var rewritten_syms = collections.Set[Text].new()
+    var li = 0
+    while li < lowered_direct.len()
+        invariant 0 <= li && li <= lowered_direct.len() && rewritten >= 0
+    {
+        let entry = lowered_direct[li]
+        let target_sym = entry.0
+        let resume_sym = entry.1
+        let fbytes = entry.2
+        let n_susp = entry.3
+        match sym_idx.get(target_sym) {
+            Some(fid) => {
+                let fidx Int = fid.idx()
+                if fidx >= 0 && fidx < m.funcs.len() {
+                    var f = m.funcs[fidx]
+                    let (non_nop, has_hazard) = single_body_scan_func(f)
+                    let is_cabi = f.cc != layout.CallConv.Go || f.is_cabi_tramp
+                        || f.is_c_callback || f.param_attrs.len() > 0
+                    let is_prot = single_body_is_protected_sym(target_sym)
+                    let has_sync = coro_has_live_sync_caller(m.funcs, target_sym, rewritten_thunks)
+                    if should_use_single_body_coro(
+                        non_nop,
+                        n_susp,
+                        has_sync,
+                        has_hazard,
+                        f.param_count,
+                        f.ret_w,
+                        f.ret_ws.len(),
+                        is_cabi,
+                        is_prot
+                    ) {
+                        if rewrite_sync_func_to_single_body_wrapper(f, resume_sym, fbytes) {
+                            m.funcs[fidx] = f
+                            rewritten_syms.insert(target_sym)
+                            if rewritten < 1000000000 { rewritten += 1 }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        li += 1
+    }
+    if rewritten > 0 && m.call_depth_certs.len() > 0 {
+        var kept List[CallDepthCert] = []
+        var ci = 0
+        while ci < m.call_depth_certs.len()
+            invariant 0 <= ci && ci <= m.call_depth_certs.len()
+        {
+            let cert = m.call_depth_certs[ci]
+            if !rewritten_syms.contains(cert.func_name) {
+                kept.push(cert)
+            }
+            ci += 1
+        }
+        m.call_depth_certs = kept
+    }
+    rewritten
+}

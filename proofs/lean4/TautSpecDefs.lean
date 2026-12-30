@@ -509,10 +509,14 @@ def CORO_META_STATE_SHIFT : Int := 0
 def CORO_META_STATE_MASK : Int := 65535
 def CORO_META_QUEUED_SHIFT : Int := 16
 def CORO_META_QUEUED_MASK : Int := 1
+def CORO_META_SYNC_OWNED_SHIFT : Int := 19
+def CORO_META_SYNC_OWNED_MASK : Int := 1
+def CORO_META_SYNC_OWNED_BIT : Int := 524288
 def CORO_META_FRAME_SZ_SHIFT : Int := 32
 def CORO_META_FRAME_SZ_MASK : Int := 131071
 def CORO_META_CLEAR_STATE_MASK : Int := (-65536)
 def CORO_META_CLEAR_QUEUED_MASK : Int := (-65537)
+def CORO_META_CLEAR_SYNC_MASK : Int := (-524289)
 def KernelPow2Align := { value : Int // (((1 ≤ value) ∧ (value ≤ 16)) ∧ (((((value = 1) ∨ (value = 2)) ∨ (value = 4)) ∨ (value = 8)) ∨ (value = 16))) }
 def KernelLayoutSize := { value : Int // ((0 ≤ value) ∧ (value ≤ 1073741824)) }
 
@@ -651,6 +655,27 @@ def rt_coro_unpack_select_has_default (packed_n_def : Int) : Int :=
 -- Taut Obligation: rt_coro_unpack_select_has_default::ensures_0 [ensures] sha256=c347f1caecefd88a
 theorem taut_obl_rt_coro_unpack_select_has_default_ensures_0 (packed_n_def : Int) : (let result := (rt_coro_unpack_select_has_default packed_n_def); (result = (tautBand packed_n_def CORO_SELECT_DEFAULT_MASK))) := by
   first | rfl | (dsimp only [rt_coro_unpack_select_has_default]; rfl)
+
+def rt_coro_unpack_sync_owned («meta» : Int) : Int :=
+  (tautBand (tautShr «meta» CORO_META_SYNC_OWNED_SHIFT) CORO_META_SYNC_OWNED_MASK)
+
+-- Taut Obligation: rt_coro_unpack_sync_owned::ensures_0 [ensures] sha256=5ad5b2b16540a6d4
+theorem taut_obl_rt_coro_unpack_sync_owned_ensures_0 («meta» : Int) : (let result := (rt_coro_unpack_sync_owned «meta»); (result = (tautBand (tautShr «meta» CORO_META_SYNC_OWNED_SHIFT) CORO_META_SYNC_OWNED_MASK))) := by
+  first | rfl | (dsimp only [rt_coro_unpack_sync_owned]; rfl)
+
+def rt_coro_meta_with_sync_owned («meta» : Int) (owned : Int) : Int :=
+  (tautBor (tautBand «meta» CORO_META_CLEAR_SYNC_MASK) (tautShl owned CORO_META_SYNC_OWNED_SHIFT))
+
+-- Taut Obligation: rt_coro_meta_with_sync_owned::ensures_0 [ensures] sha256=62dc6aa6609a4d89
+theorem taut_obl_rt_coro_meta_with_sync_owned_ensures_0 («meta» : Int) (owned : Int) (h_ref_owned : ((0 ≤ owned) ∧ (owned ≤ CORO_META_SYNC_OWNED_MASK))) : (let result := (rt_coro_meta_with_sync_owned «meta» owned); (result = (tautBor (tautBand «meta» CORO_META_CLEAR_SYNC_MASK) (tautShl owned CORO_META_SYNC_OWNED_SHIFT)))) := by
+  first | rfl | (dsimp only [rt_coro_meta_with_sync_owned]; rfl)
+
+def coro_dispatch_state_valid (state_id : Int) (n_susp : Int) : Bool :=
+  ((((decide (n_susp ≥ 1)) && (decide (n_susp ≤ CORO_META_STATE_MASK))) && (decide (state_id ≥ 0))) && (decide (state_id ≤ n_susp)))
+
+-- Taut Obligation: coro_dispatch_state_valid::ensures_0 [ensures] sha256=21dae7b5991973f6
+theorem taut_obl_coro_dispatch_state_valid_ensures_0 (state_id : Int) (n_susp : Int) : (let result := (coro_dispatch_state_valid state_id n_susp); (result = ((((decide (n_susp ≥ 1)) && (decide (n_susp ≤ CORO_META_STATE_MASK))) && (decide (state_id ≥ 0))) && (decide (state_id ≤ n_susp))))) := by
+  first | rfl | (dsimp only [coro_dispatch_state_valid]; rfl)
 
 def pack_rtti_header (kind : Int) (tflag : Int) (align_log2 : Int) (has_ptrs : Int) (is_cfunc : Int) (is_host_layout : Int) : Int :=
   (tautBor (tautBor (tautBor (tautBor (tautBor (tautShl (tautBand is_host_layout 1) 20) (tautShl (tautBand is_cfunc 1) 19)) (tautShl (tautBand has_ptrs 1) 18)) (tautShl (tautBand align_log2 15) 14)) (tautShl (tautBand tflag 255) 6)) (tautBand kind 63))
@@ -864,5 +889,31 @@ def rwdata_pad_to_align (rw_bytes : Int) : Int :=
 theorem taut_obl_rwdata_pad_to_align_ensures_0 (rw_bytes : Int) (h_ref_rw_bytes : ((0 ≤ rw_bytes) ∧ (rw_bytes ≤ 268435456))) : (let result := (rwdata_pad_to_align rw_bytes); (((0 ≤ result) ∧ (result < 16)) ∧ (((rw_bytes + result) % 16) = 0))) := by
   dsimp only [rwdata_pad_to_align] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def coro_sparse_mask_subset (sparse_mask : Int) (dense_mask : Int) : Bool :=
+  ((tautBand sparse_mask (-dense_mask - 1)) == 0)
+
+-- Taut Obligation: coro_sparse_mask_subset::ensures_0 [ensures] sha256=42152003c132a190
+theorem taut_obl_coro_sparse_mask_subset_ensures_0 (sparse_mask : Int) (dense_mask : Int) (h_ref_sparse_mask : (0 ≤ sparse_mask)) (h_ref_dense_mask : (0 ≤ dense_mask)) : (let result := (coro_sparse_mask_subset sparse_mask dense_mask); (result = ((tautBand sparse_mask (-dense_mask - 1)) == 0))) := by
+  first | rfl | (dsimp only [coro_sparse_mask_subset]; rfl)
+
+def reslice_same_obj_bounds (lo : Int) (hi : Int) (max_cap : Int) (old_cap : Int) : Bool :=
+  ((((decide (0 ≤ lo)) && (decide (lo ≤ hi))) && (decide (hi ≤ max_cap))) && (decide (max_cap ≤ old_cap)))
+
+-- Taut Obligation: reslice_same_obj_bounds::ensures_0 [ensures] sha256=8ad50dba13c4d91e
+theorem taut_obl_reslice_same_obj_bounds_ensures_0 (lo : Int) (hi : Int) (max_cap : Int) (old_cap : Int) : (let result := (reslice_same_obj_bounds lo hi max_cap old_cap); (result = ((((decide (0 ≤ lo)) && (decide (lo ≤ hi))) && (decide (hi ≤ max_cap))) && (decide (max_cap ≤ old_cap))))) := by
+  first | rfl | (dsimp only [reslice_same_obj_bounds]; rfl)
+
+def reslice_safe_ptr_delta (lo : Int) (new_cap : Int) (elem_sz : Int) : Int :=
+  (if (new_cap = 0) then 0 else (lo * elem_sz))
+
+-- Taut Obligation: reslice_safe_ptr_delta::ensures_0 [ensures] sha256=75eb47099da5573d
+theorem taut_obl_reslice_safe_ptr_delta_ensures_0 (lo : Int) (new_cap : Int) (elem_sz : Int) (h_ref_lo : ((0 ≤ lo) ∧ (lo ≤ 1048576))) (h_ref_new_cap : ((0 ≤ new_cap) ∧ (new_cap ≤ 1048576))) (h_ref_elem_sz : ((0 ≤ elem_sz) ∧ (elem_sz ≤ 4096))) : (let result := (reslice_safe_ptr_delta lo new_cap elem_sz); (result ≥ 0)) := by
+  dsimp only [reslice_safe_ptr_delta] at *
+  repeat (first | omega | (have _hmul : 0 ≤ lo * elem_sz := Int.mul_nonneg (by omega) (by omega); omega) | split)
+
+-- Taut Obligation: reslice_safe_ptr_delta::ensures_1 [ensures] sha256=38490c66f7a4b7e4
+theorem taut_obl_reslice_safe_ptr_delta_ensures_1 (lo : Int) (new_cap : Int) (elem_sz : Int) (h_ref_lo : ((0 ≤ lo) ∧ (lo ≤ 1048576))) (h_ref_new_cap : ((0 ≤ new_cap) ∧ (new_cap ≤ 1048576))) (h_ref_elem_sz : ((0 ≤ elem_sz) ∧ (elem_sz ≤ 4096))) : (let result := (reslice_safe_ptr_delta lo new_cap elem_sz); (result = (if (new_cap = 0) then 0 else (lo * elem_sz)))) := by
+  first | rfl | (dsimp only [reslice_safe_ptr_delta]; rfl)
 
 end kernels

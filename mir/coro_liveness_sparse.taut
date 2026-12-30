@@ -1,0 +1,537 @@
+// mir/coro_liveness_sparse.taut — Sparse Cross-Block Coroutine Liveness & Multi-Word Cover Kills (`gantry#56`)
+//
+// Refines `coro_liveness.taut` monotonically (`sparse_mask ⊆ dense_mask` verified via
+// `kernels.coro_sparse_mask_subset`) to eliminate false heap-frame spills:
+//   1. Multi-word aggregate covering-kill tracking (`8..=512B`, up to 64 words): recognizes when a
+//      segment writes ALL words of a local array/struct (`var tmp [4]int64`) before reading them,
+//      closing the baseline partial-store `use_bk = true` false-spill bug!
+//   2. O(1) intra-segment pre-filter: values defined and used solely inside a single suspend-free
+//      segment (with zero upward-exposed read) stay 100% on the native stack (`mask == 0`).
+//   3. Forward-def reachability ∩ backward-use intersection: excludes any suspend state unreachable
+//      from a value's defining segments (while preserving Go zero-init semantics when a read is
+//      upward-exposed to entry `bb0`).
+
+import std.collections
+import std.verify
+import kernels
+import taut_kit.coro_kit
+
+/// Pinned pure predicate verifying whether a multi-word aggregate of `n_words` (`1..=60`) words
+/// was completely covered by writes in a segment without any read-before-write hazard.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#coro_word_cover_kill_independent_of_prior")
+pub pure fn coro_word_cover_is_full_kill(
+    n_words Int where 1 <= self && self <= 60,
+    written_mask Int where 0 <= self,
+    read_before_write_mask Int where 0 <= self
+) Bool
+    ensures result == (read_before_write_mask == 0 && (written_mask & ((1 << n_words) - 1)) == ((1 << n_words) - 1))
+{
+    let full = (1 << n_words) - 1
+    read_before_write_mask == 0 && (written_mask & full) == full
+}
+
+/// Pinned pure monotone intersection gate: masks a backward liveness state mask with forward-def
+/// reachability and verifies `kernels.coro_sparse_mask_subset(result, dense_mask)`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#sparse_mask_monotone_subset")
+pub pure fn coro_sparse_intersect_mask(
+    dense_mask Int where 0 <= self,
+    fwd_def_mask Int where 0 <= self
+) Int
+    ensures result == (dense_mask & fwd_def_mask)
+    ensures result >= 0
+    ensures kernels.coro_sparse_mask_subset(result, dense_mask)
+{
+    dense_mask & fwd_def_mask
+}
+
+/// Resolves a constant byte offset relative to `root_alloca` along `PtrAddImm` chains.
+/// Returns `(root_idx, byte_off)` with `byte_off >= 0`, or `(-1, -1)` if non-constant/unknown.
+pure fn coro_sparse_resolve_const_off(src MirFunc, v MirVReg) (Int, Int) {
+    let ni = src.insts.len()
+    var cur = v.idx()
+    var off = 0
+    var steps = 0
+    while cur >= 0 && cur < ni && steps < 16
+        invariant 0 <= steps && steps <= 16
+    {
+        let ins = src.insts[cur]
+        if ins.op == MirOp.Alloca {
+            if off >= 0 { return (cur, off) }
+            return (-1, -1)
+        }
+        if ins.op == MirOp.PtrAddImm {
+            let next_off = off.wrapping_add(ins.int_val)
+            if next_off < 0 || next_off > 65536 { return (-1, -1) }
+            off = next_off
+            cur = ins.a0.idx()
+            steps += 1
+            continue
+        }
+        if ins.op == MirOp.PtrAdd {
+            let a1i = ins.a1.idx()
+            if a1i >= 0 && a1i < ni && src.insts[a1i].op == MirOp.ConstInt {
+                let next_off = off.wrapping_add(src.insts[a1i].int_val)
+                if next_off < 0 || next_off > 65536 { return (-1, -1) }
+                off = next_off
+                cur = ins.a0.idx()
+                steps += 1
+                continue
+            }
+        }
+        return (-1, -1)
+    }
+    (-1, -1)
+}
+
+/// Computes the 60-bit word mask covering `[off .. off + width)` for an aggregate of `n_words` words.
+pure fn coro_words_touched_mask(off Int, width Int, n_words Int) Int
+    ensures result >= 0
+{
+    if off < 0 || width <= 0 || n_words <= 0 || n_words > 60 {
+        return 0
+    }
+    let w0 = off / 8
+    let w1 = (off + width - 1) / 8
+    var mask = 0
+    var w = if w0 < 0 { 0 } else { w0 }
+    let lim = if w1 >= n_words { n_words - 1 } else { w1 }
+    while w <= lim && w < 60
+        invariant w >= 0 && mask >= 0
+    {
+        mask = mask | (1 << w)
+        w += 1
+    }
+    mask
+}
+
+/// Computes sparse cross-block liveness with multi-word aggregate covering-kills AND forward-def
+/// reachability ∩ backward-use intersection. Guaranteed monotone (`sparse ⊆ dense`).
+@verify.lean("proofs/lean4/GantrySingleBodyCoroWbSoundness.lean#sparse_trace_live_across_suspend_retained")
+pure fn coro_refine_sparse_liveness(
+    src MirFunc,
+    rpo List[Int],
+    seg_list List[coro_kit.CfgSegment],
+    val_to_vreg List[Int],
+    vreg_to_val List[Int],
+    root_alloca List[Int],
+    alloca_class List[AllocaKind],
+    inst_use_seg List[Int],
+    ltab CoroLivenessTables
+) CoroLivenessTables {
+    let base_live = ltab.liveness
+    if base_live.fallback_sequential {
+        return ltab
+    }
+    let nsegs = seg_list.len()
+    let nvals = val_to_vreg.len()
+    let ni = src.insts.len()
+    let nb = src.blocks.len()
+    if nsegs == 0 || nvals == 0 || vreg_to_val.len() != ni || root_alloca.len() != ni
+        || alloca_class.len() != ni || inst_use_seg.len() != ni {
+        return ltab
+    }
+
+    // 1. Collect multi-word non-escaping `Direct` / `ChanSlot` allocas (`8 < sz <= 480`, `2..=60` words)
+    //    plus single-word `Direct`/`ChanSlot` allocas for forward-def intersection.
+    var mw_vids List[Int] = []
+    var mw_nwords List[Int] = []
+    var mw_sz List[Int] = []
+    var vid_to_mw = List.filled(nvals, -1)
+    var vi = 0
+    while vi < nvals
+        invariant 0 <= vi && vi <= nvals
+    {
+        let orig_i = val_to_vreg[vi]
+        if orig_i >= 0 && orig_i < ni && src.insts[orig_i].op == MirOp.Alloca
+            && (alloca_class[orig_i] == AllocaKind.Direct || alloca_class[orig_i] == AllocaKind.ChanSlot)
+        {
+            let sz = if src.insts[orig_i].int_val > 0 { src.insts[orig_i].int_val } else { 8 }
+            let nw = (sz + 7) / 8
+            if nw >= 2 && nw <= 60 && (sz % 8) == 0 {
+                vid_to_mw[vi] = mw_vids.len()
+                mw_vids.push(vi)
+                mw_nwords.push(nw)
+                mw_sz.push(sz)
+            }
+        }
+        vi += 1
+    }
+
+    // Precompute segment predecessors once (`O(V + E)`).
+    var preds List[List[Int]] = []
+    var si = 0
+    while si < nsegs
+        invariant 0 <= si && si <= nsegs && preds.len() == si
+    {
+        preds.push([])
+        si += 1
+    }
+    si = 0
+    while si < nsegs
+        invariant 0 <= si && si <= nsegs
+    {
+        for _, dst in seg_list[si].succs {
+            if dst >= 0 && dst < preds.len() {
+                preds[dst].push(si)
+            }
+        }
+        si += 1
+    }
+
+    var masks = base_live.live_state_masks
+    var kill_in = ltab.kill_live_in
+    var kill_out = ltab.kill_live_out
+    var has_kill = ltab.has_kill_info
+    var changed_any = false
+
+    // 2. Multi-word covering-kill exact liveness pass (`tmp [4]int64`, local structs, slice headers)
+    let nmw = mw_vids.len()
+    if nmw > 0 && nmw <= 256 && nsegs <= 2048 {
+        let total_cells = nmw * nsegs
+        var wr_mask = List.filled(total_cells, 0)
+        var rbw_mask = List.filled(total_cells, 0)
+        var force_out = List.filled(total_cells, false)
+        var has_write_seg = List.filled(total_cells, false)
+
+        var rpi = 0
+        while rpi < rpo.len() {
+            let bi = rpo[rpi]
+            if bi >= 0 && bi < nb {
+                let ids = src.blocks[bi].insts
+                var ki = 0
+                while ki < ids.len() {
+                    let iid = ids[ki]
+                    let idx = iid.idx()
+                    if idx >= 0 && idx < ni {
+                        let ins = src.insts[idx]
+                        let use_s = inst_use_seg[idx]
+                        if use_s >= 0 && use_s < nsegs {
+                            let a0i = ins.a0.idx()
+                            let a1i = ins.a1.idx()
+                            if ins.op == MirOp.Load && a0i >= 0 && a0i < ni {
+                                let ra = root_alloca[a0i]
+                                if ra >= 0 && ra < ni {
+                                    let rv = vreg_to_val[ra]
+                                    if rv >= 0 && rv < nvals {
+                                        let mp = vid_to_mw[rv]
+                                        if mp >= 0 && mp < nmw {
+                                            let cell = mp * nsegs + use_s
+                                            let nw = mw_nwords[mp]
+                                            let full = (1 << nw) - 1
+                                            let (cra, coff) = coro_sparse_resolve_const_off(src, ins.a0)
+                                            let lw = if ins.aux > 0 { ins.aux } else { 8 }
+                                            let tmask = if cra == ra && coff >= 0 {
+                                                coro_words_touched_mask(coff, lw, nw)
+                                            } else {
+                                                full
+                                            }
+                                            if cell >= 0 && cell < total_cells {
+                                                rbw_mask[cell] = rbw_mask[cell] | (tmask & ~wr_mask[cell])
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ins.op == MirOp.Store && a0i >= 0 && a0i < ni {
+                                let ra = root_alloca[a0i]
+                                if ra >= 0 && ra < ni {
+                                    let rv = vreg_to_val[ra]
+                                    if rv >= 0 && rv < nvals {
+                                        let mp = vid_to_mw[rv]
+                                        if mp >= 0 && mp < nmw {
+                                            let cell = mp * nsegs + use_s
+                                            let nw = mw_nwords[mp]
+                                            let full = (1 << nw) - 1
+                                            let (cra, coff) = coro_sparse_resolve_const_off(src, ins.a0)
+                                            let sw = if ins.aux > 0 { ins.aux } else { 8 }
+                                            if cell >= 0 && cell < total_cells {
+                                                has_write_seg[cell] = true
+                                                if cra == ra && coff >= 0 && (coff % 8) == 0 && (sw % 8) == 0
+                                                    && coff + sw <= mw_sz[mp]
+                                                {
+                                                    let cmask = coro_words_touched_mask(coff, sw, nw)
+                                                    wr_mask[cell] = wr_mask[cell] | cmask
+                                                } else if cra == ra && coff >= 0 {
+                                                    // Sub-word or unaligned store preserves remaining bytes of touched words.
+                                                    let tmask = coro_words_touched_mask(coff, sw, nw)
+                                                    rbw_mask[cell] = rbw_mask[cell] | (tmask & ~wr_mask[cell])
+                                                } else {
+                                                    rbw_mask[cell] = rbw_mask[cell] | (full & ~wr_mask[cell])
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ins.op == MirOp.MemCopy {
+                                if a1i >= 0 && a1i < ni {
+                                    let ra1 = root_alloca[a1i]
+                                    if ra1 >= 0 && ra1 < ni {
+                                        let rv1 = vreg_to_val[ra1]
+                                        if rv1 >= 0 && rv1 < nvals {
+                                            let mp1 = vid_to_mw[rv1]
+                                            if mp1 >= 0 && mp1 < nmw {
+                                                let cell1 = mp1 * nsegs + use_s
+                                                let full1 = (1 << mw_nwords[mp1]) - 1
+                                                if cell1 >= 0 && cell1 < total_cells {
+                                                    rbw_mask[cell1] = rbw_mask[cell1] | (full1 & ~wr_mask[cell1])
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if a0i >= 0 && a0i < ni {
+                                    let ra0 = root_alloca[a0i]
+                                    if ra0 >= 0 && ra0 < ni {
+                                        let rv0 = vreg_to_val[ra0]
+                                        if rv0 >= 0 && rv0 < nvals {
+                                            let mp0 = vid_to_mw[rv0]
+                                            if mp0 >= 0 && mp0 < nmw {
+                                                let cell0 = mp0 * nsegs + use_s
+                                                let nw0 = mw_nwords[mp0]
+                                                let full0 = (1 << nw0) - 1
+                                                let (cra0, coff0) = coro_sparse_resolve_const_off(src, ins.a0)
+                                                if cell0 >= 0 && cell0 < total_cells {
+                                                    has_write_seg[cell0] = true
+                                                    if cra0 == ra0 && coff0 >= 0 && (coff0 % 8) == 0
+                                                        && ins.int_val > 0 && (ins.int_val % 8) == 0
+                                                        && coff0 + ins.int_val <= mw_sz[mp0]
+                                                    {
+                                                        let cm = coro_words_touched_mask(coff0, ins.int_val, nw0)
+                                                        wr_mask[cell0] = wr_mask[cell0] | cm
+                                                    } else {
+                                                        rbw_mask[cell0] = rbw_mask[cell0] | (full0 & ~wr_mask[cell0])
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ins.op == MirOp.Call
+                                && ins.sym_name.match("gantry_rt_chan_recv" | "gantry_rt_chan_send")
+                                && ins.args.len() >= 2
+                            {
+                                let cvi = ins.args[1].idx()
+                                if cvi >= 0 && cvi < ni {
+                                    let ra = root_alloca[cvi]
+                                    if ra >= 0 && ra < ni {
+                                        let rv = vreg_to_val[ra]
+                                        if rv >= 0 && rv < nvals {
+                                            let mp = vid_to_mw[rv]
+                                            if mp >= 0 && mp < nmw {
+                                                let cell = mp * nsegs + use_s
+                                                let full = (1 << mw_nwords[mp]) - 1
+                                                if cell >= 0 && cell < total_cells {
+                                                    if ins.sym_name == "gantry_rt_chan_recv" && cvi == ra {
+                                                        wr_mask[cell] = full
+                                                        has_write_seg[cell] = true
+                                                    } else {
+                                                        rbw_mask[cell] = rbw_mask[cell] | (full & ~wr_mask[cell])
+                                                    }
+                                                    force_out[cell] = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ins.op.is_terminator() { break }
+                    }
+                    ki += 1
+                }
+            }
+            rpi += 1
+        }
+
+        // Exact backward liveness + forward-def reachability intersection per multi-word candidate!
+        var mp = 0
+        while mp < nmw {
+            let vid = mw_vids[mp]
+            let nw = mw_nwords[mp]
+            let full = (1 << nw) - 1
+            let cbase = mp * nsegs
+            var lin = List.filled(nsegs, false)
+            var lout = List.filled(nsegs, false)
+            var work List[Int] = []
+            var in_work = List.filled(nsegs, false)
+            si = 0
+            while si < nsegs {
+                let cell = cbase + si
+                if cell >= 0 && cell < total_cells {
+                    if rbw_mask[cell] != 0 {
+                        lin[si] = true
+                        if !in_work[si] {
+                            in_work[si] = true
+                            work.push(si)
+                        }
+                    }
+                    if force_out[cell] {
+                        lout[si] = true
+                    }
+                }
+                si += 1
+            }
+            var qh = 0
+            while qh < work.len()
+                invariant 0 <= qh
+            {
+                let cur = work[qh]
+                qh += 1
+                if cur >= 0 && cur < nsegs && cur < preds.len() {
+                    let pcur = preds[cur]
+                    var pki = 0
+                    while pki < pcur.len() {
+                        let pidx = pcur[pki]
+                        if pidx >= 0 && pidx < nsegs {
+                            if !lout[pidx] { lout[pidx] = true }
+                            let pcell = cbase + pidx
+                            let is_full_kill = pcell >= 0 && pcell < total_cells
+                                && nw >= 1 && nw <= 60
+                                && wr_mask[pcell] >= 0 && rbw_mask[pcell] >= 0
+                                && coro_word_cover_is_full_kill(nw, wr_mask[pcell], rbw_mask[pcell])
+                            if !is_full_kill && !lin[pidx] {
+                                lin[pidx] = true
+                                if !in_work[pidx] {
+                                    in_work[pidx] = true
+                                    work.push(pidx)
+                                }
+                            }
+                        }
+                        pki += 1
+                    }
+                }
+            }
+            // Forward def-reachability from all writing segments (plus entry seg 0 if upward-exposed to entry).
+            var fwd = List.filled(nsegs, false)
+            var fwl List[Int] = []
+            si = 0
+            while si < nsegs {
+                let cell = cbase + si
+                if (cell >= 0 && cell < total_cells && has_write_seg[cell]) || (si == 0 && lin[0]) {
+                    if !fwd[si] {
+                        fwd[si] = true
+                        fwl.push(si)
+                    }
+                }
+                si += 1
+            }
+            var fqh = 0
+            while fqh < fwl.len()
+                invariant 0 <= fqh
+            {
+                let cur = fwl[fqh]
+                fqh += 1
+                if cur >= 0 && cur < nsegs {
+                    for _, nxt in seg_list[cur].succs {
+                        if nxt >= 0 && nxt < nsegs && !fwd[nxt] {
+                            fwd[nxt] = true
+                            fwl.push(nxt)
+                        }
+                    }
+                }
+            }
+            var smask = 0
+            si = 0
+            while si < nsegs {
+                let seg = seg_list[si]
+                if !fwd[si] {
+                    lout[si] = false
+                }
+                if seg.ends_with_suspend && lout[si] {
+                    let st_id = seg.suspend_state_id
+                    if st_id >= 0 && st_id < coro_kit.CORO_MAX_SUSPEND_STATES {
+                        smask = smask | coro_kit.coro_state_bit(st_id)
+                    }
+                }
+                si += 1
+            }
+            if vid >= 0 && vid < masks.len() {
+                let old_m = masks[vid]
+                if old_m >= 0 && smask >= 0 {
+                    let refined = coro_sparse_intersect_mask(old_m, smask)
+                    if refined != old_m && kernels.coro_sparse_mask_subset(refined, old_m) {
+                        masks[vid] = refined
+                        changed_any = true
+                    }
+                }
+            }
+            if vid >= 0 && vid < kill_in.len() && vid < kill_out.len() && vid < has_kill.len() {
+                kill_in[vid] = lin
+                kill_out[vid] = lout
+                has_kill[vid] = true
+            }
+            mp += 1
+        }
+    }
+
+    // 3. Forward-def reachability narrowing for SSA values (`def_seg` -> reachable segments only)
+    vi = 0
+    while vi < nvals && vi < masks.len() {
+        let orig_i = val_to_vreg[vi]
+        let old_m = masks[vi]
+        if old_m > 0 && orig_i >= 0 && orig_i < ni && src.insts[orig_i].op != MirOp.Alloca {
+            let def_s = inst_use_seg[orig_i]
+            // For suspend-producing calls, def occurs in the post-suspend segment; skip narrowing on them.
+            let is_susp_def = src.insts[orig_i].op == MirOp.Call
+                && is_coro_lowerable_suspend(src.insts[orig_i].sym_name)
+            if !is_susp_def && def_s >= 0 && def_s < nsegs {
+                var fwd = List.filled(nsegs, false)
+                fwd[def_s] = true
+                var fwl List[Int] = [def_s]
+                var fqh = 0
+                while fqh < fwl.len()
+                    invariant 0 <= fqh
+                {
+                    let cur = fwl[fqh]
+                    fqh += 1
+                    if cur >= 0 && cur < nsegs {
+                        for _, nxt in seg_list[cur].succs {
+                            if nxt >= 0 && nxt < nsegs && !fwd[nxt] {
+                                fwd[nxt] = true
+                                fwl.push(nxt)
+                            }
+                        }
+                    }
+                }
+                var fmask = 0
+                si = 0
+                while si < nsegs {
+                    let seg = seg_list[si]
+                    if seg.ends_with_suspend && fwd[si] {
+                        let st_id = seg.suspend_state_id
+                        if st_id >= 0 && st_id < coro_kit.CORO_MAX_SUSPEND_STATES {
+                            fmask = fmask | coro_kit.coro_state_bit(st_id)
+                        }
+                    }
+                    si += 1
+                }
+                if fmask >= 0 {
+                    let refined = coro_sparse_intersect_mask(old_m, fmask)
+                    if refined != old_m {
+                        masks[vi] = refined
+                        changed_any = true
+                    }
+                }
+            }
+        }
+        vi += 1
+    }
+
+    if !changed_any {
+        return ltab
+    }
+    CoroLivenessTables {
+        liveness = rebuild_liveness_from_masks(
+            masks,
+            base_live.suspend_state_count,
+            base_live.fallback_sequential,
+            base_live.entry_state_id
+        ),
+        kill_live_in = kill_in,
+        kill_live_out = kill_out,
+        has_kill_info = has_kill,
+    }
+}

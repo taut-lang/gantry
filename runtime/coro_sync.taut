@@ -1,0 +1,286 @@
+// runtime/coro_sync.taut — Single-Body Synchronous Coroutine Driver (`SYNC_OWNED`, `gantry#56`)
+//
+// Executes a compiled stackless coroutine resume body (`@F__coro_resume_d`) directly on the
+// calling OS thread for synchronous call sites of suspending functions (`single_body` lowering),
+// eliminating duplicate synchronous MIR/KIR bodies while preserving:
+//   - Zero-overhead TrySync fast path when `rfn(frame)` returns `CoroPollStatus.Done` on call #1.
+//   - Strict `SYNC_OWNED` exclusivity (bit 19 in `CoroFrameHeader.meta`): never pushed onto
+//     `coro_ring`, never claimed by another OS thread via `coro_claim_waiter`.
+//   - Exact STW GC root visibility (`CS_OFF_LIVE_HEAD` scan + `gc_stw_cond_wait` quiescence).
+//   - Panic/DWARF-EH/SJLJ unwind safety (`coro_sync_abort_cur_thread` unlinks and frees every
+//     running `SYNC_OWNED` frame owned by the panicking thread before unwinding).
+//   - Zero `unsafe` blocks, zero locks held across `call_indirect` / `coro_drive_one` / `rt_free_raw`.
+
+import kernels.coro as coro_abi
+
+// 32B hidden prefix immediately preceding every `SYNC_OWNED` `CoroFrame` (16B-aligned):
+//   [frame - 32]: owner_tid  (`Int`, calling OS thread id)
+//   [frame - 24]: sync_magic (`CF_SYNC_MAGIC`, defense-in-depth sentinel)
+//   [frame - 16]: live_prev  (`CF_LIVE_PREV_OFF`, shared with regular `CoroFrame` live list)
+//   [frame - 8] : live_next  (`CF_LIVE_NEXT_OFF`, shared with regular `CoroFrame` live list)
+const CF_SYNC_PREFIX    Int = 32
+const CF_SYNC_TID_OFF   Int = -32
+const CF_SYNC_MAGIC_OFF Int = -24
+const CF_SYNC_MAGIC     Int = 0x53594E434F524F31
+
+impl CoroFramePtr {
+    /// Returns true iff bit 19 (`SYNC_OWNED`) is set in `CoroFrameHeader.meta`.
+    fn is_sync_owned(self) Bool {
+        coro_abi.rt_coro_unpack_sync_owned(self.read_i64(coro_abi.CF_OFF_META)) != 0
+    }
+
+    /// Sets or clears bit 19 (`SYNC_OWNED`) in `CoroFrameHeader.meta`, preserving all other fields.
+    fn set_sync_owned(self, owned Bool) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        self.write_i64(
+            coro_abi.CF_OFF_META,
+            coro_abi.rt_coro_meta_with_sync_owned(m, if owned { 1 } else { 0 })
+        )
+    }
+
+    /// Marks a `SYNC_OWNED` frame as actively running on its owner thread (clears `pending_wake`,
+    /// sets `running = 1`, preserves `sync_owned = 1`, `state_id`, `queued`, and `frame_sz`).
+    fn set_running_sync(self) {
+        let m = self.read_i64(coro_abi.CF_OFF_META)
+        let cleared = m & CORO_META_CLEAR_RUN_FLAGS
+        self.write_i64(
+            coro_abi.CF_OFF_META,
+            coro_abi.rt_coro_meta_with_sync_owned(cleared | CORO_META_RUNNING_BIT, 1)
+        )
+    }
+}
+
+/// Registers a freshly allocated `SYNC_OWNED` frame in `CS_OFF_LIVE_HEAD` and marks it running.
+fn coro_sync_register_frame(state RtStateHandle, cs CoroSchedHandle, frame CoroFramePtr) Bool
+    ensures (state.raw() != 0usize && cs.raw() != 0usize && frame.raw() != 0usize) || !result
+{
+    if state.raw() == 0usize || cs.raw() == 0usize || frame.raw() == 0usize { return false }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+    coro_live_link_locked(cs, frame)
+    let act = state.read_i64(RT_OFF_CORO_ACTIVE)
+    state.write_i64(RT_OFF_CORO_ACTIVE, act.wrapping_add(1))
+    frame.set_running_sync()
+    discard cs.atomic_add_i64(CS_OFF_RUNNING, 1)
+    if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+    true
+}
+
+/// Commits `CoroPollStatus.Parked` for a `SYNC_OWNED` frame under `CS_OFF_MTX`.
+/// Returns `1` if `pending_wake` was already set (caller re-invokes `rfn` immediately while keeping
+/// `running = 1`), or `0` if `running` was cleared and the caller must help/wait for a wakeup.
+fn coro_sync_commit_park(state RtStateHandle, cs CoroSchedHandle, frame CoroFramePtr) Int
+    ensures result == 0 || result == 1
+{
+    if state.is_null() || cs.is_null() || frame.is_null() { return 0 }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+    let pw = frame.is_pending_wake()
+    if pw {
+        frame.clear_pending_wake()
+        if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+        return 1
+    }
+    frame.clear_run_flags()
+    discard rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(cs.as_int().wrapping_add(CS_OFF_RUNNING)))
+    if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+    0
+}
+
+/// Reclaims a parked `SYNC_OWNED` frame once `pending_wake` is set, yields to `coro_drive_one`
+/// if runnable coroutines exist, or sleeps STW-safely on `CS_OFF_COND` in MT mode.
+/// Returns: `1` = reclaimed (`running = 1` restored), `0` = retry/help runnable coros, `-1` = ST idle.
+fn coro_sync_try_reclaim_or_wait(state RtStateHandle, cs CoroSchedHandle, frame CoroFramePtr) Int
+    ensures -1 <= result && result <= 1
+{
+    if state.is_null() || cs.is_null() || frame.is_null() { return -1 }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    if !use_lock {
+        if frame.is_pending_wake() {
+            frame.set_running_sync()
+            discard cs.atomic_add_i64(CS_OFF_RUNNING, 1)
+            return 1
+        }
+        if cs.read_i64(CS_OFF_TAIL) > cs.read_i64(CS_OFF_HEAD) {
+            return 0
+        }
+        return -1
+    }
+    let mtx = cs.mutex_at(CS_OFF_MTX)
+    mtx.lock()
+    if frame.is_pending_wake() {
+        frame.set_running_sync()
+        discard cs.atomic_add_i64(CS_OFF_RUNNING, 1)
+        mtx.unlock()
+        return 1
+    }
+    if cs.read_i64(CS_OFF_TAIL) > cs.read_i64(CS_OFF_HEAD) {
+        mtx.unlock()
+        return 0
+    }
+    discard state.gc_stw_cond_wait(cs.cond_at(CS_OFF_COND), mtx)
+    if frame.is_pending_wake() {
+        frame.set_running_sync()
+        discard cs.atomic_add_i64(CS_OFF_RUNNING, 1)
+        mtx.unlock()
+        return 1
+    }
+    mtx.unlock()
+    0
+}
+
+/// Unlinks a finished `SYNC_OWNED` frame from waiters & `CS_OFF_LIVE_HEAD` and decrements counters.
+/// Caller frees `frame - CF_SYNC_PREFIX` AFTER this function releases `CS_OFF_MTX`.
+fn coro_sync_unlink_done(state RtStateHandle, cs CoroSchedHandle, frame CoroFramePtr) Bool
+    ensures (state.raw() != 0usize && cs.raw() != 0usize && frame.raw() != 0usize) || !result
+{
+    if state.raw() == 0usize || cs.raw() == 0usize || frame.raw() == 0usize { return false }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+    frame.clear_run_flags()
+    discard coro_unlink_all_waiters(cs, frame)
+    coro_live_unlink_locked(cs, frame)
+    let act = state.read_i64(RT_OFF_CORO_ACTIVE)
+    if act > 0 { state.write_i64(RT_OFF_CORO_ACTIVE, act.wrapping_sub(1)) }
+    discard rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(cs.as_int().wrapping_add(CS_OFF_RUNNING)))
+    if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+    true
+}
+
+/// Pops and unlinks ONE running `SYNC_OWNED` frame owned by `cur_tid` under `CS_OFF_MTX`.
+/// Returns the unlinked `CoroFramePtr` for lock-free deallocation by the caller, or null if none.
+fn coro_sync_pop_owned_running(state RtStateHandle, cs CoroSchedHandle, cur_tid Int) CoroFramePtr
+    ensures (state.raw() != 0usize && cs.raw() != 0usize) || result.raw() == 0usize
+{
+    if state.raw() == 0usize || cs.raw() == 0usize { return CoroFramePtr.from(0usize) }
+    let use_lock = state.read_i64(RT_OFF_MT_EVER) != 0
+    if use_lock { cs.mutex_at(CS_OFF_MTX).lock() }
+    var cur_raw = cs.read_i64(CS_OFF_LIVE_HEAD)
+    var found = CoroFramePtr.null()
+    while cur_raw != 0
+        invariant true
+    {
+        let cur = CoroFramePtr.from_int(cur_raw)
+        let nxt_raw = rt_read_i64(cur_raw, CF_LIVE_NEXT_OFF)
+        if cur.is_sync_owned()
+            && cur.is_running()
+            && rt_read_i64(cur_raw, CF_SYNC_MAGIC_OFF) == CF_SYNC_MAGIC
+            && rt_read_i64(cur_raw, CF_SYNC_TID_OFF) == cur_tid
+        {
+            cur.clear_run_flags()
+            discard coro_unlink_all_waiters(cs, cur)
+            coro_live_unlink_locked(cs, cur)
+            let act = state.read_i64(RT_OFF_CORO_ACTIVE)
+            if act > 0 { state.write_i64(RT_OFF_CORO_ACTIVE, act.wrapping_sub(1)) }
+            discard rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(cs.as_int().wrapping_add(CS_OFF_RUNNING)))
+            found = cur
+            break
+        }
+        cur_raw = nxt_raw
+    }
+    if use_lock { cs.mutex_at(CS_OFF_MTX).unlock() }
+    found
+}
+
+impl RtStateHandle {
+    /// Aborts and frees all running `SYNC_OWNED` coroutine frames owned by the current OS thread
+    /// before panic unwinding (`_Unwind_RaiseException` / `_longjmp`), guaranteeing zero leaked
+    /// frames, zero dangling `CS_OFF_RUNNING` counts, and zero STW GC hangs.
+    pub fn coro_sync_abort_cur_thread(self) Int
+        ensures result >= 0
+    {
+        if self.is_null() { return 0 }
+        let cs_raw = self.atomic_load_i64(RT_OFF_CORO_SCHED_PTR)
+        if cs_raw == 0 { return 0 }
+        let cs = CoroSchedHandle.from_int(cs_raw)
+        let cur_tid = rt_cur_thread_id()
+        var aborted = 0
+        while true
+            invariant aborted >= 0
+        {
+            let victim = coro_sync_pop_owned_running(self, cs, cur_tid)
+            if victim.is_null() { break }
+            rt_write_i64(victim.as_int(), CF_SYNC_MAGIC_OFF, 0)
+            rt_free_raw(victim.as_int().wrapping_sub(CF_SYNC_PREFIX))
+            if aborted < 9223372036854775800 { aborted += 1 }
+        }
+        aborted
+    }
+
+    /// Drives a single-body stackless coroutine (`resume_fn`) synchronously to completion on the
+    /// calling thread. Used by thin synchronous caller wrappers generated by `mir/coro_single_body`.
+    pub fn coro_run_sync(self, resume_fn Int, env_ptr Int, frame_bytes Int) Bool
+        ensures (self.raw() != 0usize && resume_fn != 0) || !result
+    {
+        if self.raw() == 0usize || resume_fn == 0 { return false }
+        let cs = self.coro_ensure_sched()
+        if cs.is_null() { return false }
+        let fsz = if coro_abi.coro_frame_bytes_valid(frame_bytes) {
+            frame_bytes
+        } else {
+            let clamped = if frame_bytes < coro_abi.CF_HDR_BYTES {
+                coro_abi.CF_HDR_BYTES
+            } else if frame_bytes > coro_abi.CORO_MAX_FRAME_BYTES {
+                coro_abi.CORO_MAX_FRAME_BYTES
+            } else {
+                frame_bytes
+            }
+            coro_abi.coro_frame_align_size(clamped)
+        }
+        let raw_alloc = rt_alloc_zero(fsz.wrapping_add(CF_SYNC_PREFIX))
+        if raw_alloc == 0 { return false }
+        let frame = CoroFramePtr.from_int(raw_alloc.wrapping_add(CF_SYNC_PREFIX))
+        rt_write_i64(frame.as_int(), CF_SYNC_TID_OFF, rt_cur_thread_id())
+        rt_write_i64(frame.as_int(), CF_SYNC_MAGIC_OFF, CF_SYNC_MAGIC)
+        frame.write_i64(coro_abi.CF_OFF_RESUME_FN, resume_fn)
+        let init_meta = coro_abi.rt_coro_meta_with_sync_owned(coro_abi.rt_coro_pack_meta(0, 0, fsz), 1)
+        frame.write_i64(coro_abi.CF_OFF_META, init_meta)
+        frame.write_i64(coro_abi.CF_OFF_WAIT_HEAD, 0)
+        frame.write_i64(coro_abi.CF_OFF_ENV_PTR, env_ptr)
+        discard coro_sync_register_frame(self, cs, frame)
+        let fn_p = GoFnPtr.from_raw(resume_fn)
+        while true
+            invariant true
+        {
+            let status = CoroPollStatus.from_raw(if !fn_p.is_null() { fn_p.call1(frame.as_int()) } else { 0 })
+            match status {
+                CoroPollStatus.Done => {
+                    discard coro_sync_unlink_done(self, cs, frame)
+                    rt_write_i64(frame.as_int(), CF_SYNC_MAGIC_OFF, 0)
+                    rt_free_raw(raw_alloc)
+                    return true
+                }
+                CoroPollStatus.Yield => {
+                    if self.coro_has_runnable() != 0 {
+                        discard self.coro_drive_one()
+                    }
+                }
+                CoroPollStatus.Parked => {
+                    let imm = coro_sync_commit_park(self, cs, frame)
+                    if imm != 0 {
+                        continue
+                    }
+                    while true
+                        invariant true
+                    {
+                        if self.coro_has_runnable() != 0 {
+                            discard self.coro_drive_one()
+                        }
+                        let st_rc = coro_sync_try_reclaim_or_wait(self, cs, frame)
+                        if st_rc == 1 {
+                            break
+                        }
+                        if st_rc == -1 {
+                            // Single-threaded idle: check if pool help exists or sleep briefly.
+                            if self.read_i64(RT_OFF_MT_EVER) != 0 {
+                                continue
+                            }
+                            rt_time_sleep_ns(1000000)
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
