@@ -756,3 +756,279 @@ impl StateMachine for NoGoForeignCbState {
         }
     }
 }
+
+// =========================================================================
+// 5. Tier-3 Wave 3 Weak-Memory Store-Buffer & Asymmetric `membarrier` Protocol
+//    (Models mutator relaxed stores buffered in `buf_cgo` + stale `STW_REQ` reads
+//     vs collector `SYS_membarrier(PRIVATE_EXPEDITED)` / `FlushProcessWriteBuffers`,
+//     plus 2 adversarial weak-memory litmus negative controls refuting:
+//       - Skipping collector `C_mb_req` (`FaultSkipReqMembarrier` -> breaks STW mutex!)
+//       - Skipping collector `C_mb_post_quiesce` (`FaultSkipPostQuiesceMembarrier` -> misses GC roots!))
+// =========================================================================
+
+pub enum AsymBarrierEvent {
+    MutEnterSyscall
+    MutExitStore4
+    MutExitReadStw0
+    MutExitReadStw1
+    MutExitFastClear0
+    MutExitSlowWake
+    MutSafepointPark
+    BufDrain
+    ColReqStw
+    ColReqMembarrier
+    ColObserveQuiesced
+    ColPostQuiesceMembarrier
+    ColEndStw
+    FaultSkipReqMembarrier
+    FaultSkipPostQuiesceMembarrier
+}
+
+// `mut_phase`: 0=RunningGo, 1=InSyscall, 2=ExitStored4, 3=FastReturnPending, 4=SlowReparkWait
+// `col_phase`: 0=Idle, 1=ReqStored, 2=ReqBarrierDone, 3=Quiesced, 4=InGc
+// `mem_cgo`:   0=RUNNING, 3=SYSCALL_EXACT, 4=EXITING_SYSCALL
+// `buf_cgo`:  -1=Empty, 0=RUNNING, 3=SYSCALL_EXACT, 4=EXITING_SYSCALL
+pub record AsymBarrierState {
+    mut_phase     Int
+    col_phase     Int
+    mem_cgo       Int
+    buf_cgo       Int
+    mem_stw_req   Bool
+    mut_sees_stw  Bool
+    frame_visible Bool
+    where 0 <= self.mut_phase && self.mut_phase <= 4
+    where 0 <= self.col_phase && self.col_phase <= 4
+    where 0 <= self.mem_cgo && self.mem_cgo <= 4
+    where -1 <= self.buf_cgo && self.buf_cgo <= 4
+}
+
+pub pure fn init_asym_barrier() AsymBarrierState {
+    AsymBarrierState {
+        mut_phase = 0,
+        col_phase = 0,
+        mem_cgo = 0,
+        buf_cgo = -1,
+        mem_stw_req = false,
+        mut_sees_stw = false,
+        frame_visible = true,
+    }
+}
+
+pub pure fn asym_barrier_safe_events() List[AsymBarrierEvent] {
+    [
+        AsymBarrierEvent.MutEnterSyscall,
+        AsymBarrierEvent.MutExitStore4,
+        AsymBarrierEvent.MutExitReadStw0,
+        AsymBarrierEvent.MutExitReadStw1,
+        AsymBarrierEvent.MutExitFastClear0,
+        AsymBarrierEvent.MutExitSlowWake,
+        AsymBarrierEvent.MutSafepointPark,
+        AsymBarrierEvent.BufDrain,
+        AsymBarrierEvent.ColReqStw,
+        AsymBarrierEvent.ColReqMembarrier,
+        AsymBarrierEvent.ColObserveQuiesced,
+        AsymBarrierEvent.ColPostQuiesceMembarrier,
+        AsymBarrierEvent.ColEndStw,
+    ]
+}
+
+pub pure fn asym_barrier_fault_no_req_mb_events() List[AsymBarrierEvent] {
+    var evs = asym_barrier_safe_events()
+    evs.push(AsymBarrierEvent.FaultSkipReqMembarrier)
+    evs
+}
+
+pub pure fn asym_barrier_fault_no_post_mb_events() List[AsymBarrierEvent] {
+    var evs = asym_barrier_safe_events()
+    evs.push(AsymBarrierEvent.FaultSkipPostQuiesceMembarrier)
+    evs
+}
+
+pub pure fn inv_asym_stw_mutex(s AsymBarrierState) Bool {
+    s.col_phase != 4 || s.mut_phase != 0
+}
+
+pub pure fn inv_asym_root_visible_in_gc(s AsymBarrierState) Bool {
+    s.col_phase != 4 || s.frame_visible
+}
+
+@verify.model_check(
+    name = "asym_barrier_weak_mem_safe",
+    init = init_asym_barrier,
+    events = asym_barrier_safe_events,
+    invariants = [inv_asym_stw_mutex, inv_asym_root_visible_in_gc],
+    deadlock_free = true,
+    max_states = 4096
+)
+@verify.model_check(
+    name = "asym_barrier_fault_no_membarrier",
+    baseline = asym_barrier_weak_mem_safe,
+    fault_action = FaultSkipReqMembarrier,
+    init = init_asym_barrier,
+    events = asym_barrier_fault_no_req_mb_events,
+    invariants = [inv_asym_stw_mutex],
+    expect_violation = "inv_asym_stw_mutex",
+    max_states = 4096
+)
+@verify.model_check(
+    name = "asym_barrier_fault_skip_post_quiesce_mb",
+    baseline = asym_barrier_weak_mem_safe,
+    fault_action = FaultSkipPostQuiesceMembarrier,
+    init = init_asym_barrier,
+    events = asym_barrier_fault_no_post_mb_events,
+    invariants = [inv_asym_root_visible_in_gc],
+    expect_violation = "inv_asym_root_visible_in_gc",
+    max_states = 4096
+)
+impl StateMachine for AsymBarrierState {
+    type Event = AsymBarrierEvent
+    type Rejection = ProtoReject
+
+    @verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#asym_step_preserves_strong_inv")
+    pub pure fn step(self, ev AsymBarrierEvent) Result[AsymBarrierState, ProtoReject] {
+        match ev {
+            MutEnterSyscall => {
+                // Relaxed store `cgo_state := 3` into per-core store buffer; on weak-memory ARM64,
+                // pre-syscall `GcShadowFrame`/heap writes are not yet ordered to collector!
+                if self.mut_phase == 0 {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            mut_phase = 1,
+                            buf_cgo = 3,
+                            frame_visible = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            MutExitStore4 => {
+                // Relaxed store `cgo_state := 4` into per-core store buffer (0 MFENCE/DMB/CAS!).
+                if self.mut_phase == 1 {
+                    Ok(AsymBarrierState { ..self, mut_phase = 2, buf_cgo = 4 })
+                } else { Err(Disabled) }
+            }
+            MutExitReadStw0 => {
+                // Relaxed load of `STW_REQ` may observe stale `false` until `ColReqMembarrier` fires!
+                if self.mut_phase == 2 && !self.mut_sees_stw {
+                    Ok(AsymBarrierState { ..self, mut_phase = 3 })
+                } else { Err(Disabled) }
+            }
+            MutExitReadStw1 => {
+                // Relaxed load of `STW_REQ` observes `true` -> slow path takes `STW_MTX`, publishes `3`, waits!
+                if self.mut_phase == 2 && self.mem_stw_req {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            mut_phase = 4,
+                            mem_cgo = 3,
+                            buf_cgo = -1,
+                            mut_sees_stw = true,
+                            frame_visible = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            MutExitFastClear0 => {
+                // Fast return to Go: relaxed store `cgo_state := 0`.
+                if self.mut_phase == 3 {
+                    Ok(AsymBarrierState { ..self, mut_phase = 0, buf_cgo = 0 })
+                } else { Err(Disabled) }
+            }
+            MutExitSlowWake => {
+                if self.mut_phase == 4 && !self.mem_stw_req {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            mut_phase = 0,
+                            mem_cgo = 0,
+                            buf_cgo = -1,
+                            mut_sees_stw = false,
+                            frame_visible = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            MutSafepointPark => {
+                if self.mut_phase == 0 && self.mem_stw_req {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            mut_phase = 4,
+                            mem_cgo = 3,
+                            buf_cgo = -1,
+                            mut_sees_stw = true,
+                            frame_visible = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            BufDrain => {
+                // Hardware drains store buffer asynchronously WITHOUT ordering pre-syscall shadow frames!
+                if self.buf_cgo >= 0 {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            mem_cgo = self.buf_cgo,
+                            buf_cgo = -1,
+                    })
+                } else { Err(Disabled) }
+            }
+            ColReqStw => {
+                if self.col_phase == 0 {
+                    Ok(AsymBarrierState { ..self, col_phase = 1, mem_stw_req = true })
+                } else { Err(Disabled) }
+            }
+            ColReqMembarrier => {
+                // OS asymmetric `SYS_membarrier(PRIVATE_EXPEDITED)` / `FlushProcessWriteBuffers()` IPI:
+                // drains mutator SB, publishes `STW_REQ = 1` globally, orders pre-IPI writes!
+                if self.col_phase == 1 {
+                    let drained = if self.buf_cgo >= 0 { self.buf_cgo } else { self.mem_cgo }
+                    Ok(AsymBarrierState {
+                            ..self,
+                            col_phase = 2,
+                            mem_cgo = drained,
+                            buf_cgo = -1,
+                            mut_sees_stw = true,
+                            frame_visible = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            ColObserveQuiesced => {
+                if self.col_phase == 2 && self.mem_cgo == 3 {
+                    Ok(AsymBarrierState { ..self, col_phase = 3 })
+                } else { Err(Disabled) }
+            }
+            ColPostQuiesceMembarrier => {
+                // Second asymmetric `membarrier` after quiescence establishes ARM64 happens-before
+                // from mutator pre-syscall `GcShadowFrame`/heap writes to GC mark scan!
+                if self.col_phase == 3 {
+                    let drained = if self.buf_cgo >= 0 { self.buf_cgo } else { self.mem_cgo }
+                    Ok(AsymBarrierState {
+                            ..self,
+                            col_phase = 4,
+                            mem_cgo = drained,
+                            buf_cgo = -1,
+                            frame_visible = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            ColEndStw => {
+                if self.col_phase == 4 {
+                    Ok(AsymBarrierState {
+                            ..self,
+                            col_phase = 0,
+                            mem_stw_req = false,
+                            mut_sees_stw = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultSkipReqMembarrier => {
+                // Weak-memory litmus negative control: skipping `C_mb_req` allows collector to observe
+                // stale `mem_cgo == 3` while mutator's `buf_cgo == 4` is still buffered AND mutator reads
+                // stale `STW_REQ == 0` -> mutator re-enters Go concurrently with active STW GC!
+                if self.col_phase == 1 {
+                    Ok(AsymBarrierState { ..self, col_phase = 2 })
+                } else { Err(Disabled) }
+            }
+            FaultSkipPostQuiesceMembarrier => {
+                // Weak-memory ARM64 negative control: skipping `C_mb_post_quiesce` allows GC scan to
+                // begin after a post-`C_mb_req` relaxed `MutEnterSyscall` whose pre-syscall shadow-frame
+                // writes are not yet visible to collector!
+                if self.col_phase == 3 {
+                    Ok(AsymBarrierState { ..self, col_phase = 4 })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

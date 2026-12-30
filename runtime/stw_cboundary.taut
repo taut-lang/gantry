@@ -1,21 +1,22 @@
-// runtime/stw_cboundary.taut — Lock-Free 3-State Dekker Exact-`GcShadowFrame` Syscall &
-// STW-Safe C-Callback Handshake Protocol (P0 C-Boundary Soundness + 24.6x Blocking Speedup)
+// runtime/stw_cboundary.taut — Asymmetric C-Call Barriers (`membarrier` / `FlushProcessWriteBuffers`
+// + macOS/POSIX Dekker Fallback) & STW-Safe C-Callback Handshake Protocol (`gantry#56` Tier-3 Wave 3)
 //
 // Sibling module of `runtime/stw_park.taut` (`D-26` package `runtime`), extracted to keep
 // every runtime module well below the 1,300 LOC yellow-line threshold (`S062`).
-// Formally proved in `proofs/lean4/GantryCBoundaryProofs.lean` (`0 sorry`) and
-// `runtime/cboundary_protocols.taut` (100% ModelCheck PASS).
+// Formally proved in `proofs/lean4/GantryCBoundaryProofs.lean` +
+// `proofs/lean4/GantryAsymBarrierReflectSoundness.lean` (`0 sorry`) and
+// `runtime/cboundary_protocols.taut` (`AsymBarrierState` weak-memory ModelCheck PASS).
 
 import std.ffi
 import std.mem
 import std.verify
 
-/// C-ABI `UInt8` encoding of `StwSlotLayout.valid` (D-60 `@ffi.repr(UInt8)`).
+/// C-ABI `UInt8` encoding of `StwSlotLayout.valid` & `StwSlotLayout.cgo_state` (D-60 `@ffi.repr(UInt8)`).
 ///   - `None (0)`: thread running in Go (not parked).
 ///   - `LiveFrame (1)`: live-frame `setjmp` park active.
 ///   - `ExitingLive (2)`: Dekker exit barrier from live-frame park.
-///   - `SyscallExact (3)`: lock-free Dekker exact-`GcShadowFrame` `IN_SYSCALL` (zero `setjmp`).
-///   - `ExitingSyscall (4)`: Dekker exit barrier from exact-`GcShadowFrame` `IN_SYSCALL`.
+///   - `SyscallExact (3)`: exact-`GcShadowFrame` `IN_SYSCALL` (zero `setjmp`).
+///   - `ExitingSyscall (4)`: exit transition from exact-`GcShadowFrame` `IN_SYSCALL`.
 @ffi.repr(UInt8)
 @derive(Eq, FromRepr, Name)
 pub enum StwValidState {
@@ -42,6 +43,206 @@ impl StwValidState {
     }
 }
 
+/// C-ABI `UInt8` encoding of `RT_OFF_ASYM_BARRIER_MODE` (D-60 `@ffi.repr(UInt8)`).
+///   - `DekkerFallback (0)`: macOS / kernels without `MEMBARRIER_CMD_PRIVATE_EXPEDITED` (Release + SeqCst Dekker).
+///   - `LinuxMembarrier (1)`: Linux `SYS_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` registered (0-fence mutator!).
+///   - `WinFlushWriteBufs (2)`: Windows `FlushProcessWriteBuffers()` (0-fence mutator!).
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, Name)
+pub enum AsymBarrierMode {
+    DekkerFallback = 0
+    LinuxMembarrier = 1
+    WinFlushWriteBufs = 2
+}
+
+impl AsymBarrierMode {
+    @mem.no_heap
+    @verify.checkfree
+    pub pure fn as_i64(self) Int
+        ensures 0 <= result && result <= 2
+    {
+        match self {
+            AsymBarrierMode.DekkerFallback => 0
+            AsymBarrierMode.LinuxMembarrier => 1
+            AsymBarrierMode.WinFlushWriteBufs => 2
+        }
+    }
+}
+
+// =========================================================================
+// Safe 8-Byte Aligned Atomic Wrappers (`AlignedAtomicAddr8` -> 0 `unsafe` here!)
+// =========================================================================
+
+@inline
+pub fn rt_atomic_load_at(base Int, off Int where self >= 0 && (self % 8) == 0) Int
+    ensures base != 0 || result == 0
+{
+    if base == 0 { return 0 }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return 0
+    a.load_i64()
+}
+
+@inline
+pub fn rt_atomic_store_at(base Int, off Int where self >= 0 && (self % 8) == 0, val Int) Bool
+    ensures base != 0 || !result
+{
+    if base == 0 { return false }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return false
+    a.store_i64(val)
+    true
+}
+
+@inline
+pub fn rt_atomic_add_at(base Int, off Int where self >= 0 && (self % 8) == 0, delta Int) Int
+    ensures base != 0 || result == 0
+{
+    if base == 0 { return 0 }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return 0
+    a.add_i64(delta)
+}
+
+@inline
+pub fn rt_atomic_cas_at(base Int, off Int where self >= 0 && (self % 8) == 0, expected Int, desired Int) Int
+    ensures base != 0 || result == expected
+{
+    if base == 0 { return expected }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return expected
+    a.cas_i64(expected, desired)
+}
+
+@inline
+pub fn rt_atomic_load_relaxed_at(base Int, off Int where self >= 0 && (self % 8) == 0) Int
+    ensures base != 0 || result == 0
+{
+    if base == 0 { return 0 }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return 0
+    a.load_relaxed_i64()
+}
+
+@inline
+pub fn rt_atomic_store_relaxed_at(base Int, off Int where self >= 0 && (self % 8) == 0, val Int) Bool
+    ensures base != 0 || !result
+{
+    if base == 0 { return false }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return false
+    a.store_relaxed_i64(val)
+    true
+}
+
+@inline
+pub fn rt_atomic_store_release_at(base Int, off Int where self >= 0 && (self % 8) == 0, val Int) Bool
+    ensures base != 0 || !result
+{
+    if base == 0 { return false }
+    let a = AlignedAtomicAddr8.try_from(wrapping { base + off }) ?? return false
+    a.store_release_i64(val)
+    true
+}
+
+// =========================================================================
+// Formally Verified Asymmetric Barrier & Single-Word `cgo_state` Kernels
+// =========================================================================
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#asym_mode_bounds")
+pub pure fn asym_barrier_probe_mode(os_kind Int, query_mask Int, reg_rc Int) Int
+    ensures 0 <= result && result <= 2
+{
+    if os_kind == 1 {
+        if query_mask >= 0 && (query_mask & 8) != 0 && (query_mask & 16) != 0 && reg_rc == 0 {
+            AsymBarrierMode.LinuxMembarrier.as_i64()
+        } else {
+            AsymBarrierMode.DekkerFallback.as_i64()
+        }
+    } else if os_kind == 2 {
+        AsymBarrierMode.WinFlushWriteBufs.as_i64()
+    } else {
+        AsymBarrierMode.DekkerFallback.as_i64()
+    }
+}
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#asym_enabled_out_of_range_fails_closed")
+pub pure fn asym_barrier_is_enabled(mode Int) Bool {
+    mode == AsymBarrierMode.LinuxMembarrier.as_i64()
+        || mode == AsymBarrierMode.WinFlushWriteBufs.as_i64()
+}
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#stw_cgo_state_verdict_range")
+pub pure fn stw_cgo_state_quiesce_verdict(cs Int) Int
+    ensures result == -1 || result == 0 || result == 1
+{
+    if cs == StwValidState.SyscallExact.as_i64() {
+        1
+    } else if cs == StwValidState.None.as_i64() || cs == StwValidState.ExitingSyscall.as_i64() {
+        0
+    } else {
+        -1
+    }
+}
+
+@mem.no_heap
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#stw_live_recheck_verdict_range")
+pub pure fn stw_slot_live_recheck_verdict(v Int, bounds_ok Bool, depth_after Int) Int
+    ensures result == -1 || result == 0 || result == 1
+{
+    let base = stw_slot_quiesce_verdict(v, bounds_ok)
+    if base < 0 && depth_after <= 0 { 0 } else { base }
+}
+
+// =========================================================================
+// Cross-OS Asymmetric Barrier PAL (`SYS_membarrier` / `FlushProcessWriteBuffers`)
+// =========================================================================
+
+@target(os = "linux", arch = "x86_64")
+const LINUX_SYS_MEMBARRIER Int = 324
+@target(os = "linux", arch = "aarch64")
+const LINUX_SYS_MEMBARRIER Int = 283
+
+@target(os = "linux")
+pub fn rt_os_asym_barrier_probe() Int
+    ensures 0 <= result && result <= 2
+{
+    let q = rt_linux_raw_syscall6(LINUX_SYS_MEMBARRIER, 0, 0, 0, 0, 0, 0)
+    if q >= 0 && (q & 8) != 0 && (q & 16) != 0 {
+        let reg = rt_linux_raw_syscall6(LINUX_SYS_MEMBARRIER, 16, 0, 0, 0, 0, 0)
+        return asym_barrier_probe_mode(1, q, reg)
+    }
+    asym_barrier_probe_mode(1, q, -1)
+}
+
+@target(os = "windows")
+pub fn rt_os_asym_barrier_probe() Int
+    ensures 0 <= result && result <= 2
+{
+    asym_barrier_probe_mode(2, 0, 0)
+}
+
+@target(os = "macos")
+pub fn rt_os_asym_barrier_probe() Int
+    ensures 0 <= result && result <= 2
+{
+    asym_barrier_probe_mode(0, 0, 0)
+}
+
+@target(os = "linux")
+pub fn rt_os_asym_barrier_sync() {
+    discard rt_linux_raw_syscall6(LINUX_SYS_MEMBARRIER, 8, 0, 0, 0, 0, 0)
+}
+
+@target(os = "windows")
+pub fn rt_os_asym_barrier_sync() {
+    rt_win_flush_process_write_buffers()
+}
+
+@target(os = "macos")
+pub fn rt_os_asym_barrier_sync() {}
+
 @mem.no_heap
 @verify.checkfree
 @verify.lean("proofs/lean4/GantryWave5Proofs.lean#w5_stw_syscall_should_track_iff")
@@ -57,8 +258,8 @@ pub pure fn stw_cb_depth_in_bounds(cbd Int) Bool {
 }
 
 impl RtStateHandle {
-    /// Slow-path exit for lock-free 3-state Dekker exact-`GcShadowFrame` syscall when `STW_REQ != 0`:
-    /// re-publishes `StwValidState.SyscallExact (3)` under `STW_MTX`, waits for `REQ == 0`, then clears.
+    /// Slow-path exit for exact-`GcShadowFrame` syscall when `STW_REQ != 0`:
+    /// re-publishes `cgo_state = SyscallExact (3)` under `STW_MTX`, waits for `REQ == 0`, then clears.
     fn stw_dekker_exit_syscall_slow(self, slot Int) Int
         ensures result == 0
     {
@@ -66,25 +267,22 @@ impl RtStateHandle {
         let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
         let sc = self.cond_at(RT_OFF_GC_STW_COND)
         sm.lock()
-        discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.SyscallExact.as_i64())
+        discard rt_atomic_store_at(slot, STW_SLOT_CGO_STATE, StwValidState.SyscallExact.as_i64())
         while rt_atomic_load_at(req_addr, 0) != 0
             invariant true
         {
             sc.wait(sm)
         }
-        discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 0)
-        discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.None.as_i64())
+        discard rt_atomic_store_at(slot, STW_SLOT_CGO_STATE, StwValidState.None.as_i64())
         sm.unlock()
         0
     }
 
-    /// Lock-free 3-state Dekker exact-`GcShadowFrame` syscall enter (`RUNNING -> IN_SYSCALL`):
-    ///   - ZERO `setjmp` (eliminates dead-frame soundness bug + 512B register spill!),
-    ///   - ZERO `STW_MTX` locks on steady-state fast path (per-thread TLS slot cache),
-    ///   - Minimal-fence single-writer slot reads + plain `valid = 3` ordered before release `depth = 1`
-    ///     (`GantryTier3VelocitySoundness.lean#t3_min_dekker_enter_preserves_safe`),
-    ///   - ZERO global cacheline writes when no coroutines/helpers are active.
-    /// Returns transition code: `0` = noop/ST, `1` = MT entered syscall, `2` = nested syscall.
+    /// Asymmetric-barrier exact-`GcShadowFrame` syscall enter (`RUNNING (0) -> IN_SYSCALL (3)`):
+    ///   - ZERO `setjmp`, ZERO `STW_MTX` locks, single-word `cgo_state` (zero DEF-333 split read!).
+    ///   - Asymmetric mode (Linux `membarrier` / Windows `FlushProcessWriteBuffers`): 1 relaxed store (0 fences!).
+    ///   - Fallback mode (macOS / old Linux): 1 release store (orders pre-syscall `GcShadowFrame` without SeqCst!).
+    /// Returns transition code: `0` = noop/ST, `1` = outermost syscall entered, `2` = nested syscall.
     pub fn gc_stw_enter_syscall(self) Int
         ensures 0 <= result && result <= 2
     {
@@ -102,27 +300,30 @@ impl RtStateHandle {
         if self.stw_ensure_slot_tls(slot) == 0 { return 0 }
         let sd = rt_read_i64(slot, STW_SLOT_SYS_DEPTH)
         rt_write_i64(slot, STW_SLOT_SYS_DEPTH, sd.wrapping_add(1))
-        let prev_d = rt_read_i64(slot, STW_SLOT_DEPTH)
-        let rc = if prev_d == 0 {
-            rt_write_i64(slot, STW_SLOT_VALID, StwValidState.SyscallExact.as_i64())
-            discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 1)
+        let rc = if sd == 0 {
+            if asym_barrier_is_enabled(self.read_i64(RT_OFF_ASYM_BARRIER_MODE)) {
+                discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.SyscallExact.as_i64())
+            } else {
+                discard rt_atomic_store_release_at(slot, STW_SLOT_CGO_STATE, StwValidState.SyscallExact.as_i64())
+            }
             1
         } else {
-            discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, prev_d.wrapping_add(1))
             2
         }
         let pool = self.read_i64(RT_OFF_POOL_PTR)
         if pool != 0 && rt_read_i64(pool, TP_OFF_QUEUED) > 0
-            && self.atomic_load_i64(RT_OFF_GC_STW_REQ) == 0 {
+            && rt_atomic_load_relaxed_at(self.as_int(), RT_OFF_GC_STW_REQ) == 0 {
             discard self.thread_pool_wake_on_block()
         }
         rc
     }
 
-    /// Lock-free 3-state Dekker exact-`GcShadowFrame` syscall exit (`IN_SYSCALL -> EXITING -> RUNNING`):
-    /// publishes `valid = StwValidState.ExitingSyscall (4)` before SeqCst loading `STW_REQ`.
-    /// Fast path takes ZERO locks when `STW_REQ == 0`; slow path blocks on `GC_STW_COND` until STW ends.
-    /// Returns transition code: `0` = noop/ST, `1` = fast Dekker exit, `2` = slow STW exit, `3` = nested/fallback.
+    /// Asymmetric-barrier exact-`GcShadowFrame` syscall exit (`IN_SYSCALL (3) -> EXITING (4) -> RUNNING (0)`):
+    ///   - Asymmetric mode (Linux/Windows): relaxed `cgo_state := 4`, relaxed `STW_REQ == 0`, relaxed `cgo_state := 0`
+    ///     (0 MFENCE/DMB/CAS/locks on the uncontended fast path!).
+    ///   - Fallback mode (macOS/restricted Linux): SeqCst `cgo_state := 4`, SeqCst `STW_REQ == 0`, relaxed `cgo_state := 0`.
+    ///   - Slow path (`STW_REQ != 0`): re-publishes `cgo_state := 3` under `STW_MTX` and waits on `GC_STW_COND`.
+    /// Returns transition code: `0` = noop/ST, `1` = fast exit, `2` = slow STW exit, `3` = nested/fallback.
     pub fn gc_stw_exit_syscall(self) Int
         ensures 0 <= result && result <= 3
     {
@@ -139,27 +340,28 @@ impl RtStateHandle {
             return 3
         }
         let sd = rt_read_i64(slot, STW_SLOT_SYS_DEPTH)
-        if sd > 0 {
+        if sd > 1 {
             rt_write_i64(slot, STW_SLOT_SYS_DEPTH, sd.wrapping_sub(1))
-        }
-        let cur_d = rt_read_i64(slot, STW_SLOT_DEPTH)
-        if cur_d > 1 {
-            discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, cur_d.wrapping_sub(1))
             return 3
         }
-        if cur_d <= 0 { return 0 }
-        if rt_read_i64(slot, STW_SLOT_VALID) == StwValidState.SyscallExact.as_i64() {
-            discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.ExitingSyscall.as_i64())
-            if stw_dekker_can_fast_unpark(self.atomic_load_i64(RT_OFF_GC_STW_REQ)) {
-                discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 0)
-                discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.None.as_i64())
+        if sd <= 0 { return 0 }
+        rt_write_i64(slot, STW_SLOT_SYS_DEPTH, 0)
+        if asym_barrier_is_enabled(self.read_i64(RT_OFF_ASYM_BARRIER_MODE)) {
+            discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.ExitingSyscall.as_i64())
+            if stw_dekker_can_fast_unpark(rt_atomic_load_relaxed_at(self.as_int(), RT_OFF_GC_STW_REQ)) {
+                discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.None.as_i64())
                 return 1
             }
             discard self.stw_dekker_exit_syscall_slow(slot)
             return 2
         }
-        discard self.stw_wait_end_and_unpark(rt_cur_thread_id())
-        3
+        discard rt_atomic_store_at(slot, STW_SLOT_CGO_STATE, StwValidState.ExitingSyscall.as_i64())
+        if stw_dekker_can_fast_unpark(self.atomic_load_i64(RT_OFF_GC_STW_REQ)) {
+            discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.None.as_i64())
+            return 1
+        }
+        discard self.stw_dekker_exit_syscall_slow(slot)
+        2
     }
 
     /// Balances `gc_stw_enter_syscall()` during `$cfence` panic unwind ONLY when this thread
@@ -189,40 +391,51 @@ impl RtStateHandle {
     {
         if slot == 0 { return 0 }
         let cbd = rt_read_i64(slot, STW_SLOT_CB_DEPTH)
+        let cur_cs = rt_atomic_load_at(slot, STW_SLOT_CGO_STATE)
         let cur_d = rt_atomic_load_at(slot, STW_SLOT_DEPTH)
         let cur_v = rt_atomic_load_at(slot, STW_SLOT_VALID)
+        let was_parked = cur_cs == StwValidState.SyscallExact.as_i64() || cur_d > 0
         var packed = 0
-        if cur_d > 0 {
-            packed = stw_cb_pack_saved(cur_d, cur_v)
-            if cur_v == StwValidState.SyscallExact.as_i64() {
-                discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.ExitingSyscall.as_i64())
-                if stw_dekker_can_fast_unpark(self.atomic_load_i64(RT_OFF_GC_STW_REQ)) {
-                    discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 0)
-                    discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.None.as_i64())
+        if cur_cs == StwValidState.SyscallExact.as_i64() {
+            let cur_sd = rt_read_i64(slot, STW_SLOT_SYS_DEPTH)
+            packed = stw_cb_pack_saved(if cur_sd > 0 { cur_sd } else { 1 }, StwValidState.SyscallExact.as_i64())
+            rt_write_i64(slot, STW_SLOT_SYS_DEPTH, 0)
+            if asym_barrier_is_enabled(self.read_i64(RT_OFF_ASYM_BARRIER_MODE)) {
+                discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.ExitingSyscall.as_i64())
+                if stw_dekker_can_fast_unpark(rt_atomic_load_relaxed_at(self.as_int(), RT_OFF_GC_STW_REQ)) {
+                    discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.None.as_i64())
                 } else {
                     discard self.stw_dekker_exit_syscall_slow(slot)
                 }
             } else {
-                let req_addr = self.as_int().wrapping_add(RT_OFF_GC_STW_REQ)
-                let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
-                let sc = self.cond_at(RT_OFF_GC_STW_COND)
-                sm.lock()
-                while rt_atomic_load_at(req_addr, 0) != 0
-                    invariant true
-                {
-                    sc.wait(sm)
+                discard rt_atomic_store_at(slot, STW_SLOT_CGO_STATE, StwValidState.ExitingSyscall.as_i64())
+                if stw_dekker_can_fast_unpark(self.atomic_load_i64(RT_OFF_GC_STW_REQ)) {
+                    discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.None.as_i64())
+                } else {
+                    discard self.stw_dekker_exit_syscall_slow(slot)
                 }
-                if cur_v == StwValidState.LiveFrame.as_i64() || cur_v == StwValidState.ExitingLive.as_i64() {
-                    discard rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.as_int().wrapping_add(RT_OFF_GO_PARKED)))
-                }
-                discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 0)
-                discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.None.as_i64())
-                sm.unlock()
             }
+        } else if cur_d > 0 {
+            packed = stw_cb_pack_saved(cur_d, cur_v)
+            let req_addr = self.as_int().wrapping_add(RT_OFF_GC_STW_REQ)
+            let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+            let sc = self.cond_at(RT_OFF_GC_STW_COND)
+            sm.lock()
+            while rt_atomic_load_at(req_addr, 0) != 0
+                invariant true
+            {
+                sc.wait(sm)
+            }
+            if cur_v == StwValidState.LiveFrame.as_i64() || cur_v == StwValidState.ExitingLive.as_i64() {
+                discard rt_atomic_sat_dec(GoAtomicSlotPtr.from_raw(self.as_int().wrapping_add(RT_OFF_GO_PARKED)))
+            }
+            discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, 0)
+            discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.None.as_i64())
+            sm.unlock()
         } else if self.atomic_load_i64(RT_OFF_GC_STW_REQ) != 0 {
             discard self.gc_stw_safepoint()
         }
-        if cur_d > 0 && !stw_cb_depth_in_bounds(cbd) {
+        if was_parked && !stw_cb_depth_in_bounds(cbd) {
             GoBytePtr.from_cstr(
                 c"gantry: fatal: nested Go C-callback depth exceeded STW_CB_MAX_DEPTH (16)\n"
             ).write_stderr(73)
@@ -236,7 +449,7 @@ impl RtStateHandle {
     }
 
     /// STW-safe callback exit handshake: pops `slot.cb_saved[cb_depth - 1]` and restores
-    /// `IN_SYSCALL` (`StwValidState.SyscallExact`) when returning into blocking C.
+    /// `IN_SYSCALL` (`cgo_state = SyscallExact`) when returning into blocking C.
     /// Returns `0` = noop, `1` = Go/nested restored, `2` = outermost exit of lazily-attached foreign pthread.
     pub fn stw_cb_exit_thread(self, slot Int) Int
         ensures 0 <= result && result <= 2
@@ -259,8 +472,12 @@ impl RtStateHandle {
         if saved != 0 {
             let sd = stw_cb_unpack_depth(saved)
             let restore_d = if sd > 0 { sd } else { 1 }
-            discard rt_atomic_store_at(slot, STW_SLOT_VALID, StwValidState.SyscallExact.as_i64())
-            discard rt_atomic_store_at(slot, STW_SLOT_DEPTH, restore_d)
+            rt_write_i64(slot, STW_SLOT_SYS_DEPTH, restore_d)
+            if asym_barrier_is_enabled(self.read_i64(RT_OFF_ASYM_BARRIER_MODE)) {
+                discard rt_atomic_store_relaxed_at(slot, STW_SLOT_CGO_STATE, StwValidState.SyscallExact.as_i64())
+            } else {
+                discard rt_atomic_store_release_at(slot, STW_SLOT_CGO_STATE, StwValidState.SyscallExact.as_i64())
+            }
         }
         1
     }
@@ -321,4 +538,137 @@ fn coro_try_recv_nonblock(st RtStateHandle, ch ChanPtr, out GoMutBytePtr, ok GoO
     }
     if use_lock { mtx.unlock() }
     0
+}
+
+// =========================================================================
+// STW Quiescence Counting & Parked-Thread Stack Scanning (Asymmetric + DEF-333)
+// =========================================================================
+
+impl RtStateHandle {
+    /// Caller MUST hold `RT_OFF_GC_STW_MTX`.
+    pub fn stw_valid_parked_threads_locked(self, cur_tid Int) Int
+        ensures result >= -1
+    {
+        var total = 0
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0
+            invariant total >= 0
+        {
+            var i = 0
+            while i < STW_TBL_SLOTS
+                invariant 0 <= i && i <= STW_TBL_SLOTS && total >= 0
+            {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                let stid = rt_atomic_load_at(sp, STW_SLOT_TID)
+                if stid != 0 && stid != cur_tid {
+                    let cs = rt_atomic_load_at(sp, STW_SLOT_CGO_STATE)
+                    if cs != StwValidState.None.as_i64() {
+                        let cv = stw_cgo_state_quiesce_verdict(cs)
+                        if cv == 1 {
+                            if total < 1073741824 { total += 1 }
+                        } else if cv < 0 {
+                            return -1
+                        }
+                    } else {
+                        let d = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
+                        if d > 0 {
+                            let v = rt_atomic_load_at(sp, STW_SLOT_VALID)
+                            let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
+                            let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
+                            let d_after = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
+                            let verdict = stw_slot_live_recheck_verdict(v, stw_stack_bounds_valid(lo, hi), d_after)
+                            if verdict == 1 {
+                                if total < 1073741824 { total += 1 }
+                            } else if verdict < 0 {
+                                return -1
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        total
+    }
+
+    /// Scans every parked/in-syscall sibling OS thread during STW GC Phase 2d:
+    ///   - Exact-`GcShadowFrame` syscalls (`cgo_state == 3 | 4` or legacy `valid == 3 | 4`): roots are
+    ///     continuously rooted on the thread's active `GcShadowFrame` chain (zero C stack race!).
+    ///   - Live-frame parked slots (`valid == 1 | 2`): scans `_setjmp` registers, `pinned_root`, and
+    ///     `[sp_lo, sp_hi)` stack bounds. Fails closed (`-1`) on `valid == 0` or invalid bounds.
+    /// Returns scanned sibling count (`>= 0`) on success or `-1` on fail-closed.
+    pub fn gc_scan_stw_thread_stacks(self, gc GcStateHandle, ctx Int) Int
+        ensures result >= -1
+    {
+        if self.is_null() || self.read_i64(RT_OFF_MT_EVER) == 0 || self.read_i64(RT_OFF_CONC_INIT) == 0 {
+            return 0
+        }
+        let cur_tid = rt_cur_thread_id()
+        let sm = self.mutex_at(RT_OFF_GC_STW_MTX)
+        sm.lock()
+        var ok = true
+        var scanned_threads = 0
+        var chunk = self.read_i64(RT_OFF_STW_SLOTS_PTR)
+        while chunk != 0
+            invariant scanned_threads >= 0
+        {
+            var i = 0
+            while i < STW_TBL_SLOTS
+                invariant 0 <= i && i <= STW_TBL_SLOTS && scanned_threads >= 0
+            {
+                let sp = chunk.wrapping_add(STW_TBL_HDR).wrapping_add(i.wrapping_mul(STW_SLOT_BYTES))
+                let stid = rt_atomic_load_at(sp, STW_SLOT_TID)
+                if stid != 0 && stid != cur_tid {
+                    let cs = rt_atomic_load_at(sp, STW_SLOT_CGO_STATE)
+                    if cs != StwValidState.None.as_i64() {
+                        if stw_scan_slot_is_exact_syscall(cs) {
+                            let pinned = rt_read_i64(sp, STW_SLOT_PINNED_ROOT)
+                            if pinned != 0 {
+                                discard gc_mark_candidate(gc, GcObjPtr.from_int(pinned), ctx)
+                            }
+                            if scanned_threads < 1073741824 { scanned_threads += 1 }
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        let d = rt_atomic_load_at(sp, STW_SLOT_DEPTH)
+                        if d > 0 {
+                            let v = rt_atomic_load_at(sp, STW_SLOT_VALID)
+                            if stw_scan_slot_is_exact_syscall(v) {
+                                let pinned = rt_read_i64(sp, STW_SLOT_PINNED_ROOT)
+                                if pinned != 0 {
+                                    discard gc_mark_candidate(gc, GcObjPtr.from_int(pinned), ctx)
+                                }
+                                if scanned_threads < 1073741824 { scanned_threads += 1 }
+                            } else {
+                                let lo = rt_read_i64(sp, STW_SLOT_SP_LO)
+                                let hi = rt_read_i64(sp, STW_SLOT_SP_HI)
+                                if v == StwValidState.None.as_i64() || lo == 0 || hi <= lo {
+                                    ok = false
+                                } else {
+                                    discard gc_scan_range(gc, sp.wrapping_add(STW_SLOT_JB), 512, -1, ctx)
+                                    let pinned = rt_read_i64(sp, STW_SLOT_PINNED_ROOT)
+                                    if pinned != 0 {
+                                        discard gc_mark_candidate(gc, GcObjPtr.from_int(pinned), ctx)
+                                    }
+                                    let slen = hi.wrapping_sub(lo)
+                                    if slen > 0 {
+                                        discard gc_scan_range(gc, lo, slen, -1, ctx)
+                                    }
+                                    if scanned_threads < 1073741824 { scanned_threads += 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            chunk = rt_read_i64(chunk, 0)
+        }
+        let act = self.atomic_load_i64(RT_OFF_GO_ACTIVE)
+        let tpq = self.thread_pool_queued_count()
+        sm.unlock()
+        if ok && scanned_threads.wrapping_add(tpq) >= act { scanned_threads } else { -1 }
+    }
 }

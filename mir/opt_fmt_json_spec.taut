@@ -1,0 +1,1133 @@
+// mir/opt_fmt_json_spec.taut — Static `fmt` & Concrete-Type `encoding/json.Marshal` Specialization
+//
+// `gantry#56` Tier-3 Wave 3 Pillar 2B (formally verified in `proofs/lean4/GantryAsymBarrierReflectSoundness.lean`):
+//   1. Constant-format `fmt.Sprintf`/`Fprintf`/`Printf`/`Errorf`/`Sprint`/`Sprintln`/`Fprint`/`Fprintln`
+//      specialization for plain `%d`/`%s`/`%t`/`%v`/`%x`/`%X` + `%%` over concrete `int*`/`uint*`/`string`/`bool`
+//      (strictly failing closed on custom `String()`/`Error()`/`GoString()`/`Format()`, flags/widths/precisions,
+//      unknown/malformed verbs, interfaces, variadic `...`, or budget overflow).
+//   2. Deduplicated concrete-type `encoding/json.Marshal` specialization (`__gantry_json_marshal_T_<tag>`,
+//      capped at `JSON_SPEC_MAX_TYPES = 32` per module) with merged `.rodata` key/delimiter prefixes,
+//      exact Go v1 `omitempty`, exact `nil`-vs-empty `[]` slices, HTML-safe string quoting, and
+//      `cap = len` NoZero tail clamping (strictly failing closed on `MarshalJSON`/`MarshalText`/`MarshalJSONTo`,
+//      `json.Number`, `json.RawMessage`, `[]byte` base64, floats `NaN`/`Inf`, embedded structs, `,string` tags,
+//      maps, interfaces, or non-clean JSON keys).
+
+import front
+import layout
+import std.text
+import std.verify
+
+pub const FMT_SPEC_MAX_LEN   Int = 256
+pub const FMT_SPEC_MAX_SEGS  Int = 24
+pub const FMT_SPEC_MAX_ARGS  Int = 8
+
+pub const JSON_SPEC_MAX_TYPES  Int = 32
+pub const JSON_SPEC_MAX_FIELDS Int = 32
+pub const JSON_SPEC_MAX_DEPTH  Int = 4
+
+// Verb codes: 0=%d, 1=%s, 2=%t, 3=%v, 4=%x, 5=%X
+// Arg kinds:  0=SignedInt, 1=UnsignedInt, 2=String, 3=Bool
+pub record FmtSpecSeg {
+    pub is_verb   Bool
+    pub lit       Text
+    pub verb_code Int
+}
+
+pub record StaticJsonField {
+    pub field_idx Int
+    pub key       Text
+    pub omitempty Bool
+    pub offset    Int
+    pub type_id   front.GoTypeId
+}
+
+// =========================================================================
+// 1. Lean-Verified Static `fmt` Decision Kernels & Template Parser
+// =========================================================================
+
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_fmt_verb_compatible_implies_safe")
+pub pure fn fmt_spec_verb_compatible(verb Int, arg_kind Int, has_flags Bool, has_custom Bool) Bool {
+    if has_flags || has_custom {
+        return false
+    }
+    match verb {
+        0 => arg_kind == 0 || arg_kind == 1
+        1 => arg_kind == 2
+        2 => arg_kind == 3
+        3 => arg_kind >= 0 && arg_kind <= 3
+        4 | 5 => arg_kind == 0 || arg_kind == 1
+        _ => false
+    }
+}
+
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_fmt_budget_implies_arity_exact")
+pub pure fn fmt_spec_budget_ok(fmt_len Int, seg_count Int, arg_count Int, verb_count Int, has_dots Bool) Bool {
+    !has_dots
+        && fmt_len >= 0 && fmt_len <= FMT_SPEC_MAX_LEN
+        && seg_count >= 0 && seg_count <= FMT_SPEC_MAX_SEGS
+        && arg_count >= 0 && arg_count <= FMT_SPEC_MAX_ARGS
+        && arg_count == verb_count
+}
+
+/// Parses a constant `fmt` format string into literal runs (`%%` unescaped) and plain verbs.
+/// Fails closed (`None`) on ANY flag, width, precision, arg-index `[n]`, unknown verb, or trailing `%`.
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_fmt_budget_implies_arity_exact")
+pub pure fn parse_static_fmt_template(fmt_s Text) Option[List[FmtSpecSeg]] {
+    let n = fmt_s.len()
+    if n > FMT_SPEC_MAX_LEN {
+        return None
+    }
+    var segs List[FmtSpecSeg] = []
+    var lit_b = text.TextBuilder.new()
+    var has_lit = false
+    var verbs = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n == fmt_s.len()
+    {
+        let c = fmt_s.byte_at(i).as(Int)
+        if c == 37 {
+            // '%'
+            if i + 1 >= n {
+                return None
+            }
+            let nx = fmt_s.byte_at(i + 1).as(Int)
+            if nx == 37 {
+                lit_b.push("%")
+                has_lit = true
+                i += 2
+                continue
+            }
+            let vc = match nx {
+                100 => 0 // 'd'
+                115 => 1 // 's'
+                116 => 2 // 't'
+                118 => 3 // 'v'
+                120 => 4 // 'x'
+                88 => 5  // 'X'
+                _ => -1
+            }
+            if vc < 0 {
+                return None
+            }
+            if has_lit {
+                segs.push(FmtSpecSeg { is_verb = false, lit = lit_b.finish(), verb_code = -1 })
+                lit_b = text.TextBuilder.new()
+                has_lit = false
+            }
+            segs.push(FmtSpecSeg { is_verb = true, lit = "", verb_code = vc })
+            verbs += 1
+            if verbs > FMT_SPEC_MAX_ARGS || segs.len() > FMT_SPEC_MAX_SEGS {
+                return None
+            }
+            i += 2
+        } else {
+            let ch = fmt_s.slice(i, i + 1)
+            lit_b.push(ch)
+            has_lit = true
+            i += 1
+        }
+    }
+    if has_lit {
+        segs.push(FmtSpecSeg { is_verb = false, lit = lit_b.finish(), verb_code = -1 })
+    }
+    if segs.len() > FMT_SPEC_MAX_SEGS {
+        return None
+    }
+    Some(segs)
+}
+
+pure fn fmt_type_has_custom_method(prog front.CheckedProgram, tid front.GoTypeId) Bool {
+    if tid.is_none() || tid.idx() >= prog.sem_types.len() {
+        return true
+    }
+    let st = prog.sem_type_at(tid)
+    if st.kind == layout.GoKind.Interface {
+        return true
+    }
+    let base_tid = if st.kind == layout.GoKind.Pointer && st.elem_ty.is_valid() { st.elem_ty } else { tid }
+    if base_tid.idx() >= prog.sem_types.len() {
+        return true
+    }
+    let bname = prog.sem_type_at(base_tid).name
+    if bname.is_empty() {
+        return false
+    }
+    prog.find_method(bname, "String").is_some()
+        || prog.find_method(bname, "Error").is_some()
+        || prog.find_method(bname, "GoString").is_some()
+        || prog.find_method(bname, "Format").is_some()
+}
+
+@deny(wildcard_match)
+pure fn fmt_static_arg_kind(prog front.CheckedProgram, tid front.GoTypeId) Int {
+    if tid.is_none() || tid.idx() >= prog.sem_types.len() {
+        return -1
+    }
+    match prog.sem_type_at(tid).kind {
+        layout.GoKind.Int | layout.GoKind.Int8 | layout.GoKind.Int16
+            | layout.GoKind.Int32 | layout.GoKind.Int64 => 0
+        layout.GoKind.Uint | layout.GoKind.Uint8 | layout.GoKind.Uint16
+            | layout.GoKind.Uint32 | layout.GoKind.Uint64 | layout.GoKind.Uintptr => 1
+        layout.GoKind.String => 2
+        layout.GoKind.Bool => 3
+        layout.GoKind.Invalid | layout.GoKind.Float32 | layout.GoKind.Float64
+            | layout.GoKind.Complex64 | layout.GoKind.Complex128
+            | layout.GoKind.Pointer | layout.GoKind.UnsafePointer
+            | layout.GoKind.Slice | layout.GoKind.Array | layout.GoKind.Map
+            | layout.GoKind.Struct | layout.GoKind.Interface
+            | layout.GoKind.Func | layout.GoKind.Chan => -1
+    }
+}
+
+// =========================================================================
+// 2. Lean-Verified Static `encoding/json.Marshal` Decision Kernels & Tag Parser
+// =========================================================================
+
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#red_formal_json_custom_marshaler_rejected")
+pub pure fn json_custom_marshaler_guard(
+    has_marshal_json Bool,
+    has_marshal_text Bool,
+    is_json_number Bool,
+    is_raw_msg Bool
+) Bool {
+    !has_marshal_json && !has_marshal_text && !is_json_number && !is_raw_msg
+}
+
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_json_clean_key_needs_no_escape")
+pub pure fn json_key_byte_clean(b Int) Bool {
+    b >= 32 && b < 127 && b != 34 && b != 92 && b != 60 && b != 62 && b != 38
+}
+
+// Kind codes matching Lean model `jsonTypeStaticEligible`:
+// 0=Bool, 1=SignedInt, 2=UnsignedInt, 3=String, 4=Struct, 5=Slice, 6=Pointer, >=7=Float/Map/Iface/Other
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_json_eligible_implies_infallible")
+pub pure fn json_type_static_eligible(
+    kind Int,
+    has_custom Bool,
+    is_u8_slice Bool,
+    has_embed Bool,
+    has_str_tag Bool,
+    depth Int,
+    field_count Int
+) Bool {
+    if has_custom || depth > JSON_SPEC_MAX_DEPTH || depth < 0 {
+        return false
+    }
+    match kind {
+        0 | 1 | 2 | 3 | 6 => true
+        4 => !has_embed && !has_str_tag && field_count >= 0 && field_count <= JSON_SPEC_MAX_FIELDS
+        5 => !is_u8_slice
+        _ => false
+    }
+}
+
+@deny(wildcard_match)
+pure fn json_static_kind_code(k layout.GoKind) Int {
+    match k {
+        layout.GoKind.Bool => 0
+        layout.GoKind.Int | layout.GoKind.Int8 | layout.GoKind.Int16
+            | layout.GoKind.Int32 | layout.GoKind.Int64 => 1
+        layout.GoKind.Uint | layout.GoKind.Uint8 | layout.GoKind.Uint16
+            | layout.GoKind.Uint32 | layout.GoKind.Uint64 | layout.GoKind.Uintptr => 2
+        layout.GoKind.String => 3
+        layout.GoKind.Struct => 4
+        layout.GoKind.Slice => 5
+        layout.GoKind.Pointer => 6
+        layout.GoKind.Invalid | layout.GoKind.Float32 | layout.GoKind.Float64
+            | layout.GoKind.Complex64 | layout.GoKind.Complex128
+            | layout.GoKind.UnsafePointer | layout.GoKind.Array
+            | layout.GoKind.Map | layout.GoKind.Interface
+            | layout.GoKind.Func | layout.GoKind.Chan => 7
+    }
+}
+
+pure fn json_str_is_clean_key(s Text) Bool {
+    let raw = s.to_bytes()
+    var i = 0
+    while i < raw.len()
+        invariant 0 <= i && i <= raw.len()
+    {
+        if !json_key_byte_clean(raw[i].as(Int)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses the `json:"..."` struct tag for static `json.Marshal` specialization.
+/// Returns `Some((key, skip, omitempty))`, or `None` (fail closed) on `,string`, `,omitzero`,
+/// escaped quotes, unknown options, or non-clean JSON key characters.
+@verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_json_clean_key_needs_no_escape")
+pub pure fn json_parse_static_field_tag(field_name Text, raw_tag Text) Option[(Text, Bool, Bool)] {
+    var val_found = false
+    var tag_val = ""
+    let tl = raw_tag.len()
+    var pos = 0
+    while pos < tl
+        invariant 0 <= pos && pos <= tl && tl == raw_tag.len()
+    {
+        while pos < tl && raw_tag.byte_at(pos).as(Int) == 32
+            invariant 0 <= pos && pos <= tl && tl == raw_tag.len()
+        {
+            pos += 1
+        }
+        if pos >= tl {
+            break
+        }
+        let ks = pos
+        while pos < tl
+            invariant ks <= pos && pos <= tl && tl == raw_tag.len()
+        {
+            let b = raw_tag.byte_at(pos).as(Int)
+            if b <= 32 || b.match(58 | 34 | 127) {
+                break
+            }
+            pos += 1
+        }
+        let key_txt = raw_tag.slice(ks, pos)
+        if pos + 1 >= tl || raw_tag.byte_at(pos).as(Int) != 58 || raw_tag.byte_at(pos + 1).as(Int) != 34 {
+            break
+        }
+        pos += 2
+        let vs = pos
+        var has_escape = false
+        while pos < tl && raw_tag.byte_at(pos).as(Int) != 34
+            invariant vs <= pos && pos <= tl && tl == raw_tag.len()
+        {
+            if raw_tag.byte_at(pos).as(Int) == 92 {
+                has_escape = true
+                if pos + 1 < tl {
+                    pos += 1
+                }
+            }
+            pos += 1
+        }
+        let ve = pos
+        if pos < tl {
+            pos += 1
+        }
+        if key_txt == "json" {
+            if has_escape {
+                return None
+            }
+            val_found = true
+            tag_val = raw_tag.slice(vs, ve)
+            break
+        }
+    }
+    var key = field_name
+    var skip = false
+    var omit = false
+    if val_found {
+        if tag_val == "-" {
+            return Some(("", true, false))
+        }
+        let vl = tag_val.len()
+        var comma = -1
+        var ci = 0
+        while ci < vl
+            invariant 0 <= ci && ci <= vl && vl == tag_val.len()
+            invariant comma == -1 || (0 <= comma && comma < vl)
+        {
+            if tag_val.byte_at(ci).as(Int) == 44 {
+                comma = ci
+                break
+            }
+            ci += 1
+        }
+        if comma < 0 {
+            if vl > 0 {
+                key = tag_val
+            }
+        } else {
+            if comma > 0 {
+                key = tag_val.slice(0, comma)
+            }
+            var op_start = comma + 1
+            while op_start <= vl
+                invariant 0 <= op_start && op_start <= vl + 1 && vl == tag_val.len()
+            {
+                if op_start >= vl {
+                    break
+                }
+                var op_end = op_start
+                while op_end < vl && tag_val.byte_at(op_end).as(Int) != 44
+                    invariant op_start <= op_end && op_end <= vl && vl == tag_val.len()
+                {
+                    op_end += 1
+                }
+                let opt = tag_val.slice(op_start, op_end)
+                if opt == "omitempty" {
+                    omit = true
+                } else if !opt.is_empty() {
+                    // Fail closed on `,string`, `,omitzero`, or any unknown option!
+                    return None
+                }
+                if op_end >= vl {
+                    break
+                }
+                op_start = op_end + 1
+            }
+        }
+    }
+    if !json_str_is_clean_key(key) {
+        return None
+    }
+    Some((key, skip, omit))
+}
+
+pure fn json_type_has_custom_marshaler(prog front.CheckedProgram, tid front.GoTypeId) Bool {
+    if tid.is_none() || tid.idx() >= prog.sem_types.len() {
+        return true
+    }
+    let st = prog.sem_type_at(tid)
+    let base_tid = if st.kind == layout.GoKind.Pointer && st.elem_ty.is_valid() { st.elem_ty } else { tid }
+    if base_tid.idx() >= prog.sem_types.len() {
+        return true
+    }
+    let bst = prog.sem_type_at(base_tid)
+    let nm = bst.name
+    let is_num = nm.match("json.Number" | "p_encoding_json__Number" | "encoding/json.Number")
+    let is_raw = nm.match("json.RawMessage" | "p_encoding_json__RawMessage" | "encoding/json.RawMessage")
+    let has_mj = !nm.is_empty()
+        && (prog.find_method(nm, "MarshalJSON").is_some() || prog.find_method(nm, "MarshalJSONTo").is_some())
+    let has_mt = !nm.is_empty() && prog.find_method(nm, "MarshalText").is_some()
+    !json_custom_marshaler_guard(has_mj, has_mt, is_num, is_raw)
+}
+
+// =========================================================================
+// 3. Static `fmt` MIR Specialization Emitter
+// =========================================================================
+
+impl MirBuilder {
+    pure fn emit_inline_short_lit_stores(inout self, dst_p MirVReg, ls Text) {
+        let ln = ls.len()
+        var bp = 0
+        while bp < ln
+            invariant 0 <= bp && bp <= ln && ln == ls.len()
+        {
+            if bp + 8 <= ln {
+                let b0 = ls.byte_at(bp).as(Int) & 255
+                let b1 = ls.byte_at(bp + 1).as(Int) & 255
+                let b2 = ls.byte_at(bp + 2).as(Int) & 255
+                let b3 = ls.byte_at(bp + 3).as(Int) & 255
+                let b4 = ls.byte_at(bp + 4).as(Int) & 255
+                let b5 = ls.byte_at(bp + 5).as(Int) & 255
+                let b6 = ls.byte_at(bp + 6).as(Int) & 255
+                let b7 = ls.byte_at(bp + 7).as(Int) & 255
+                let w0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                let w1 = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)
+                let w = wrapping { w0 | (w1 << 32) }
+                self.emit_store_off_const_w(dst_p, bp, w, 8)
+                bp += 8
+            } else if bp + 4 <= ln {
+                let b0 = ls.byte_at(bp).as(Int) & 255
+                let b1 = ls.byte_at(bp + 1).as(Int) & 255
+                let b2 = ls.byte_at(bp + 2).as(Int) & 255
+                let b3 = ls.byte_at(bp + 3).as(Int) & 255
+                let w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                self.emit_store_off_const_w(dst_p, bp, w, 4)
+                bp += 4
+            } else if bp + 2 <= ln {
+                let b0 = ls.byte_at(bp).as(Int) & 255
+                let b1 = ls.byte_at(bp + 1).as(Int) & 255
+                let w = b0 | (b1 << 8)
+                self.emit_store_off_const_w(dst_p, bp, w, 2)
+                bp += 2
+            } else {
+                let w = ls.byte_at(bp).as(Int) & 255
+                self.emit_store_off_const_w(dst_p, bp, w, 1)
+                bp += 1
+            }
+        }
+    }
+
+    /// Emits a zero-reflection static `fmt` formatting sequence for a constant template and already-lowered
+    /// `(arg_vals, arg_tys)` — returns `Some(out_str_hdr)` on full specialization, or `None` to fall back
+    /// cleanly to dynamic `gantry_rt_fmt_sprintf` WITHOUT re-evaluating any argument expressions!
+    pure fn try_emit_static_fmt_from_vals(
+        inout self,
+        fmt_s Text,
+        arg_vals List[MirVReg],
+        arg_tys List[front.GoTypeId],
+        has_dots Bool
+    ) Option[MirVReg] {
+        let segs = parse_static_fmt_template(fmt_s) ?? return None
+        var verb_cnt = 0
+        var si = 0
+        while si < segs.len() {
+            if segs[si].is_verb {
+                verb_cnt += 1
+            }
+            si += 1
+        }
+        if !fmt_spec_budget_ok(fmt_s.to_bytes().len(), segs.len(), arg_vals.len(), verb_cnt, has_dots) {
+            return None
+        }
+        // Validate every verb against its static concrete argument type & custom-method guard!
+        var arg_kinds List[Int] = []
+        var ai = 0
+        si = 0
+        while si < segs.len() {
+            if segs[si].is_verb {
+                if ai >= arg_tys.len() {
+                    return None
+                }
+                let aty = arg_tys[ai]
+                let ak = fmt_static_arg_kind(self.prog, aty)
+                let has_custom = fmt_type_has_custom_method(self.prog, aty)
+                if !fmt_spec_verb_compatible(segs[si].verb_code, ak, false, has_custom) {
+                    return None
+                }
+                arg_kinds.push(ak)
+                ai += 1
+            }
+            si += 1
+        }
+
+        // Fast Case 0: Pure literal (0 verbs, e.g., `fmt.Sprintf("hello %% world")`) -> 0 runtime calls!
+        if verb_cnt == 0 {
+            let lit = if segs.len() == 1 { segs[0].lit } else { "" }
+            let lit_hdr = self.emit_go_string_lit(lit)
+            let out_hdr = self.emit_heap_alloc(16)
+            self.emit_copy_agg(out_hdr, lit_hdr, 16)
+            return Some(out_hdr)
+        }
+
+        // Fast Case 1: Single `%s` or `%v` on `string` -> zero byte copy, zero runtime call!
+        if segs.len() == 1 && segs[0].is_verb && arg_kinds.len() == 1 && arg_vals.len() == 1 && arg_kinds[0] == 2 {
+            let out_hdr = self.emit_heap_alloc(16)
+            self.emit_copy_agg(out_hdr, arg_vals[0], 16)
+            return Some(out_hdr)
+        }
+
+        // Fast Case 2: Single `%t` or `%v` on `bool` -> `.rodata` `"true"`/`"false"`, zero runtime call!
+        if segs.len() == 1 && segs[0].is_verb && arg_kinds.len() == 1 && arg_vals.len() == 1 && arg_kinds[0] == 3 {
+            let out_hdr = self.emit_heap_alloc(16)
+            let t_bb = self.cur_fn.add_block("fmtspec_bt")
+            let f_bb = self.cur_fn.add_block("fmtspec_bf")
+            let d_bb = self.cur_fn.add_block("fmtspec_bd")
+            let cond = self.emit_bin_imm(MirOp.CmpNe, arg_vals[0], 0)
+            discard self.emit(MirInst.branch(cond, t_bb, f_bb))
+            self.cur_bb = t_bb
+            let th = self.emit_go_string_lit("true")
+            self.emit_copy_agg(out_hdr, th, 16)
+            discard self.emit(MirInst.jump(d_bb))
+            self.cur_bb = f_bb
+            let fh = self.emit_go_string_lit("false")
+            self.emit_copy_agg(out_hdr, fh, 16)
+            discard self.emit(MirInst.jump(d_bb))
+            self.cur_bb = d_bb
+            return Some(out_hdr)
+        }
+
+        // Fast Case 3: Multi-segment exact-size single allocation (`noscan` uninit + direct `copy_bytes`)!
+        // Phase 3a (pre-allocation): format scalar ints into stack digit buffers and sum exact `total_len`
+        // WITHOUT keeping raw interior heap string pointers live across the `gc_alloc_uninit_noscan` safepoint!
+        var seg_kinds List[Int] = [] // 0=lit, 1=str_arg, 2=bool_slot, 3=stack_dbuf
+        var seg_src_v List[MirVReg] = [] // str_arg_vreg / bool_slot / dbuf / VNONE(lit)
+        var seg_lit_s List[Text] = []
+        var seg_lens List[MirVReg] = []
+        var total_len = self.emit_const(0)
+        ai = 0
+        si = 0
+        while si < segs.len() {
+            let seg = segs[si]
+            if !seg.is_verb {
+                let n = seg.lit.to_bytes().len()
+                if n > 0 {
+                    let sl = self.emit_const(n)
+                    seg_kinds.push(0)
+                    seg_src_v.push(VNONE)
+                    seg_lit_s.push(seg.lit)
+                    seg_lens.push(sl)
+                    total_len = self.emit(MirInst.new(MirOp.Add, total_len, sl, 8, 0, ""))
+                }
+            } else {
+                if ai >= arg_vals.len() || ai >= arg_kinds.len() {
+                    return None
+                }
+                let av = arg_vals[ai]
+                let ak = arg_kinds[ai]
+                let vc = seg.verb_code
+                if ak == 2 {
+                    // String `{ptr, len}` — read only integer `len` pre-alloc; reload `ptr` post-alloc!
+                    let sl = self.emit_load_off_w(av, 8, 8, 0)
+                    seg_kinds.push(1)
+                    seg_src_v.push(av)
+                    seg_lit_s.push("")
+                    seg_lens.push(sl)
+                    total_len = self.emit(MirInst.new(MirOp.Add, total_len, sl, 8, 0, ""))
+                } else if ak == 3 {
+                    // Bool -> stack 16B `{ptr, len}` holding `.rodata` `"true"` / `"false"` (not GC heap!)
+                    let bslot = self.emit_alloca(16, 8)
+                    let t_bb = self.cur_fn.add_block("fmtspec_t")
+                    let f_bb = self.cur_fn.add_block("fmtspec_f")
+                    let d_bb = self.cur_fn.add_block("fmtspec_d")
+                    let cond = self.emit_bin_imm(MirOp.CmpNe, av, 0)
+                    discard self.emit(MirInst.branch(cond, t_bb, f_bb))
+                    self.cur_bb = t_bb
+                    let (ti, tsym) = self.mod.intern_string("true")
+                    let tp = self.emit(MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, ti.idx(), tsym))
+                    self.emit_store_w(bslot, tp, 8)
+                    self.emit_store_off_const_w(bslot, 8, 4, 8)
+                    discard self.emit(MirInst.jump(d_bb))
+                    self.cur_bb = f_bb
+                    let (fi_s, fsym) = self.mod.intern_string("false")
+                    let fp = self.emit(MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, fi_s.idx(), fsym))
+                    self.emit_store_w(bslot, fp, 8)
+                    self.emit_store_off_const_w(bslot, 8, 5, 8)
+                    discard self.emit(MirInst.jump(d_bb))
+                    self.cur_bb = d_bb
+                    let sl = self.emit_load_off_w(bslot, 8, 8, 0)
+                    seg_kinds.push(2)
+                    seg_src_v.push(bslot)
+                    seg_lit_s.push("")
+                    seg_lens.push(sl)
+                    total_len = self.emit(MirInst.new(MirOp.Add, total_len, sl, 8, 0, ""))
+                } else {
+                    // SignedInt (0) or UnsignedInt (1) formatted into a 24B stack digit buffer!
+                    let dbuf = self.emit_alloca(24, 8)
+                    let dlen = if vc == 4 || vc == 5 {
+                        let flags = (if vc == 5 { 1 } else { 0 }) + (if ak == 0 { 2 } else { 0 })
+                        let c_fl = self.emit_const(flags)
+                        self.emit_rt_call("gantry_rt_fmt_hex_into", [dbuf, av, c_fl], 8)
+                    } else {
+                        let c_u = self.emit_const(if ak == 1 { 1 } else { 0 })
+                        self.emit_rt_call("gantry_rt_fmt_i64_into", [dbuf, av, c_u], 8)
+                    }
+                    seg_kinds.push(3)
+                    seg_src_v.push(dbuf)
+                    seg_lit_s.push("")
+                    seg_lens.push(dlen)
+                    total_len = self.emit(MirInst.new(MirOp.Add, total_len, dlen, 8, 0, ""))
+                }
+                ai += 1
+            }
+            si += 1
+        }
+
+        // Phase 3b: single exact-size uninitialized `noscan` GC allocation, then sequential copy!
+        let st_p = self.emit_rt_state_ptr()
+        let alloc_sz_slot = self.emit_alloca(8, 8)
+        let nz_bb = self.cur_fn.add_block("fmtspec_nz")
+        let ez_bb = self.cur_fn.add_block("fmtspec_ez")
+        let al_bb = self.cur_fn.add_block("fmtspec_al")
+        let has_bytes = self.emit_bin_imm(MirOp.CmpSgt, total_len, 0)
+        discard self.emit(MirInst.branch(has_bytes, nz_bb, ez_bb))
+        self.cur_bb = nz_bb
+        self.emit_store_w(alloc_sz_slot, total_len, 8)
+        discard self.emit(MirInst.jump(al_bb))
+        self.cur_bb = ez_bb
+        self.emit_store_const_w(alloc_sz_slot, 1, 8)
+        discard self.emit(MirInst.jump(al_bb))
+        self.cur_bb = al_bb
+        let alloc_sz = self.emit_load_w(alloc_sz_slot, 8, 1)
+        let dst_buf = self.emit_rt_call("gantry_rt_gc_alloc_uninit_noscan", [st_p, alloc_sz], 8)
+        var off = self.emit_const(0)
+        var k = 0
+        while k < seg_kinds.len() && k < seg_src_v.len() && k < seg_lit_s.len() && k < seg_lens.len() {
+            let sk = seg_kinds[k]
+            let dst_p = self.emit(MirInst.new(MirOp.Add, dst_buf, off, 8, 0, ""))
+            if sk == 0 && seg_lit_s[k].len() <= 16 {
+                // Inline little-endian immediate stores for short literal segments (0 FFI calls!)
+                self.emit_inline_short_lit_stores(dst_p, seg_lit_s[k])
+            } else {
+                let src_p = if sk == 0 {
+                    let (sidx, sym) = self.mod.intern_string(seg_lit_s[k])
+                    self.emit(MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, sidx.idx(), sym))
+                } else if sk == 1 || sk == 2 {
+                    self.emit_load_w(seg_src_v[k], 8, 0)
+                } else {
+                    seg_src_v[k]
+                }
+                discard self.emit_rt_call("gantry_rt_copy_bytes", [dst_p, src_p, seg_lens[k]], 8)
+            }
+            off = self.emit(MirInst.new(MirOp.Add, off, seg_lens[k], 8, 0, ""))
+            k += 1
+        }
+        let out_hdr = self.emit_alloca(16, 8)
+        self.emit_zero_slot(out_hdr, 16)
+        self.register_gc_root_slot(out_hdr, front.TY_STRING, false, self.cur_scope_depth)
+        self.emit_store_w(out_hdr, dst_buf, 8)
+        self.emit_store_off_w(out_hdr, 8, total_len, 8)
+        Some(out_hdr)
+    }
+
+    /// Pre-checks constant format template + static argument types WITHOUT emitting MIR, then lowers
+    /// `p_fmt__Sprintf(const_fmt, args...)` directly to zero-boxing static formatting (eliminating
+    /// `[]any` heap slice allocation and dynamic GOROOT `fmt` reflection dispatch!).
+    /// Returns `Ok(None)` before lowering ANY expression whenever any guard fails (fail-closed!).
+    @verify.lean("proofs/lean4/GantryAsymBarrierReflectSoundness.lean#green_formal_fmt_verb_compatible_implies_safe")
+    pure fn try_lower_goroot_fmt_sprintf(
+        inout self,
+        args List[front.ExprId]
+    ) Result[Option[(MirVReg, front.GoTypeId)], Text] {
+        if self.loop_depth < 0 { return Err("E_MIR_LOOP_DEPTH") }
+        if args.len() < 1 { return Ok(None) }
+        let fmt_e = args[0]
+        if !fmt_e.is_valid() || fmt_e.idx() >= self.prog.file.exprs.len() { return Ok(None) }
+        let fnode = self.prog.file.expr_at(fmt_e)
+        if fnode.kind != front.ExprKind.StringLit { return Ok(None) }
+        let fmt_s = fnode.text
+        let segs = match parse_static_fmt_template(fmt_s) {
+            Some(s) => s
+            None => { return Ok(None) }
+        }
+        var verb_cnt = 0
+        var si = 0
+        while si < segs.len() {
+            if segs[si].is_verb { verb_cnt += 1 }
+            si += 1
+        }
+        let n_val_args = args.len() - 1
+        if n_val_args > FMT_SPEC_MAX_ARGS
+            || !fmt_spec_budget_ok(fmt_s.to_bytes().len(), segs.len(), n_val_args, verb_cnt, false)
+        {
+            return Ok(None)
+        }
+        // Pre-validate every value argument type statically BEFORE emitting any MIR so ineligible
+        // calls (custom Stringer/Error/Formatter, interfaces, floats, structs) fall through cleanly
+        // to normal GOROOT `p_fmt__Sprintf` with zero double evaluation!
+        var ai = 0
+        si = 0
+        while si < segs.len()
+            invariant 0 <= si && si <= segs.len() && 0 <= ai
+        {
+            let seg = segs[si]
+            if seg.is_verb {
+                if ai >= n_val_args || 1 + ai >= args.len() { return Ok(None) }
+                let at = self.infer_expr_sem_type_no_emit(args[1 + ai])
+                let ak = fmt_static_arg_kind(self.prog, at)
+                let has_custom = fmt_type_has_custom_method(self.prog, at)
+                if !fmt_spec_verb_compatible(seg.verb_code, ak, false, has_custom) {
+                    return Ok(None)
+                }
+                ai += 1
+            }
+            si += 1
+        }
+        var arg_vals List[MirVReg] = []
+        var arg_tys List[front.GoTypeId] = []
+        var i = 0
+        while i < n_val_args && 1 + i < args.len()
+            invariant 0 <= i && i <= n_val_args
+        {
+            let (av, at) = self.lower_expr(args[1 + i])?
+            arg_vals.push(av)
+            arg_tys.push(at)
+            i += 1
+        }
+        match self.try_emit_static_fmt_from_vals(fmt_s, arg_vals, arg_tys, false) {
+            Some(spec_hdr) => {
+                self.last_call_res_tys = [front.TY_STRING]
+                Ok(Some((spec_hdr, front.TY_STRING)))
+            }
+            None => {
+                // Defensive fail-closed fallback (never double-evaluates `args`!):
+                let fmt_hdr = self.emit_go_string_lit(fmt_s)
+                let any_sl = self.emit_alloca(24, 8)
+                let c_n = self.emit_const(n_val_args)
+                if n_val_args > 0 && n_val_args <= FMT_SPEC_MAX_ARGS {
+                    let arr = self.emit_heap_alloc(n_val_args * 16)
+                    var j = 0
+                    while j < n_val_args && j < arg_vals.len() && j < arg_tys.len()
+                        invariant 0 <= j && j <= n_val_args
+                    {
+                        let elem_p = self.emit_ptr_add_imm(arr, j * 16)
+                        self.store_value_coerced(elem_p, front.TY_ANY, arg_vals[j], arg_tys[j])
+                        j += 1
+                    }
+                    self.emit_store_w(any_sl, arr, 8)
+                } else {
+                    self.emit_store_const_w(any_sl, 0, 8)
+                }
+                self.emit_store_off_w(any_sl, 8, c_n, 8)
+                self.emit_store_off_w(any_sl, 16, c_n, 8)
+                self.last_call_res_tys = [front.TY_STRING]
+                var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 8, 0, go_fn_symbol("p_fmt__Sprintf"))
+                ci.args = [fmt_hdr, any_sl]
+                ci.arg_w = [8, 8]
+                let raw_rv = self.emit(ci)
+                let rv = self.materialize_call_return(raw_rv, [front.TY_STRING])
+                Ok(Some((rv, front.TY_STRING)))
+            }
+        }
+    }
+
+    // =========================================================================
+    // 4. Static Concrete-Type `encoding/json.Marshal` Specialization Emitter
+    // =========================================================================
+
+    pure fn collect_static_json_fields(
+        self,
+        st front.SemType,
+        depth Int
+    ) Option[List[StaticJsonField]] {
+        if st.fields.len() > JSON_SPEC_MAX_FIELDS {
+            return None
+        }
+        var out List[StaticJsonField] = []
+        var fi = 0
+        while fi < st.fields.len() {
+            let f = st.fields[fi]
+            if f.embedded {
+                return None
+            }
+            if !is_exported_go_method_name(f.name) {
+                fi += 1
+                continue
+            }
+            let (key, skip, omit) = json_parse_static_field_tag(f.name, f.tag) ?? return None
+            if !skip {
+                if !self.is_json_static_eligible_type(f.type_id, depth + 1) {
+                    return None
+                }
+                out.push(StaticJsonField {
+                        field_idx = fi,
+                        key,
+                        omitempty = omit,
+                        offset = f.offset.raw(),
+                        type_id = f.type_id,
+                })
+            }
+            fi += 1
+        }
+        Some(out)
+    }
+
+    pure fn is_json_static_eligible_type(self, tid front.GoTypeId, depth Int) Bool {
+        if tid.is_none() || tid.idx() >= self.prog.sem_types.len() || depth > JSON_SPEC_MAX_DEPTH {
+            return false
+        }
+        let st = self.prog.sem_type_at(tid)
+        let kcode = json_static_kind_code(st.kind)
+        let has_custom = json_type_has_custom_marshaler(self.prog, tid)
+        let is_u8_sl = st.kind == layout.GoKind.Slice
+            && st.elem_ty.is_valid()
+            && st.elem_ty.idx() < self.prog.sem_types.len()
+            && self.prog.sem_type_at(st.elem_ty).kind == layout.GoKind.Uint8
+        let fcnt = if st.kind == layout.GoKind.Struct { st.fields.len() } else { 0 }
+        if !json_type_static_eligible(kcode, has_custom, is_u8_sl, false, false, depth, fcnt) {
+            return false
+        }
+        if st.kind == layout.GoKind.Struct {
+            return self.collect_static_json_fields(st, depth).is_some()
+        }
+        if st.kind == layout.GoKind.Slice || st.kind == layout.GoKind.Pointer {
+            if !st.elem_ty.is_valid() || st.elem_ty.idx() >= self.prog.sem_types.len() {
+                return false
+            }
+            return self.is_json_static_eligible_type(st.elem_ty, depth + 1)
+        }
+        true
+    }
+
+    pure fn emit_jbuf_const_raw(inout self, jb MirVReg, lit Text) {
+        let n = lit.to_bytes().len()
+        if n <= 0 {
+            return
+        }
+        let (sidx, sym) = self.mod.intern_string(lit)
+        let sp = self.emit(MirInst.new(MirOp.ConstStr, VNONE, VNONE, 0, sidx.idx(), sym))
+        let cn = self.emit_const(n)
+        discard self.emit_rt_call("gantry_rt_jbuf_raw", [jb, sp, cn], 0)
+    }
+
+    pure fn emit_static_json_field_is_empty(
+        inout self,
+        base_ptr MirVReg,
+        off Int,
+        ftid front.GoTypeId
+    ) MirVReg {
+        let fst = self.prog.sem_type_at(ftid)
+        if fst.kind == layout.GoKind.String || fst.kind == layout.GoKind.Slice {
+            // Empty iff `len == 0` (at offset `+8` of Go string/slice header)
+            let slen = self.emit_load_off_w(base_ptr, off + 8, 8, 1)
+            return self.emit_bin_imm(MirOp.CmpEq, slen, 0)
+        }
+        if fst.kind == layout.GoKind.Struct {
+            // Go v1 `encoding/json`: `omitempty` NEVER omits non-empty/zero structs!
+            return self.emit_const(0)
+        }
+        let w = scalar_mem_width(self.prog, ftid)
+        let sg = scalar_is_signed(self.prog, ftid)
+        let v = self.emit_load_off_w(base_ptr, off, w, sg)
+        self.emit_bin_imm(MirOp.CmpEq, v, 0)
+    }
+
+    pure fn emit_static_json_write_val(
+        inout self,
+        jb MirVReg,
+        vreg MirVReg,
+        tid front.GoTypeId,
+        vreg_is_addr Bool,
+        depth Int
+    ) {
+        if tid.is_none() || tid.idx() >= self.prog.sem_types.len() || depth > JSON_SPEC_MAX_DEPTH {
+            self.emit_jbuf_const_raw(jb, "null")
+            return
+        }
+        let st = self.prog.sem_type_at(tid)
+        if st.kind == layout.GoKind.Bool {
+            let bv = if vreg_is_addr { self.emit_load_w(vreg, 1, 0) } else { vreg }
+            let cond = self.emit_bin_imm(MirOp.CmpNe, bv, 0)
+            let t_bb = self.cur_fn.add_block("jspec_bt")
+            let f_bb = self.cur_fn.add_block("jspec_bf")
+            let d_bb = self.cur_fn.add_block("jspec_bd")
+            discard self.emit(MirInst.branch(cond, t_bb, f_bb))
+            self.cur_bb = t_bb
+            self.emit_jbuf_const_raw(jb, "true")
+            discard self.emit(MirInst.jump(d_bb))
+            self.cur_bb = f_bb
+            self.emit_jbuf_const_raw(jb, "false")
+            discard self.emit(MirInst.jump(d_bb))
+            self.cur_bb = d_bb
+            return
+        }
+        let kc = json_static_kind_code(st.kind)
+        if kc == 1 {
+            // SignedInt
+            let iv = if vreg_is_addr {
+                self.emit_load_w(vreg, scalar_mem_width(self.prog, tid), 1)
+            } else {
+                vreg
+            }
+            discard self.emit_rt_call("gantry_rt_jbuf_i64", [jb, iv], 0)
+            return
+        }
+        if kc == 2 {
+            // UnsignedInt
+            let uv = if vreg_is_addr {
+                self.emit_load_w(vreg, scalar_mem_width(self.prog, tid), 0)
+            } else {
+                vreg
+            }
+            discard self.emit_rt_call("gantry_rt_jbuf_u64", [jb, uv], 0)
+            return
+        }
+        if st.kind == layout.GoKind.String {
+            discard self.emit_rt_call("gantry_rt_jbuf_qstr", [jb, vreg], 0)
+            return
+        }
+        if st.kind == layout.GoKind.Pointer {
+            let pv = if vreg_is_addr { self.emit_load_w(vreg, 8, 0) } else { vreg }
+            let is_nil = self.emit_bin_imm(MirOp.CmpEq, pv, 0)
+            let nil_bb = self.cur_fn.add_block("jspec_pnil")
+            let val_bb = self.cur_fn.add_block("jspec_pval")
+            let done_bb = self.cur_fn.add_block("jspec_pdone")
+            discard self.emit(MirInst.branch(is_nil, nil_bb, val_bb))
+            self.cur_bb = nil_bb
+            self.emit_jbuf_const_raw(jb, "null")
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = val_bb
+            self.emit_static_json_write_val(jb, pv, st.elem_ty, true, depth + 1)
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = done_bb
+            return
+        }
+        if st.kind == layout.GoKind.Slice {
+            let dptr = self.emit_load_w(vreg, 8, 0)
+            let slen = self.emit_load_off_w(vreg, 8, 8, 1)
+            let is_nil = self.emit_bin_imm(MirOp.CmpEq, dptr, 0)
+            let nil_bb = self.cur_fn.add_block("jspec_snil")
+            let arr_bb = self.cur_fn.add_block("jspec_sarr")
+            let hdr_bb = self.cur_fn.add_block("jspec_shdr")
+            let bdy_bb = self.cur_fn.add_block("jspec_sbdy")
+            let com_bb = self.cur_fn.add_block("jspec_scom")
+            let elm_bb = self.cur_fn.add_block("jspec_selm")
+            let end_bb = self.cur_fn.add_block("jspec_send")
+            let done_bb = self.cur_fn.add_block("jspec_sdone")
+            discard self.emit(MirInst.branch(is_nil, nil_bb, arr_bb))
+            self.cur_bb = nil_bb
+            self.emit_jbuf_const_raw(jb, "null")
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = arr_bb
+            self.emit_jbuf_const_raw(jb, "[")
+            let idx_slot = self.emit_alloca(8, 8)
+            self.emit_store_const_w(idx_slot, 0, 8)
+            let esz = type_byte_size(self.prog, st.elem_ty)
+            let eff_esz = if esz > 0 { esz } else { 8 }
+            discard self.emit(MirInst.jump(hdr_bb))
+            self.cur_bb = hdr_bb
+            let cur_i = self.emit_load_w(idx_slot, 8, 1)
+            let more = self.emit(MirInst.new(MirOp.CmpSlt, cur_i, slen, 8, 1, ""))
+            discard self.emit(MirInst.branch(more, bdy_bb, end_bb))
+            self.cur_bb = bdy_bb
+            let gt0 = self.emit_bin_imm(MirOp.CmpSgt, cur_i, 0)
+            discard self.emit(MirInst.branch(gt0, com_bb, elm_bb))
+            self.cur_bb = com_bb
+            self.emit_jbuf_const_raw(jb, ",")
+            discard self.emit(MirInst.jump(elm_bb))
+            self.cur_bb = elm_bb
+            let boff = self.emit_bin_imm(MirOp.Mul, cur_i, eff_esz)
+            let ep = self.emit(MirInst.new(MirOp.Add, dptr, boff, 8, 0, ""))
+            self.emit_static_json_write_val(jb, ep, st.elem_ty, true, depth + 1)
+            let nxt_i = self.emit_bin_imm(MirOp.Add, cur_i, 1)
+            self.emit_store_w(idx_slot, nxt_i, 8)
+            discard self.emit(MirInst.jump(hdr_bb))
+            self.cur_bb = end_bb
+            self.emit_jbuf_const_raw(jb, "]")
+            discard self.emit(MirInst.jump(done_bb))
+            self.cur_bb = done_bb
+            return
+        }
+        if st.kind == layout.GoKind.Struct {
+            let fields = self.collect_static_json_fields(st, depth) ?? []
+            if fields.len() == 0 {
+                self.emit_jbuf_const_raw(jb, "{}")
+                return
+            }
+            var any_omit = false
+            var fi = 0
+            while fi < fields.len() {
+                if fields[fi].omitempty {
+                    any_omit = true
+                    break
+                }
+                fi += 1
+            }
+            if !any_omit {
+                // Static prefix merging: field 0 emits `{"key":`, field k>0 emits `,"key":` in ONE call!
+                fi = 0
+                while fi < fields.len() {
+                    let f = fields[fi]
+                    let pfx = if fi == 0 { "{\"" ++ f.key ++ "\":" } else { ",\"" ++ f.key ++ "\":" }
+                    self.emit_jbuf_const_raw(jb, pfx)
+                    let fptr = self.emit_ptr_add_imm(vreg, f.offset)
+                    self.emit_static_json_write_val(jb, fptr, f.type_id, true, depth + 1)
+                    fi += 1
+                }
+                self.emit_jbuf_const_raw(jb, "}")
+                return
+            }
+            // Struct with one or more `omitempty` fields
+            self.emit_jbuf_const_raw(jb, "{")
+            let wrote_slot = self.emit_alloca(8, 8)
+            self.emit_store_const_w(wrote_slot, 0, 8)
+            fi = 0
+            while fi < fields.len() {
+                let f = fields[fi]
+                let fptr = self.emit_ptr_add_imm(vreg, f.offset)
+                if f.omitempty {
+                    let is_emp = self.emit_static_json_field_is_empty(vreg, f.offset, f.type_id)
+                    let skip_bb = self.cur_fn.add_block("jspec_fskip")
+                    let emit_bb = self.cur_fn.add_block("jspec_femit")
+                    let com_bb = self.cur_fn.add_block("jspec_fcom")
+                    let key_bb = self.cur_fn.add_block("jspec_fkey")
+                    discard self.emit(MirInst.branch(is_emp, skip_bb, emit_bb))
+                    self.cur_bb = emit_bb
+                    let wv = self.emit_load_w(wrote_slot, 8, 1)
+                    let has_w = self.emit_bin_imm(MirOp.CmpNe, wv, 0)
+                    discard self.emit(MirInst.branch(has_w, com_bb, key_bb))
+                    self.cur_bb = com_bb
+                    self.emit_jbuf_const_raw(jb, ",")
+                    discard self.emit(MirInst.jump(key_bb))
+                    self.cur_bb = key_bb
+                    self.emit_store_const_w(wrote_slot, 1, 8)
+                    self.emit_jbuf_const_raw(jb, "\"" ++ f.key ++ "\":")
+                    self.emit_static_json_write_val(jb, fptr, f.type_id, true, depth + 1)
+                    discard self.emit(MirInst.jump(skip_bb))
+                    self.cur_bb = skip_bb
+                } else {
+                    let com_bb = self.cur_fn.add_block("jspec_fc2")
+                    let key_bb = self.cur_fn.add_block("jspec_fk2")
+                    let wv = self.emit_load_w(wrote_slot, 8, 1)
+                    let has_w = self.emit_bin_imm(MirOp.CmpNe, wv, 0)
+                    discard self.emit(MirInst.branch(has_w, com_bb, key_bb))
+                    self.cur_bb = com_bb
+                    self.emit_jbuf_const_raw(jb, ",")
+                    discard self.emit(MirInst.jump(key_bb))
+                    self.cur_bb = key_bb
+                    self.emit_store_const_w(wrote_slot, 1, 8)
+                    self.emit_jbuf_const_raw(jb, "\"" ++ f.key ++ "\":")
+                    self.emit_static_json_write_val(jb, fptr, f.type_id, true, depth + 1)
+                }
+                fi += 1
+            }
+            self.emit_jbuf_const_raw(jb, "}")
+            return
+        }
+        self.emit_jbuf_const_raw(jb, "null")
+    }
+
+    pure fn ensure_static_json_marshal_fn(inout self, tid front.GoTypeId) Option[Text] {
+        if tid.is_none() || tid.idx() >= self.prog.sem_types.len() {
+            return None
+        }
+        let st = self.prog.sem_type_at(tid)
+        let tag = st.type_id_tag.raw()
+        if tag <= 0 {
+            return None
+        }
+        let sym = f"__gantry_json_marshal_T_{tag}"
+        if self.tramp_seen.contains(sym) {
+            return Some(sym)
+        }
+        if self.json_spec_count >= JSON_SPEC_MAX_TYPES {
+            return None
+        }
+        self.tramp_seen.insert(sym)
+        self.json_spec_count += 1
+
+        let saved_fn = self.cur_fn
+        let saved_bb = self.cur_bb
+        let saved_gcf = self.gc_frame_slot
+        self.gc_frame_slot = VNONE
+
+        var mf = MirFunc.new(sym, layout.CallConv.Go, 3, 0)
+        let entry_bb = mf.add_block("entry")
+        self.cur_fn = mf
+        self.cur_bb = entry_bb
+        let p_st = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 0, ""))
+        let p_val = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 1, ""))
+        let p_out = self.emit(MirInst.new(MirOp.Param, VNONE, VNONE, 8, 2, ""))
+
+        let jb = self.emit_alloca(128, 8)
+        let init_cap = if st.kind == layout.GoKind.Slice { 512 } else { 256 }
+        let c_cap = self.emit_const(init_cap)
+        discard self.emit_rt_call("gantry_rt_jbuf_init", [p_st, jb, c_cap], 0)
+        let top_is_addr = is_agg_type(self.prog, tid)
+        self.emit_static_json_write_val(jb, p_val, tid, top_is_addr, 0)
+        discard self.emit_rt_call("gantry_rt_jbuf_finish", [jb, p_out], 0)
+        discard self.emit(MirInst.new(MirOp.Ret, VNONE, VNONE, 0, 0, ""))
+        self.pending_funcs.push(self.cur_fn)
+
+        self.cur_fn = saved_fn
+        self.cur_bb = saved_bb
+        self.gc_frame_slot = saved_gcf
+        Some(sym)
+    }
+
+    /// Attempts static concrete-type specialization of `encoding/json.Marshal(arg)` on an already-lowered
+    /// `(val, tid)`. Returns `Some((tup_vreg, bslice_tid))` on hit, or `None` for clean dynamic fallback!
+    pure fn try_lower_static_json_marshal_val(
+        inout self,
+        val MirVReg,
+        tid front.GoTypeId
+    ) Option[(MirVReg, front.GoTypeId)] {
+        if !self.is_json_static_eligible_type(tid, 0) {
+            return None
+        }
+        let spec_sym = self.ensure_static_json_marshal_fn(tid) ?? return None
+        let st_ptr = self.emit_rt_state_ptr()
+        let err_tid = self.prog.named_types.get("error") ?? front.TY_ANY
+        let bslice_tid = self.make_slice_sem_ty(front.TY_UINT8)
+        let out_sl = self.emit_alloca(24, 8)
+        self.emit_zero_slot(out_sl, 24)
+        self.register_gc_root_slot(out_sl, bslice_tid, false, self.cur_scope_depth)
+        let out_err = self.emit_alloca(16, 8)
+        self.emit_zero_slot(out_err, 16)
+        var ci = MirInst.new(MirOp.Call, VNONE, VNONE, 0, 0, spec_sym)
+        ci.args = [st_ptr, val, out_sl]
+        ci.arg_w = [8, 8, 8]
+        discard self.emit(ci)
+        let tup = self.emit_alloca(16, 8)
+        self.emit_store_w(tup, out_sl, 8)
+        self.emit_store_off_w(tup, 8, out_err, 8)
+        self.last_call_res_tys = [bslice_tid, err_tid]
+        Some((tup, bslice_tid))
+    }
+}
