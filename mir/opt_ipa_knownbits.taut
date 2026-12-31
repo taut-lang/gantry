@@ -1,0 +1,864 @@
+// mir/opt_ipa_knownbits.taut — Budgeted Interprocedural KnownBits/Parity & Range Call-Site Specialization
+// Sibling pass module of `mir/opt_ipa_kb_domain.taut` (D-26 package `mir`, <= 1,450 LOC).
+
+import layout
+import std.collections
+import std.text
+import std.verify
+
+/// Computes per-alloca invariant `KnownBitsFact` (including wrapping-safe loop induction low-k-bit
+/// preservation `i := init; i += 2*m` and bounded non-negative induction `0 <= i`).
+@verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_loop_induction_low_mask")
+pure fn kb_compute_slot_invariants(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    ssa_facts List[KnownBitsFact],
+    bb_slot_hi List[collections.Map[Int, Int]]
+) List[KnownBitsFact] {
+    let ni = f.insts.len()
+    var out = List.filled(ni, KnownBitsFact.top())
+    if cfg.inst_bb.len() != ni || prov.root_slot.len() != ni || prov.root_off.len() != ni
+        || prov.escapes.len() != ni || ssa_facts.len() != ni {
+        return out
+    }
+    // Collect store lists per non-escaping 8B Alloca slot
+    var slot_bad = List.filled(ni, false)
+    var slot_store_head = List.filled(ni, -1)
+    var store_next = List.filled(ni, -1)
+    var i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && slot_bad.len() == ni
+        && slot_store_head.len() == ni && store_next.len() == ni
+    {
+        if cfg.inst_bb[i] >= 0 {
+            let ins = f.insts[i]
+            if ins.op == MirOp.Store {
+                let a0i = ins.a0.idx()
+                if a0i >= 0 && a0i < ni {
+                    let r = prov.root_slot[a0i]
+                    if r >= 0 && r < ni {
+                        if prov.root_off[a0i] != 0 || ins.aux != 8 {
+                            slot_bad[r] = true
+                        } else {
+                            store_next[i] = slot_store_head[r]
+                            slot_store_head[r] = i
+                        }
+                    }
+                }
+            } else if ins.op == MirOp.MemCopy {
+                let a0i = ins.a0.idx()
+                if a0i >= 0 && a0i < ni {
+                    let r = prov.root_slot[a0i]
+                    if r >= 0 && r < ni {
+                        slot_bad[r] = true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    var s = 0
+    while s < ni
+        invariant 0 <= s && s <= ni && out.len() == ni
+    {
+        if f.insts[s].op == MirOp.Alloca && f.insts[s].int_val == 8 && !prov.escapes[s]
+            && !slot_bad[s] && slot_store_head[s] >= 0
+        {
+            var has_init = false
+            var init_fact = KnownBitsFact.top()
+            var has_step = false
+            var step_pres_mask = 65535
+            var all_steps_nonneg_safe = true
+            var valid_slot = true
+            var st = slot_store_head[s]
+            var steps = 0
+            while st >= 0 && st < ni && steps <= ni
+                invariant store_next.len() == ni
+            {
+                steps += 1
+                let vi = f.insts[st].a1.idx()
+                if vi < 0 || vi >= ni {
+                    valid_slot = false
+                    break
+                }
+                let vins = f.insts[vi]
+                var is_self_update = false
+                if vins.op == MirOp.Add || vins.op == MirOp.Sub {
+                    let va0 = vins.a0.idx()
+                    let va1 = vins.a1.idx()
+                    if va0 >= 0 && va0 < ni && va1 >= 0 && va1 < ni {
+                        let a0_ld_s = f.insts[va0].op == MirOp.Load && f.insts[va0].aux == 8
+                            && f.insts[va0].a0.idx() >= 0 && f.insts[va0].a0.idx() < ni
+                            && prov.root_slot[f.insts[va0].a0.idx()] == s
+                            && prov.root_off[f.insts[va0].a0.idx()] == 0
+                        let a1_ld_s = vins.op == MirOp.Add && f.insts[va1].op == MirOp.Load && f.insts[va1].aux == 8
+                            && f.insts[va1].a0.idx() >= 0 && f.insts[va1].a0.idx() < ni
+                            && prov.root_slot[f.insts[va1].a0.idx()] == s
+                            && prov.root_off[f.insts[va1].a0.idx()] == 0
+                        let (is_self, step_c, is_add) = if a0_ld_s && f.insts[va1].op == MirOp.ConstInt {
+                            (true, f.insts[va1].int_val, vins.op == MirOp.Add)
+                        } else if a1_ld_s && f.insts[va0].op == MirOp.ConstInt {
+                            (true, f.insts[va0].int_val, true)
+                        } else {
+                            (false, 0, false)
+                        }
+                        if is_self {
+                            is_self_update = true
+                            has_step = true
+                            let c_tz_mask = kb_trailing_zero_mask(~step_c)
+                            step_pres_mask = step_pres_mask & c_tz_mask
+                            let st_bb = cfg.inst_bb[st]
+                            let ld_guarded_hi = st_bb >= 0 && st_bb < bb_slot_hi.len()
+                                && match bb_slot_hi[st_bb].get(s) {
+                                Some(ub) => ub <= KB_SAFE_BOUND
+                                None => false
+                            }
+                            if !(is_add && step_c >= 0 && step_c <= 1048576 && ld_guarded_hi) {
+                                all_steps_nonneg_safe = false
+                            }
+                        }
+                    }
+                }
+                if !is_self_update {
+                    let vf = ssa_facts[vi]
+                    if !has_init {
+                        has_init = true
+                        init_fact = vf
+                    } else {
+                        init_fact = init_fact.join(vf)
+                    }
+                }
+                st = store_next[st]
+            }
+            if valid_slot && has_init {
+                if !has_step {
+                    out[s] = init_fact
+                } else {
+                    let z = init_fact.zero & step_pres_mask
+                    let o = init_fact.one & step_pres_mask
+                    let keep_lo = all_steps_nonneg_safe && init_fact.has_lo && init_fact.lo >= 0
+                    out[s] = KnownBitsFact {
+                        zero = z,
+                        one = o,
+                        has_lo = keep_lo,
+                        lo = if keep_lo { init_fact.lo } else { 0 },
+                        has_hi = false,
+                        hi = 0,
+                    }.sync_sign()
+                }
+            }
+        }
+        s += 1
+    }
+    out
+}
+
+/// Computes per-instruction `KnownBitsFact` for `f` given `param_facts` (2 fixpoint rounds over RPO
+/// with dominator-tree branch-edge refinement and wrapping-safe loop induction).
+pure fn analyze_func_knownbits(
+    f MirFunc,
+    cfg GcShadowCfg,
+    prov AllocaProv,
+    param_facts List[KnownBitsFact]
+) List[KnownBitsFact] {
+    let ni = f.insts.len()
+    let nb = f.blocks.len()
+    var facts = List.filled(ni, KnownBitsFact.top())
+    if ni == 0 || nb == 0 || cfg.rpo.len() == 0 || cfg.active_end.len() != nb
+        || cfg.preds.len() != nb || cfg.idom.len() != nb {
+        return facts
+    }
+
+    // Precompute single-pred dominating edge refinements along the dominator tree!
+    var edge_vreg = List.filled(nb, -1)
+    var edge_slot = List.filled(nb, -1)
+    var edge_fact = List.filled(nb, KnownBitsFact.top())
+    var bb_slot_hi List[collections.Map[Int, Int]] = []
+    var b0 = 0
+    while b0 < nb
+        invariant 0 <= b0 && b0 <= nb && edge_vreg.len() == nb
+        && edge_slot.len() == nb && edge_fact.len() == nb
+    {
+        bb_slot_hi.push(collections.Map[Int, Int].new())
+        if b0 > 0 && cfg.preds[b0].len() == 1 {
+            let p = cfg.preds[b0][0]
+            if p >= 0 && p < nb {
+                let pae = cfg.active_end[p]
+                let pbis = f.blocks[p].insts
+                if pae > 0 && pae <= pbis.len() {
+                    let term = f.inst_at(pbis[pae - 1])
+                    if term.op == MirOp.Branch && term.target_bb != term.false_bb {
+                        if term.target_bb.idx() == b0 {
+                            let (vi, sl, ef) = kb_extract_branch_refinement(f, prov, term.a0, true)
+                            edge_vreg[b0] = vi
+                            edge_slot[b0] = sl
+                            edge_fact[b0] = ef
+                        } else if term.false_bb.idx() == b0 {
+                            let (vi, sl, ef) = kb_extract_branch_refinement(f, prov, term.a0, false)
+                            edge_vreg[b0] = vi
+                            edge_slot[b0] = sl
+                            edge_fact[b0] = ef
+                        }
+                    }
+                }
+            }
+        }
+        b0 += 1
+    }
+
+    // Propagate dominating upper bounds `bb_slot_hi` down the dominator tree (for overflow-free range induction)
+    for ri0 in 0..cfg.rpo.len() {
+        let b = cfg.rpo[ri0]
+        if b >= 0 && b < nb {
+            var m = collections.Map[Int, Int].new()
+            let idm = cfg.idom[b]
+            if b > 0 && idm >= 0 && idm < nb && idm < bb_slot_hi.len() {
+                let ks = bb_slot_hi[idm].keys()
+                for ki in 0..ks.len() {
+                    let k = ks[ki]
+                    match bb_slot_hi[idm].get(k) {
+                        Some(v) => { m.set(k, v) }
+                        None => {}
+                    }
+                }
+            }
+            let es = edge_slot[b]
+            let ef = edge_fact[b]
+            if es >= 0 && ef.has_hi {
+                match m.get(es) {
+                    Some(prev) => { if ef.hi < prev { m.set(es, ef.hi) } }
+                    None => { m.set(es, ef.hi) }
+                }
+            }
+            // Clear slot upper-bound if any store in `b` modifies `es`? Keep entry bound for stores in `b`
+            // (a latch `i = i + 2` reads `i` BEFORE storing `i + 2` inside the dominated body!).
+            if b < bb_slot_hi.len() {
+                bb_slot_hi[b] = m
+            }
+        }
+    }
+
+    var slot_facts = List.filled(ni, KnownBitsFact.top())
+    var round = 0
+    while round < 2
+        invariant 0 <= round && round <= 2 && facts.len() == ni
+    {
+        // Per-block dominating slot & vreg refinements along RPO
+        var bb_vreg_ref List[collections.Map[Int, KnownBitsFact]] = []
+        var bb_slot_ref List[collections.Map[Int, KnownBitsFact]] = []
+        for _bi_init in 0..nb {
+            bb_vreg_ref.push(collections.Map[Int, KnownBitsFact].new())
+            bb_slot_ref.push(collections.Map[Int, KnownBitsFact].new())
+        }
+        for ri in 0..cfg.rpo.len() {
+            let b = cfg.rpo[ri]
+            if b >= 0 && b < nb {
+                var vref = collections.Map[Int, KnownBitsFact].new()
+                var sref = collections.Map[Int, KnownBitsFact].new()
+                let idm = cfg.idom[b]
+                if b > 0 && idm >= 0 && idm < nb && idm < bb_vreg_ref.len() {
+                    let vks = bb_vreg_ref[idm].keys()
+                    var k = 0
+                    while k < vks.len() {
+                        let vk = vks[k]
+                        match bb_vreg_ref[idm].get(vk) {
+                            Some(vf) => { vref.set(vk, vf) }
+                            None => {}
+                        }
+                        k += 1
+                    }
+                    // Only inherit slot refinement from idom if `b` has single pred `idm` (no backedge merge clobber!)
+                    if cfg.preds[b].len() == 1 && cfg.preds[b][0] == idm && idm < bb_slot_ref.len() {
+                        let sks = bb_slot_ref[idm].keys()
+                        k = 0
+                        while k < sks.len() {
+                            let sk = sks[k]
+                            match bb_slot_ref[idm].get(sk) {
+                                Some(sf) => { sref.set(sk, sf) }
+                                None => {}
+                            }
+                            k += 1
+                        }
+                    }
+                }
+                let ev = edge_vreg[b]
+                let es = edge_slot[b]
+                let ef = edge_fact[b]
+                if !ef.is_top() {
+                    if ev >= 0 && ev < ni {
+                        let cur = match vref.get(ev) {
+                            Some(prev) => prev.refine(ef)
+                            None => ef
+                        }
+                        vref.set(ev, cur)
+                    }
+                    if es >= 0 && es < ni {
+                        let cur_s = match sref.get(es) {
+                            Some(prev) => prev.refine(ef)
+                            None => ef
+                        }
+                        sref.set(es, cur_s)
+                    }
+                }
+                let aend = cfg.active_end[b]
+                let bis = f.blocks[b].insts
+                var k = 0
+                while k < aend && k < bis.len() {
+                    let id = bis[k]
+                    let idi = id.idx()
+                    if idi >= 0 && idi < ni {
+                        let ins = f.insts[idi]
+                        if ins.op == MirOp.Store {
+                            let la0 = ins.a0.idx()
+                            if la0 >= 0 && la0 < prov.root_slot.len() {
+                                let rs = prov.root_slot[la0]
+                                if rs >= 0 {
+                                    // Kill block-local slot refinement upon store to `rs`
+                                    sref.set(rs, KnownBitsFact.top())
+                                }
+                            }
+                        } else if ins.op == MirOp.MemCopy {
+                            let la0 = ins.a0.idx()
+                            if la0 >= 0 && la0 < prov.root_slot.len() {
+                                let rs = prov.root_slot[la0]
+                                if rs >= 0 {
+                                    sref.set(rs, KnownBitsFact.top())
+                                }
+                            }
+                        }
+                        var nf = kb_eval_inst_transfer(f, ins, facts, param_facts, prov, slot_facts, sref)
+                        match vref.get(idi) {
+                            Some(rf) => { nf = nf.refine(rf) }
+                            None => {}
+                        }
+                        facts[idi] = nf
+                    }
+                    k += 1
+                }
+                if b < bb_vreg_ref.len() { bb_vreg_ref[b] = vref }
+                if b < bb_slot_ref.len() { bb_slot_ref[b] = sref }
+            }
+        }
+        slot_facts = kb_compute_slot_invariants(f, cfg, prov, facts, bb_slot_hi)
+        round += 1
+    }
+    facts
+}
+
+// =========================================================================
+// 2. Specialized Clone Simplification & Zero-Bloat Profitability
+// =========================================================================
+
+pure fn clone_mir_func_for_ipa(src MirFunc, new_name Text) MirFunc {
+    MirFunc {
+        name = new_name,
+        cc = src.cc,
+        param_count = src.param_count,
+        param_w = src.param_w,
+        param_attrs = src.param_attrs,
+        ret_w = src.ret_w,
+        ret_ws = src.ret_ws,
+        is_cabi_tramp = src.is_cabi_tramp,
+        is_c_callback = false,
+        is_pure_leaf_cb = false,
+        noinline = src.noinline,
+        eh_personality = src.eh_personality,
+        blocks = src.blocks,
+        insts = src.insts,
+        gc_roots = src.gc_roots,
+        gc_root_witnesses = [],
+        bce_certs = [],
+        esc_certs = [],
+        defer_cert = None,
+        devirt_certs = [],
+        nil_certs = [],
+        prove_bce_certs = [],
+        load_cse_certs = [],
+        dead_load_certs = [],
+        local_debug = src.local_debug,
+        coro_debug = None,
+    }
+}
+
+/// Simplifies instructions in cloned `f` using caller-proved `param_facts`, returning
+/// `(total_folded_ops, elided_branches)` for zero-bloat profitability gating.
+pure fn apply_knownbits_simplification(inout f MirFunc, param_facts List[KnownBitsFact]) (Int, Int)
+    ensures result.0 >= 0 && result.1 >= 0
+{
+    let cfg = build_gc_shadow_cfg(f)
+    let prov = analyze_alloca_provenance(f, cfg)
+    let facts = analyze_func_knownbits(f, cfg, prov, param_facts)
+    let ni = f.insts.len()
+    if facts.len() != ni {
+        return (0, 0)
+    }
+    var folded = 0
+    var elided_br = 0
+    var i = 0
+    while i < ni
+        invariant 0 <= i && i <= ni && folded >= 0
+    {
+        if cfg.inst_bb.len() == ni && cfg.inst_bb[i] >= 0 {
+            let ins = f.insts[i]
+            let a0i = ins.a0.idx()
+            let a1i = ins.a1.idx()
+            var const_res Option[Int] = None
+            if ins.op == MirOp.BitAnd && a0i >= 0 && a0i < ni && a1i >= 0 && a1i < ni {
+                if f.insts[a1i].op == MirOp.ConstInt {
+                    let m = f.insts[a1i].int_val
+                    let kb = facts[a0i]
+                    if kb.is_disjoint() && (m & (kb.zero | kb.one)) == m {
+                        const_res = Some(m & kb.one)
+                    }
+                } else if f.insts[a0i].op == MirOp.ConstInt {
+                    let m = f.insts[a0i].int_val
+                    let kb = facts[a1i]
+                    if kb.is_disjoint() && (m & (kb.zero | kb.one)) == m {
+                        const_res = Some(m & kb.one)
+                    }
+                }
+            } else if ins.op == MirOp.SRem && a0i >= 0 && a0i < ni && a1i >= 0 && a1i < ni {
+                if f.insts[a1i].op == MirOp.ConstInt && f.insts[a1i].int_val == 2 {
+                    let kb = facts[a0i]
+                    if kb.is_disjoint() && kb.has_lo && kb.lo >= 0 && ((kb.zero | kb.one) & 1) != 0 {
+                        const_res = Some(kb.one & 1)
+                    }
+                }
+            } else if ins.op.match(MirOp.CmpEq | MirOp.CmpNe | MirOp.CmpSlt | MirOp.CmpSle
+                | MirOp.CmpSgt | MirOp.CmpSge | MirOp.CmpUlt | MirOp.CmpUle | MirOp.CmpUgt
+                | MirOp.CmpUge) && a0i >= 0 && a0i < ni && a1i >= 0 && a1i < ni
+            {
+                if f.insts[a1i].op == MirOp.ConstInt {
+                    const_res = kb_try_fold_cmp_const(ins.op, facts[a0i], f.insts[a1i].int_val)
+                } else if f.insts[a0i].op == MirOp.ConstInt {
+                    let rev_op = match ins.op {
+                        MirOp.CmpSlt => MirOp.CmpSgt
+                        MirOp.CmpSle => MirOp.CmpSge
+                        MirOp.CmpSgt => MirOp.CmpSlt
+                        MirOp.CmpSge => MirOp.CmpSle
+                        MirOp.CmpUlt => MirOp.CmpUgt
+                        MirOp.CmpUle => MirOp.CmpUge
+                        MirOp.CmpUgt => MirOp.CmpUlt
+                        MirOp.CmpUge => MirOp.CmpUle
+                        MirOp.CmpEq | MirOp.CmpNe => ins.op
+                        MirOp.Nop | MirOp.ConstInt | MirOp.Param | MirOp.Alloca | MirOp.SymAddr
+                            | MirOp.ConstStr | MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.SDiv | MirOp.UDiv
+                            | MirOp.SRem | MirOp.URem | MirOp.Neg | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor
+                            | MirOp.Shl | MirOp.AShr | MirOp.LShr | MirOp.BitNot | MirOp.FAdd | MirOp.FSub
+                            | MirOp.FMul | MirOp.FDiv | MirOp.FNeg | MirOp.LogicNot | MirOp.FCmpEq
+                            | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe | MirOp.FCmpGt | MirOp.FCmpGe
+                            | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.FPToUI | MirOp.FExt
+                            | MirOp.FTrunc | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store
+                            | MirOp.MemCopy | MirOp.Call | MirOp.CallIndirect | MirOp.SetJmp
+                            | MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg
+                            | MirOp.AtomicCas | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump
+                            | MirOp.Branch | MirOp.Ret | MirOp.Unreachable | MirOp.Switch
+                            | MirOp.LandingPad => MirOp.Nop
+                    }
+                    const_res = kb_try_fold_cmp_const(rev_op, facts[a1i], f.insts[a0i].int_val)
+                }
+            }
+            match const_res {
+                Some(cv) => {
+                    var rep = ins
+                    rep.op = MirOp.ConstInt
+                    rep.a0 = VNONE
+                    rep.a1 = VNONE
+                    rep.aux = 0
+                    rep.int_val = cv
+                    rep.sym_name = ""
+                    rep.args = []
+                    rep.arg_w = []
+                    f.insts[i] = rep
+                    if folded < 1000000000 { folded += 1 }
+                }
+                None => {}
+            }
+        }
+        i += 1
+    }
+    if folded > 0 {
+        let fc = fold_constants_in_func(f)
+        let br = simplify_bool_branches(f)
+        discard prune_unreachable_blocks(f)
+        let merged = merge_trivial_blocks(f)
+        if br > 0 && br <= 1000000000 { elided_br = br }
+        let extra = fc + br
+        if extra > 0 && folded <= 1000000000 - extra { folded += extra }
+        if merged > 0 && folded <= 1000000000 - merged { folded += merged }
+    }
+    (folded, elided_br)
+}
+
+// =========================================================================
+// 3. Module-Wide Topological Budgeted IPA KnownBits Specialization Pass
+// =========================================================================
+
+record IpaKbSite {
+    caller_idx Int
+    call_idx   Int
+    in_loop    Bool
+}
+
+record IpaKbCandidate {
+    callee_idx  Int
+    sig_key     Text
+    param_facts List[KnownBitsFact]
+    has_loop    Bool
+    sites       List[IpaKbSite]
+}
+
+/// Computes `is_recursive[fi]` (true for any function in a cycle or self-loop) and topological
+/// caller-before-callee ordering over direct `MirOp.Call` edges using iterative DFS.
+@verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#red_formal_ipa_recursive_callee_rejected")
+pure fn ipa_kb_compute_dag_and_recursion(
+    m MirModule,
+    fn_map collections.Map[Text, Int]
+) (List[Bool], List[Int]) {
+    let nf = m.funcs.len()
+    var is_rec = List.filled(nf, false)
+    var adj List[List[Int]] = []
+    for fi in 0..nf {
+        var nbrs List[Int] = []
+        var seen = collections.Set[Int].new()
+        let f = m.funcs[fi]
+        for ii in 0..f.insts.len() {
+            let ins = f.insts[ii]
+            if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                match fn_map.get(ins.sym_name) {
+                    Some(ti) if ti >= 0 && ti < nf => {
+                        if ti == fi && fi < is_rec.len() {
+                            is_rec[fi] = true
+                        }
+                        if !seen.contains(ti) {
+                            seen.insert(ti)
+                            nbrs.push(ti)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        adj.push(nbrs)
+    }
+
+    // Iterative 3-color DFS (`0`=unvisited, `1`=on-stack, `2`=done) for cycle marking + reverse-postorder!
+    var color = List.filled(nf, 0)
+    var postorder List[Int] = []
+    var stk_node List[Int] = []
+    var stk_edge List[Int] = []
+    var root = 0
+    while root < nf
+        invariant 0 <= root && root <= nf && color.len() == nf && is_rec.len() == nf && stk_node.len() == stk_edge.len()
+    {
+        if color[root] == 0 {
+            color[root] = 1
+            stk_node.push(root)
+            stk_edge.push(0)
+            var guard = 0
+            while stk_node.len() > 0 && guard < 10000000
+                invariant color.len() == nf && is_rec.len() == nf && stk_node.len() == stk_edge.len()
+                && 0 <= guard && guard <= 10000000
+            {
+                guard += 1
+                let top = stk_node.len() - 1
+                let u = stk_node[top]
+                let ei = stk_edge[top]
+                if u < 0 || u >= adj.len() || u >= nf {
+                    discard stk_node.pop()
+                    discard stk_edge.pop()
+                    continue
+                }
+                let nbrs = adj[u]
+                if ei >= 0 && ei < nbrs.len() && ei < 1000000000 {
+                    stk_edge[top] = ei + 1
+                    let v = nbrs[ei]
+                    if v >= 0 && v < nf {
+                        if color[v] == 0 {
+                            color[v] = 1
+                            stk_node.push(v)
+                            stk_edge.push(0)
+                        } else if color[v] == 1 {
+                            // Back-edge `u -> v`: mark every node on the stack from `v` to `u` recursive!
+                            var k = top
+                            while k >= 0 && k < stk_node.len()
+                                invariant color.len() == nf && is_rec.len() == nf
+                                && stk_node.len() == stk_edge.len()
+                            {
+                                let w = stk_node[k]
+                                if w >= 0 && w < nf {
+                                    is_rec[w] = true
+                                }
+                                if w == v { break }
+                                k -= 1
+                            }
+                        }
+                    }
+                } else {
+                    color[u] = 2
+                    postorder.push(u)
+                    discard stk_node.pop()
+                    discard stk_edge.pop()
+                }
+            }
+        }
+        root += 1
+    }
+    var rpo List[Int] = []
+    var pi = if postorder.len() > 0 { postorder.len() - 1 } else { -1 }
+    while pi >= 0 && pi < postorder.len() {
+        rpo.push(postorder[pi])
+        pi -= 1
+    }
+    (is_rec, rpo)
+}
+
+pure fn ipa_kb_func_has_setjmp_or_eh(f MirFunc) Bool {
+    if f.has_eh_unwind() {
+        return true
+    }
+    for i in 0..f.insts.len() {
+        if f.insts[i].op == MirOp.SetJmp || f.insts[i].op == MirOp.LandingPad {
+            return true
+        }
+    }
+    false
+}
+
+pure fn ipa_kb_is_internal_go_callee(f MirFunc) Bool {
+    f.cc == layout.CallConv.Go
+        && !f.is_cabi_tramp
+        && !f.is_c_callback
+        && f.ret_ws.len() == 0
+        && f.name != "main"
+        && !f.name.starts_with("__gantry_")
+        && !f.name.starts_with("gantry_rt_")
+        && !f.name.contains("$ipa_kb_")
+}
+
+impl MirModule {
+    /// Runs Budgeted Interprocedural KnownBits/Parity & Range Call-Site Specialization.
+    /// Returns `(clones_committed, total_folded_ops)`.
+    pub pure fn specialize_ipa_knownbits(inout self) (Int, Int)
+        ensures result.0 >= 0 && result.0 <= IPA_MAX_CLONES_PER_MODULE && result.1 >= 0
+    {
+        let nf = self.funcs.len()
+        if nf < 2 {
+            return (0, 0)
+        }
+        var fn_map = collections.Map[Text, Int].new()
+        var dep_set = collections.Set[Text].new()
+        if self.dep_split_enabled {
+            for di in 0..self.dep_fn_syms.len() {
+                dep_set.insert(self.dep_fn_syms[di])
+            }
+        }
+        var has_eh = List.filled(nf, false)
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && has_eh.len() == nf
+        {
+            fn_map.set(self.funcs[fi].name, fi)
+            has_eh[fi] = ipa_kb_func_has_setjmp_or_eh(self.funcs[fi])
+            fi += 1
+        }
+        let (is_rec, topo_order) = ipa_kb_compute_dag_and_recursion(self, fn_map)
+        var base_eligible = List.filled(nf, false)
+        var any_elig = false
+        fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && base_eligible.len() == nf
+        {
+            let f = self.funcs[fi]
+            let is_dep_ext = self.dep_split_enabled && dep_set.contains(f.name)
+            let fi_rec = if fi < is_rec.len() { is_rec[fi] } else { true }
+            let ok = ipa_kb_callee_eligible(
+                ipa_kb_is_internal_go_callee(f),
+                fi_rec,
+                has_eh[fi],
+                is_dep_ext,
+                f.insts.len(),
+                f.blocks.len(),
+                f.param_count,
+                0,
+                0,
+            )
+            base_eligible[fi] = ok
+            if ok { any_elig = true }
+            fi += 1
+        }
+        if !any_elig {
+            return (0, 0)
+        }
+
+        // Collect specialized call-site candidates in deterministic caller-before-callee topological order.
+        var cands List[IpaKbCandidate] = []
+        var cand_idx_map = collections.Map[Text, Int].new()
+        for ti in 0..topo_order.len() {
+            let caller_i = topo_order[ti]
+            if caller_i < 0 || caller_i >= nf { continue }
+            let caller = self.funcs[caller_i]
+            if self.dep_split_enabled && dep_set.contains(caller.name) { continue }
+            // Quick scan: skip callers with zero direct calls to any eligible callee!
+            var has_target_call = false
+            for ii in 0..caller.insts.len() {
+                let ins = caller.insts[ii]
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() {
+                    match fn_map.get(ins.sym_name) {
+                        Some(ci) if ci >= 0 && ci < nf && base_eligible[ci] => {
+                            has_target_call = true
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !has_target_call { continue }
+
+            // Never rewrite calls pinned by a `DevirtCert`!
+            var pinned_calls = collections.Set[Int].new()
+            for dci in 0..caller.devirt_certs.len() {
+                pinned_calls.insert(caller.devirt_certs[dci].call_inst_id.idx())
+            }
+
+            let cfg = build_gc_shadow_cfg(caller)
+            let prov = analyze_alloca_provenance(caller, cfg)
+            let empty_pf List[KnownBitsFact] = []
+            let facts = analyze_func_knownbits(caller, cfg, prov, empty_pf)
+            if facts.len() != caller.insts.len() { continue }
+
+            for ii in 0..caller.insts.len() {
+                let ins = caller.insts[ii]
+                if ins.op == MirOp.Call && !ins.sym_name.is_empty() && !pinned_calls.contains(ii)
+                    && cfg.inst_bb.len() == caller.insts.len() && cfg.inst_bb[ii] >= 0
+                {
+                    match fn_map.get(ins.sym_name) {
+                        Some(callee_i) if callee_i >= 0 && callee_i < nf && base_eligible[callee_i] => {
+                            let callee = self.funcs[callee_i]
+                            let pc = callee.param_count
+                            if ins.args.len() == pc && pc > 0 && pc <= IPA_MAX_PARAMS {
+                                var pfs List[KnownBitsFact] = []
+                                var any_useful = false
+                                var sb = text.TextBuilder.new()
+                                sb.push_str(callee.name)
+                                for pi in 0..pc {
+                                    let ai = ins.args[pi].idx()
+                                    let pf = if ai >= 0 && ai < facts.len() { facts[ai] } else { KnownBitsFact.top() }
+                                    if pf.is_useful_for_spec() { any_useful = true }
+                                    pfs.push(pf)
+                                    sb.push_str("|")
+                                    sb.push_str(pf.sig_fragment())
+                                }
+                                if any_useful {
+                                    let sk = sb.finish()
+                                    let cbb = cfg.inst_bb[ii]
+                                    let in_lp = cbb >= 0 && cbb < cfg.in_loop.len() && cfg.in_loop[cbb]
+                                    let site = IpaKbSite { caller_idx = caller_i, call_idx = ii, in_loop = in_lp }
+                                    match cand_idx_map.get(sk) {
+                                        Some(cidx) if cidx >= 0 && cidx < cands.len() => {
+                                            var cand = cands[cidx]
+                                            cand.sites.push(site)
+                                            if in_lp { cand.has_loop = true }
+                                            cands[cidx] = cand
+                                        }
+                                        _ => {
+                                            cand_idx_map.set(sk, cands.len())
+                                            cands.push(IpaKbCandidate {
+                                                    callee_idx = callee_i,
+                                                    sig_key = sk,
+                                                    param_facts = pfs,
+                                                    has_loop = in_lp,
+                                                    sites = [site],
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if cands.len() == 0 {
+            return (0, 0)
+        }
+
+        // Two-pass priority order: loop call-site candidates first, then remaining non-loop candidates.
+        var fn_clones = List.filled(nf, 0)
+        var mod_clones = 0
+        var total_folded = 0
+        var pass = 0
+        while pass < 2 && mod_clones < IPA_MAX_CLONES_PER_MODULE
+            invariant 0 <= pass && pass <= 2 && 0 <= mod_clones && mod_clones <= IPA_MAX_CLONES_PER_MODULE
+            && 0 <= total_folded && total_folded <= 1000000000 && fn_clones.len() == nf && nf <= self.funcs.len()
+        {
+            var ci = 0
+            while ci < cands.len() && mod_clones < IPA_MAX_CLONES_PER_MODULE
+                invariant 0 <= ci && ci <= cands.len() && 0 <= mod_clones
+                && mod_clones <= IPA_MAX_CLONES_PER_MODULE && 0 <= total_folded && total_folded <= 1000000000
+                && fn_clones.len() == nf && nf <= self.funcs.len()
+            {
+                let cand = cands[ci]
+                ci += 1
+                if (pass == 0 && !cand.has_loop) || (pass == 1 && cand.has_loop) {
+                    continue
+                }
+                let callee_i = cand.callee_idx
+                if callee_i < 0 || callee_i >= nf { continue }
+                let fc = fn_clones[callee_i]
+                let callee = self.funcs[callee_i]
+                let is_dep_ext = self.dep_split_enabled && dep_set.contains(callee.name)
+                let callee_rec = if callee_i < is_rec.len() { is_rec[callee_i] } else { true }
+                if !ipa_kb_callee_eligible(
+                    ipa_kb_is_internal_go_callee(callee),
+                    callee_rec,
+                    has_eh[callee_i],
+                    is_dep_ext,
+                    callee.insts.len(),
+                    callee.blocks.len(),
+                    callee.param_count,
+                    mod_clones,
+                    fc,
+                ) {
+                    continue
+                }
+                let spec_name = f"{callee.name}$ipa_kb_{mod_clones}"
+                var spec_f = clone_mir_func_for_ipa(callee, spec_name)
+                let (folded_ops, elided_br) = apply_knownbits_simplification(spec_f, cand.param_facts)
+                let profit_score = if cand.has_loop { folded_ops } else { elided_br }
+                if !ipa_kb_clone_profitable(profit_score, mod_clones, fc) {
+                    continue
+                }
+                // Commit specialized clone and rewrite ONLY the matching call sites!
+                self.funcs.push(spec_f)
+                for si in 0..cand.sites.len() {
+                    let s = cand.sites[si]
+                    if s.caller_idx >= 0 && s.caller_idx < self.funcs.len() {
+                        var cf = self.funcs[s.caller_idx]
+                        if s.call_idx >= 0 && s.call_idx < cf.insts.len()
+                            && cf.insts[s.call_idx].op == MirOp.Call
+                            && cf.insts[s.call_idx].sym_name == callee.name
+                        {
+                            var cins = cf.insts[s.call_idx]
+                            cins.sym_name = spec_name
+                            cf.insts[s.call_idx] = cins
+                            self.funcs[s.caller_idx] = cf
+                        }
+                    }
+                }
+                mod_clones += 1
+                if fc >= 0 && fc < IPA_MAX_CLONES_PER_FUNC {
+                    fn_clones[callee_i] = fc + 1
+                }
+                if folded_ops > 0 && folded_ops <= 1000000000 - total_folded {
+                    total_folded += folded_ops
+                }
+            }
+            pass += 1
+        }
+        (mod_clones, total_folded)
+    }
+}
