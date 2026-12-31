@@ -1,0 +1,806 @@
+// mir/opt_ipa_knownbits.taut — Budgeted Interprocedural KnownBits/Parity & Range Call-Site Specialization
+//
+// Formally verified against `proofs/lean4/GantryRel32RttiIpaSoundness.lean` (0-sorry Lean 4.36.0):
+//   - Propagates caller-proved bitmask (`KnownBits` zero/one disjoint masks) and signed `IntRange`
+//     facts across non-recursive direct Go call sites (including loop induction parity `i += 2`,
+//     branch-edge refinement `(x & m) == c`, `x < N`, and bitwise/shift/arithmetic transfers).
+//   - Strictly budgeted (`IPA_MAX_CLONES_PER_MODULE = 16`, `IPA_MAX_CLONES_PER_FUNC = 2`,
+//     `IPA_MAX_CALLEE_INSTS = 256`, `IPA_MAX_CALLEE_BLOCKS = 32`, `IPA_MAX_PARAMS = 8`).
+//   - Fail-closed on indirect/interface calls (`CallIndirect`), recursive SCCs, EH/SetJmp,
+//     dep-split external callees, multi-ret ABI functions, and `DevirtCert`-pinned call sites.
+//   - Zero-bloat profitability gate: commits a clone ONLY when `folded_ops >= 1` inside the
+//     specialized body; original callee stays intact so conflicting / dynamic call sites remain
+//     100% isolated and bit-exact.
+
+import std.collections
+import std.text
+import std.verify
+
+pub const IPA_MAX_CLONES_PER_MODULE Int = 16
+pub const IPA_MAX_CLONES_PER_FUNC   Int = 2
+pub const IPA_MAX_CALLEE_INSTS      Int = 256
+pub const IPA_MAX_CALLEE_BLOCKS     Int = 32
+pub const IPA_MAX_PARAMS            Int = 8
+
+const KB_SIGN_BIT Int = -9223372036854775808
+const KB_SAFE_BOUND Int = 1000000000000000 // 10^15: safe margin for overflow-free i64 add/sub
+
+/// Pure Lean-pinned eligibility predicate for budgeted IPA KnownBits specialization.
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_ipa_eligible_implies_safe_budget")
+pub pure fn ipa_kb_callee_eligible(
+    is_direct_go_call Bool,
+    is_recursive Bool,
+    has_eh_or_setjmp Bool,
+    is_dep_split_external Bool,
+    inst_cnt Int,
+    block_cnt Int,
+    param_cnt Int,
+    mod_clones Int,
+    fn_clones Int
+) Bool
+    ensures !result || (is_direct_go_call && !is_recursive && !has_eh_or_setjmp && !is_dep_split_external
+    && inst_cnt > 0 && inst_cnt <= IPA_MAX_CALLEE_INSTS
+    && block_cnt > 0 && block_cnt <= IPA_MAX_CALLEE_BLOCKS
+    && param_cnt > 0 && param_cnt <= IPA_MAX_PARAMS
+    && mod_clones >= 0 && mod_clones < IPA_MAX_CLONES_PER_MODULE
+    && fn_clones >= 0 && fn_clones < IPA_MAX_CLONES_PER_FUNC)
+{
+    is_direct_go_call
+        && !is_recursive
+        && !has_eh_or_setjmp
+        && !is_dep_split_external
+        && inst_cnt > 0
+        && inst_cnt <= IPA_MAX_CALLEE_INSTS
+        && block_cnt > 0
+        && block_cnt <= IPA_MAX_CALLEE_BLOCKS
+        && param_cnt > 0
+        && param_cnt <= IPA_MAX_PARAMS
+        && mod_clones >= 0
+        && mod_clones < IPA_MAX_CLONES_PER_MODULE
+        && fn_clones >= 0
+        && fn_clones < IPA_MAX_CLONES_PER_FUNC
+}
+
+/// Pure Lean-pinned zero-bloat profitability gate for committing an IPA specialized clone.
+@verify.checkfree
+@verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_ipa_profitability_requires_simplification")
+pub pure fn ipa_kb_clone_profitable(folded_ops Int, mod_clones Int, fn_clones Int) Bool
+    ensures result == (folded_ops > 0
+    && mod_clones >= 0 && mod_clones < IPA_MAX_CLONES_PER_MODULE
+    && fn_clones >= 0 && fn_clones < IPA_MAX_CLONES_PER_FUNC)
+{
+    folded_ops > 0
+        && mod_clones >= 0
+        && mod_clones < IPA_MAX_CLONES_PER_MODULE
+        && fn_clones >= 0
+        && fn_clones < IPA_MAX_CLONES_PER_FUNC
+}
+
+/// Product abstract domain: bit-level `KnownBits` (disjoint `zero`/`one` bitmasks) + signed `IntRange`.
+pub record KnownBitsFact {
+    pub zero   Int
+    pub one    Int
+    pub has_lo Bool
+    pub lo     Int
+    pub has_hi Bool
+    pub hi     Int
+}
+
+pure fn kb_trailing_zero_mask(zero_bits Int) Int {
+    // Largest `(1 << k) - 1` (`0 <= k <= 16`) such that all low `k` bits are provably 0.
+    var mask = 0
+    var bit = 1
+    var k = 0
+    while k < 16
+        invariant 0 <= k && k <= 16
+    {
+        if (zero_bits & bit) == 0 {
+            break
+        }
+        mask = mask | bit
+        bit = bit << 1
+        k += 1
+    }
+    mask
+}
+
+pure fn kb_trailing_zeros_count(zero_bits Int) Int
+    ensures 0 <= result && result <= 16
+{
+    var bit = 1
+    var k = 0
+    while k < 16
+        invariant 0 <= k && k <= 16
+    {
+        if (zero_bits & bit) == 0 {
+            break
+        }
+        bit = bit << 1
+        k += 1
+    }
+    k
+}
+
+pure fn kb_single_bit_index(mask Int) Int
+    ensures -1 <= result && result <= 62
+{
+    if mask <= 0 || (mask & (mask - 1)) != 0 {
+        return -1
+    }
+    let mu = mask.wrapping_as(UInt64)
+    var k = 0
+    var b = 1u64
+    while k < 63
+        invariant 0 <= k && k <= 63
+    {
+        if b == mu {
+            return k
+        }
+        b = b << 1u64
+        k += 1
+    }
+    -1
+}
+
+impl KnownBitsFact {
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_top_sound")
+    pub pure fn top() KnownBitsFact {
+        KnownBitsFact { zero = 0, one = 0, has_lo = false, lo = 0, has_hi = false, hi = 0 }
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_const_sound")
+    pub pure fn of_const(k Int) KnownBitsFact {
+        KnownBitsFact { zero = ~k, one = k, has_lo = true, lo = k, has_hi = true, hi = k }
+    }
+
+    pub pure fn is_top(self) Bool {
+        self.zero == 0 && self.one == 0 && !self.has_lo && !self.has_hi
+    }
+
+    pub pure fn is_disjoint(self) Bool
+        ensures result == ((self.zero & self.one) == 0)
+    {
+        (self.zero & self.one) == 0
+    }
+
+    pure fn is_useful_for_spec(self) Bool {
+        (self.zero & 255) != 0
+            || (self.one & 255) != 0
+            || (self.zero & KB_SIGN_BIT) != 0
+            || self.has_lo
+            || self.has_hi
+    }
+
+    pure fn sync_sign(self) KnownBitsFact {
+        var z = self.zero
+        var o = self.one
+        if (z & o) != 0 {
+            return KnownBitsFact.top()
+        }
+        var hl = self.has_lo
+        var lo = self.lo
+        var hh = self.has_hi
+        var hi = self.hi
+        if hl && hh && lo > hi {
+            hl = false
+            lo = 0
+            hh = false
+            hi = 0
+        }
+        if hl && lo >= 0 && (o & KB_SIGN_BIT) == 0 {
+            z = z | KB_SIGN_BIT
+        }
+        if (z & KB_SIGN_BIT) != 0 && !hl {
+            hl = true
+            lo = 0
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }
+    }
+
+    /// Sound over-approximating lattice join (`zero = a.zero & b.zero`, `one = a.one & b.one`, hull of ranges).
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_join_sound_left")
+    pub pure fn join(self, other KnownBitsFact) KnownBitsFact {
+        let z = self.zero & other.zero
+        let o = self.one & other.one
+        let hl = self.has_lo && other.has_lo
+        let lo = if hl { if self.lo < other.lo { self.lo } else { other.lo } } else { 0 }
+        let hh = self.has_hi && other.has_hi
+        let hi = if hh { if self.hi > other.hi { self.hi } else { other.hi } } else { 0 }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    /// Dominating branch-edge refinement (conjunction of two facts proved for the SAME value; fail-closed on conflict).
+    pure fn refine(self, extra KnownBitsFact) KnownBitsFact {
+        let z = self.zero | extra.zero
+        let o = self.one | extra.one
+        if (z & o) != 0 {
+            return self
+        }
+        let hl = self.has_lo || extra.has_lo
+        let lo = if self.has_lo && extra.has_lo {
+            if self.lo > extra.lo { self.lo } else { extra.lo }
+        } else if self.has_lo {
+            self.lo
+        } else if extra.has_lo {
+            extra.lo
+        } else {
+            0
+        }
+        let hh = self.has_hi || extra.has_hi
+        let hi = if self.has_hi && extra.has_hi {
+            if self.hi < extra.hi { self.hi } else { extra.hi }
+        } else if self.has_hi {
+            self.hi
+        } else if extra.has_hi {
+            extra.hi
+        } else {
+            0
+        }
+        if hl && hh && lo > hi {
+            return self
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_and_sound")
+    pub pure fn bit_and(self, other KnownBitsFact) KnownBitsFact {
+        let z = self.zero | other.zero
+        let o = self.one & other.one
+        var hl = false
+        var lo = 0
+        var hh = false
+        var hi = 0
+        if self.has_lo && self.lo >= 0 && self.has_hi {
+            hl = true
+            lo = 0
+            hh = true
+            hi = self.hi
+        }
+        if other.has_lo && other.lo >= 0 && other.has_hi {
+            if !hl {
+                hl = true
+                lo = 0
+            }
+            if !hh || other.hi < hi {
+                hh = true
+                hi = other.hi
+            }
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_or_sound")
+    pub pure fn bit_or(self, other KnownBitsFact) KnownBitsFact {
+        let z = self.zero & other.zero
+        let o = self.one | other.one
+        KnownBitsFact { zero = z, one = o, has_lo = false, lo = 0, has_hi = false, hi = 0 }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_xor_sound")
+    pub pure fn bit_xor(self, other KnownBitsFact) KnownBitsFact {
+        let z = (self.zero & other.zero) | (self.one & other.one)
+        let o = (self.zero & other.one) | (self.one & other.zero)
+        KnownBitsFact { zero = z, one = o, has_lo = false, lo = 0, has_hi = false, hi = 0 }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_shl_low_bits_zero")
+    pub pure fn shl_const(self, k Int) KnownBitsFact {
+        if k < 0 || k >= 64 {
+            return KnownBitsFact.top()
+        }
+        if k == 0 {
+            return self
+        }
+        let ku = k.as(UInt64)
+        let low_mask = (1u64 << ku).wrapping_sub(1u64).wrapping_as(Int)
+        let z = ((self.zero.wrapping_as(UInt64) << ku).wrapping_as(Int)) | low_mask
+        let o = (self.one.wrapping_as(UInt64) << ku).wrapping_as(Int)
+        KnownBitsFact { zero = z, one = o, has_lo = false, lo = 0, has_hi = false, hi = 0 }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_lshr_high_bit_zero")
+    pub pure fn lshr_const(self, k Int) KnownBitsFact {
+        if k < 0 || k >= 64 {
+            return KnownBitsFact.top()
+        }
+        if k == 0 {
+            return self
+        }
+        let ku = k.as(UInt64)
+        let max_u = (~0u64) >> ku
+        let high_zero = (~max_u).wrapping_as(Int)
+        let zu = (self.zero.wrapping_as(UInt64) >> ku).wrapping_as(Int)
+        let ou = (self.one.wrapping_as(UInt64) >> ku).wrapping_as(Int)
+        KnownBitsFact {
+            zero = zu | high_zero,
+            one = ou,
+            has_lo = true,
+            lo = 0,
+            has_hi = true,
+            hi = max_u.wrapping_as(Int),
+        }.sync_sign()
+    }
+
+    /// Wrapping-safe modular addition transfer (preserves low `k` bits when addend is a multiple of `2^k`
+    /// and exact bit-0 XOR parity unconditionally across 64-bit wrap!).
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_add_bit0_parity")
+    pub pure fn add_transfer(self, other KnownBitsFact) KnownBitsFact {
+        var z = 0
+        var o = 0
+        let m_other = kb_trailing_zero_mask(other.zero)
+        if m_other != 0 {
+            z = z | (self.zero & m_other)
+            o = o | (self.one & m_other)
+        }
+        let m_self = kb_trailing_zero_mask(self.zero)
+        if m_self != 0 {
+            z = z | (other.zero & m_self)
+            o = o | (other.one & m_self)
+        }
+        // Unconditional bit-0 XOR parity (zero carry-in at bit 0!)
+        let a0_z = (self.zero & 1) != 0
+        let a0_o = (self.one & 1) != 0
+        let b0_z = (other.zero & 1) != 0
+        let b0_o = (other.one & 1) != 0
+        if (a0_z && b0_z) || (a0_o && b0_o) {
+            z = z | 1
+        } else if (a0_z && b0_o) || (a0_o && b0_z) {
+            o = o | 1
+        }
+        var hl = false
+        var lo = 0
+        var hh = false
+        var hi = 0
+        if self.has_lo && other.has_lo && self.has_hi && other.has_hi
+            && self.lo >= -1000000000000000 && self.lo <= 1000000000000000
+            && self.hi >= -1000000000000000 && self.hi <= 1000000000000000
+            && other.lo >= -1000000000000000 && other.lo <= 1000000000000000
+            && other.hi >= -1000000000000000 && other.hi <= 1000000000000000
+        {
+            hl = true
+            lo = self.lo + other.lo
+            hh = true
+            hi = self.hi + other.hi
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    pure fn sub_transfer(self, other KnownBitsFact) KnownBitsFact {
+        var z = 0
+        var o = 0
+        let m_other = kb_trailing_zero_mask(other.zero)
+        if m_other != 0 {
+            z = z | (self.zero & m_other)
+            o = o | (self.one & m_other)
+        }
+        let a0_z = (self.zero & 1) != 0
+        let a0_o = (self.one & 1) != 0
+        let b0_z = (other.zero & 1) != 0
+        let b0_o = (other.one & 1) != 0
+        if (a0_z && b0_z) || (a0_o && b0_o) {
+            z = z | 1
+        } else if (a0_z && b0_o) || (a0_o && b0_z) {
+            o = o | 1
+        }
+        var hl = false
+        var lo = 0
+        var hh = false
+        var hi = 0
+        if self.has_lo && other.has_lo && self.has_hi && other.has_hi
+            && self.lo >= -1000000000000000 && self.lo <= 1000000000000000
+            && self.hi >= -1000000000000000 && self.hi <= 1000000000000000
+            && other.lo >= -1000000000000000 && other.lo <= 1000000000000000
+            && other.hi >= -1000000000000000 && other.hi <= 1000000000000000
+        {
+            hl = true
+            lo = self.lo - other.hi
+            hh = true
+            hi = self.hi - other.lo
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    @verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_mul_even_const_is_even")
+    pub pure fn mul_transfer(self, other KnownBitsFact) KnownBitsFact {
+        let tz = kb_trailing_zeros_count(self.zero) + kb_trailing_zeros_count(other.zero)
+        let eff_tz = if tz > 31 { 31 } else { tz }
+        let z = if eff_tz > 0 { (1 << eff_tz) - 1 } else { 0 }
+        let o = if (self.one & 1) != 0 && (other.one & 1) != 0 { 1 } else { 0 }
+        var hl = false
+        var lo = 0
+        var hh = false
+        var hi = 0
+        if self.has_lo && other.has_lo && self.has_hi && other.has_hi
+            && self.lo >= 0 && self.lo <= 10000000 && other.lo >= 0 && other.lo <= 10000000
+            && self.hi >= 0 && self.hi <= 10000000 && other.hi >= 0 && other.hi <= 10000000
+        {
+            hl = true
+            lo = self.lo * other.lo
+            hh = true
+            hi = self.hi * other.hi
+        }
+        KnownBitsFact { zero = z, one = o, has_lo = hl, lo, has_hi = hh, hi }.sync_sign()
+    }
+
+    pure fn sig_fragment(self) Text {
+        let lo_s = if self.has_lo { f"{self.lo}" } else { "_" }
+        let hi_s = if self.has_hi { f"{self.hi}" } else { "_" }
+        f"{self.zero}:{self.one}:{lo_s}:{hi_s}"
+    }
+}
+
+// =========================================================================
+// 1. Intra-Procedural Flow-Sensitive + Loop-Induction KnownBits Analysis
+// =========================================================================
+
+pure fn kb_eval_inst_transfer(
+    f MirFunc,
+    ins MirInst,
+    facts List[KnownBitsFact],
+    param_facts List[KnownBitsFact],
+    prov AllocaProv,
+    slot_facts List[KnownBitsFact],
+    blk_slot_facts collections.Map[Int, KnownBitsFact]
+) KnownBitsFact {
+    let ni = f.insts.len()
+    let a0i = ins.a0.idx()
+    let a1i = ins.a1.idx()
+    let fa0 = if a0i >= 0 && a0i < facts.len() { facts[a0i] } else { KnownBitsFact.top() }
+    let fa1 = if a1i >= 0 && a1i < facts.len() { facts[a1i] } else { KnownBitsFact.top() }
+    match ins.op {
+        MirOp.ConstInt => KnownBitsFact.of_const(ins.int_val)
+        MirOp.Param => {
+            if ins.int_val >= 0 && ins.int_val < param_facts.len() {
+                param_facts[ins.int_val]
+            } else {
+                KnownBitsFact.top()
+            }
+        }
+        MirOp.BitAnd => fa0.bit_and(fa1)
+        MirOp.BitOr => fa0.bit_or(fa1)
+        MirOp.BitXor => fa0.bit_xor(fa1)
+        MirOp.Shl => {
+            if a1i >= 0 && a1i < ni && f.insts[a1i].op == MirOp.ConstInt {
+                fa0.shl_const(f.insts[a1i].int_val)
+            } else {
+                KnownBitsFact.top()
+            }
+        }
+        MirOp.LShr => {
+            if a1i >= 0 && a1i < ni && f.insts[a1i].op == MirOp.ConstInt {
+                fa0.lshr_const(f.insts[a1i].int_val)
+            } else {
+                KnownBitsFact.top()
+            }
+        }
+        MirOp.Add => fa0.add_transfer(fa1)
+        MirOp.Sub => fa0.sub_transfer(fa1)
+        MirOp.Mul => fa0.mul_transfer(fa1)
+        MirOp.SRem => {
+            if a1i >= 0 && a1i < ni && f.insts[a1i].op == MirOp.ConstInt {
+                let d = f.insts[a1i].int_val
+                if d > 0 && fa0.has_lo && fa0.lo >= 0 {
+                    KnownBitsFact {
+                        zero = KB_SIGN_BIT,
+                        one = 0,
+                        has_lo = true,
+                        lo = 0,
+                        has_hi = true,
+                        hi = d - 1,
+                    }.sync_sign()
+                } else {
+                    KnownBitsFact.top()
+                }
+            } else {
+                KnownBitsFact.top()
+            }
+        }
+        MirOp.Load => {
+            if ins.int_val == 0 && ins.aux.match(1 | 2 | 4) {
+                let max_u = if ins.aux == 1 { 255 } else if ins.aux == 2 { 65535 } else { 4294967295 }
+                return KnownBitsFact {
+                    zero = ~max_u,
+                    one = 0,
+                    has_lo = true,
+                    lo = 0,
+                    has_hi = true,
+                    hi = max_u,
+                }.sync_sign()
+            }
+            if ins.aux == 8 && a0i >= 0 && a0i < prov.root_slot.len() && a0i < prov.root_off.len() {
+                let r = prov.root_slot[a0i]
+                if r >= 0 && r < slot_facts.len() && r < prov.escapes.len()
+                    && !prov.escapes[r] && prov.root_off[a0i] == 0
+                {
+                    let base_sf = slot_facts[r]
+                    match blk_slot_facts.get(r) {
+                        Some(bf) => base_sf.refine(bf)
+                        None => base_sf
+                    }
+                } else {
+                    KnownBitsFact.top()
+                }
+            } else {
+                KnownBitsFact.top()
+            }
+        }
+        MirOp.CmpEq | MirOp.CmpNe | MirOp.CmpSlt | MirOp.CmpSle | MirOp.CmpSgt | MirOp.CmpSge
+            | MirOp.CmpUlt | MirOp.CmpUle | MirOp.CmpUgt | MirOp.CmpUge | MirOp.LogicNot
+            | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe | MirOp.FCmpGt
+            | MirOp.FCmpGe => KnownBitsFact {
+            zero = ~1,
+            one = 0,
+            has_lo = true,
+            lo = 0,
+            has_hi = true,
+            hi = 1,
+        }
+        MirOp.Nop | MirOp.Alloca | MirOp.SymAddr | MirOp.ConstStr | MirOp.SDiv | MirOp.UDiv
+            | MirOp.URem | MirOp.Neg | MirOp.AShr | MirOp.BitNot | MirOp.FAdd | MirOp.FSub
+            | MirOp.FMul | MirOp.FDiv | MirOp.FNeg | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI
+            | MirOp.FPToUI | MirOp.FExt | MirOp.FTrunc | MirOp.PtrAdd | MirOp.PtrAddImm
+            | MirOp.Store | MirOp.MemCopy | MirOp.Call | MirOp.CallIndirect | MirOp.SetJmp
+            | MirOp.AtomicLoad | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg
+            | MirOp.AtomicCas | MirOp.RetVal | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump
+            | MirOp.Branch | MirOp.Ret | MirOp.Unreachable | MirOp.Switch | MirOp.LandingPad => KnownBitsFact.top()
+    }
+}
+
+/// Extracts a `(target_vreg, target_slot, fact)` refinement implied by `cond == take_true`.
+@verify.lean("proofs/lean4/GantryRel32RttiIpaSoundness.lean#green_formal_kb_branch_edge_and_eq_sound")
+pure fn kb_extract_branch_refinement(
+    f MirFunc,
+    prov AllocaProv,
+    cond_raw MirVReg,
+    take_true Bool
+) (Int, Int, KnownBitsFact) {
+    let ni = f.insts.len()
+    let (cond_v, flipped) = unwrap_bool_cond(f, ni, cond_raw)
+    let want = if flipped { !take_true } else { take_true }
+    let ci = cond_v.idx()
+    if ci < 0 || ci >= ni {
+        return (-1, -1, KnownBitsFact.top())
+    }
+    let cins = f.insts[ci]
+    let a0i = cins.a0.idx()
+    let a1i = cins.a1.idx()
+    if a0i < 0 || a0i >= ni || a1i < 0 || a1i >= ni {
+        return (-1, -1, KnownBitsFact.top())
+    }
+    let rhs_is_c = f.insts[a1i].op == MirOp.ConstInt
+    let lhs_is_c = f.insts[a0i].op == MirOp.ConstInt
+    if !rhs_is_c && !lhs_is_c {
+        return (-1, -1, KnownBitsFact.top())
+    }
+    // Normalize to `x <op> c`
+    let xi = if rhs_is_c { a0i } else { a1i }
+    if xi < 0 || xi >= ni {
+        return (-1, -1, KnownBitsFact.top())
+    }
+    let c = if rhs_is_c { f.insts[a1i].int_val } else { f.insts[a0i].int_val }
+    let swapped = !rhs_is_c
+    let xins = f.insts[xi]
+    var slot = -1
+    if xins.op == MirOp.Load && xins.aux == 8 {
+        let la0 = xins.a0.idx()
+        if la0 >= 0 && la0 < prov.root_slot.len() && la0 < prov.root_off.len() {
+            let r = prov.root_slot[la0]
+            if r >= 0 && r < prov.escapes.len() && !prov.escapes[r] && prov.root_off[la0] == 0 {
+                slot = r
+            }
+        }
+    }
+
+    // Pattern 1: `(v & mask) == c` or `(v & (1 << k)) != 0`
+    if xins.op == MirOp.BitAnd && (cins.op == MirOp.CmpEq || cins.op == MirOp.CmpNe) {
+        let is_eq = (cins.op == MirOp.CmpEq) == want
+        let ba0 = xins.a0.idx()
+        let ba1 = xins.a1.idx()
+        if ba0 >= 0 && ba0 < ni && ba1 >= 0 && ba1 < ni {
+            let (vi, mask) = if f.insts[ba1].op == MirOp.ConstInt {
+                (ba0, f.insts[ba1].int_val)
+            } else if f.insts[ba0].op == MirOp.ConstInt {
+                (ba1, f.insts[ba0].int_val)
+            } else {
+                (-1, 0)
+            }
+            if vi >= 0 && vi < ni && mask != 0 {
+                var vslot = -1
+                let vins = f.insts[vi]
+                if vins.op == MirOp.Load && vins.aux == 8 {
+                    let vla = vins.a0.idx()
+                    if vla >= 0 && vla < prov.root_slot.len() && vla < prov.root_off.len() {
+                        let r = prov.root_slot[vla]
+                        if r >= 0 && r < prov.escapes.len() && !prov.escapes[r] && prov.root_off[vla] == 0 {
+                            vslot = r
+                        }
+                    }
+                }
+                if is_eq && (c & (~mask)) == 0 {
+                    let fact = KnownBitsFact {
+                        zero = mask & (~c),
+                        one = mask & c,
+                        has_lo = false,
+                        lo = 0,
+                        has_hi = false,
+                        hi = 0,
+                    }.sync_sign()
+                    return (vi, vslot, fact)
+                }
+                if !is_eq && c == 0 && kb_single_bit_index(mask) >= 0 {
+                    let fact = KnownBitsFact {
+                        zero = 0,
+                        one = mask,
+                        has_lo = false,
+                        lo = 0,
+                        has_hi = false,
+                        hi = 0,
+                    }.sync_sign()
+                    return (vi, vslot, fact)
+                }
+            }
+        }
+    }
+
+    // Pattern 2: `x == c`, `x < c`, `x <= c`, `x > c`, `x >= c`, unsigned `x < c` / `x <= c`
+    let eff_op = if !swapped {
+        cins.op
+    } else {
+        match cins.op {
+            MirOp.CmpSlt => MirOp.CmpSgt
+            MirOp.CmpSle => MirOp.CmpSge
+            MirOp.CmpSgt => MirOp.CmpSlt
+            MirOp.CmpSge => MirOp.CmpSle
+            MirOp.CmpUlt => MirOp.CmpUgt
+            MirOp.CmpUle => MirOp.CmpUge
+            MirOp.CmpUgt => MirOp.CmpUlt
+            MirOp.CmpUge => MirOp.CmpUle
+            MirOp.CmpEq | MirOp.CmpNe => cins.op
+            MirOp.Nop | MirOp.ConstInt | MirOp.Param | MirOp.Alloca | MirOp.SymAddr | MirOp.ConstStr
+                | MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem
+                | MirOp.Neg | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.Shl | MirOp.AShr
+                | MirOp.LShr | MirOp.BitNot | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv
+                | MirOp.FNeg | MirOp.LogicNot | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe
+                | MirOp.FCmpGt | MirOp.FCmpGe | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.FPToUI
+                | MirOp.FExt | MirOp.FTrunc | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store
+                | MirOp.MemCopy | MirOp.Call | MirOp.CallIndirect | MirOp.SetJmp | MirOp.AtomicLoad
+                | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas | MirOp.RetVal
+                | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump | MirOp.Branch | MirOp.Ret
+                | MirOp.Unreachable | MirOp.Switch | MirOp.LandingPad => MirOp.Nop
+        }
+    }
+    if (eff_op == MirOp.CmpEq && want) || (eff_op == MirOp.CmpNe && !want) {
+        return (xi, slot, KnownBitsFact.of_const(c))
+    }
+    if (eff_op == MirOp.CmpSlt && want) || (eff_op == MirOp.CmpSge && !want) {
+        if c > -4611686018427387904 {
+            return (
+                xi,
+                slot,
+                KnownBitsFact { zero = 0, one = 0, has_lo = false, lo = 0, has_hi = true, hi = c - 1 }.sync_sign()
+            )
+        }
+    }
+    if (eff_op == MirOp.CmpSle && want) || (eff_op == MirOp.CmpSgt && !want) {
+        return (
+            xi,
+            slot,
+            KnownBitsFact { zero = 0, one = 0, has_lo = false, lo = 0, has_hi = true, hi = c }.sync_sign()
+        )
+    }
+    if (eff_op == MirOp.CmpSgt && want) || (eff_op == MirOp.CmpSle && !want) {
+        if c < 4611686018427387904 {
+            return (
+                xi,
+                slot,
+                KnownBitsFact { zero = 0, one = 0, has_lo = true, lo = c + 1, has_hi = false, hi = 0 }.sync_sign()
+            )
+        }
+    }
+    if (eff_op == MirOp.CmpSge && want) || (eff_op == MirOp.CmpSlt && !want) {
+        return (
+            xi,
+            slot,
+            KnownBitsFact { zero = 0, one = 0, has_lo = true, lo = c, has_hi = false, hi = 0 }.sync_sign()
+        )
+    }
+    if ((eff_op == MirOp.CmpUlt && want) || (eff_op == MirOp.CmpUge && !want)) && c > 0 {
+        return (
+            xi,
+            slot,
+            KnownBitsFact { zero = KB_SIGN_BIT, one = 0, has_lo = true, lo = 0, has_hi = true, hi = c - 1 }.sync_sign()
+        )
+    }
+    if ((eff_op == MirOp.CmpUle && want) || (eff_op == MirOp.CmpUgt && !want)) && c >= 0 {
+        return (
+            xi,
+            slot,
+            KnownBitsFact { zero = KB_SIGN_BIT, one = 0, has_lo = true, lo = 0, has_hi = true, hi = c }.sync_sign()
+        )
+    }
+    (-1, -1, KnownBitsFact.top())
+}
+
+pure fn kb_try_fold_cmp_const(op MirOp, kb KnownBitsFact, c Int) Option[Int] {
+    if !kb.is_disjoint() {
+        return None
+    }
+    match op {
+        MirOp.CmpEq => {
+            if (kb.zero | kb.one) == -1 {
+                return Some(if kb.one == c { 1 } else { 0 })
+            }
+            if (c & kb.zero) != 0 || ((~c) & kb.one) != 0 {
+                return Some(0)
+            }
+            if (kb.has_lo && c < kb.lo) || (kb.has_hi && kb.hi < c) {
+                return Some(0)
+            }
+            None
+        }
+        MirOp.CmpNe => {
+            if (kb.zero | kb.one) == -1 {
+                return Some(if kb.one != c { 1 } else { 0 })
+            }
+            if (c & kb.zero) != 0 || ((~c) & kb.one) != 0 {
+                return Some(1)
+            }
+            if (kb.has_lo && c < kb.lo) || (kb.has_hi && kb.hi < c) {
+                return Some(1)
+            }
+            None
+        }
+        MirOp.CmpSlt => {
+            if kb.has_hi && kb.hi < c { return Some(1) }
+            if kb.has_lo && kb.lo >= c { return Some(0) }
+            None
+        }
+        MirOp.CmpSle => {
+            if kb.has_hi && kb.hi <= c { return Some(1) }
+            if kb.has_lo && kb.lo > c { return Some(0) }
+            None
+        }
+        MirOp.CmpSgt => {
+            if kb.has_lo && kb.lo > c { return Some(1) }
+            if kb.has_hi && kb.hi <= c { return Some(0) }
+            None
+        }
+        MirOp.CmpSge => {
+            if kb.has_lo && kb.lo >= c { return Some(1) }
+            if kb.has_hi && kb.hi < c { return Some(0) }
+            None
+        }
+        MirOp.CmpUlt => {
+            if c > 0 && kb.has_lo && kb.lo >= 0 && kb.has_hi && kb.hi < c { return Some(1) }
+            if c >= 0 && kb.has_lo && kb.lo >= c { return Some(0) }
+            None
+        }
+        MirOp.CmpUle => {
+            if c >= 0 && kb.has_lo && kb.lo >= 0 && kb.has_hi && kb.hi <= c { return Some(1) }
+            if c >= 0 && kb.has_lo && kb.lo > c { return Some(0) }
+            None
+        }
+        MirOp.CmpUgt => {
+            if c >= 0 && kb.has_lo && kb.lo >= 0 && kb.has_hi && kb.hi <= c { return Some(0) }
+            if c >= 0 && kb.has_lo && kb.lo > c { return Some(1) }
+            None
+        }
+        MirOp.CmpUge => {
+            if c > 0 && kb.has_lo && kb.lo >= 0 && kb.has_hi && kb.hi < c { return Some(0) }
+            if c >= 0 && kb.has_lo && kb.lo >= c { return Some(1) }
+            None
+        }
+        MirOp.Nop | MirOp.ConstInt | MirOp.Param | MirOp.Alloca | MirOp.SymAddr | MirOp.ConstStr
+            | MirOp.Add | MirOp.Sub | MirOp.Mul | MirOp.SDiv | MirOp.UDiv | MirOp.SRem | MirOp.URem
+            | MirOp.Neg | MirOp.BitAnd | MirOp.BitOr | MirOp.BitXor | MirOp.Shl | MirOp.AShr
+            | MirOp.LShr | MirOp.BitNot | MirOp.FAdd | MirOp.FSub | MirOp.FMul | MirOp.FDiv
+            | MirOp.FNeg | MirOp.LogicNot | MirOp.FCmpEq | MirOp.FCmpNe | MirOp.FCmpLt | MirOp.FCmpLe
+            | MirOp.FCmpGt | MirOp.FCmpGe | MirOp.SIToFP | MirOp.UIToFP | MirOp.FPToSI | MirOp.FPToUI
+            | MirOp.FExt | MirOp.FTrunc | MirOp.PtrAdd | MirOp.PtrAddImm | MirOp.Load | MirOp.Store
+            | MirOp.MemCopy | MirOp.Call | MirOp.CallIndirect | MirOp.SetJmp | MirOp.AtomicLoad
+            | MirOp.AtomicStore | MirOp.AtomicAdd | MirOp.AtomicXchg | MirOp.AtomicCas | MirOp.RetVal
+            | MirOp.BitIntrin | MirOp.FpIntrin | MirOp.Jump | MirOp.Branch | MirOp.Ret
+            | MirOp.Unreachable | MirOp.Switch | MirOp.LandingPad => None
+    }
+}
